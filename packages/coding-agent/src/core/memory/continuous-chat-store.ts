@@ -137,12 +137,10 @@ const MESSAGE_INDEX_FILE = "messages.idx";
 const KEYS_INDEX_FILE = "keys.idx";
 const NODE_INDEX_DIR = "nodes";
 const RUNTIME_LEASE_FILE = "runtime.lease.json";
-
 /** Most messages one bulk append may carry. Inputs may carry images, so the bound keeps one publication small. */
 export const CONTINUOUS_CHAT_MAX_BULK_INPUTS = 256;
 /** Tree nodes kept in memory. A node never changes once written, so a cached entry stays valid across processes. */
 export const CONTINUOUS_CHAT_NODE_CACHE_ENTRIES = 8192;
-
 /** `fresh` is a queue created with the chat; `legacy-replay-v1` is a queue rebuilt once from an existing tree. */
 export type ContinuousChatQueueOrigin = "fresh" | "legacy-replay-v1";
 
@@ -159,14 +157,12 @@ export interface ContinuousChatTurnSnapshot {
 	birthViewCache: ContinuousChatViewCache;
 	batchPending?: boolean;
 }
-
 /** The built part of the causal view: `<chat>` text covering messages [0, viewedMessages), collapsed past its high-water mark. */
 export interface ContinuousChatCausalPrefix {
 	text: string;
 	cache: ContinuousChatViewCache;
 	viewedMessages: number;
 }
-
 /** Reconciliation may prove publication even when the original append reported an error. */
 export type ContinuousChatWorkSettlement = "published" | "abandoned" | "superseded";
 
@@ -178,7 +174,6 @@ export interface ContinuousChatStoreOptions {
 	/** Reports a retained runtime-lease release that failed again on its backoff alarm. */
 	warn?: (message: string) => void;
 }
-
 export interface ContinuousChatRuntimeLeaseOptions {
 	/** Names the owning session in the lease, so a refused session can see who holds the chat. */
 	label?: string;
@@ -187,13 +182,10 @@ export interface ContinuousChatRuntimeLeaseOptions {
 	/** A changed history projection needs a new summary suffix, even during startup. */
 	onProjectionInvalidated?: () => void;
 }
-
 /** The key of the store's one retained runtime-lease release. */
 const RUNTIME_LEASE_RELEASE_KEY = "runtime-lease";
-
 /** The lease this store holds. `releaseAtExit` is the registered best-effort release for process exit. */
 type HeldRuntimeLease = ContinuousChatRuntimeLeaseOptions & { token: string; releaseAtExit: () => void };
-
 /** Views caught up to the root revision they were settled against. */
 interface SettledViews {
 	revision: number;
@@ -201,39 +193,33 @@ interface SettledViews {
 	fitTurn?: boolean;
 	fitCausal?: boolean;
 }
-
 interface LockedState {
 	root: ContinuousChatRoot;
 	views: ViewPair;
 	queue: ContinuousChatSchedulerSnapshot;
 	origin: ContinuousChatQueueOrigin;
 }
-
 /** Exact uncertain command; acknowledgement does not consume the caller's disposition receipt. */
 interface PendingWorkAbandonment {
 	claim: ContinuousChatClaim;
 	abandonment: ContinuousChatWorkAbandonment;
 	acknowledged: boolean;
 }
-
 /** The end of the last segment that holds published or indexed lines: its day, and the bytes consumed in it. */
 interface SegmentEnd {
 	day: string;
 	bytes: number;
 }
-
 /** Log lines past the indexed prefix, in id order, with the end of the segment they finish in. */
 interface UnindexedLog {
 	locations: ContinuousChatMessageLocation[];
 	nextId: number;
 	newest: SegmentEnd | undefined;
 }
-
 function coversPublishedMessages(node: ContinuousChatTreeNode, published: number): boolean {
 	const end = continuousChatNodeEnd(node);
 	return Number.isSafeInteger(end) && end <= published;
 }
-
 function readLineAt(
 	filePath: string,
 	offset: number,
@@ -248,7 +234,6 @@ function readLineAt(
 		return { text: buffer.toString("utf8"), offset, length };
 	});
 }
-
 function decodeLine<T>(
 	filePath: string,
 	line: ContinuousChatJournalLine,
@@ -267,15 +252,12 @@ function decodeLine<T>(
 	}
 	return item;
 }
-
 function dayOfSegment(file: string): string {
 	return file.slice(0, -SEGMENT_SUFFIX.length);
 }
-
 function segmentPath(dir: string, dayNo: number): string {
 	return join(dir, `${continuousChatDayName(dayNo)}${SEGMENT_SUFFIX}`);
 }
-
 async function fileSize(filePath: string): Promise<number> {
 	try {
 		return (await stat(filePath)).size;
@@ -284,7 +266,6 @@ async function fileSize(filePath: string): Promise<number> {
 		throw error;
 	}
 }
-
 async function loadRoot(filePath: string, context?: MemoryReadContext): Promise<ContinuousChatRoot> {
 	const parsed = await readJsonFile(
 		filePath,
@@ -303,7 +284,6 @@ async function loadRoot(filePath: string, context?: MemoryReadContext): Promise<
 	if (root === undefined) throw new ContinuousChatCorruptError(filePath, "Invalid continuous-chat root");
 	return root;
 }
-
 /**
  * Consecutive records grouped by storage day. Occurrence timestamps are immutable and may go backwards when older
  * sessions are imported; segment names remain monotone independently so journal replay preserves permanent-id order.
@@ -327,7 +307,6 @@ function groupByStorageDay(
 	}
 	return groups;
 }
-
 async function persistImages(imagesDir: string, images: ContinuousChatImageInput[]): Promise<ContinuousChatImageRef[]> {
 	const references: ContinuousChatImageRef[] = [];
 	for (const image of images) {
@@ -347,7 +326,6 @@ async function persistImages(imagesDir: string, images: ContinuousChatImageInput
 	}
 	return references;
 }
-
 /**
  * One project-scoped writer and reader. Daily segments are authoritative. The message index, the key index and the
  * node index are derived from them, and `root.json` publishes the message range. `queue.sqlite` owns deferred work;
@@ -399,7 +377,6 @@ export class ContinuousChatStore {
 	private rendered:
 		| { revision: number; view: RenderedContinuousChatView; birthView: RenderedContinuousChatView }
 		| undefined;
-
 	constructor(options: ContinuousChatStoreOptions) {
 		if (!PROJECT_KEY_PATTERN.test(options.projectKey)) {
 			throw new TypeError("Continuous-chat projectKey must be a 16-character hexadecimal digest.");
@@ -426,7 +403,6 @@ export class ContinuousChatStore {
 			}),
 		});
 	}
-
 	/**
 	 * Takes the project's runtime lease for this store's lifetime. A lease whose owner is live, on another host, or not
 	 * provably dead raises `ContinuousChatLeaseHeldError` once and is never taken over. A lease whose owner is proven
@@ -473,14 +449,12 @@ export class ContinuousChatStore {
 		// Caches built before this lease may describe another owner's later writes; the next locked step reloads them.
 		this.clearReadCaches();
 	}
-
 	private clearReadCaches(): void {
 		this.indexedRevision = undefined;
 		this.settled = undefined;
 		this.rendered = undefined;
 		this.nodeCache.clear();
 	}
-
 	/**
 	 * Gives the lease up. Nothing is written under it from the first call on. Releasing a lease that was never taken,
 	 * or was lost, removes nothing. A lease file that cannot be removed is retained: its exit hook stays, its removal
@@ -505,7 +479,6 @@ export class ContinuousChatStore {
 			return this.leaseRelease.retain(RUNTIME_LEASE_RELEASE_KEY, lease, error);
 		}
 	}
-
 	/** Removes the lease file when it still names `lease`; the exit hook goes only once the file is not this lease's. */
 	private async removeLeaseFile(lease: HeldRuntimeLease): Promise<"released" | { superseded: string }> {
 		const removed = await this.withProjectLock(async () => {
@@ -518,7 +491,6 @@ export class ContinuousChatStore {
 		process.off("exit", lease.releaseAtExit);
 		return removed ? "released" : { superseded: "the lease file no longer names this store's token" };
 	}
-
 	private closeScheduler(): void {
 		this.scheduler?.close();
 		this.scheduler = undefined;
@@ -527,7 +499,6 @@ export class ContinuousChatStore {
 		this.projectionWritable = false;
 		this.nodeCache.clear();
 	}
-
 	async recover(signal?: AbortSignal): Promise<void> {
 		signal?.throwIfAborted();
 		await this.withWriterLock(async () => {
@@ -536,7 +507,6 @@ export class ContinuousChatStore {
 			this.requireScheduler().recover();
 		});
 	}
-
 	/** Host metadata shares the project lease and writer exclusion through the complete read/write transaction. */
 	mutateMetadata<T>(operation: () => Promise<T>, signal?: AbortSignal): Promise<T> {
 		return this.withWriterLock(() => {
@@ -544,7 +514,6 @@ export class ContinuousChatStore {
 			return operation();
 		});
 	}
-
 	/** Publish a bounded batch under one lock. Retries reuse existing source keys and keep segments monotone. */
 	async appendMany(inputs: readonly ContinuousChatAppendInput[]): Promise<ContinuousChatAppendResult[]> {
 		if (inputs.length > CONTINUOUS_CHAT_MAX_BULK_INPUTS) {
@@ -554,7 +523,6 @@ export class ContinuousChatStore {
 		const units = inputs.map(normalizeContinuousChatAppend);
 		return this.withWriterLock(() => this.appendLocked(units));
 	}
-
 	async appendNode(
 		node: ContinuousChatTreeNode,
 		projectionRevision = 0,
@@ -564,7 +532,6 @@ export class ContinuousChatStore {
 		if (!claim) await this.fitPublishedViews();
 		return created;
 	}
-
 	/** Coalesce changes made by the compaction drain into one checkpoint pass. */
 	async fitPublishedViews(): Promise<void> {
 		if (!this.viewFit && (this.settled?.fitTurn || this.settled?.fitCausal)) {
@@ -574,7 +541,6 @@ export class ContinuousChatStore {
 		}
 		await this.viewFit;
 	}
-
 	/** Share a bounded local scan under the writer lease. Recheck fresh-range priority after each deferral. */
 	async claimWork(scope: ContinuousChatClaimScope): Promise<WorkSelection> {
 		return this.withWriterLock(async () => {
@@ -601,7 +567,6 @@ export class ContinuousChatStore {
 			});
 		});
 	}
-
 	private async claimWorkLocked(scope: ContinuousChatClaimScope): Promise<WorkSelection> {
 		const scheduler = this.requireScheduler();
 		for (;;) {
@@ -613,7 +578,6 @@ export class ContinuousChatStore {
 			if (scope === "local") return "advanced";
 		}
 	}
-
 	/** A claimed item failed. Its reason remains available for diagnostics after a restart. */
 	async failWork(
 		item: ContinuousChatClaim,
@@ -623,11 +587,9 @@ export class ContinuousChatStore {
 	): Promise<ContinuousChatWorkSettlement> {
 		return this.settleUnacknowledgedWork(item, { kind: "fail", reason, recoveryOnly, recoveryKey });
 	}
-
 	async releaseWork(item: ContinuousChatClaim): Promise<ContinuousChatWorkSettlement> {
 		return this.settleUnacknowledgedWork(item, { kind: "release" });
 	}
-
 	/** Publication is authoritative; only a still-running, unpublished claim may be abandoned. */
 	private settleUnacknowledgedWork(
 		item: ContinuousChatClaim,
@@ -664,7 +626,6 @@ export class ContinuousChatStore {
 			return "abandoned";
 		});
 	}
-
 	/** Replay before any later mutation, never after a newer queue revision has been admitted. */
 	private async confirmPendingAbandonmentsLocked(): Promise<void> {
 		for (const pending of this.pendingAbandonments.values()) {
@@ -679,7 +640,6 @@ export class ContinuousChatStore {
 			pending.acknowledged = true;
 		}
 	}
-
 	/** Completes an item whose node is already published. Idempotent. */
 	async completeWork(item: ContinuousChatWorkItem): Promise<void> {
 		await this.withWriterLock(async () => {
@@ -696,7 +656,6 @@ export class ContinuousChatStore {
 			await this.completePublishedWorkLocked(item);
 		});
 	}
-
 	/** An arrival that is not a permanent message (turn start or summary recovery); retries failed work in the background. */
 	async noteArrival(recoveryKey?: string, forceRecovery = false): Promise<void> {
 		await this.withWriterLock(async () => {
@@ -704,7 +663,6 @@ export class ContinuousChatStore {
 			this.requireScheduler().arrival(undefined, recoveryKey, forceRecovery);
 		});
 	}
-
 	/** The turn view and the queue that proves its prefix, read in one locked step. */
 	async snapshotTurn(): Promise<ContinuousChatTurnSnapshot> {
 		return this.withWriterLock(async () => {
@@ -724,20 +682,16 @@ export class ContinuousChatStore {
 			};
 		});
 	}
-
 	private readReconciledState(): Promise<LockedState> {
 		return this.withWriterLock(() => this.reconcileLocked());
 	}
-
 	async readQueue(): Promise<ContinuousChatSchedulerSnapshot> {
 		return (await this.readReconciledState()).queue;
 	}
-
 	/** Published messages. */
 	async totalMessages(): Promise<number> {
 		return (await loadRoot(this.rootFile)).nextId;
 	}
-
 	/** The root revision. It moves with every publication, so a read tagged with it names the state it saw. */
 	async rootRevision(): Promise<number> {
 		return (await loadRoot(this.rootFile)).revision;
@@ -746,7 +700,6 @@ export class ContinuousChatStore {
 		await this.readProjection();
 		return this.projection?.meta().revision ?? 0;
 	}
-
 	private async readProjection(context?: MemoryReadContext): Promise<ContinuousChatRecordProjection | undefined> {
 		const root = await loadRoot(this.rootFile, context);
 		const path = join(this.rootDir, "projection.sqlite");
@@ -760,11 +713,9 @@ export class ContinuousChatStore {
 		assertMemoryReadActive(context);
 		return this.projection;
 	}
-
 	private async readRangeVersion(end: number, context?: MemoryReadContext): Promise<ContinuousChatReadVersion> {
 		return this.rangeVersion(await this.readProjection(context), end);
 	}
-
 	private rangeVersion(
 		projection: ContinuousChatRecordProjection | undefined,
 		end: number,
@@ -783,11 +734,9 @@ export class ContinuousChatStore {
 			},
 		};
 	}
-
 	private isProjectionCurrent(coordinate: ContinuousChatNodeCoordinate, revision: number): boolean {
 		return this.projection?.isCurrent(continuousChatNodeEnd(coordinate), revision) ?? revision === 0;
 	}
-
 	/** Paged maintenance source groups; raw bodies never leave this explicit reconciliation API. */
 	async listParentProjectionGroups(
 		sessionId: string,
@@ -863,7 +812,6 @@ export class ContinuousChatStore {
 			return { unresolvedGroups: this.projection!.unresolved(), unresolvedSources: this.projection!.unavailable() };
 		});
 	}
-
 	/** The published record stored under `sourceKey`. Global across days. */
 	async findBySourceKey(sourceKey: string): Promise<ContinuousChatRecord | undefined> {
 		const published = (await loadRoot(this.rootFile)).nextId;
@@ -872,7 +820,6 @@ export class ContinuousChatStore {
 			this.findPublished(sourceKey, published, lookup),
 		);
 	}
-
 	async readNode(
 		coordinate: ContinuousChatNodeCoordinate,
 		context?: MemoryReadContext,
@@ -885,7 +832,6 @@ export class ContinuousChatStore {
 			context,
 		);
 	}
-
 	/**
 	 * The causal view for a compaction ending before `endMessage`, stopping at the first unbuilt message. The queue is
 	 * read first and the nodes second, because a leaf's node is published before its queue item completes. Like every
@@ -921,7 +867,6 @@ export class ContinuousChatStore {
 		);
 		return { ...renderContinuousChatView(causal, nodes, this.viewProjection()), viewedMessages: viewed };
 	}
-
 	async readMessageById(id: number, context?: MemoryReadContext): Promise<ContinuousChatRecord | undefined> {
 		if (!isNonNegativeSafeInteger(id)) throw new TypeError("Continuous-chat id must be a non-negative integer.");
 		return observeContinuousChatRead(
@@ -935,11 +880,9 @@ export class ContinuousChatStore {
 			context,
 		);
 	}
-
 	async readMessageDate(id: number, context?: MemoryReadContext): Promise<string | undefined> {
 		return (await this.readMessageById(id, context))?.date;
 	}
-
 	async readDate(date: string): Promise<ContinuousChatRecord[]> {
 		if (!CONTINUOUS_CHAT_SEGMENT_PATTERN.test(`${date}${SEGMENT_SUFFIX}`)) {
 			throw new TypeError(`Invalid continuous-chat date: ${date}`);
@@ -952,7 +895,6 @@ export class ContinuousChatStore {
 		}
 		return records;
 	}
-
 	/** One message of the given day, by its positioned read. Undefined when the message is not on that day. */
 	async readMessage(date: string, id: number): Promise<ContinuousChatRecord | undefined> {
 		if (!CONTINUOUS_CHAT_SEGMENT_PATTERN.test(`${date}${SEGMENT_SUFFIX}`)) {
@@ -961,7 +903,6 @@ export class ContinuousChatStore {
 		const record = await this.readMessageById(id);
 		return record !== undefined && continuousChatDay(record.date) === date ? record : undefined;
 	}
-
 	async readImage(ref: ContinuousChatImageRef, context?: MemoryReadContext): Promise<Buffer> {
 		const filePath = join(this.imagesDir, ref.digest);
 		return observeContinuousChatRead(
@@ -977,7 +918,6 @@ export class ContinuousChatStore {
 			context,
 		);
 	}
-
 	/**
 	 * Every mutation enters here. The lease is re-read under the writer lock before the step runs, so a store whose
 	 * lease was taken or removed writes nothing further. A failed step may leave index files ahead of the root, so the
@@ -995,12 +935,10 @@ export class ContinuousChatStore {
 			}
 		});
 	}
-
 	/** The writer lock without the lease fence, for lease acquisition and release around the lease's lifetime. */
 	private withProjectLock<T>(run: () => Promise<T>): Promise<T> {
 		return withFileLock(this.lockFile, run, { realpath: false });
 	}
-
 	/**
 	 * The fence. A lease that is missing, unreadable, or names another token is lost: this store forgets it, calls
 	 * `onLost` once, and throws. Liveness is never probed here; the token on disk is the whole proof of ownership.
@@ -1031,7 +969,6 @@ export class ContinuousChatStore {
 		lease.onLost();
 		throw new ContinuousChatLeaseLostError(this.leaseFile, reason);
 	}
-
 	/**
 	 * Brings the caches to the disk: reconciles the indexes and settles the views when the root moved, then reads the
 	 * queue. Steady-state work is one root read, plus index and view work only when the root revision changed.
@@ -1068,7 +1005,6 @@ export class ContinuousChatStore {
 		if (cutoff !== undefined) this.projection!.markDerived(this.projection!.meta().revision);
 		return { root, views: settled.views, queue, origin: queue.origin };
 	}
-
 	private async indexProjectionLocked(root: ContinuousChatRoot, signal?: AbortSignal): Promise<ContinuousChatRoot> {
 		const path = join(this.rootDir, "projection.sqlite");
 		if (root.projectionId !== undefined && !existsSync(path))
@@ -1102,7 +1038,6 @@ export class ContinuousChatStore {
 			});
 		return root;
 	}
-
 	/**
 	 * Repairs the message index against the segments and publishes any indexed suffix a crash left unpublished. A torn
 	 * index entry or an unterminated log tail is cut off; its line is still in the log and is indexed again. Runs only
@@ -1133,7 +1068,6 @@ export class ContinuousChatStore {
 				: { day: continuousChatDayName(last.dayNo), bytes: last.offset + last.length + 1 });
 		return this.publishMessagesLocked(root, indexed, unindexed.locations, newest, signal);
 	}
-
 	/** The key index is derived from the message index. A missing or mismatched table is rebuilt from it. */
 	private async reconcileKeysLocked(indexed: number, signal?: AbortSignal): Promise<void> {
 		const header = await readKeysHeader(this.keysIndexFile);
@@ -1141,7 +1075,6 @@ export class ContinuousChatStore {
 		if (header !== undefined && header.count === indexed) return;
 		await rebuildKeysIndex(this.keysIndexFile, this.messageIndexFile, indexed, signal);
 	}
-
 	/** Log lines after the indexed prefix, in id order. A torn segment tail is cut off: it was never published. */
 	private async scanLogLocked(
 		indexed: number,
@@ -1179,7 +1112,6 @@ export class ContinuousChatStore {
 		}
 		return { locations, nextId, newest };
 	}
-
 	/**
 	 * Rebuilds every fixed-width node index from the authoritative tree journals. A crash may leave a durable JSONL node
 	 * without its slot, or a torn slot; neither is trusted. Exact duplicate journal lines are inert, while a conflicting
@@ -1287,7 +1219,6 @@ export class ContinuousChatStore {
 		}
 		this.nodeCache.clear();
 	}
-
 	/** Places keys in the table, rebuilding from the message index when it would pass half full. */
 	private async insertKeysLocked(entries: ContinuousChatKeyEntry[], signal?: AbortSignal): Promise<void> {
 		const header = await readKeysHeader(this.keysIndexFile);
@@ -1302,7 +1233,6 @@ export class ContinuousChatStore {
 		// The new rows are already durable in messages.idx; rebuilding reads them exactly once there.
 		await rebuildKeysIndex(this.keysIndexFile, this.messageIndexFile, header.count + entries.length, signal);
 	}
-
 	/**
 	 * The queue for the published range. A missing queue file for a non-empty chat predates the queue, and is rebuilt
 	 * once from the tree and marked `legacy-replay-v1`. Built items are completed, so the queue agrees with the tree.
@@ -1329,12 +1259,10 @@ export class ContinuousChatStore {
 			if ((await this.nodeAt(claim)) !== undefined) await this.completePublishedWorkLocked(claim);
 		return this.scheduler.snapshot();
 	}
-
 	private requireScheduler(): ContinuousChatScheduler {
 		if (!this.scheduler) throw new Error("ICM scheduler has not been opened under its writer lease");
 		return this.scheduler;
 	}
-
 	private async completePublishedWorkLocked(item: ContinuousChatWorkItem): Promise<void> {
 		let parent: ContinuousChatWorkItem | undefined;
 		if (item.level < CONTINUOUS_CHAT_TOP_LEVEL) {
@@ -1345,7 +1273,6 @@ export class ContinuousChatStore {
 		}
 		this.requireScheduler().complete(item, parent);
 	}
-
 	/** Writes the root. Its index files are durable first, so the root never names an entry that is not on disk. */
 	private async writeRootLocked(root: ContinuousChatRoot): Promise<ContinuousChatRoot> {
 		if (this.projectionWritable) {
@@ -1356,7 +1283,6 @@ export class ContinuousChatStore {
 		this.indexedRevision = root.revision;
 		return root;
 	}
-
 	private async appendLocked(inputs: ContinuousChatAppendUnit[][]): Promise<ContinuousChatAppendResult[]> {
 		const state = await this.reconcileLocked();
 		const published = state.root.nextId;
@@ -1408,7 +1334,6 @@ export class ContinuousChatStore {
 		this.requireScheduler().arrival(root.nextId);
 		return outcomes.map((outcome) => ({ revision: root.revision, ...outcome }));
 	}
-
 	/**
 	 * Writes new records to their segments, then their message and key index entries, then publishes the root. A crash
 	 * before the root leaves indexed records above the published count, which the next reconcile publishes.
@@ -1443,7 +1368,6 @@ export class ContinuousChatStore {
 		}
 		return this.publishMessagesLocked(root, root.nextId, locations, newest);
 	}
-
 	/** Live appends and recovered tails publish the same durable message index, keys, then root. */
 	private async publishMessagesLocked(
 		root: ContinuousChatRoot,
@@ -1467,7 +1391,6 @@ export class ContinuousChatStore {
 			lastSegmentBytes: newest?.bytes ?? 0,
 		});
 	}
-
 	private async appendNodeLocked(node: ContinuousChatTreeNode, claim?: ContinuousChatClaim): Promise<boolean> {
 		const validated = parseContinuousChatTreeNode(node);
 		if (validated === undefined) throw new TypeError("Invalid continuous-chat tree node.");
@@ -1506,7 +1429,6 @@ export class ContinuousChatStore {
 		await this.completePublishedWorkLocked(validated);
 		return existing === undefined;
 	}
-
 	/** Checkpoint changed partitions once per stable revision, outside node publication. */
 	private async checkpointPublishedViews(): Promise<void> {
 		for (let snapshot = this.settled; snapshot?.fitTurn || snapshot?.fitCausal; snapshot = this.settled) {
@@ -1529,7 +1451,6 @@ export class ContinuousChatStore {
 			});
 		}
 	}
-
 	/** A node covers only published messages, and both its children must already be in the tree. */
 	private async assertNodeCanPublish(node: ContinuousChatTreeNode, published: number): Promise<void> {
 		if (!coversPublishedMessages(node, published))
@@ -1539,7 +1460,6 @@ export class ContinuousChatStore {
 				throw new TypeError("Continuous-chat parent cannot publish before both children.");
 		}
 	}
-
 	/** One tree node by coordinate, through the bounded node cache. Undefined when the node was never written. */
 	private async nodeAt(
 		coordinate: ContinuousChatNodeCoordinate,
@@ -1568,7 +1488,6 @@ export class ContinuousChatStore {
 		}
 		return current;
 	}
-
 	private async readNodeFromDisk(
 		coordinate: ContinuousChatNodeCoordinate,
 		context?: MemoryReadContext,
@@ -1593,7 +1512,6 @@ export class ContinuousChatStore {
 		}
 		return node;
 	}
-
 	private writeNodeLocation(
 		node: ContinuousChatNodeCoordinate,
 		location: ContinuousChatSegmentLocation,
@@ -1604,11 +1522,9 @@ export class ContinuousChatStore {
 			encodeNodeIndexEntry(location),
 		);
 	}
-
 	private nodeIndexFile(level: number): string {
 		return join(this.nodeIndexDir, `${level}.idx`);
 	}
-
 	/** Expose only recent projected role tags, never text, paths, tool arguments, or owner identifiers. */
 	private async recentViewKinds(end: number): Promise<ReadonlyMap<number, ContinuousChatMessageKind>> {
 		const kinds = new Map<number, ContinuousChatMessageKind>();
@@ -1617,7 +1533,6 @@ export class ContinuousChatStore {
 		}
 		return kinds;
 	}
-
 	private async renderTurnLocked(revision: number, turn: ContinuousChatViewState) {
 		if (this.rendered?.revision === revision) return this.rendered;
 		const { readNode } = this.viewPort();
@@ -1639,17 +1554,14 @@ export class ContinuousChatStore {
 		this.rendered = { revision, view, birthView };
 		return this.rendered;
 	}
-
 	private viewPort() {
 		return { rootDir: this.rootDir, readNode: (coordinate: ContinuousChatNodeCoordinate) => this.nodeAt(coordinate) };
 	}
-
 	private viewProjection(): ContinuousChatViewProjection {
 		const projection = this.projection;
 		if (!projection) throw new Error("Continuous-chat view has no projection authority.");
 		return { identity: projection.meta().identity, requiredRevision: (end) => projection.requiredRevision(end) };
 	}
-
 	/** The location of one indexed message. A missing entry for an id below the published count is corruption. */
 	private async readMessageLocation(
 		id: number,
@@ -1663,7 +1575,6 @@ export class ContinuousChatStore {
 		}
 		return decodeMessageIndexEntry(entry);
 	}
-
 	/** One indexed message, read by positioned reads. The caller guarantees `id` is below the published count. */
 	private async recordAt(id: number, context?: MemoryReadContext): Promise<ContinuousChatRecord> {
 		const projection = await this.readProjection(context);
@@ -1671,7 +1582,6 @@ export class ContinuousChatStore {
 		assertMemoryReadActive(context);
 		return projection?.project(record) ?? record;
 	}
-
 	private async rawRecordAt(id: number, context?: MemoryReadContext, read = readRecordAt) {
 		const location = await this.readMessageLocation(id, context, read);
 		const filePath = segmentPath(this.mainDir, location.dayNo);
@@ -1681,7 +1591,6 @@ export class ContinuousChatStore {
 			throw new ContinuousChatCorruptError(filePath, `Indexed message ${id} holds record ${record.id}`);
 		return record;
 	}
-
 	private async findPublished(
 		sourceKey: string,
 		published: number,

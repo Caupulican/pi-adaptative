@@ -100,7 +100,6 @@ export interface WorktreeSyncEngineDeps extends OwnerJudgementOptions {
 	/** Clock and transient classifier of the store's record replacements. Default: system time, win32-only retry. */
 	atomicWrite?: SyncStoreWriteOptions;
 }
-
 export interface RepoContext {
 	topLevel: string;
 	gitCommonDir: string;
@@ -114,10 +113,8 @@ export interface RepoContext {
 	hubPath?: string;
 	worktrees: WorktreeListEntry[];
 }
-
 const GIT_TIMEOUT_MS = 60_000;
 const GIT_MAX_BUFFER = 1024 * 1024;
-
 /**
  * Production exec: `exec.ts`'s bounded `execCommand` (rolling-tail output, timeout, abort). Every
  * call -- engine, tool-layer `execInLane`, lane-gate diff -- resolves its repository from its own
@@ -133,7 +130,6 @@ export function createDefaultWorktreeSyncExec(): WorktreeSyncExec {
 			env: withoutInheritedGitLocation(options.env ?? process.env),
 		});
 }
-
 export function runGit(deps: WorktreeSyncEngineDeps, cwd: string, args: string[]): Promise<ExecResult> {
 	const rebase = args[0] === "rebase";
 	const env = withoutInheritedGitLocation();
@@ -146,29 +142,23 @@ export function runGit(deps: WorktreeSyncEngineDeps, cwd: string, args: string[]
 		env,
 	});
 }
-
 function nowIso(deps: WorktreeSyncEngineDeps): string {
 	return (deps.now ?? (() => new Date().toISOString()))();
 }
-
 function fileExists(deps: WorktreeSyncEngineDeps, path: string): boolean {
 	return (deps.fileExists ?? existsSync)(path);
 }
-
 function gitError(message: string, result: ExecResult): WorktreeSyncRefusal<"git_error"> {
 	return { code: "git_error", message, gitStderr: (result.stderr || result.stdout).trim().slice(0, 4000) };
 }
-
 export function laneBranch(laneKey: string): string {
 	return `${LANE_BRANCH_PREFIX}${laneKey}`;
 }
-
 export interface WorktreeListEntry {
 	path: string;
 	/** Full ref (`refs/heads/x`) when a branch is checked out; undefined for detached/bare. */
 	branchRef?: string;
 }
-
 /** Parse `git worktree list --porcelain` blocks. */
 async function listWorktrees(
 	deps: WorktreeSyncEngineDeps,
@@ -190,7 +180,6 @@ async function listWorktrees(
 	}
 	return entries;
 }
-
 export async function revParseBranch(
 	deps: WorktreeSyncEngineDeps,
 	cwd: string,
@@ -201,7 +190,6 @@ export async function revParseBranch(
 	const sha = result.stdout.trim();
 	return sha || undefined;
 }
-
 export async function resolveRepoContext(
 	deps: WorktreeSyncEngineDeps,
 ): Promise<RepoContext | WorktreeSyncRefusal<"not_a_git_repo" | "default_branch_unresolved" | "git_error">> {
@@ -225,7 +213,6 @@ export async function resolveRepoContext(
 	if (!topLevel || !gitCommonDir) {
 		return gitError("git rev-parse returned no toplevel/common-dir", roots);
 	}
-
 	// D13: explicit resolution order -- override, `main`, `master`. Never guess further.
 	const candidates = deps.options.mainBranchOverride ? [deps.options.mainBranchOverride] : ["main", "master"];
 	let mainBranch: string | undefined;
@@ -246,11 +233,9 @@ export async function resolveRepoContext(
 				: "no local 'main' or 'master' branch; set the worktree-sync main branch explicitly",
 		};
 	}
-
 	const worktrees = await listWorktrees(deps, topLevel);
 	if (!Array.isArray(worktrees)) return worktrees;
 	const hub = worktrees.find((entry) => entry.branchRef === `refs/heads/${mainBranch}`);
-
 	return {
 		topLevel,
 		gitCommonDir,
@@ -263,10 +248,8 @@ export async function resolveRepoContext(
 		worktrees,
 	};
 }
-
 type RepoContextRefusal = WorktreeSyncRefusal<"not_a_git_repo" | "default_branch_unresolved" | "git_error">;
 type ActiveLaneRefusal = WorktreeSyncRefusal<"lane_not_found">;
-
 async function withRepoLifecycleLock<Result>(
 	deps: WorktreeSyncEngineDeps,
 	operation: (ctx: RepoContext) => Promise<Result>,
@@ -275,7 +258,6 @@ async function withRepoLifecycleLock<Result>(
 	if ("code" in ctx) return ctx;
 	return withFileLock(ctx.paths.lifecycleLockFile, () => operation(ctx));
 }
-
 async function withActiveLaneLifecycleLock<Result>(
 	deps: WorktreeSyncEngineDeps,
 	laneKey: string,
@@ -289,7 +271,6 @@ async function withActiveLaneLifecycleLock<Result>(
 		return operation(ctx, lane);
 	});
 }
-
 /**
  * Live git facts for one lane. `fresh` is THE freshness definition of the whole subsystem
  * (G3/G9): current main is an ancestor of the lane tip. Everything is re-derived; nothing is
@@ -301,7 +282,6 @@ export async function deriveLaneFacts(
 	lane: LaneRegistration,
 ): Promise<LaneFacts | WorktreeSyncRefusal<"git_error">> {
 	const branchSha = await revParseBranch(deps, ctx.topLevel, lane.branch);
-
 	let fresh = false;
 	let aheadOfMain = 0;
 	let behindMain = 0;
@@ -320,14 +300,12 @@ export async function deriveLaneFacts(
 			aheadOfMain = Number.parseInt(right ?? "0", 10) || 0;
 		}
 	}
-
 	const state = await rebaseState(deps, lane);
 	if (state.code === "git_error") return state;
 	const worktreePresent = state.code !== "worktree_missing";
 	const paths = worktreePresent ? await dirtyPaths(deps, lane.worktreePath) : [];
 	if (!Array.isArray(paths)) return paths;
 	const owner = laneOwner(lane);
-
 	return {
 		laneKey: lane.laneKey,
 		branch: lane.branch,
@@ -343,7 +321,6 @@ export async function deriveLaneFacts(
 		...(owner !== undefined ? { ownerAlive: judgeOwner(owner, deps) !== "dead" } : {}),
 	};
 }
-
 function sanitizeScope(scope: string): string {
 	const cleaned = scope
 		.toLowerCase()
@@ -352,7 +329,6 @@ function sanitizeScope(scope: string): string {
 		.slice(0, 32);
 	return cleaned || "adhoc";
 }
-
 export interface CreateLaneArgs {
 	laneKey?: string;
 	goalId?: string;
@@ -360,11 +336,9 @@ export interface CreateLaneArgs {
 	/** The commit the lane starts from (a full sha); unset starts it from the main branch. */
 	base?: string;
 }
-
 export async function createLane(deps: WorktreeSyncEngineDeps, args: CreateLaneArgs = {}): Promise<CreateLaneResult> {
 	const ctx = await resolveRepoContext(deps);
 	if ("code" in ctx) return ctx;
-
 	return withFileLock(ctx.paths.lifecycleLockFile, async () => {
 		if (args.laneKey !== undefined && !WORKTREE_LANE_KEY_PATTERN.test(args.laneKey)) {
 			return {
@@ -372,7 +346,6 @@ export async function createLane(deps: WorktreeSyncEngineDeps, args: CreateLaneA
 				message: `laneKey '${args.laneKey}' is invalid: lowercase alphanumerics and inner dashes, max 63 chars`,
 			};
 		}
-
 		const lanes = await listLanes(ctx.paths);
 		const activeCount = lanes.filter((lane) => lane.status === "active").length;
 		if (activeCount >= deps.options.maxLanes) {
@@ -381,13 +354,11 @@ export async function createLane(deps: WorktreeSyncEngineDeps, args: CreateLaneA
 				message: `active lane limit reached (${activeCount}/${deps.options.maxLanes}); release a lane first`,
 			};
 		}
-
 		const taken = new Set(lanes.filter((lane) => lane.status !== "released").map((lane) => lane.laneKey));
 		const isFree = async (candidate: string): Promise<boolean> => {
 			if (taken.has(candidate) || (await revParseBranch(deps, ctx.topLevel, laneBranch(candidate)))) return false;
 			return !fileExists(deps, join(deps.worktreesBaseDir, ctx.slug, candidate));
 		};
-
 		let laneKey: string;
 		if (args.laneKey !== undefined) {
 			if (!(await isFree(args.laneKey))) {
@@ -404,7 +375,6 @@ export async function createLane(deps: WorktreeSyncEngineDeps, args: CreateLaneA
 			while (!(await isFree(`${scope}-${n}`))) n++;
 			laneKey = `${scope}-${n}`;
 		}
-
 		const branch = laneBranch(laneKey);
 		const worktreePath = join(deps.worktreesBaseDir, ctx.slug, laneKey);
 		if (args.base !== undefined && !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(args.base)) {
@@ -413,7 +383,6 @@ export async function createLane(deps: WorktreeSyncEngineDeps, args: CreateLaneA
 		const base = args.base ?? ctx.mainBranch;
 		const add = await runGit(deps, ctx.topLevel, ["worktree", "add", "-b", branch, worktreePath, base]);
 		if (add.code !== 0) return gitError(`git worktree add failed for lane '${laneKey}'`, add);
-
 		const at = nowIso(deps);
 		const lane: LaneRegistration = {
 			laneKey,
@@ -437,7 +406,6 @@ export async function createLane(deps: WorktreeSyncEngineDeps, args: CreateLaneA
 		return { code: "ok", lane };
 	});
 }
-
 export async function bindLaneWorker(
 	deps: WorktreeSyncEngineDeps,
 	args: BindLaneWorkerArgs,
@@ -446,7 +414,6 @@ export async function bindLaneWorker(
 	if ("code" in ctx) return { code: "store_error", message: ctx.message };
 	return bindRegisteredLaneWorker(ctx, deps, args);
 }
-
 export interface ReleaseLaneArgs {
 	laneKey: string;
 	/** Required as exactly "yes-discard-lane" to release a lane with unlanded commits or dirty files (G11). */
@@ -457,7 +424,6 @@ export interface ReleaseLaneArgs {
 	 */
 	expectBoundLaneId?: string | null;
 }
-
 export async function releaseLane(deps: WorktreeSyncEngineDeps, args: ReleaseLaneArgs): Promise<ReleaseLaneResult> {
 	return withRepoLifecycleLock<ReleaseLaneResult>(deps, async (ctx) => {
 		const lane = await readLane(ctx.paths, args.laneKey);
@@ -513,7 +479,6 @@ export async function releaseLane(deps: WorktreeSyncEngineDeps, args: ReleaseLan
 			if (del.code !== 0) return gitError(`git branch delete failed for lane '${lane.laneKey}'`, del);
 		}
 		await runGit(deps, ctx.topLevel, ["worktree", "prune"]);
-
 		const at = nowIso(deps);
 		await writeLane(ctx.paths, { ...lane, status: "released", updatedAt: at }, ctx.write);
 		await appendAuditEvent(
@@ -524,7 +489,6 @@ export async function releaseLane(deps: WorktreeSyncEngineDeps, args: ReleaseLan
 		return { code: "released", laneKey: lane.laneKey };
 	});
 }
-
 /** Lane worktrees git knows about that the registry does not (yet) track: a valid `pi/wt/<key>`
  * branch, key not already registered, checkout still present. One derivation shared by the
  * write-free no-op guard below and the re-registration pass, rather than two copies of the same
@@ -545,7 +509,6 @@ function findUnregisteredLaneWorktrees(
 	}
 	return found;
 }
-
 async function reconcileLandingTransaction(
 	deps: WorktreeSyncEngineDeps,
 	ctx: RepoContext,
@@ -567,7 +530,6 @@ async function reconcileLandingTransaction(
 	const result = await completeLanding(deps, ctx, transaction, "recovery");
 	return typeof result === "number" ? undefined : result;
 }
-
 /** The named ref is at the gated tip. Resume from the last durable stage under the integration lock. */
 async function completeLanding(
 	deps: WorktreeSyncEngineDeps,
@@ -581,7 +543,6 @@ async function completeLanding(
 		transaction = { ...transaction, stage: "main_moved" };
 		await writeLandingTransaction(ctx.paths, transaction, ctx.write);
 	}
-
 	const previous = await readEpoch(ctx.paths);
 	let epoch = previous?.epoch ?? 0;
 	const at = nowIso(deps);
@@ -622,7 +583,6 @@ async function completeLanding(
 	await clearLandingTransaction(ctx.paths);
 	return epoch;
 }
-
 /**
  * Startup/repair pass (mirrors the herdr session reconcile): diff the registry against git
  * reality, mark orphans (never delete -- G11), re-register lane worktrees git still knows that
@@ -632,7 +592,6 @@ async function completeLanding(
 export async function reconcile(deps: WorktreeSyncEngineDeps): Promise<ReconcileResult> {
 	const ctx = await resolveRepoContext(deps);
 	if ("code" in ctx) return ctx;
-
 	let worktrees = ctx.worktrees;
 	if (await readLandingTransaction(ctx.paths)) {
 		const recoveryLock = await acquireIntegrationLock(
@@ -654,11 +613,9 @@ export async function reconcile(deps: WorktreeSyncEngineDeps): Promise<Reconcile
 		if (!Array.isArray(current)) return current;
 		worktrees = current;
 	}
-
 	const lanes = await listLanes(ctx.paths);
 	const registered = new Set(lanes.map((lane) => lane.laneKey));
 	const unregisteredWorktrees = findUnregisteredLaneWorktrees(deps, worktrees, registered);
-
 	// Write-free fast path: worktree-sync now starts in every session, so a mere session open in a
 	// git repo must never create `<git-common-dir>/pi-worktree-sync/`. When the store does not exist
 	// yet and git shows nothing to recover, there is genuinely nothing to reconcile -- one early
@@ -674,13 +631,10 @@ export async function reconcile(deps: WorktreeSyncEngineDeps): Promise<Reconcile
 			staleLockReleased: false,
 		};
 	}
-
 	const at = nowIso(deps);
-
 	const orphanedLaneKeys: string[] = [];
 	const reRegisteredLaneKeys: string[] = [];
 	const ownerClearedLaneKeys: string[] = [];
-
 	// Each lane is settled under the repo lifecycle lock, from the lane read again under it: the listing above is older
 	// than any `releaseLane` another session committed meanwhile, and a write built from the listing would bring the
 	// released lane back.
@@ -707,7 +661,6 @@ export async function reconcile(deps: WorktreeSyncEngineDeps): Promise<Reconcile
 				reRegisteredLaneKeys.push(lane.laneKey);
 				await appendAuditEvent(ctx.paths, { event: "lane_reregistered", laneKey: lane.laneKey }, at);
 			}
-
 			// Only an owner `judgeOwner` finds `dead` is cleared; a record whose owner names no valid pid owns nothing.
 			const owner = laneOwner(next);
 			if (next.owner !== undefined && (owner === undefined || judgeOwner(owner, deps) === "dead")) {
@@ -715,11 +668,9 @@ export async function reconcile(deps: WorktreeSyncEngineDeps): Promise<Reconcile
 				next = { ...rest, updatedAt: at };
 				ownerClearedLaneKeys.push(lane.laneKey);
 			}
-
 			if (next !== lane) await writeLane(ctx.paths, next, ctx.write);
 		});
 	}
-
 	// Lane worktrees git knows but the registry does not: rebuild identity from git facts (its source checkout, unknown,
 	// as this session's: `findLaneCheckout`), unless a session registered (or released) that key since the listing.
 	for (const { laneKey, path } of unregisteredWorktrees) {
@@ -744,14 +695,12 @@ export async function reconcile(deps: WorktreeSyncEngineDeps): Promise<Reconcile
 		reRegisteredLaneKeys.push(laneKey);
 		await appendAuditEvent(ctx.paths, { event: "lane_reregistered", laneKey }, at);
 	}
-
 	// Provably-stale integration lock: proven-dead same-host owner (never a foreign, live, or unprovable one).
 	let staleLockReleased = false;
 	const holder = await readLockHolder(ctx.paths);
 	if (holder && judgeOwner(holder, deps) === "dead") {
 		staleLockReleased = await releaseIntegrationLock(ctx.paths, holder.token, { now: deps.now });
 	}
-
 	// Audit only a reconcile that changed something: every session start runs this pass, and an
 	// unconditional summary grew events.jsonl on each open of an already-consistent repository.
 	if (
@@ -774,7 +723,6 @@ export async function reconcile(deps: WorktreeSyncEngineDeps): Promise<Reconcile
 	}
 	return { code: "reconciled", orphanedLaneKeys, reRegisteredLaneKeys, ownerClearedLaneKeys, staleLockReleased };
 }
-
 /**
  * Deterministic conflict-resolution substrate (D7): rerere replay (the rr-cache lives in the common
  * dir, so one resolution replays identically in every worktree) and zdiff3 hunks. Passed per
@@ -789,7 +737,6 @@ const CONFLICT_SUBSTRATE_CONFIG = [
 	"-c",
 	"merge.conflictStyle=zdiff3",
 ] as const;
-
 function readFileMaybe(deps: WorktreeSyncEngineDeps, path: string): string | undefined {
 	if (deps.readFile) return deps.readFile(path);
 	try {
@@ -798,7 +745,6 @@ function readFileMaybe(deps: WorktreeSyncEngineDeps, path: string): string | und
 		return undefined;
 	}
 }
-
 /** A rebase is in progress iff the worktree's rebase-merge or rebase-apply state dir exists. */
 async function rebaseState(
 	deps: WorktreeSyncEngineDeps,
@@ -824,7 +770,6 @@ async function rebaseState(
 		return gitError("could not establish the worktree rebase state", gitPaths);
 	return { code: "ok", active: fileExists(deps, mergeDir) || fileExists(deps, applyDir), mergeDir, applyDir };
 }
-
 /** Complete paths with local modifications; unreadable/truncated status is not evidence of cleanliness. */
 async function dirtyPaths(
 	deps: WorktreeSyncEngineDeps,
@@ -841,7 +786,6 @@ async function dirtyPaths(
 			return renameArrow >= 0 ? path.slice(renameArrow + 4) : path;
 		});
 }
-
 async function checkHubLandChanges(
 	deps: WorktreeSyncEngineDeps,
 	hubPath: string,
@@ -857,7 +801,6 @@ async function checkHubLandChanges(
 		paths: endangered.slice(0, 50),
 	};
 }
-
 /** Carry local index/worktree changes forward from the actual prior tree, including on transaction replay. */
 async function refreshLandedHub(
 	deps: WorktreeSyncEngineDeps,
@@ -891,7 +834,6 @@ async function refreshLandedHub(
 	}
 	return undefined;
 }
-
 /** One NUL-delimited index snapshot owns both conflict paths and their stage classifications. */
 async function unmergedFiles(
 	deps: WorktreeSyncEngineDeps,
@@ -917,7 +859,6 @@ async function unmergedFiles(
 	};
 	return Array.from(stages, ([path, mask]) => ({ path, kind: kinds[mask] ?? "unknown", resolvedByRerere: false }));
 }
-
 /** Read progress from the same rebase paths that established the current stop. */
 async function buildWorklist(
 	deps: WorktreeSyncEngineDeps,
@@ -936,9 +877,7 @@ async function buildWorklist(
 	const subject = await runGit(deps, worktreePath, ["log", "-1", "--format=%s", sha]);
 	return { step, files, stoppedAtCommit: { sha, subject: subject.code === 0 ? subject.stdout.trim() : "" } };
 }
-
 const CONFLICT_MARKER_RE = /^(?:<{7}|={7}|>{7}|\|{7})/m;
-
 /**
  * Mechanically drive an in-progress rebase forward: finish it, stop at the next REAL conflict
  * (returning its worklist), auto-continue stops that rerere fully replayed, and skip steps that
@@ -1002,11 +941,9 @@ async function driveRebase(
 		message: "rebase drive exceeded 1000 mechanical steps; aborting the drive (rebase left in progress)",
 	};
 }
-
 export interface SyncLaneArgs {
 	laneKey: string;
 }
-
 /**
  * Rebase current main into the lane branch, locally (the awareness half of "perfect sync"; the
  * land gate is the enforcement half). Pins the main sha it derived so a concurrent land cannot
@@ -1041,7 +978,6 @@ export async function syncLane(deps: WorktreeSyncEngineDeps, args: SyncLaneArgs)
 				paths,
 			};
 		}
-
 		await appendAuditEvent(
 			ctx.paths,
 			{ event: "sync_started", laneKey: lane.laneKey, ontoSha: ctx.mainSha },
@@ -1052,7 +988,6 @@ export async function syncLane(deps: WorktreeSyncEngineDeps, args: SyncLaneArgs)
 		return driven;
 	});
 }
-
 /**
  * G9: verify the agent's conflict resolution mechanically (zero conflict markers by byte-scan --
  * the agent never self-certifies), stage it, and drive the rebase on. More conflicts return the
@@ -1068,7 +1003,6 @@ export async function continueSync(deps: WorktreeSyncEngineDeps, args: SyncLaneA
 				message: `lane '${lane.laneKey}' has no rebase in progress; use sync`,
 			};
 		}
-
 		const files = await unmergedFiles(deps, lane.worktreePath);
 		if (!Array.isArray(files)) return files;
 		const unmerged = files.map((file) => file.path);
@@ -1090,7 +1024,6 @@ export async function continueSync(deps: WorktreeSyncEngineDeps, args: SyncLaneA
 		return driveRebase(deps, ctx, lane, "continue");
 	});
 }
-
 /** Abort an in-progress sync rebase: the lane returns to its pre-sync tip -- still stale, and
  * honestly reported as such by status. */
 export async function abortSync(deps: WorktreeSyncEngineDeps, args: SyncLaneArgs): Promise<AbortSyncResult> {
@@ -1106,7 +1039,6 @@ export async function abortSync(deps: WorktreeSyncEngineDeps, args: SyncLaneArgs
 		return { code: "ok", laneKey: lane.laneKey };
 	});
 }
-
 export interface LandLaneArgs {
 	laneKey: string;
 	/** "on" runs gateCommand (G4); "off" is the owner-level opt-out, recorded per land event. */
@@ -1114,9 +1046,7 @@ export interface LandLaneArgs {
 	gateCommand?: string;
 	gateTimeoutMs?: number;
 }
-
 const DEFAULT_GATE_TIMEOUT_MS = 900_000;
-
 /**
  * The land gate -- the ONLY door to main (G1-G7). Serialized under the integration lock; every
  * precondition is re-derived INSIDE the lock (the compare-and-swap that makes the whole system
@@ -1139,7 +1069,6 @@ export async function landLane(deps: WorktreeSyncEngineDeps, args: LandLaneArgs)
 					'no gate command configured; set worktreeSync.gateCommand (or worktreeSync.gate: "off" as an owner-level opt-out)',
 			};
 		}
-
 		const acquisition = await acquireIntegrationLock(
 			ctx.paths,
 			{
@@ -1158,7 +1087,6 @@ export async function landLane(deps: WorktreeSyncEngineDeps, args: LandLaneArgs)
 				...(acquisition.holder ? { holder: acquisition.holder } : {}),
 			};
 		}
-
 		try {
 			// Everything below happens INSIDE the lock: re-derive, never trust pre-lock derivations.
 			const recovery = await reconcileLandingTransaction(deps, ctx);
@@ -1206,7 +1134,6 @@ export async function landLane(deps: WorktreeSyncEngineDeps, args: LandLaneArgs)
 					message: `main branch '${ctx.mainBranch}' is not checked out in any worktree; landing needs the hub checkout (G5)`,
 				};
 			}
-
 			const changedResult = await runGit(deps, ctx.topLevel, ["diff", "--name-only", `${mainShaNow}..${tipSha}`]);
 			if (changedResult.code !== 0)
 				return gitError("git diff --name-only failed while computing the land set", changedResult);
@@ -1214,14 +1141,12 @@ export async function landLane(deps: WorktreeSyncEngineDeps, args: LandLaneArgs)
 				.split(/\r?\n/)
 				.map((line) => line.trim())
 				.filter(Boolean);
-
 			// G6, overlap-based: an ff merge only touches the land's changed files, and git itself
 			// refuses to clobber local modifications -- so the deterministic pre-check refuses exactly
 			// when hub-dirty paths intersect the incoming change set (not on unrelated hub dirt).
 			const changedSet = new Set(changed);
 			const hubConflict = await checkHubLandChanges(deps, ctx.hubPath, changedSet);
 			if (hubConflict) return hubConflict;
-
 			if (args.gate === "on") {
 				const gateCommand = (args.gateCommand ?? "").trim();
 				const shell = process.platform === "win32" ? "cmd" : "sh";
@@ -1253,7 +1178,6 @@ export async function landLane(deps: WorktreeSyncEngineDeps, args: LandLaneArgs)
 				const postGateConflict = await checkHubLandChanges(deps, ctx.hubPath, changedSet);
 				if (postGateConflict) return postGateConflict;
 			}
-
 			const landingFacts = {
 				laneKey: lane.laneKey,
 				gate: args.gate === "on" ? ("passed" as const) : ("off" as const),
@@ -1298,11 +1222,9 @@ export async function landLane(deps: WorktreeSyncEngineDeps, args: LandLaneArgs)
 		harnessLog.warn("worktree", "a lane landing was refused", { laneKey: args.laneKey, code: result.code });
 	return result;
 }
-
 export interface SyncStatusArgs {
 	policy: WorktreeSyncPolicy;
 }
-
 /**
  * The deterministic full picture (the tool's `status` action): epoch, hub, lock, and per-lane
  * live facts with the policy derivation (stale / syncRequired / overlap). The `advice` line is
@@ -1312,21 +1234,17 @@ export interface SyncStatusArgs {
 export async function buildSyncStatus(deps: WorktreeSyncEngineDeps, args: SyncStatusArgs): Promise<SyncStatusResult> {
 	const ctx = await resolveRepoContext(deps);
 	if ("code" in ctx) return ctx;
-
 	const epochRecord = await readEpoch(ctx.paths);
 	const epochNumber = epochRecord?.epoch ?? 0;
 	const changedSet = new Set(epochRecord?.changedPaths ?? []);
 	const changedTruncated = epochRecord?.changedPathsTruncated === true;
-
 	const holder = await readLockHolder(ctx.paths);
-
 	let hub: { path: string; clean: boolean } | undefined;
 	if (ctx.hubPath) {
 		const dirty = await dirtyPaths(deps, ctx.hubPath);
 		if (!Array.isArray(dirty)) return dirty;
 		hub = { path: ctx.hubPath, clean: dirty.length === 0 };
 	}
-
 	const lanes: LaneStatusEntry[] = [];
 	for (const lane of await listLanes(ctx.paths)) {
 		if (lane.status === "released") continue;
@@ -1359,7 +1277,6 @@ export async function buildSyncStatus(deps: WorktreeSyncEngineDeps, args: SyncSt
 			overlapWithLastLand: overlap.slice(0, 50),
 		});
 	}
-
 	const inRebase = lanes.filter((lane) => lane.rebaseInProgress).map((lane) => lane.laneKey);
 	const mustSync = lanes.filter((lane) => lane.syncRequired && !lane.rebaseInProgress).map((lane) => lane.laneKey);
 	let advice: string | undefined;
@@ -1372,7 +1289,6 @@ export async function buildSyncStatus(deps: WorktreeSyncEngineDeps, args: SyncSt
 	} else if (lanes.length > 0) {
 		advice = "all lanes fresh";
 	}
-
 	return {
 		code: "ok",
 		mainBranch: ctx.mainBranch,

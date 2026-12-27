@@ -497,14 +497,17 @@ export class ModelRegistry implements ModelRegistryContract {
 
 	/** Restrict one provider to an exact, externally verified set of model IDs. */
 	setProviderModelScope(provider: string, modelIds: Iterable<string> | undefined): void {
-		if (modelIds === undefined) {
-			this.providerModelScopes.delete(provider);
-			return;
-		}
-		this.providerModelScopes.set(
-			provider,
-			new Set([...modelIds].map((id) => id.trim()).filter((id) => id.length > 0)),
-		);
+		this.writeProviderModelScope(provider, modelIds);
+	}
+	setProviderModelScopeInTransaction(provider: string, modelIds: Iterable<string> | undefined, token: symbol): void {
+		this.writeProviderModelScope(provider, modelIds, token);
+	}
+	private writeProviderModelScope(provider: string, modelIds: Iterable<string> | undefined, token?: symbol): void {
+		const prior = this.providerModelScopes.get(provider);
+		const next = modelIds === undefined ? undefined : new Set([...modelIds].map((id) => id.trim()).filter(Boolean));
+		if (next === undefined) this.providerModelScopes.delete(provider);
+		else this.providerModelScopes.set(provider, next);
+		this.providerTxStack.recordScope(provider, prior, next, token);
 	}
 
 	getProviderModelScope(provider: string): string[] | undefined {
@@ -885,28 +888,16 @@ export class ModelRegistry implements ModelRegistryContract {
 		this.registeredProviders = nextRegisteredProviders;
 		const priorGen = this.getProviderGeneration(providerName);
 		const appliedGen = this.bumpProviderGeneration(providerName);
-		if (token && priorPositions) {
-			this.providerTxStack.record(
-				providerName,
-				token,
+		if (priorPositions)
+			this.providerTxStack.recordWrite(providerName, token, {
 				priorPositions,
-				existing,
-				migratedConfig,
+				appliedPositions: this.snapshotProviderPositions(providerName),
+				priorConfig: existing,
+				rawConfig: migratedConfig,
 				priorGen,
 				appliedGen,
-			);
-		} else if (priorPositions) {
-			this.providerTxStack.recordCommitted(
-				providerName,
-				priorPositions,
-				existing,
-				migratedConfig,
-				priorGen,
-				appliedGen,
-			);
-		} else {
-			this.providerTxStack.clearProvider(providerName);
-		}
+			});
+		else this.providerTxStack.clearProvider(providerName);
 		this.publishModels(computed);
 	}
 	/** Capture all mutable registry state before a runtime generation is rebuilt. */
@@ -1004,7 +995,13 @@ export class ModelRegistry implements ModelRegistryContract {
 			this.unregisterProviderIntegrations(providerName);
 			const appliedGen = this.bumpProviderGeneration(providerName);
 			if (positions)
-				this.providerTxStack.recordCommitted(providerName, positions, existing, undefined, priorGen, appliedGen);
+				this.providerTxStack.recordWrite(providerName, undefined, {
+					priorPositions: positions,
+					priorConfig: existing,
+					rawConfig: undefined,
+					priorGen,
+					appliedGen,
+				});
 			else this.providerTxStack.clearProvider(providerName);
 			changed = true;
 		}
@@ -1042,10 +1039,14 @@ export class ModelRegistry implements ModelRegistryContract {
 			this.registeredProviders.delete(name);
 			this.unregisterProviderIntegrations(name);
 			const appliedGen = this.bumpProviderGeneration(name);
-			if (token && positions)
-				this.providerTxStack.record(name, token, positions, existing, undefined, priorGen, appliedGen);
-			else if (positions)
-				this.providerTxStack.recordCommitted(name, positions, existing, undefined, priorGen, appliedGen);
+			if (positions)
+				this.providerTxStack.recordWrite(name, token, {
+					priorPositions: positions,
+					priorConfig: existing,
+					rawConfig: undefined,
+					priorGen,
+					appliedGen,
+				});
 			else this.providerTxStack.clearProvider(name);
 			removed.push(name);
 		}
@@ -1054,7 +1055,10 @@ export class ModelRegistry implements ModelRegistryContract {
 	}
 	/** Undo one transaction's writes without resurrecting abandoned predecessors or changing global order. */
 	rollbackProviderTransaction(token: symbol): void {
-		const restores = this.providerTxStack.rollback(token);
+		const { providers: restores, scopes } = this.providerTxStack.rollback(token);
+		for (const { name, scope } of scopes)
+			if (scope === undefined) this.providerModelScopes.delete(name);
+			else this.providerModelScopes.set(name, scope);
 		if (restores.length === 0) return;
 		for (const { name, restore, keepLiveApi, keepLiveOAuth } of restores) {
 			const current = this.registeredProviders.get(name);

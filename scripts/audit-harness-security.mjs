@@ -38,6 +38,8 @@ const DEPENDENCY_SECTIONS = ["dependencies", "devDependencies", "optionalDepende
 const MAX_FILES_PER_ROOT = 200;
 const MAX_FILE_BYTES = 256 * 1024;
 const MAX_LABEL_CHARS = 160;
+const MAX_QUOTE_DEPTH = 2;
+const MAX_EXEC_SUBST_DEPTH = 16;
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:(?:[\\/]|$)/;
 const OUTPUT_CMD_HEAD_RE = /\s*(?:echo|printf)\b/y;
 const CASE_KEYWORD_RE = /\bcase\b/;
@@ -754,14 +756,14 @@ const OUTPUT_CMD_NAME_RE = /^(?:echo|printf)$/i;
 const PRODUCER_WS_RE = /[ \t\r\n\f\v\u00a0]/;
 const PRODUCER_REDIR_OP_RE = /^(?:\d*|&)(?:<<<?|<<-?|>>?\|?|<>&?|<|>&?)/;
 
-function tokenizeProducerSegment(rawSeg, segStart, insideDouble = false) {
+function tokenizeProducerSegment(rawSeg, segStart, insideDouble = false, budget = null) {
 	const words = [];
 	const len = rawSeg.length;
 	let i = 0;
 	let nextIsRedir = false;
 	const consumeSubst = (openIdx, openLen, isBacktick) => {
 		const bodyStart = openIdx + openLen;
-		const closeIdx = findSubstClose(rawSeg, bodyStart, len, isBacktick);
+		const closeIdx = findSubstClose(rawSeg, bodyStart, len, isBacktick, 0, budget);
 		return { body: rawSeg.slice(bodyStart, closeIdx), bodyStart, end: closeIdx < len ? closeIdx + 1 : len };
 	};
 	while (i < len) {
@@ -910,19 +912,32 @@ function tokenizeProducerSegment(rawSeg, segStart, insideDouble = false) {
 const CMD_START_KEYWORDS = new Set(["if", "then", "elif", "else", "while", "until", "do", "time", "!", "{"]);
 const SKIP_FLOW_KEYWORDS = new Set(["{", "}", "!", "if", "then", "elif", "else", "while", "until", "do"]);
 
+function markCaseWord(state) {
+	if (state.caseStack.at(-1) === "hdr-word") {
+		state.caseStack[state.caseStack.length - 1] = "hdr-in";
+	}
+	state.atCmdStart = false;
+}
+
 function stepCaseWord(word, state) {
-	const top = state.caseStack[state.caseStack.length - 1];
-	if (state.atCmdStart && word === "case") {
-		state.caseStack.push("hdr");
+	const top = state.caseStack.at(-1);
+	if (top === "pat") {
+		if (state.atCmdStart && word === "esac") state.caseStack.pop();
 		state.atCmdStart = false;
-	} else if (top === "hdr" && word === "in") {
+	} else if (state.atCmdStart && word === "case") {
+		state.caseStack.push("hdr-word");
+		state.atCmdStart = false;
+	} else if (top === "hdr-word") {
+		state.caseStack[state.caseStack.length - 1] = "hdr-in";
+		state.atCmdStart = false;
+	} else if (top === "hdr-in" && word === "in") {
 		state.caseStack[state.caseStack.length - 1] = "pat";
 		state.atCmdStart = false;
-	} else if (state.atCmdStart && (top === "body" || top === "pat") && word === "esac") {
+	} else if (state.atCmdStart && top === "body" && word === "esac") {
 		state.caseStack.pop();
 		state.atCmdStart = false;
 	} else {
-		state.atCmdStart = CMD_START_KEYWORDS.has(word);
+		state.atCmdStart = state.atCmdStart && CMD_START_KEYWORDS.has(word);
 	}
 }
 
@@ -930,7 +945,7 @@ function stepCaseWordBounded(src, idx, wEnd, start, limit, state) {
 	const leftOk = idx === start || /[\s;|&()]/.test(src[idx - 1]);
 	const rightOk = wEnd === limit || /[\s;|&()]/.test(src[wEnd]);
 	if (leftOk && rightOk) stepCaseWord(src.slice(idx, wEnd), state);
-	else state.atCmdStart = false;
+	else markCaseWord(state);
 }
 
 function tryStepCasePatternClose(state) {
@@ -952,7 +967,7 @@ function isCasePatternPipe(ch, next, state) {
 	return ch === "|" && next !== "|" && next !== "&" && state.caseStack[state.caseStack.length - 1] === "pat";
 }
 
-function classifyProducerWords(words, depth = 0) {
+function classifyProducerWords(words, depth = 0, budget = null) {
 	let idx = 0;
 	let activeWrapper = null;
 	let wrapperOptionsDone = false;
@@ -1020,10 +1035,17 @@ function classifyProducerWords(words, depth = 0) {
 				continue;
 			}
 		}
-		if (ENV_ASSIGNMENT_RE.test(t) || (!w.hasQuote && SKIP_FLOW_KEYWORDS.has(t))) {
-			if (w.hasSubst && w.substs && depth < 3) {
-				const found = classifySubstList(w.substs, depth + 1);
-				if (found) return found;
+		if (
+			ENV_ASSIGNMENT_RE.test(t) ||
+			(!w.hasQuote && (!activeWrapper || activeWrapper === "time") && SKIP_FLOW_KEYWORDS.has(t))
+		) {
+			if (w.hasSubst && w.substs) {
+				if (depth < MAX_EXEC_SUBST_DEPTH) {
+					const found = classifySubstList(w.substs, depth + 1, budget);
+					if (found) return found;
+				} else if (budget) {
+					budget.incomplete = true;
+				}
 			}
 			idx++;
 			continue;
@@ -1042,11 +1064,13 @@ function classifyProducerWords(words, depth = 0) {
 			continue;
 		}
 		if (OUTPUT_CMD_NAME_RE.test(base)) {
-			if (depth < 3) {
-				for (let j = idx; j < words.length; j++) {
-					if (words[j].hasSubst && words[j].substs) {
-						const found = classifySubstList(words[j].substs, depth + 1);
+			for (let j = idx; j < words.length; j++) {
+				if (words[j].hasSubst && words[j].substs) {
+					if (depth < MAX_EXEC_SUBST_DEPTH) {
+						const found = classifySubstList(words[j].substs, depth + 1, budget);
 						if (found) return found;
+					} else if (budget) {
+						budget.incomplete = true;
 					}
 				}
 			}
@@ -1066,7 +1090,7 @@ function classifyProducerWords(words, depth = 0) {
 	return null;
 }
 
-function splitSubstSegments(text, baseOffset) {
+function splitSubstSegments(text, baseOffset, budget = null) {
 	const segments = [];
 	const len = text.length;
 	let segStart = 0;
@@ -1080,12 +1104,13 @@ function splitSubstSegments(text, baseOffset) {
 		}
 		if (ch === "\\" && i + 1 < len) {
 			i++;
-			caseState.atCmdStart = false;
+			markCaseWord(caseState);
 			continue;
 		}
 		if (quote === '"') {
-			if (ch === "`") i = findSubstClose(text, i + 1, len, true);
-			else if (ch === "$" && i + 1 < len && text[i + 1] === "(") i = findSubstClose(text, i + 2, len, false);
+			if (ch === "`") i = findSubstClose(text, i + 1, len, true, 0, budget);
+			else if (ch === "$" && i + 1 < len && text[i + 1] === "(")
+				i = findSubstClose(text, i + 2, len, false, 0, budget);
 			else if (ch === '"') quote = null;
 			continue;
 		}
@@ -1100,17 +1125,17 @@ function splitSubstSegments(text, baseOffset) {
 		}
 		if (ch === "'" || ch === '"') {
 			quote = ch;
-			caseState.atCmdStart = false;
+			markCaseWord(caseState);
 			continue;
 		}
 		if (ch === "`") {
-			i = findSubstClose(text, i + 1, len, true);
-			caseState.atCmdStart = false;
+			i = findSubstClose(text, i + 1, len, true, 0, budget);
+			markCaseWord(caseState);
 			continue;
 		}
 		if (ch === "$" && i + 1 < len && text[i + 1] === "(") {
-			i = findSubstClose(text, i + 2, len, false);
-			caseState.atCmdStart = false;
+			i = findSubstClose(text, i + 2, len, false, 0, budget);
+			markCaseWord(caseState);
 			continue;
 		}
 		if (ch === "(") {
@@ -1133,7 +1158,7 @@ function splitSubstSegments(text, baseOffset) {
 		}
 		const next = i + 1 < len ? text[i + 1] : "";
 		if (isCasePatternPipe(ch, next, caseState)) {
-			caseState.atCmdStart = false;
+			markCaseWord(caseState);
 			continue;
 		}
 		const isDoubleSep = (ch === "&" && next === "&") || (ch === "|" && next === "|") || (ch === "|" && next === "&");
@@ -1154,16 +1179,20 @@ function splitSubstSegments(text, baseOffset) {
 			i = wEnd - 1;
 			continue;
 		}
-		caseState.atCmdStart = false;
+		markCaseWord(caseState);
 	}
 	if (segStart < len) segments.push({ text: text.slice(segStart), start: baseOffset + segStart });
 	return segments;
 }
 
-function classifySubstList(substs, depth) {
+function classifySubstList(substs, depth, budget = null) {
 	for (const s of substs) {
-		for (const seg of splitSubstSegments(s.text, s.start)) {
-			const hit = classifyProducerWords(tokenizeProducerSegment(seg.text, seg.start, false), depth);
+		for (const seg of splitSubstSegments(s.text, s.start, budget)) {
+			const hit = classifyProducerWords(
+				tokenizeProducerSegment(seg.text, seg.start, false, budget),
+				depth,
+				budget,
+			);
 			if (hit) return hit;
 		}
 	}
@@ -1180,9 +1209,10 @@ function scanPipeProducer(
 	matches,
 	insideDouble = false,
 	inQuotedLiteral = false,
+	budget = null,
 ) {
 	const rawSeg = command.slice(segStart, pipeIdx);
-	const words = tokenizeProducerSegment(rawSeg, segStart, insideDouble);
+	const words = tokenizeProducerSegment(rawSeg, segStart, insideDouble, budget);
 	const fallbackMatch = () => {
 		const curlMatch = PRODUCER_CURL_RE.exec(segMasked);
 		if (curlMatch) return { label: "pipe-to-shell", start: segStart + curlMatch.index };
@@ -1192,11 +1222,11 @@ function scanPipeProducer(
 		}
 		return null;
 	};
-	let hit = classifyProducerWords(words);
+	let hit = classifyProducerWords(words, 0, budget);
 	if (!hit && words.some((w) => w.hasSubst)) hit = fallbackMatch();
 	if (!hit && inQuotedLiteral) {
 		for (let k = 1; k < words.length; k++) {
-			hit = classifyProducerWords(words.slice(k));
+			hit = classifyProducerWords(words.slice(k), 0, budget);
 			if (hit) break;
 		}
 		if (!hit) hit = fallbackMatch();
@@ -1208,8 +1238,11 @@ function scanPipeProducer(
 	}
 }
 
-function findSubstClose(command, bodyStart, end, isBacktick, nest = 0) {
-	if (nest > 16) return end;
+function findSubstClose(command, bodyStart, end, isBacktick, nest = 0, budget = null) {
+	if (nest >= MAX_EXEC_SUBST_DEPTH) {
+		if (budget) budget.incomplete = true;
+		return end;
+	}
 	if (isBacktick) {
 		for (let j = bodyStart; j < end; j++) {
 			const ch = command[j];
@@ -1232,14 +1265,14 @@ function findSubstClose(command, bodyStart, end, isBacktick, nest = 0) {
 		}
 		if (ch === "\\" && j + 1 < end) {
 			j++;
-			caseState.atCmdStart = false;
+			markCaseWord(caseState);
 			continue;
 		}
 		if (quote === '"') {
 			if (ch === "`") {
-				j = findSubstClose(command, j + 1, end, true, nest + 1);
+				j = findSubstClose(command, j + 1, end, true, nest + 1, budget);
 			} else if (ch === "$" && j + 1 < end && command[j + 1] === "(") {
-				j = findSubstClose(command, j + 2, end, false, nest + 1);
+				j = findSubstClose(command, j + 2, end, false, nest + 1, budget);
 			} else if (ch === '"') {
 				quote = null;
 			}
@@ -1254,17 +1287,17 @@ function findSubstClose(command, bodyStart, end, isBacktick, nest = 0) {
 		}
 		if (ch === "'" || ch === '"') {
 			quote = ch;
-			caseState.atCmdStart = false;
+			markCaseWord(caseState);
 			continue;
 		}
 		if (ch === "`") {
-			j = findSubstClose(command, j + 1, end, true, nest + 1);
-			caseState.atCmdStart = false;
+			j = findSubstClose(command, j + 1, end, true, nest + 1, budget);
+			markCaseWord(caseState);
 			continue;
 		}
 		if (ch === "$" && j + 1 < end && command[j + 1] === "(") {
-			j = findSubstClose(command, j + 2, end, false, nest + 1);
-			caseState.atCmdStart = false;
+			j = findSubstClose(command, j + 2, end, false, nest + 1, budget);
+			markCaseWord(caseState);
 			continue;
 		}
 		if (ch === "(") {
@@ -1283,6 +1316,11 @@ function findSubstClose(command, bodyStart, end, isBacktick, nest = 0) {
 			j += caseTermAdv;
 			continue;
 		}
+		const nextCh = j + 1 < end ? command[j + 1] : "";
+		if (isCasePatternPipe(ch, nextCh, caseState)) {
+			markCaseWord(caseState);
+			continue;
+		}
 		if (/[;\n|&]/.test(ch)) {
 			caseState.atCmdStart = true;
 			continue;
@@ -1296,13 +1334,14 @@ function findSubstClose(command, bodyStart, end, isBacktick, nest = 0) {
 			j = wEnd - 1;
 			continue;
 		}
-		caseState.atCmdStart = false;
+		markCaseWord(caseState);
 	}
 	return end;
 }
 
 function findSuspiciousScriptMatches(command) {
 	const matches = [];
+	const budget = { incomplete: false };
 	const isOutputSeg = (segStart) => {
 		OUTPUT_CMD_HEAD_RE.lastIndex = segStart;
 		return OUTPUT_CMD_HEAD_RE.test(command);
@@ -1314,26 +1353,38 @@ function findSuspiciousScriptMatches(command) {
 		}
 		return " ".repeat(stop - openIdx);
 	};
-	const scanDoubleQuoted = (openIdx, end, depth, segStart) => {
-		const shouldScan = depth < 2;
+	const scanMaskedSubst = (openIdx, openLen, isBacktick, end, quoteDepth, execDepth) => {
+		const bodyStart = openIdx + openLen;
+		const substEnd = findSubstClose(command, bodyStart, end, isBacktick, 0, budget);
+		let innerMasked = "";
+		if (substEnd > bodyStart) {
+			if (execDepth < MAX_EXEC_SUBST_DEPTH) {
+				innerMasked = scanRange(bodyStart, substEnd, quoteDepth, execDepth + 1, false, false);
+			} else {
+				budget.incomplete = true;
+				innerMasked = " ".repeat(substEnd - bodyStart);
+			}
+		}
+		return {
+			substEnd,
+			masked: " ".repeat(openLen) + innerMasked + (substEnd < end ? " " : ""),
+		};
+	};
+	const scanDoubleQuoted = (openIdx, end, quoteDepth, execDepth, segStart) => {
+		const shouldScanLiteral = quoteDepth < MAX_QUOTE_DEPTH;
 		let literalStart = openIdx + 1;
 		let hasSubst = false;
 		let masked = " ";
 		const flushLiteral = (litEnd) => {
 			if (litEnd <= literalStart) return;
-			if (shouldScan) scanRange(literalStart, litEnd, depth + 1, true, true);
+			if (shouldScanLiteral) scanRange(literalStart, litEnd, quoteDepth + 1, execDepth, true, true);
 			masked += " ".repeat(litEnd - literalStart);
 		};
 		const scanSubst = (j, openLen, isBacktick) => {
 			hasSubst = true;
-			const bodyStart = j + openLen;
-			const substEnd = findSubstClose(command, bodyStart, end, isBacktick);
 			flushLiteral(j);
-			const innerMasked =
-				shouldScan && substEnd > bodyStart
-					? scanRange(bodyStart, substEnd, depth + 1, false, false)
-					: " ".repeat(Math.max(0, substEnd - bodyStart));
-			masked += " ".repeat(openLen) + innerMasked + (substEnd < end ? " " : "");
+			const { substEnd, masked: substMasked } = scanMaskedSubst(j, openLen, isBacktick, end, quoteDepth, execDepth);
+			masked += substMasked;
 			literalStart = substEnd + 1;
 			return substEnd;
 		};
@@ -1366,7 +1417,7 @@ function findSuspiciousScriptMatches(command) {
 			masked: hasSubst ? masked : maskQuotedWord(openIdx, 1, end, end, segStart),
 		};
 	};
-	const scanRange = (start, end, depth, insideDouble, inQuotedLiteral = false) => {
+	const scanRange = (start, end, quoteDepth, execDepth, insideDouble, inQuotedLiteral = false) => {
 		let segStart = start;
 		let segMasked = "";
 		let outMasked = "";
@@ -1387,10 +1438,12 @@ function findSuspiciousScriptMatches(command) {
 					}
 					close++;
 				}
-				if (depth < 2 && close > i + 2) scanRange(i + 2, close, depth + 1, false, true);
+				if (quoteDepth < MAX_QUOTE_DEPTH && close > i + 2) {
+					scanRange(i + 2, close, quoteDepth + 1, execDepth, false, true);
+				}
 				const stop = close < end ? close + 2 : end;
 				appendMasked(maskQuotedWord(i, 2, close, stop, segStart));
-				caseState.atCmdStart = false;
+				markCaseWord(caseState);
 				i = stop - 1;
 				continue;
 			}
@@ -1398,7 +1451,7 @@ function findSuspiciousScriptMatches(command) {
 				const next = skipLineContinuation(command, i, end);
 				const adv = next > i ? next : i + 2;
 				appendMasked(next > i ? " ".repeat(adv - i) : command.slice(i, adv));
-				if (next === i) caseState.atCmdStart = false;
+				if (next === i) markCaseWord(caseState);
 				i = adv - 1;
 				continue;
 			}
@@ -1415,31 +1468,34 @@ function findSuspiciousScriptMatches(command) {
 			if (ch === "'") {
 				let close = i + 1;
 				while (close < end && command[close] !== "'") close++;
-				if (depth < 2 && close > i + 1) scanRange(i + 1, close, depth + 1, false, true);
+				if (quoteDepth < MAX_QUOTE_DEPTH && close > i + 1) {
+					scanRange(i + 1, close, quoteDepth + 1, execDepth, false, true);
+				}
 				const stop = close < end ? close + 1 : end;
 				appendMasked(maskQuotedWord(i, 1, close, stop, segStart));
-				caseState.atCmdStart = false;
+				markCaseWord(caseState);
 				i = stop - 1;
 				continue;
 			}
 			if (!insideDouble && ch === '"') {
-				const { closeIdx, masked } = scanDoubleQuoted(i, end, depth, segStart);
+				const { closeIdx, masked } = scanDoubleQuoted(i, end, quoteDepth, execDepth, segStart);
 				const stop = closeIdx < end ? closeIdx + 1 : end;
 				appendMasked(masked);
-				caseState.atCmdStart = false;
+				markCaseWord(caseState);
 				i = stop - 1;
 				continue;
 			}
 			if (ch === "`" || (ch === "$" && i + 1 < end && command[i + 1] === "(")) {
-				const openLen = ch === "`" ? 1 : 2;
-				const bodyStart = i + openLen;
-				const substEnd = findSubstClose(command, bodyStart, end, ch === "`");
-				const innerMasked =
-					depth < 2 && substEnd > bodyStart
-						? scanRange(bodyStart, substEnd, depth + 1, false, false)
-						: " ".repeat(Math.max(0, substEnd - bodyStart));
-				appendMasked(" ".repeat(openLen) + innerMasked + (substEnd < end ? " " : ""));
-				caseState.atCmdStart = false;
+				const { substEnd, masked: substMasked } = scanMaskedSubst(
+					i,
+					ch === "`" ? 1 : 2,
+					ch === "`",
+					end,
+					quoteDepth,
+					execDepth,
+				);
+				appendMasked(substMasked);
+				markCaseWord(caseState);
 				i = substEnd;
 				continue;
 			}
@@ -1468,7 +1524,7 @@ function findSuspiciousScriptMatches(command) {
 			}
 			const nextCh = i + 1 < end ? command[i + 1] : "";
 			if (isCasePatternPipe(ch, nextCh, caseState)) {
-				caseState.atCmdStart = false;
+				markCaseWord(caseState);
 				appendMasked(ch);
 				continue;
 			}
@@ -1493,14 +1549,25 @@ function findSuspiciousScriptMatches(command) {
 					appendMasked(word);
 					i = wEnd - 1;
 				} else {
-					caseState.atCmdStart = false;
+					markCaseWord(caseState);
 					appendMasked(ch);
 				}
 				continue;
 			}
 
 			if (isPipe) {
-				scanPipeProducer(command, segStart, segMasked, i, isPipeStderr, end, matches, insideDouble, inQuotedLiteral);
+				scanPipeProducer(
+					command,
+					segStart,
+					segMasked,
+					i,
+					isPipeStderr,
+					end,
+					matches,
+					insideDouble,
+					inQuotedLiteral,
+					budget,
+				);
 			}
 			if (isPipeStderr || isLogicalOr || isLogicalAnd) {
 				outMasked += "  ";
@@ -1514,14 +1581,14 @@ function findSuspiciousScriptMatches(command) {
 		}
 		return outMasked;
 	};
-	scanRange(0, command.length, 0, false, false);
+	scanRange(0, command.length, 0, 0, false, false);
 
 	EVAL_FETCH_RE.lastIndex = 0;
 	for (let m = EVAL_FETCH_RE.exec(command); m !== null; m = EVAL_FETCH_RE.exec(command)) {
 		matches.push({ label: "eval-fetch", start: m.index, end: m.index + m[0].length });
 	}
 	matches.sort((a, b) => a.start - b.start);
-	return matches;
+	return { matches, incomplete: budget.incomplete };
 }
 
 function isPipedToShellAt(command, pipeIdx, isPipeStderr, unquotedSeg) {
@@ -1727,10 +1794,20 @@ function auditPackageJson(cwdReal, coverage, findings) {
 		for (const [name, command] of Object.entries(pkg.scripts)) {
 			if (typeof command !== "string") continue;
 			const quotedSpans = findQuotedOutputSpans(command);
+			const { matches, incomplete } = findSuspiciousScriptMatches(command);
+			if (incomplete) {
+				coverage.skipped++;
+				findings.push({
+					severity: "warning",
+					category: "incomplete-script-inspection",
+					path: reportedPath,
+					detail: `Script "${sanitizeLabel(name)}" exceeded command-substitution inspection budget; deeper substitutions were not inspected (command omitted).`,
+				});
+			}
 			let firstAdvisory = null;
 			let emittedCritical = false;
 			let spanIdx = 0;
-			for (const match of findSuspiciousScriptMatches(command)) {
+			for (const match of matches) {
 				while (spanIdx < quotedSpans.length && quotedSpans[spanIdx][1] <= match.start) {
 					spanIdx++;
 				}

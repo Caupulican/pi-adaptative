@@ -455,10 +455,10 @@ export class AgentSession extends AgentSessionDelegationFacade {
 		);
 	}
 
-	createReplacedSessionContext(): ReplacedSessionContext {
+	createReplacedSessionContext(extensionPath?: string): ReplacedSessionContext {
 		const context = Object.defineProperties(
 			{},
-			Object.getOwnPropertyDescriptors(this._extensionRunner.createCommandContext()),
+			Object.getOwnPropertyDescriptors(this._extensionRunner.createCommandContext(extensionPath)),
 		) as ReplacedSessionContext;
 		context.sendMessage = (message, options) => this.sendCustomMessage(checkedExtensionMessage(message), options);
 		context.sendUserMessage = (content, options) => this.sendUserMessage(content, options);

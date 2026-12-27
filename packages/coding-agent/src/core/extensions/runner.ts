@@ -20,6 +20,7 @@ import { assertToolResultProofUnchanged } from "../proof/proof-sheet.ts";
 import type { KeybindingsConfig } from "../util/keybindings.ts";
 import { runRuntimeCandidateHandler } from "../util/runtime-generation-admission.ts";
 import { applyPendingProviders, extensionSetupSessionManager } from "./factory-runtime.ts";
+import { isExtensionGenerationInactive } from "./lifecycle.ts";
 import { resolveExtensionShortcuts } from "./shortcut-resolution.ts";
 import { DEFAULT_STALE_EXTENSION_CONTEXT_MESSAGE } from "./stale-context.ts";
 import { createToolOnlyExtensionContext } from "./tool-only-api.ts";
@@ -54,6 +55,7 @@ import type {
 	ProviderConfig,
 	RegisteredCommand,
 	RegisteredTool,
+	ReplacedSessionContext,
 	ResolvedCommand,
 	ResourcesDiscoverEvent,
 	ResourcesDiscoverResult,
@@ -152,6 +154,13 @@ export type SwitchSessionHandler = ExtensionCommandContext["switchSession"];
 export type ReloadHandler = ExtensionContextActions["reload"];
 export type ShutdownHandler = ExtensionContextActions["shutdown"];
 
+const withSessionOwners = new WeakMap<object, string>();
+
+/** Extension path that registered a wrapped `withSession` callback via `createCommandContext`. */
+export function getWithSessionExtensionPath(fn: unknown): string | undefined {
+	return typeof fn === "function" ? withSessionOwners.get(fn) : undefined;
+}
+
 const unboundSessionAction = async () => ({ cancelled: false });
 const unboundCommands: Omit<ExtensionCommandContextActions, "reload"> = {
 	waitForIdle: async () => {},
@@ -244,6 +253,7 @@ export class ExtensionRunner {
 	private shortcutDiagnostics: ResourceDiagnostic[] = [];
 	private commandDiagnostics: ResourceDiagnostic[] = [];
 	private staleMessage: string | undefined;
+	private setProviderModelScopeAction?: (provider: string, modelIds: Iterable<string> | undefined) => void;
 	/** Depth of nested ctx.ui.* prompt calls (P1f); only the outermost emits start/end. */
 	private uiPromptDepth = 0;
 
@@ -284,6 +294,7 @@ export class ExtensionRunner {
 			unregisterProvider?: (name: string) => boolean | void;
 			// biome-ignore lint/suspicious/noConfusingVoidType: void allows bare return statements
 			unregisterProviderIfGenerationMatches?: (name: string, generation: number) => boolean | void;
+			setProviderModelScope?: (provider: string, modelIds: Iterable<string> | undefined) => void;
 		},
 	): void {
 		this.runtime.sendMessage = actions.sendMessage;
@@ -311,8 +322,9 @@ export class ExtensionRunner {
 		this.runtime.projectKnowledgeForHandoff = actions.projectKnowledgeForHandoff;
 
 		this.contextActions = contextActions;
+		this.setProviderModelScopeAction = providerActions?.setProviderModelScope;
 
-		this.runtime.registerProvider = applyPendingProviders(
+		const applyRegisterProvider = applyPendingProviders(
 			this.runtime,
 			this.extensions,
 			(name, config) => {
@@ -322,9 +334,14 @@ export class ExtensionRunner {
 			},
 			(path, error) => this.reportHandlerError(path, "register_provider", error),
 		);
+		this.runtime.registerProvider = (name, config, extensionPath) => {
+			if (!extensionPath) throw new Error("Model registry writes require an active extension owner.");
+			applyRegisterProvider(name, config, extensionPath);
+		};
 		this.runtime.unregisterProvider = (name, extensionPath) => {
+			if (!extensionPath) throw new Error("Model registry writes require an active extension owner.");
 			const entry = this.runtime.providerRegistrations.get(name);
-			if (!entry || (extensionPath !== undefined && entry.extensionPath !== extensionPath)) return;
+			if (!entry || entry.extensionPath !== extensionPath) return;
 			let applied = true;
 			if (entry.generation !== undefined) {
 				if (providerActions?.unregisterProviderIfGenerationMatches)
@@ -605,14 +622,44 @@ export class ExtensionRunner {
 		return wrapped;
 	}
 
+	private resolveExtensionOwner(extensionPath?: string): Extension | undefined {
+		if (!extensionPath) return undefined;
+		return this.extensions.find((ext) => ext.path === extensionPath || ext.resolvedPath === extensionPath);
+	}
+
 	createModelRegistryView(extensionPath?: string): ModelRegistryContract {
-		return createBoundModelRegistryView(this.modelRegistry, () => this.assertActive(), {
+		const capturedOwner = this.resolveExtensionOwner(extensionPath);
+		const assertViewActive = () => {
+			this.assertActive();
+			if (capturedOwner && isExtensionGenerationInactive(capturedOwner)) {
+				throw new Error(`Extension generation is no longer active: ${capturedOwner.path}`);
+			}
+		};
+		const assertWriteOwner = (): string => {
+			assertViewActive();
+			const owner = capturedOwner ?? this.resolveExtensionOwner(extensionPath);
+			if (!owner || isExtensionGenerationInactive(owner)) {
+				throw new Error(
+					extensionPath
+						? `Extension generation is no longer active: ${extensionPath}`
+						: "Model registry writes require an active extension owner.",
+				);
+			}
+			return owner.path;
+		};
+		return createBoundModelRegistryView(this.modelRegistry, assertViewActive, {
 			registerProvider: (name, config) =>
 				// ProviderConfigInput allows optional contextWindow/maxTokens which ModelRegistry defaults.
-				this.runtime.registerProvider(name, config as ProviderConfig, extensionPath),
-			unregisterProvider: (name) => this.runtime.unregisterProvider(name, extensionPath),
+				this.runtime.registerProvider(name, config as ProviderConfig, assertWriteOwner()),
+			unregisterProvider: (name) => this.runtime.unregisterProvider(name, assertWriteOwner()),
 			unregisterProviders: (names) => {
-				for (const name of names) this.runtime.unregisterProvider(name, extensionPath);
+				const ownerPath = assertWriteOwner();
+				for (const name of names) this.runtime.unregisterProvider(name, ownerPath);
+			},
+			setProviderModelScope: (provider, modelIds) => {
+				assertWriteOwner();
+				if (this.setProviderModelScopeAction) this.setProviderModelScopeAction(provider, modelIds);
+				else this.modelRegistry.setProviderModelScope(provider, modelIds);
 			},
 		});
 	}
@@ -709,9 +756,10 @@ export class ExtensionRunner {
 		const owner = this.extensions.find(
 			(extension) =>
 				extension.sourceInfo === sourceInfo ||
-				(extension.toolOnly !== undefined && extension.sourceInfo.path === sourceInfo.path),
+				extension.sourceInfo.path === sourceInfo.path ||
+				extension.path === sourceInfo.path,
 		);
-		if (!owner?.toolOnly) return this.createContext(executionContext, owner?.path ?? sourceInfo.path);
+		if (!owner?.toolOnly) return this.createContext(executionContext, owner?.path);
 		try {
 			return createToolOnlyExtensionContext(
 				owner.toolOnly,
@@ -734,6 +782,16 @@ export class ExtensionRunner {
 	createCommandContext(extensionPath?: string): ExtensionCommandContext {
 		// createContext returns a fresh object. Extend it in place to keep its guarded getters lazy.
 		const context = this.createContext(undefined, extensionPath) as ExtensionCommandContext;
+		const bindWithSession = <T extends { withSession?: (ctx: ReplacedSessionContext) => Promise<void> }>(
+			options: T | undefined,
+		): T | undefined => {
+			if (!extensionPath || !options?.withSession) return options;
+			const ownerPath = this.resolveExtensionOwner(extensionPath)?.path ?? extensionPath;
+			const original = options.withSession;
+			const wrapped: typeof original = (ctx) => original(ctx);
+			withSessionOwners.set(wrapped, ownerPath);
+			return { ...options, withSession: wrapped };
+		};
 		context.waitForIdle = () => {
 			this.assertActive();
 			return this.commands.waitForIdle();
@@ -742,15 +800,14 @@ export class ExtensionRunner {
 			this.assertActive();
 			// The extension's setup receives the session manager through the custom-type guard (factory-runtime).
 			const setup = options?.setup;
+			const next = bindWithSession(options);
 			return this.commands.newSession(
-				setup
-					? { ...options, setup: (sessionManager) => setup(extensionSetupSessionManager(sessionManager)) }
-					: options,
+				setup ? { ...next, setup: (sessionManager) => setup(extensionSetupSessionManager(sessionManager)) } : next,
 			);
 		};
 		context.fork = (entryId, options) => {
 			this.assertActive();
-			return this.commands.fork(entryId, options);
+			return this.commands.fork(entryId, bindWithSession(options));
 		};
 		context.navigateTree = (targetId, options) => {
 			this.assertActive();
@@ -758,7 +815,7 @@ export class ExtensionRunner {
 		};
 		context.switchSession = (sessionPath, options) => {
 			this.assertActive();
-			return this.commands.switchSession(sessionPath, options);
+			return this.commands.switchSession(sessionPath, bindWithSession(options));
 		};
 		return context;
 	}

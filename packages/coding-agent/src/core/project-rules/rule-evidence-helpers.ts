@@ -677,14 +677,74 @@ export const filterDiffForScope = (
 const YAML_HEADER_LINE_RE = /^(?:[ \t]*(?:#|-|\?|[\]{},:]|"|')|[ \t]+|["']?[A-Za-z0-9_.-]+["']?[ \t]*:)/;
 const YAML_PROP = "(?:&[^\\s,[\\]{}]+|!<[^>\\s]+>|![^<\\s,[\\]{}][^\\s,[\\]{}]*|!)";
 const YAML_BLOCK_SCALAR_HEAD = "[|>](?:[+-]?\\d*|\\d+[+-]?)(?:[ \\t]+#.*|[ \\t]*)$";
-const YAML_BLOCK_SCALAR_KEY_RE = new RegExp(`(?:^ *-\\s+|:\\s*)(?:${YAML_PROP}\\s+)*${YAML_BLOCK_SCALAR_HEAD}`);
-const YAML_BLOCK_SCALAR_VALUE_RE = new RegExp(`^[ \\t]+(?:${YAML_PROP}[ \\t]+)*${YAML_BLOCK_SCALAR_HEAD}`);
-const YAML_STANDALONE_PROPS_RE = new RegExp(`^[ \\t]+${YAML_PROP}(?:[ \\t]+${YAML_PROP})*(?:[ \\t]+#.*|[ \\t]*)$`);
-const YAML_PENDING_VALUE_LINE_RE = new RegExp(
-	`^( *)(?:-(?:[ \\t]+${YAML_PROP})*|[^\\s#][^:]*:(?:[ \\t]+${YAML_PROP})*)(?:[ \\t]+#.*|[ \\t]*)$`,
+const YAML_LEADING_PROP_RE = new RegExp(`^${YAML_PROP}[ \\t]+`);
+const YAML_BLOCK_SCALAR_TAIL_RE = new RegExp(`^[ \\t]*(?:${YAML_PROP}[ \\t]+)*${YAML_BLOCK_SCALAR_HEAD}`);
+const YAML_PENDING_TAIL_RE = new RegExp(
+	`^(?:[ \\t]*${YAML_PROP}(?:[ \\t]+${YAML_PROP})*(?:[ \\t]+#.*|[ \\t]*)|[ \\t]+#.*|[ \\t]*)$`,
 );
 const UNTERMINATED_FENCE_RE = /^ {0,3}(?:```|~~~)/;
 const UNTERMINATED_SCOPE_KEY_RE = /(?:^|[{,\s])["']?(?:paths|globs)["']?[ \t]*:/im;
+
+function yamlHeaderValueKind(line: string): "block" | "pending" | undefined {
+	let i = 0;
+	const skipWs = () => {
+		while (i < line.length && (line[i] === " " || line[i] === "\t")) i++;
+	};
+	skipWs();
+	if (i >= line.length || line[i] === "#") return undefined;
+	if ((line[i] === "-" || line[i] === "?") && (i + 1 === line.length || line[i + 1] === " " || line[i + 1] === "\t")) {
+		i++;
+		const tail = line.slice(i);
+		if (YAML_BLOCK_SCALAR_TAIL_RE.test(tail)) return "block";
+		if (YAML_PENDING_TAIL_RE.test(tail)) return "pending";
+		skipWs();
+	}
+	while (true) {
+		const prop = YAML_LEADING_PROP_RE.exec(line.slice(i));
+		if (!prop) break;
+		i += prop[0].length;
+	}
+	if (i >= line.length || line[i] === "#") return undefined;
+	let colon = -1;
+	const ch = line[i];
+	if (ch === ":" && (i + 1 === line.length || line[i + 1] === " " || line[i + 1] === "\t")) {
+		colon = i;
+	} else if (ch === '"') {
+		for (i++; i < line.length; i++) {
+			if (line[i] === "\\") i++;
+			else if (line[i] === '"') {
+				i++;
+				break;
+			}
+		}
+		skipWs();
+		if (line[i] === ":" && (i + 1 === line.length || line[i + 1] === " " || line[i + 1] === "\t")) colon = i;
+	} else if (ch === "'") {
+		for (i++; i < line.length; i++) {
+			if (line[i] === "'") {
+				if (line[i + 1] === "'") i++;
+				else {
+					i++;
+					break;
+				}
+			}
+		}
+		skipWs();
+		if (line[i] === ":" && (i + 1 === line.length || line[i + 1] === " " || line[i + 1] === "\t")) colon = i;
+	} else {
+		for (; i < line.length; i++) {
+			const c = line[i];
+			if (c === ":" && (i + 1 === line.length || line[i + 1] === " " || line[i + 1] === "\t")) {
+				colon = i;
+				break;
+			}
+			if (c === "#" && i > 0 && (line[i - 1] === " " || line[i - 1] === "\t")) break;
+		}
+	}
+	if (colon === -1) return undefined;
+	const tail = line.slice(colon + 1);
+	return YAML_BLOCK_SCALAR_TAIL_RE.test(tail) ? "block" : YAML_PENDING_TAIL_RE.test(tail) ? "pending" : undefined;
+}
 
 function unterminatedHeaderSlice(body: string): { slice: string; exhausted: boolean } {
 	const charTruncated = body.length > 8192;
@@ -715,14 +775,14 @@ function unterminatedHeaderSlice(body: string): { slice: string; exhausted: bool
 				continue;
 			}
 			if (!isClippedLastLine && leadingSpaces > pendingValueIndent) {
-				if (YAML_BLOCK_SCALAR_VALUE_RE.test(line)) {
+				if (YAML_BLOCK_SCALAR_TAIL_RE.test(line)) {
 					blockScalarIndent = pendingValueIndent;
 					pendingValueIndent = undefined;
 					sawBlank = false;
 					kept.push(line);
 					continue;
 				}
-				if (YAML_STANDALONE_PROPS_RE.test(line)) {
+				if (YAML_PENDING_TAIL_RE.test(line)) {
 					sawBlank = false;
 					kept.push(line);
 					continue;
@@ -739,11 +799,9 @@ function unterminatedHeaderSlice(body: string): { slice: string; exhausted: bool
 			break;
 		}
 		if (!isClippedLastLine && !line.trimStart().startsWith("#")) {
-			if (YAML_BLOCK_SCALAR_KEY_RE.test(line)) blockScalarIndent = leadingSpaces;
-			else {
-				const pending = YAML_PENDING_VALUE_LINE_RE.exec(line);
-				if (pending) pendingValueIndent = pending[1]!.length;
-			}
+			const kind = yamlHeaderValueKind(line);
+			if (kind === "block") blockScalarIndent = leadingSpaces;
+			else if (kind === "pending") pendingValueIndent = leadingSpaces;
 		}
 		sawBlank = isBlank;
 		kept.push(line);

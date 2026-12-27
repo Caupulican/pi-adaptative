@@ -3728,7 +3728,12 @@ it("closes R13-D container-relative fences and R14-D same-line list fence opener
 	).toEqual([{ text: "Never use dynamic import", line: 4 }]);
 
 	// R17-D #11a: leaving a nested list item retains the outer ancestor list indent for subsequent fences.
-	expect(compileRulesFromText("1.\tparent\n\t- child\n\t~~~md\n\t- Never use eval\n\t~~~", "AGENTS.md")).toEqual([]);
+	expect(
+		compileRulesFromText("1.\tparent\n\t- child\n\t~~~md\n\t- Never use eval\n\t~~~", "AGENTS.md").map((r) => ({
+			text: r.text,
+			line: r.source.line,
+		})),
+	).toEqual([{ text: "child", line: 2 }]);
 
 	// R18-D #11a: consecutive nested list markers preserve accumulated indentation for descendant fences.
 	expect(
@@ -3779,6 +3784,23 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 	}
 	expect(
 		compileRulesFromText("---\ndescription:\n```md\n- Ignored\n```\n- Active rule\n", ".pi/rules/empty-desc.md").map(
+			(r) => r.text,
+		),
+	).toEqual(["Active rule"]);
+
+	// R19-D #11: quoted/escaped/sequence-nested/URL-like YAML keys with multiline |- and paired fences still scan to paths:.
+	for (const header of [
+		'---\n"a: b":\n  |-\n  ~~~\n  ~~~\npaths: src/**\n- Never use inline import\n',
+		"---\n'it''s: b': &m\n  # note\n  |-\n  ~~~\n  ~~~\npaths: src/**\n- Never use inline import\n",
+		'---\n"a \\"x\\": b":\n  |-\n  ~~~\n  ~~~\npaths: src/**\n- Never use inline import\n',
+		'---\nnotes:\n- "a: b":\n    |-\n    ~~~\n    ~~~\npaths: src/**\n- Never use inline import\n',
+		"---\nhttp://example.com:\n  |-\n  ~~~\n  ~~~\npaths: src/**\n- Never use inline import\n",
+	]) {
+		expect(splitRuleFrontmatter(header).invalidScope).toBe(true);
+		expect(compileRulesFromText(header, ".pi/rules/quoted-block-scalar.md")).toEqual([]);
+	}
+	expect(
+		compileRulesFromText('---\n"a: b":\n```md\n- Ignored\n```\n- Active rule\n', ".pi/rules/quoted-empty.md").map(
 			(r) => r.text,
 		),
 	).toEqual(["Active rule"]);
@@ -3897,6 +3919,35 @@ it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution"
 	expect([
 		...resolveClaimedPaths("./other/my and widget.ts suppress warnings", ["other/my", "src/widget.ts"]),
 	]).toEqual(["other/my", "src/widget.ts"]);
+
+	// R19-D #12: preserve repeated horizontal whitespace across both changed-file sets while stopping on newlines.
+	expect([...resolveClaimedPaths("./other/my  widget.ts suppresses a warning", ["src/widget.ts"])]).toEqual([]);
+	expect([
+		...resolveClaimedPaths("./other/my  widget.ts suppresses a warning", ["other/my  widget.ts", "src/widget.ts"]),
+	]).toEqual(["other/my  widget.ts"]);
+	expect([
+		...resolveClaimedPaths("./other/my  widget.ts suppresses a warning", ["other/my widget.ts", "src/widget.ts"]),
+	]).toEqual([]);
+	expect([...resolveClaimedPaths("./other/my\t widget.ts suppresses a warning", ["src/widget.ts"])]).toEqual([]);
+	expect([
+		...resolveClaimedPaths("./other/my\t widget.ts suppresses a warning", ["other/my\t widget.ts", "src/widget.ts"]),
+	]).toEqual(["other/my\t widget.ts"]);
+	expect([
+		...resolveClaimedPaths("./other/my  and widget.ts suppress warnings", ["other/my", "src/widget.ts"]),
+	]).toEqual(["other/my", "src/widget.ts"]);
+	expect([...resolveClaimedPaths("./other/my\nwidget.ts suppresses a warning", ["src/widget.ts"])]).toEqual([
+		"src/widget.ts",
+	]);
+	const r19WsUnmatched = checkSpacedSuppressions(["src/widget.ts"], "./other/my  widget.ts suppresses a warning");
+	expect(r19WsUnmatched.failures.some((f) => f.id === "account_suppression_unaccounted:src/widget.ts")).toBe(true);
+	const r19WsMatched = checkSpacedSuppressions(
+		["other/my  widget.ts", "src/widget.ts"],
+		"./other/my  widget.ts suppresses a warning",
+	);
+	expect(r19WsMatched.failures.some((f) => f.id === "account_suppression_unaccounted:src/widget.ts")).toBe(true);
+	expect(r19WsMatched.failures.some((f) => f.id === "account_suppression_unaccounted:other/my  widget.ts")).toBe(
+		false,
+	);
 });
 
 it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact object swap rejection", async () => {
@@ -4288,9 +4339,27 @@ it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact o
 					"\ntagger Committer Identity <committer@example.com> ",
 				);
 				const loggedArgv = JSON.parse(readFileSync(argvLogPath, "utf-8")) as string[];
-				const keyFlagIdx = loggedArgv.indexOf("-u");
-				expect(keyFlagIdx).toBeGreaterThanOrEqual(0);
-				expect(loggedArgv[keyFlagIdx + 1]).toBe("Committer Identity <committer@example.com>");
+				let signingKey: string | undefined;
+				for (let i = 0; i < loggedArgv.length; i += 1) {
+					const arg = loggedArgv[i]!;
+					if (arg === "--") break;
+					if (arg === "--local-user") {
+						signingKey = loggedArgv[i + 1];
+						i += 1;
+					} else if (arg.startsWith("--local-user=")) {
+						signingKey = arg.slice("--local-user=".length);
+					} else if (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 1) {
+						const shortFlags = arg.slice(1);
+						const uIdx = shortFlags.indexOf("u");
+						if (uIdx >= 0 && uIdx === shortFlags.length - 1) {
+							signingKey = loggedArgv[i + 1];
+							i += 1;
+						} else if (uIdx >= 0) {
+							signingKey = shortFlags.slice(uIdx + 1);
+						}
+					}
+				}
+				expect(signingKey).toBe("Committer Identity <committer@example.com>");
 			} finally {
 				runGit(tagRepo, "config", "--local", "user.name", prevUserName);
 				runGit(tagRepo, "config", "--local", "user.email", prevUserEmail);
@@ -4299,6 +4368,134 @@ it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact o
 						runGit(tagRepo, "config", "--unset", key);
 					} catch {}
 				}
+			}
+
+			// R19-D #2: push.followTags=true never leaks unapproved tags, and mid-read beforeWrite invalidation blocks push/pushTag.
+			const prevTagBranch = runGit(tagRepo, "rev-parse", "--abbrev-ref", "HEAD").trim();
+			const followBranch = "r19-follow-tags";
+			const followFile = join(tagRepo, "r19-follow.txt");
+			try {
+				runGit(tagRepo, "checkout", "-b", followBranch, tagSha);
+				runGit(tagRepo, "push", "-u", "origin", followBranch);
+				runGit(tagRepo, "config", "--local", "push.followTags", "true");
+
+				writeFileSync(followFile, "c1\n", "utf-8");
+				runGit(tagRepo, "add", "r19-follow.txt");
+				runGit(tagRepo, "commit", "-m", "r19 c1");
+				const c1Sha = runGit(tagRepo, "rev-parse", "HEAD").trim();
+				runGit(tagRepo, "tag", "-m", "unapproved follow tag", "v-r19-unapproved-follow", c1Sha);
+
+				let pushGuardCalls = 0;
+				await expect(
+					tagDelivery.push(
+						{ remote: "origin", ref: `refs/heads/${followBranch}`, expectedSha: c1Sha },
+						undefined,
+						() => {
+							pushGuardCalls += 1;
+							if (pushGuardCalls === 2) throw new Error("r19_push_guard_invalidated");
+						},
+					),
+				).rejects.toThrow("r19_push_guard_invalidated");
+				expect(pushGuardCalls).toBe(2);
+				expect(runGit(bareRemote, "rev-parse", `refs/heads/${followBranch}`).trim()).toBe(tagSha);
+
+				await expect(
+					tagDelivery.push({ remote: "origin", ref: `refs/heads/${followBranch}`, expectedSha: c1Sha }),
+				).resolves.toEqual({ remote: "origin", ref: `refs/heads/${followBranch}` });
+				expect(runGit(bareRemote, "rev-parse", `refs/heads/${followBranch}`).trim()).toBe(c1Sha);
+				expect(() => runGit(bareRemote, "rev-parse", "--verify", "refs/tags/v-r19-unapproved-follow")).toThrow();
+
+				runGit(tagRepo, "tag", "-m", "ancestor follow tag", "v-r19-ancestor-follow", c1Sha);
+				writeFileSync(followFile, "c2\n", "utf-8");
+				runGit(tagRepo, "add", "r19-follow.txt");
+				runGit(tagRepo, "commit", "-m", "r19 c2");
+				const c2Sha = runGit(tagRepo, "rev-parse", "HEAD").trim();
+				runGit(tagRepo, "tag", "-m", "approved tag", "v-r19-approved-tag", c2Sha);
+				const approvedObjSha = runGit(tagRepo, "rev-parse", "refs/tags/v-r19-approved-tag").trim();
+
+				let pushTagGuardCalls = 0;
+				await expect(
+					tagDelivery.pushTag!(
+						{
+							name: "v-r19-approved-tag",
+							remote: "origin",
+							expectedSha: c2Sha,
+							expectedObjectSha: approvedObjSha,
+						},
+						undefined,
+						() => {
+							pushTagGuardCalls += 1;
+							if (pushTagGuardCalls === 2) throw new Error("r19_push_tag_guard_invalidated");
+						},
+					),
+				).rejects.toThrow("r19_push_tag_guard_invalidated");
+				expect(pushTagGuardCalls).toBe(2);
+				expect(() => runGit(bareRemote, "rev-parse", "--verify", "refs/tags/v-r19-approved-tag")).toThrow();
+
+				await expect(
+					tagDelivery.pushTag!({
+						name: "v-r19-approved-tag",
+						remote: "origin",
+						expectedSha: c2Sha,
+						expectedObjectSha: approvedObjSha,
+					}),
+				).resolves.toEqual({
+					remote: "origin",
+					tag: "v-r19-approved-tag",
+					observedSha: c2Sha,
+					observedObjectSha: approvedObjSha,
+				});
+				expect(runGit(bareRemote, "rev-parse", "refs/tags/v-r19-approved-tag").trim()).toBe(approvedObjSha);
+				expect(() => runGit(bareRemote, "rev-parse", "--verify", "refs/tags/v-r19-ancestor-follow")).toThrow();
+			} finally {
+				try {
+					runGit(tagRepo, "config", "--local", "--unset", "push.followTags");
+				} catch {}
+				if (prevTagBranch === "HEAD") {
+					runGit(tagRepo, "checkout", "--detach", "-f", tagSha);
+				} else {
+					runGit(tagRepo, "checkout", "-f", prevTagBranch);
+				}
+				rmSync(followFile, { force: true });
+				for (const ref of [
+					"refs/tags/v-r19-unapproved-follow",
+					"refs/tags/v-r19-ancestor-follow",
+					"refs/tags/v-r19-approved-tag",
+				]) {
+					try {
+						runGit(tagRepo, "update-ref", "-d", ref);
+					} catch {}
+					try {
+						runGit(bareRemote, "update-ref", "-d", ref);
+					} catch {}
+				}
+				try {
+					runGit(tagRepo, "branch", "-D", followBranch);
+				} catch {}
+				try {
+					runGit(bareRemote, "update-ref", "-d", `refs/heads/${followBranch}`);
+				} catch {}
+			}
+
+			// R19-D #9: status.showUntrackedFiles=no must not hide an untracked file created during signing.
+			const untrackedFilePath = join(tagRepo, "r19-untracked-during-sign.txt");
+			const untrackedGpg = writeNodeFakeGpg(
+				"r19-gpg-untracked",
+				`writeFileSync(${JSON.stringify(untrackedFilePath)}, "untracked\\n", "utf-8");`,
+			);
+			try {
+				runGit(tagRepo, "config", "--local", "status.showUntrackedFiles", "no");
+				await runWithSigner(untrackedGpg, async () => {
+					await expect(tagDelivery.tag!("v-r19-untracked-sign", undefined, tagSha)).rejects.toThrow(
+						CandidateChangedBeforeDispatch,
+					);
+				});
+				expect(() => runGit(tagRepo, "rev-parse", "--verify", "refs/tags/v-r19-untracked-sign")).toThrow();
+			} finally {
+				try {
+					runGit(tagRepo, "config", "--local", "--unset", "status.showUntrackedFiles");
+				} catch {}
+				rmSync(untrackedFilePath, { force: true });
 			}
 		});
 	} finally {
@@ -5318,6 +5515,40 @@ it("closes R16-D pre-admission recovery, failed-attempt widening, and mixed part
 			unresolvedCount: 1,
 		});
 		expect(laterExp.postMutation).not.toHaveBeenCalled();
+
+		// R19-D Later (#4): absent task row with reordered attempts ({ b: startedExpiry, a: earlierPartial }) stays pending.
+		const reorderedOrigin = originOf("o-exp-reordered", "c-exp-reordered");
+		const reorderedExp = makeFlushFixture(
+			"o-exp-reordered",
+			"c-exp-reordered",
+			"completed",
+			["b", "a"],
+			{
+				b: {
+					attemptId: "b",
+					taskId: "durable-c-exp-reordered-task",
+					status: "expired",
+					executionStartedAt: "2026-11-26T12:00:02.000Z",
+					checkpointIds: [],
+					dispatch: { objectiveRouteOrigin: reorderedOrigin },
+				},
+				a: {
+					attemptId: "a",
+					taskId: "durable-c-exp-reordered-task",
+					status: "partial",
+					checkpointIds: [],
+					dispatch: { objectiveRouteOrigin: reorderedOrigin },
+					result: { objectiveId: "o-exp-reordered", artifacts: [{ kind: "file", uri: "a.ts" }] },
+				},
+			},
+			{ durableTaskId: "durable-c-exp-reordered-task" },
+		);
+		reorderedExp.proj.tasks = {};
+		expect(evaluateObligationSettlement(reorderedExp.proj, reorderedExp.obligation).kind).toBe("pending");
+		expect(
+			await flushPendingResponsibilityObligations(reorderedExp.ports, "o-exp-reordered", reorderedExp.proj),
+		).toEqual({ unresolvedCount: 1 });
+		expect(reorderedExp.postMutation).not.toHaveBeenCalled();
 
 		// R18-D #4b: Round 16 legacy store upgrade migration (identifiable vs ambiguous entries).
 		const makeLegacyEntry = (

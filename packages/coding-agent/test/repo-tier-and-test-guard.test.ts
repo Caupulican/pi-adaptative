@@ -1286,4 +1286,162 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			)?.block,
 		).toBe(true);
 	});
+
+	it("blocks Finding #1 multiline/append/continuation prefix evasions and preserves single-quoted escapes", () => {
+		const repoCwd = process.cwd();
+		const outPosix = join(homedir(), "definitely-not-a-git-repo-tier1-test").replace(/\\/g, "/");
+		const classify = (command: string, effectiveCwd = repoCwd) =>
+			classifyTier1BoundaryOperations({
+				toolName: "bash",
+				args: { command },
+				cwd: effectiveCwd,
+				scopeCwd: effectiveCwd,
+				repoTier: "personal",
+			});
+
+		for (const command of [
+			"A=x\\\ny git push --force origin main",
+			"A=x\\\r\ny git push --force origin main",
+			"A\\\nB=xy git push --force origin main",
+			"D=a\\\nb=c git push --force origin main",
+			"D\\\nE=a\\\nb=c git push --force origin main",
+			"A\\\n=xy git push --force origin main",
+			"A=\\\nxy git push --force origin main",
+			'A="x\ny" git push --force',
+			"A='x\ny' git push --force",
+			"A='x\\\ny' git push --force",
+			"A+=x git push --force",
+			"env A+=1 git push --force",
+			"env foo.bar=1 git push --force",
+		]) {
+			expect(
+				classify(command).map((op) => op.class),
+				command,
+			).toContain("git.publish");
+		}
+
+		for (const command of [
+			"GIT_CONFIG_\\\nPARAMETERS=\"'core.hooksPath=/dev/null'\" git commit -m x",
+			"GIT_CONFIG_PARAMETERS=\"'core.hooks\\\nPath=/dev/null'\" git commit -m x",
+			"git -c core.hooks\\\nPath=/dev/null commit -m x",
+			"GIT_CONFIG_PARAMETERS+=\"'core.hooksPath=/dev/null'\" git commit -m x",
+		]) {
+			expect(
+				classify(command).map((op) => op.class),
+				command,
+			).toContain("settings.authority");
+		}
+
+		for (const command of ['X=/tmp/safe; X+=/../../etc/passwd; rm -f "$X"', `D\\\nIR=${outPosix}; rm -f "$DIR"`]) {
+			expect(
+				classify(command).map((op) => op.class),
+				command,
+			).toContain("destructive.fs");
+		}
+
+		for (const command of [
+			"GIT_CONFIG_PARAMETERS='core.hooks\\\nPath=/dev/null' git commit -m x",
+			'A="a\\\\\nb" git status',
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+	});
+
+	it("blocks Finding #5 caller/callee variable confusion, wrapper peeling, and truncated inline scripts", () => {
+		const repoCwd = process.cwd();
+		const outPosix = join(homedir(), "definitely-not-a-git-repo-tier1-test").replace(/\\/g, "/");
+		const classify = (command: string, effectiveCwd = repoCwd) =>
+			classifyTier1BoundaryOperations({
+				toolName: "bash",
+				args: { command },
+				cwd: effectiveCwd,
+				scopeCwd: effectiveCwd,
+				repoTier: "personal",
+			});
+
+		for (const command of [
+			`D=${outPosix}; D=/tmp env -C "$D" rm file`,
+			`D=${outPosix}; D=/tmp env --chdir="$D" rm file`,
+			'D=/tmp env -C "$D" rm file',
+			"D=/tmp; env -C '$D' rm file",
+			`D=${outPosix}; command env -C "$D" rm file`,
+			`D=${outPosix}; nice env -C "$D" rm file`,
+			`D=${outPosix}; timeout 5 env -C "$D" rm file`,
+			`D=${outPosix}; env -S "-C $D rm file"`,
+			`D=${outPosix}; env X="$D" sh -c 'rm "$X"'`,
+			`X=${outPosix}; X=/tmp/safe sh -c "rm $X"`,
+			`X=${outPosix}; bash -c "rm '$X'"`,
+			'env X=/tmp/safe sh -c "rm $X"',
+			'sh -c "X=/tmp/safe; rm $X"',
+			'X=/tmp/safe sh -c "rm $X"',
+			'__unresolved__=/tmp/safe sh -c "rm $UNKNOWN"',
+			`X=${outPosix}; sh -c 'rm '"$X"`,
+			`X=${outPosix}; nice sh -c "rm $X"`,
+			`X=${outPosix}; exec sh -c "rm $X"`,
+			`X=${outPosix}; stdbuf -o0 sh -c "rm $X"`,
+			`X=${outPosix}; xargs sh -c "rm $X"`,
+			`X=${outPosix}; caffeinate rm "$X"`,
+			`X=${outPosix}; nohup rm "$X"`,
+			`X=/tmp/safe Y="$X" sh -c 'rm "$Y"'`,
+			`D=${outPosix}; git -C "$D" -c 'alias.d=!rm item' d`,
+			`X=${outPosix}; git -c "alias.d=!rm $X" d`,
+			"Y='$Z'; Z=/tmp/safe; rm \"$Y\"",
+			"X=/tmp/safe; rm '$X'",
+		]) {
+			expect(classify(command).length, command).toBeGreaterThan(0);
+		}
+
+		expect(
+			classify('sh -c "echo $(id); git push --force origin main"').map((op) => op.class),
+			'sh -c "echo $(id); git push --force origin main"',
+		).toContain("git.publish");
+
+		for (const command of [
+			"X=/tmp/safe sh -c 'rm $X'",
+			"X=/tmp/safe; sh -c 'rm \"$X\"'",
+			'X=/tmp/safe; sh -c "rm \\$X"',
+			"env X=/tmp/safe sh -c 'rm $X'",
+			"sh -c 'X=/tmp/safe; rm $X'",
+			`D=/tmp; D=${outPosix} env -C "$D" rm file`,
+			"X=/tmp/safe; git -c 'alias.d=!rm \"$X\"' d",
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+	});
+
+	it("blocks Finding #6 lastpipe state mutations while preserving subshell and non-final stage isolation", () => {
+		const repoCwd = process.cwd();
+		const outPosix = join(homedir(), "definitely-not-a-git-repo-tier1-test").replace(/\\/g, "/");
+		const classify = (command: string, effectiveCwd = repoCwd) =>
+			classifyTier1BoundaryOperations({
+				toolName: "bash",
+				args: { command },
+				cwd: effectiveCwd,
+				scopeCwd: effectiveCwd,
+				repoTier: "personal",
+			});
+
+		for (const command of [
+			`shopt -s lastpipe; X=/tmp/safe; echo ${outPosix} | read -r X; rm -f "$X"`,
+			`X=/tmp/safe; echo ${outPosix} | { read -r X; }; rm -f "$X"`,
+			`echo hi | cd ${outPosix}; rm foo`,
+			`echo hi | { cd ${outPosix}; }; rm foo`,
+			`X=${outPosix}; echo hi | unset -v X; rm -f "\${X:-/tmp/safe}"`,
+			`X=/tmp/safe; if true; then echo ${outPosix} | read -r X; fi; rm -f "$X"`,
+			`X=/tmp/safe; true && echo ${outPosix} | read -r X && rm -f "$X"`,
+		]) {
+			expect(
+				classify(command).map((op) => op.class),
+				command,
+			).toContain("destructive.fs");
+		}
+
+		for (const command of [
+			`shopt -s lastpipe; X=/tmp/safe; echo ${outPosix} | (read -r X); rm -f "$X"`,
+			`X=/tmp/safe; echo ${outPosix} | read -r X | cat; rm -f "$X"`,
+			`echo hi | (cd ${outPosix}); rm foo`,
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+	});
 });

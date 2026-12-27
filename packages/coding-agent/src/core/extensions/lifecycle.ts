@@ -15,10 +15,10 @@ export function assertNoExtensionReloadErrors(
 }
 
 const EXTENSION_DISPOSAL_TIMEOUT_MS = 5_000;
-const inactiveExtensions = new WeakSet<Extension>();
+const inactiveExtensions = new WeakSet<object>();
 
 export function isExtensionGenerationInactive(extension: Extension): boolean {
-	return inactiveExtensions.has(extension);
+	return inactiveExtensions.has(extension) || inactiveExtensions.has(extension.disposers);
 }
 
 /**
@@ -33,7 +33,10 @@ export async function disposeExtensionEventSubscriptions(
 ): Promise<void> {
 	const deadline = Date.now() + (options.timeoutMs ?? EXTENSION_DISPOSAL_TIMEOUT_MS);
 	for (const extension of extensions) {
-		if (options.deactivate ?? true) inactiveExtensions.add(extension);
+		if (options.deactivate ?? true) {
+			inactiveExtensions.add(extension);
+			inactiveExtensions.add(extension.disposers);
+		}
 		// Dispose is unsubscribe + disposer invocation ONLY. It must never clear the extension's
 		// own registries (tools/commands/etc.): this function is shared by every dispose caller
 		// (resource-loader reload paths, runtime-builder, the lazy-load deactivate:false retry

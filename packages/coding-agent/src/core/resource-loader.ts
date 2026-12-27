@@ -153,6 +153,8 @@ export interface ResourceLoader {
 		options?: { exact?: boolean; metadata?: PathMetadata },
 	): Promise<{ extension: Extension | null; error: string | null }>;
 	getReconcilableExtensionCandidates?(): Promise<ReconcilableExtensionCandidate[]>;
+	/** Revalidate whether an extension path is currently admitted by instruction and worker boundaries. */
+	isExtensionPathAdmitted?(path: string, scope?: PathMetadata["scope"]): boolean;
 	/** Load one draft against a fresh runtime without mutating the live extension generation. */
 	loadIsolatedExtension?(path: string, cwd: string): Promise<{ extension: Extension | null; error: string | null }>;
 	extendResources(paths: ResourceExtensionPaths): void;
@@ -826,6 +828,17 @@ export class DefaultResourceLoader implements ResourceLoader {
 		const projectRoots = collectProjectInstructionRoots(this.cwd);
 		return this.collectAdmittedExtensionPlan(resolvedPaths, cliExtensionPaths, metadataByPath, projectRoots)
 			.candidates;
+	}
+	isExtensionPathAdmitted(extensionPath: string, scope?: PathMetadata["scope"]): boolean {
+		if (syntheticSourceName(extensionPath) !== undefined) return true;
+		const exactPath = resolvePath(extensionPath, this.cwd);
+		const projectRoots = collectProjectInstructionRoots(this.cwd);
+		if (!this.isInstructionPathAdmitted(exactPath, scope, projectRoots)) return false;
+		if (isWorkerSession() && !isWorkerAdmittedExtensionPath(exactPath, this.workerGrantedExtensionPaths())) {
+			return false;
+		}
+		const toolOnly = this.workerToolOnlyGrant(exactPath);
+		return toolOnly === undefined || toolOnly.length > 0;
 	}
 	/** Load one extension with a fresh import on the shared runtime; returns null plus error on failure. */
 	async loadSingleExtension(

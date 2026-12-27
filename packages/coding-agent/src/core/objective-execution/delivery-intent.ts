@@ -44,7 +44,7 @@ export function observeDeliveryAdmission(repoRoot: string, npmCommand?: readonly
 	const failed: DeliveryAdmission = { upstream: null, baselineDirty: true, detached: true };
 	try {
 		const branch = gitText(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
-		const porcelain = gitText(repoRoot, ["status", "--porcelain"]);
+		const porcelain = gitText(repoRoot, ["status", "--porcelain", "--untracked-files=all"]);
 		const detached = branch === "HEAD";
 		let upstream: DeliveryAdmission["upstream"] = null;
 		if (!detached) {

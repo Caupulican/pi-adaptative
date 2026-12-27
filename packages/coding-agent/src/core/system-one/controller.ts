@@ -112,13 +112,11 @@ const RULE_AUTHORITY_QUESTION_IDS: ReadonlySet<string> = new Set([
 ]);
 export const USER_REQUEST_RULE_BUDGET = 8_000;
 const OWNER_SCREEN_CHARACTERS = 1_000;
-
 /** The owner's request as it is classified, or undefined when it carries no content to classify. */
 export function normalizeUserRequest(request: string): string | undefined {
 	const userRequest = request.trim();
 	return userRequest || undefined;
 }
-
 export interface UserRequestClassification {
 	readonly optionalToolIntent?: l2bPorts.OptionalToolIntent;
 	/** Not a clear no: the request may turn a kind of model on or off; ask the pool questions. */
@@ -131,7 +129,6 @@ export interface UserRequestClassification {
 	readonly fullHandoff: boolean;
 	readonly requestHolds: boolean;
 }
-
 /** A skipped evaluation has no judgment. An unavailable evaluation was attempted and received no answer. */
 export type UserRequestClassificationOutcome =
 	| { readonly status: "classified"; readonly classification: UserRequestClassification }
@@ -145,7 +142,6 @@ export {
 	TerminalHookRejectedError,
 	terminalProofRef,
 } from "./completion-proof.ts";
-
 export interface SystemOneControllerDeps {
 	store: ExecutionStore;
 	adapter: JevAdapter;
@@ -162,13 +158,11 @@ export interface SystemOneControllerDeps {
 	workDiffSource?: (signal?: AbortSignal) => Promise<WorkDiff | undefined> | WorkDiff | undefined;
 	getSystemOneFlags?: () => { enableRetentionEvalV2?: boolean; enablePriorJudges?: boolean } | undefined;
 }
-
 interface StageValidation {
 	decision: ValidationDecision;
 	answers: Record<string, unknown>;
 	evaluationId: string | undefined;
 }
-
 interface StageExecutionScope {
 	readonly stage: ValidationStage;
 	readonly interruption: () => l2bPorts.ObjectiveInterruptionReason | undefined;
@@ -192,13 +186,11 @@ export class SystemOneStageInterruptedError extends Error {
 		return err as unknown as SystemOneStageInterruptedError;
 	}
 }
-
 /**
  * Top-level orchestrator for System One validation: intake -> preflight -> tool-gate -> postflight -> drift -> completion.
  * Stage/intake deadline defaults to 5s (p99 < 3s) so outages fall through instead of waiting on transport retries.
  */
 export const SYSTEM_ONE_STAGE_DEADLINE_MS = 5_000;
-
 const ADVISORY_STAGES: ReadonlySet<ValidationStage> = new Set([
 	"code_duplicate",
 	"unsettled_item",
@@ -206,7 +198,6 @@ const ADVISORY_STAGES: ReadonlySet<ValidationStage> = new Set([
 	"intake",
 	"reporting_requirement",
 ]);
-
 /** The one question every route choice asks; a set of option sets asks it once per set. */
 function routeChoiceQuestion(options: readonly { id: string; description: string }[]): QuestionDefinition {
 	return {
@@ -216,7 +207,6 @@ function routeChoiceQuestion(options: readonly { id: string; description: string
 		criteria: Object.fromEntries(options.map((option) => [option.id, option.description])),
 	};
 }
-
 export class SystemOneController {
 	readonly store: ExecutionStore;
 	readonly adapter: JevAdapter;
@@ -233,7 +223,6 @@ export class SystemOneController {
 	private pendingDirective?: SystemOneControlDirective;
 	private stageExecutionScopeSource?: StageExecutionScopeSource;
 	readonly verification: VerificationCoordinator;
-
 	constructor(deps: SystemOneControllerDeps) {
 		this.store = deps.store;
 		this.adapter = deps.adapter;
@@ -269,70 +258,57 @@ export class SystemOneController {
 			},
 		);
 	}
-
 	private controllerCandidate(): { id: string; scope: string; kind: "repository" } {
 		const repo = this.store.snapshot().repo;
 		return { id: repo.baseline_revision, scope: repo.root, kind: "repository" };
 	}
-
 	setVerificationHost(host: VerificationHost, calibration?: VerificationCalibrationPort): void {
 		this.verification.bindHost(host);
 		this.verification.setCalibrationPort(calibration);
 	}
-
 	/** Binds the session's evaluation sink; late-bound because the controller is built before the session. */
 	setEvaluationObserver(observer: SemanticEvaluationObserver | undefined): void {
 		this.evaluationObserver = observer;
 	}
-
 	setSemanticUncertaintyPort(port: SemanticUncertaintyPort | undefined): void {
 		this.uncertaintyPort = port;
 	}
-
 	getWorkerTaskFitDecision(evaluationId: string, question: string): SemanticDoubtDecision | undefined {
 		return this.uncertaintyPort?.readOwnSessionDecision?.(evaluationId, question);
 	}
-
 	getWorkerTaskFitSessionIdentity(): string | undefined {
 		return this.uncertaintyPort?.getSessionIdentity?.();
 	}
-
 	/** The session's evaluation sink, for host programs that judge outside a catalog stage (file locate). */
 	getEvaluationObserver(): SemanticEvaluationObserver | undefined {
 		return this.evaluationObserver;
 	}
-
 	/** Late-bound like the truth source. */
 	setWorkDiffSource(
 		source: ((signal?: AbortSignal) => Promise<WorkDiff | undefined> | WorkDiff | undefined) | undefined,
 	): void {
 		this.workDiffSource = source;
 	}
-
 	/** Late-bound: the session exists after the controller is constructed. */
 	setTruthSource(source: (() => CanonicalHydration | undefined) | undefined, mayHaveObjective?: () => boolean): void {
 		this.reviewedTurn = undefined;
 		this.truthSource = source;
 		this.mayHaveObjective = mayHaveObjective;
 	}
-
 	/** Skip directory admission only for known idle sessions. A previous objective must still
 	 * refresh after a branch change, and custom sources without a presence check must run. */
 	needsTurnValidation(): boolean {
 		return this.store.hasLiveObjective() || (this.mayHaveObjective?.() ?? this.truthSource !== undefined);
 	}
-
 	/** Host authority for goal-stage publications; explicit-payload/global evaluations do not use it. */
 	setStageExecutionScopeSource(source: StageExecutionScopeSource | undefined): void {
 		this.reviewedTurn = undefined;
 		this.stageExecutionScopeSource = source;
 	}
-
 	private captureStageExecution(stage: ValidationStage): StageExecutionScope | undefined {
 		const interruption = this.stageExecutionScopeSource?.();
 		return interruption ? { stage, interruption } : undefined;
 	}
-
 	private beginStage(stage: ValidationStage, signal?: AbortSignal): StageExecutionScope | undefined {
 		const scope = this.captureStageExecution(stage);
 		signal?.throwIfAborted();
@@ -340,12 +316,10 @@ export class SystemOneController {
 		this.assertStageCurrent(scope);
 		return scope;
 	}
-
 	private assertStageCurrent(scope: StageExecutionScope | undefined): void {
 		const reason = scope?.interruption();
 		if (scope && reason) throw new SystemOneStageInterruptedError(scope.stage, reason);
 	}
-
 	syncCanonicalTruth(ownerCorrectionEntryId?: string): void {
 		if (ownerCorrectionEntryId && this.store.hasOwnerCorrection(ownerCorrectionEntryId)) return;
 		const hydration = this.truthSource?.();
@@ -356,7 +330,6 @@ export class SystemOneController {
 			this.pendingDirective = undefined;
 		}
 	}
-
 	noteControlDirective(directive: SystemOneControlDirective): void {
 		if (isSameLaneVerificationDirective(directive)) {
 			this.verification.require(
@@ -368,11 +341,9 @@ export class SystemOneController {
 		}
 		this.pendingDirective = directive;
 	}
-
 	peekControlDirective(): SystemOneControlDirective | undefined {
 		return this.verification.directive() ?? this.pendingDirective;
 	}
-
 	consumeControlDirective(expected?: SystemOneControlDirective): SystemOneControlDirective | undefined {
 		// Execution acknowledges a route, never the finding that caused it.
 		if (this.verification.directive()) return undefined;
@@ -381,7 +352,6 @@ export class SystemOneController {
 		this.pendingDirective = undefined;
 		return directive;
 	}
-
 	/**
 	 * Seals a stage decision: the durable record (the store mints the one id both stores key), the
 	 * audit trail under that same id, and the operator-visible verdict on the evaluation ledger.
@@ -412,7 +382,6 @@ export class SystemOneController {
 			throw new SystemOneStageInterruptedError(scope.stage, interruption);
 		}
 	}
-
 	/** The model's latest account of its work; the completion transaction reads it, whoever asks. */
 	private completionAccount: CompletionAccount | undefined;
 	/** Times a claim over the same evidence was left unsettled: the model is asked for evidence twice, then the doubt stands. */
@@ -420,18 +389,15 @@ export class SystemOneController {
 	private accountPassStore: AccountPassStore | undefined;
 	private accountPassesRead = false;
 	private accountPassFailure: string | undefined;
-
 	/** Binds where the unsettled-claim counts live; late-bound like the evaluation observer. */
 	setAccountPassStore(store: AccountPassStore | undefined): void {
 		this.accountPassStore = store;
 		this.accountPassesRead = false;
 	}
-
 	noteCompletionAccount(account: CompletionAccount | undefined): void {
 		this.syncCanonicalTruth();
 		this.completionAccount = account;
 	}
-
 	/**
 	 * The last completion refusal System One judged in full, with the digest of what it read. A completion request whose
 	 * code checks pass and whose digest is unchanged replays it instead of asking System One again.
@@ -439,19 +405,15 @@ export class SystemOneController {
 	private judgedRefusal:
 		| { readonly digest: string; readonly verdict: FinalCompletionVerdict; readonly evaluationId: string }
 		| undefined;
-
 	private activeEvaluations = 0;
 	private evaluationIdleListener?: () => void;
-
 	get isEvaluating(): boolean {
 		return this.activeEvaluations > 0;
 	}
-
 	/** Fires when the last in-flight stage validation settles. Idle wait uses this instead of polling. */
 	setEvaluationIdleListener(listener: (() => void) | undefined): void {
 		this.evaluationIdleListener = listener;
 	}
-
 	private readStage(
 		stage: ValidationStage,
 		state: Record<string, unknown>,
@@ -461,7 +423,6 @@ export class SystemOneController {
 	) {
 		return this.runStageValidation(stage, state, "read_only", omit, questions, signal);
 	}
-
 	private async runStageValidation(
 		stage: ValidationStage,
 		stateView: Record<string, unknown>,
@@ -487,7 +448,6 @@ export class SystemOneController {
 				signal,
 			);
 			if (evaluationId !== undefined) this.evaluationObserver?.settleOk(evaluationId);
-
 			const decision: ValidationDecision = {
 				id: `DEC-${stage}-${Date.now()}`,
 				stage,
@@ -501,14 +461,12 @@ export class SystemOneController {
 				usage: response.usage,
 				latency_ms: response.latency_ms,
 			};
-
 			return { decision, answers: response.answers, evaluationId };
 		} finally {
 			this.activeEvaluations--;
 			if (this.activeEvaluations === 0) this.evaluationIdleListener?.();
 		}
 	}
-
 	private startEvaluation(programId: string, impact: ToolImpact) {
 		const model = this.config.model.production || SYSTEM_ONE_PINNED_MODEL;
 		const evaluationId = this.evaluationObserver?.start({
@@ -518,7 +476,6 @@ export class SystemOneController {
 		});
 		return { model, evaluationId };
 	}
-
 	private async evaluateQuestions(
 		evaluationId: string | undefined,
 		model: string,
@@ -546,7 +503,6 @@ export class SystemOneController {
 			throw error;
 		}
 	}
-
 	/** One read-only request about the owner's words, reported on the session's evaluation sink. */
 	private async evaluateIntake(
 		programId: string,
@@ -573,7 +529,6 @@ export class SystemOneController {
 			return { status: "unavailable", reason: error instanceof Error ? error.message : String(error) };
 		}
 	}
-
 	/**
 	 * Classifies owner request authorization, delivery limits, written-rule standing, and optional tools.
 	 * Unasked questions remain neutral; failures report `unavailable`. Production admission uses JEV-001..003.
@@ -675,7 +630,6 @@ export class SystemOneController {
 			},
 		};
 	}
-
 	/** Screens queued owner messages in one request; unsure/outage/oversized messages report as carrying. */
 	async screenOwnerWords(
 		messages: readonly string[],
@@ -707,7 +661,6 @@ export class SystemOneController {
 		if (evaluationId !== undefined) this.evaluationObserver?.settleOk(evaluationId, "owner words screened", [], []);
 		return { status: "screened", carriesInstruction };
 	}
-
 	/** Evaluates model pool changes (decide >= 0.90, follow-up [0.80, 0.90), else doubt). */
 	async evaluateModelPools(
 		request: string,
@@ -781,7 +734,6 @@ export class SystemOneController {
 		this.sealDecision(second.decision, "evaluated", second.evaluationId, followUpReasons, followUpQuestionStates);
 		return { change, doubts };
 	}
-
 	/**
 	 * Validate preflight step before execution.
 	 * R-018: A semantic preflight validation MUST run before each repo mutation and before high-impact external actions.
@@ -791,17 +743,14 @@ export class SystemOneController {
 		if (!this.store.hasLiveObjective()) return;
 		const projection = this.projector.preflight(this.store.snapshot(), stepId);
 		const { decision, answers, evaluationId } = await this.readStage("preflight", projection, signal);
-
 		const route = decidePreflight(answers, this.config);
 		this.sealDecision(decision, route, evaluationId, undefined, undefined, scope);
-
 		if (route === "replan") {
 			this.store.transitionPhase("replan_required", true);
 		}
 		const directive = directiveFromPreflight(route);
 		if (directive) this.noteControlDirective(directive);
 	}
-
 	/** Evaluates what the final answer claims; code combines answers with receipts. */
 	async evaluateAnswerClaims(
 		finalAnswer: string,
@@ -823,7 +772,6 @@ export class SystemOneController {
 		this.sealDecision(decision, "evaluated", evaluationId, formatAnswerReasons(answers));
 		return answers;
 	}
-
 	private readonly ordinaryJudge = new OrdinaryWorkStopJudge(
 		{
 			redact: (text) => this.projector.redactText(text),
@@ -838,10 +786,8 @@ export class SystemOneController {
 		},
 		{ getEnablePriorJudges: () => this.getSystemOneFlags?.()?.enablePriorJudges },
 	);
-
 	readonly assessReportingRequirement = this.ordinaryJudge.assessReportingRequirement.bind(this.ordinaryJudge);
 	readonly evaluateOrdinaryWorkStop = this.ordinaryJudge.assess.bind(this.ordinaryJudge);
-
 	/**
 	 * Independent (new unit, candidate) pairs are grouped within each request budget. Each unit and
 	 * candidate rides in the state under the key its question names.
@@ -878,7 +824,6 @@ export class SystemOneController {
 		}
 		return answers;
 	}
-
 	/** Two one-condition Nouls per item (shown true / shown false) grouped into bounded requests. */
 	async evaluateUnsettledItems(
 		checks: readonly { readonly statement: string; readonly evidence: string }[],
@@ -901,7 +846,6 @@ export class SystemOneController {
 			signal,
 		);
 	}
-
 	/** One Noul per reserved kind; agents may decide everything else under a handoff. */
 	async evaluateReservedDecision(
 		input: { readonly question: string; readonly request: string },
@@ -916,7 +860,6 @@ export class SystemOneController {
 			signal,
 		);
 	}
-
 	async evaluateReservedDecisions(
 		items: readonly string[],
 		request: string,
@@ -930,7 +873,6 @@ export class SystemOneController {
 		const combined = await this.evaluateBatches("unsettled_item", batches, questionId, questionId, signal);
 		return items.map((_, i) => Object.fromEntries(kinds.map(([k]) => [k, combined[`r${i}_${k}`]])));
 	}
-
 	/** Whether a consult answer's quoted basis tells the agent to do what the answer says. */
 	async evaluateConsultGrounding(
 		input: { readonly basis: string; readonly question: string; readonly answer: string },
@@ -940,14 +882,12 @@ export class SystemOneController {
 		const state = { basis: redact(input.basis), question: redact(input.question), answer: redact(input.answer) };
 		return this.judgeUnsettledItem(state, CONSULT_GROUNDING_QUESTIONS, signal);
 	}
-
 	private async judgeUnsettledItem(state: Record<string, string>, questions: QuestionPack, signal?: AbortSignal) {
 		const result = await this.runStageValidation("unsettled_item", state, "read_only", [], questions, signal);
 		const reasons = Object.keys(questions).map((id) => `${id} P=${probabilityText(result.answers[id])}`);
 		this.sealDecision(result.decision, "evaluated", result.evaluationId, reasons);
 		return result.answers;
 	}
-
 	/**
 	 * One Choice among host-approved options, following the caller's selection criteria.
 	 * The caller validates the choice before applying its model, effort, or peer selection.
@@ -963,7 +903,6 @@ export class SystemOneController {
 			signal,
 		);
 	}
-
 	/** Judges worker task fit using complete evidence (adequacy + evidence sufficiency). */
 	async evaluateWorkerTaskFit(
 		input: peerContracts.WorkerTaskFitInput,
@@ -1005,11 +944,9 @@ export class SystemOneController {
 		);
 		return { ...answers, ...(evaluationId ? { evaluationId, question } : {}) };
 	}
-
 	isRouteJudgmentEnabled(): boolean {
 		return isSystemOneEnabled({ getSystemOneSettings: () => this.config });
 	}
-
 	/** One Choice per option set over the same request, in a single round trip. */
 	async evaluateRouteChoiceSet(
 		input: {
@@ -1030,7 +967,6 @@ export class SystemOneController {
 			[peerContracts.ROUTE_CHOICE_QUESTION_ID]: answers[questionId(index)],
 		}));
 	}
-
 	/** The route-choice stage: one request, sealed with what the first question chose among `firstOptions`. */
 	private async runRouteChoice(
 		request: string,
@@ -1053,7 +989,6 @@ export class SystemOneController {
 		]);
 		return answers;
 	}
-
 	/** One Noul per model, with independent evidence grouped into bounded requests. */
 	evaluateLightweightModels(
 		input: { readonly models: readonly { id: string; description: string }[] },
@@ -1070,7 +1005,6 @@ export class SystemOneController {
 			}),
 		);
 	}
-
 	/** One Noul per model; every bounded question batch retains the entire comparison universe. */
 	evaluateSupersededModels(
 		input: { readonly models: readonly { id: string; description: string }[] },
@@ -1085,7 +1019,6 @@ export class SystemOneController {
 			},
 		}));
 	}
-
 	private async evaluatePerModel(
 		models: readonly { id: string; description: string }[],
 		questionId: (index: number) => string,
@@ -1110,7 +1043,6 @@ export class SystemOneController {
 		const caption = (index: number) => `${models[index].id} P(${label})`;
 		return this.evaluateBatches("route_choice", batches, questionId, caption, signal);
 	}
-
 	private async runBounded<T, R>(
 		items: readonly T[],
 		fn: (item: T) => Promise<R>,
@@ -1128,7 +1060,6 @@ export class SystemOneController {
 		await Promise.all(Array.from({ length: Math.min(4, items.length) }, worker));
 		return out;
 	}
-
 	/** Record each decision, but publish answers only once all batches finish. */
 	private async evaluateBatches(
 		stage: "unsettled_item" | "route_choice",
@@ -1156,10 +1087,8 @@ export class SystemOneController {
 		}
 		return combined;
 	}
-
 	// One sealed root result can cover only its own immediately following objective check.
 	private reviewedTurn?: { route: ObjectiveRoute; scope: StageExecutionScope; subject: string; stateHash: string };
-
 	/**
 	 * Validate postflight after tool or repo mutation.
 	 * R-019: A postflight validation MUST run after each repo mutation, material failed action, or material evidence update.
@@ -1198,13 +1127,11 @@ export class SystemOneController {
 		)
 			return;
 		const { decision, answers, evaluationId } = await this.readStage("postflight", projection, signal);
-
 		const verdict = decidePostflight(answers, this.config);
 		const nextStatus = verdict ?? "continue";
 		this.sealDecision(decision, nextStatus, evaluationId, undefined, undefined, scope);
 		if (source === "turn" && verdict === "continue" && route && scope && subject)
 			this.reviewedTurn = { route, scope, subject, stateHash: decision.state_hash };
-
 		if (nextStatus === "rollback") {
 			this.store.transitionPhase("rollback_required", true);
 		} else if (nextStatus === "replan") {
@@ -1215,7 +1142,6 @@ export class SystemOneController {
 		const directive = directiveFromPostflight(nextStatus);
 		if (directive) this.noteControlDirective(directive);
 	}
-
 	private runCompletionHook(
 		hooks: IntegrityHookCoordinator,
 		hook: "terminal" | "completion_candidate",
@@ -1227,7 +1153,6 @@ export class SystemOneController {
 			{ signal },
 		);
 	}
-
 	/**
 	 * The one production finalization. Records the proof, transitions phase to complete once,
 	 * and runs the terminal hook once. A duplicate proof does not transition or hook again.
@@ -1264,7 +1189,6 @@ export class SystemOneController {
 			throw new TerminalCompletionConflictError(noted.reason);
 		}
 	}
-
 	/** Two-stage completion transaction: deterministic gates -> cold primary & challenge packs -> external gates. */
 	/** `changedFiles` is every path of the work diff read for this view; absent when no diff source is bound. */
 	async completionView(
@@ -1280,7 +1204,6 @@ export class SystemOneController {
 			...(this.workDiffSource ? { changedFiles: work?.files ?? [] } : {}),
 		};
 	}
-
 	private readAccountPasses(): void {
 		if (this.accountPassesRead || !this.accountPassStore) return;
 		this.accountPassesRead = true;
@@ -1291,7 +1214,6 @@ export class SystemOneController {
 			this.accountPassFailure = error instanceof Error ? error.message : String(error);
 		}
 	}
-
 	private writeAccountPasses(unsettled: readonly AccountClaim[]): void {
 		if (!this.accountPassStore) return;
 		try {
@@ -1301,7 +1223,6 @@ export class SystemOneController {
 			this.accountPassFailure = error instanceof Error ? error.message : String(error);
 		}
 	}
-
 	async executeCompletionTransaction(
 		isBugFix = false,
 		options?: {
@@ -1331,14 +1252,12 @@ export class SystemOneController {
 		for (const g of detResult.gates) {
 			this.store.recordCompletionGate(g);
 		}
-
 		if (!detResult.passed) {
 			return {
 				verdict: "rework",
 				failed_gates: detResult.failedReasons,
 			};
 		}
-
 		// 2. Cold primary completion pack (R-048, R-049). Code-only questions are asked only when the goal
 		// changed the repository; a machine, service or answer outcome is judged on its outcome evidence.
 		const work = await this.workDiffSource?.(options?.signal);
@@ -1498,7 +1417,6 @@ export class SystemOneController {
 		}
 		sealSuperseded();
 		this.assertStageCurrent(scope);
-
 		// 4. Policy engine final verdict
 		let finalVerdict = decideFinalCompletion({
 			deterministicGates: detResult.gates,
@@ -1508,7 +1426,6 @@ export class SystemOneController {
 			unavailable,
 			config: this.config,
 		});
-
 		if (accountAdvisories.length > 0)
 			finalVerdict.advisories = [...accountAdvisories, ...(finalVerdict.advisories ?? [])];
 		// Completion asks about the outcomes as a whole, so its finding names none: name them here.
@@ -1550,7 +1467,6 @@ export class SystemOneController {
 						evaluationId,
 					}
 				: undefined;
-
 		// 5. External completion gate and hooks check (PI-021)
 		if (finalVerdict.verdict === "complete") {
 			if (options?.externalGate) {
@@ -1573,7 +1489,6 @@ export class SystemOneController {
 					};
 				}
 			}
-
 			if (this.hookCoordinator?.hasExtensions() && finalVerdict.verdict === "complete") {
 				const hookResult = await this.runCompletionHook(
 					this.hookCoordinator,
@@ -1601,7 +1516,6 @@ export class SystemOneController {
 				}
 			}
 		}
-
 		const unresolved = finalVerdict.verdict === "complete" ? this.verification.status().obligations : [];
 		if (unresolved.length) {
 			finalVerdict.verdict = "verify_more";
@@ -1614,11 +1528,9 @@ export class SystemOneController {
 			);
 		}
 		this.assertStageCurrent(scope);
-
 		this.settleCompletionPhase(finalVerdict);
 		return finalVerdict;
 	}
-
 	/** Update the nonterminal phase; outer objective finalization alone commits terminal completion. */
 	private settleCompletionPhase(verdict: FinalCompletionVerdict): void {
 		if (verdict.verdict === "blocked_external") {
@@ -1630,7 +1542,6 @@ export class SystemOneController {
 		}
 	}
 }
-
 /**
  * Each requirement check run's observation id, to its requirement: a test-kind observation located at a requirement
  * that carries a harness check (`VR-check-<id>`, see canonical-truth).

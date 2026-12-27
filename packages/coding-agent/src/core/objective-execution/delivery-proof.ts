@@ -527,7 +527,7 @@ async function trackedUpstream(repoRoot: string, signal?: AbortSignal): Promise<
 }
 
 async function porcelainPaths(repoRoot: string, signal?: AbortSignal): Promise<string[]> {
-	const text = await gitOutput(repoRoot, ["status", "--porcelain=v1", "-z"], { signal });
+	const text = await gitOutput(repoRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], { signal });
 	return parsePorcelainZ(text);
 }
 
@@ -568,7 +568,7 @@ interface AdmissionBaseline {
 function captureBaseline(repoRoot: string): AdmissionBaseline {
 	try {
 		const head = execFileText(repoRoot, ["rev-parse", "HEAD"]);
-		const porcelain = execFileText(repoRoot, ["status", "--porcelain=v1", "-z"]);
+		const porcelain = execFileText(repoRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
 		return { readable: true, paths: parsePorcelainZ(porcelain), head };
 	} catch {
 		return { readable: false, paths: [], head: "" };
@@ -755,6 +755,12 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 		}
 	}
 
+	function assertReadyToWrite(signal?: AbortSignal, beforeWrite?: () => void): void {
+		signal?.throwIfAborted();
+		beforeWrite?.();
+		assertVerifiedWorktree();
+	}
+
 	async function requireCleanHead(expectedSha: string, signal?: AbortSignal): Promise<void> {
 		if ((await porcelainPaths(deliveryRoot, signal)).length)
 			throw new CandidateChangedBeforeDispatch("commit_required_for_dirty_candidate");
@@ -827,11 +833,10 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			const live = await trackedUpstream(deliveryRoot, signal);
 			if (live.remote !== remote || live.ref !== ref) throw new Error("push_upstream_drift");
 			await requireCleanHead(expectedSha, signal);
-			beforeWrite?.();
-			assertVerifiedWorktree();
+			assertReadyToWrite(signal, beforeWrite);
 			await requireCleanHead(expectedSha, signal);
-			assertVerifiedWorktree();
-			await gitText(deliveryRoot, ["push", remote, `${expectedSha}:${ref}`], {
+			assertReadyToWrite(signal, beforeWrite);
+			await gitText(deliveryRoot, ["push", "--no-follow-tags", "--", remote, `${expectedSha}:${ref}`], {
 				signal,
 				network: true,
 			});
@@ -851,17 +856,14 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			}
 			await requireCleanHead(sha, signal);
 			await assertDirectTagRefAbsent(deliveryRoot, ref, signal);
-			beforeWrite?.();
-			assertVerifiedWorktree();
+			assertReadyToWrite(signal, beforeWrite);
 			await requireCleanHead(sha, signal);
 			await assertDirectTagRefAbsent(deliveryRoot, ref, signal);
 			const mustSign = await shouldSignAnnotatedTag(deliveryRoot, signal);
 			let objectSha: string;
 			if (mustSign) {
 				const prepared = await prepareSignedTagObject(deliveryRoot, tagName, sha, signal);
-				signal?.throwIfAborted();
-				beforeWrite?.();
-				assertVerifiedWorktree();
+				assertReadyToWrite(signal, beforeWrite);
 				objectSha = await gitTextWithInput(deliveryRoot, ["mktag"], prepared.rawTag, { signal });
 				if (objectSha !== prepared.objectSha) throw new Error("tag_object_invalid");
 			} else {
@@ -876,14 +878,10 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			if (!/^[0-9a-f]{40,64}$/iu.test(objectSha)) throw new Error("tag_object_invalid");
 			const commitSha = await gitText(deliveryRoot, ["rev-parse", `${objectSha}^{}`], { signal });
 			if (commitSha !== sha) throw new Error("tag_commit_mismatch");
-			signal?.throwIfAborted();
-			beforeWrite?.();
-			assertVerifiedWorktree();
+			assertReadyToWrite(signal, beforeWrite);
 			await requireCleanHead(sha, signal);
 			await assertDirectTagRefAbsent(deliveryRoot, ref, signal);
-			signal?.throwIfAborted();
-			beforeWrite?.();
-			assertVerifiedWorktree();
+			assertReadyToWrite(signal, beforeWrite);
 			await gitText(deliveryRoot, ["update-ref", "--no-deref", ref, objectSha, "0".repeat(objectSha.length)], {
 				signal,
 			});
@@ -902,13 +900,15 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			const { objectSha: object, commitSha: commit } = await readDirectTagRef(deliveryRoot, ref, signal);
 			if (expectedObject && object !== expectedObject) throw new Error("tag_object_mismatch");
 			if (commit !== expectedSha) throw new Error("tag_commit_mismatch");
-			beforeWrite?.();
-			assertVerifiedWorktree();
+			assertReadyToWrite(signal, beforeWrite);
 			const { objectSha: objectNow, commitSha: commitNow } = await readDirectTagRef(deliveryRoot, ref, signal);
 			if (objectNow !== (expectedObject ?? object)) throw new CandidateChangedBeforeDispatch("tag_object_mismatch");
 			if (commitNow !== expectedSha) throw new CandidateChangedBeforeDispatch("tag_commit_mismatch");
-			assertVerifiedWorktree();
-			await gitText(deliveryRoot, ["push", remote, `${objectNow}:${ref}`], { signal, network: true });
+			assertReadyToWrite(signal, beforeWrite);
+			await gitText(deliveryRoot, ["push", "--no-follow-tags", "--", remote, `${objectNow}:${ref}`], {
+				signal,
+				network: true,
+			});
 			const listed = await gitText(deliveryRoot, ["ls-remote", remote, ref, `${ref}^{}`], {
 				signal,
 				network: true,
@@ -941,7 +941,9 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 				if (!observedSha) throw new Error(`Remote ${remote} has no observed SHA for ${ref}`);
 				push = { remote, ref, observedSha };
 			}
-			const porcelain = await gitOutput(deliveryRoot, ["status", "--porcelain"], { signal });
+			const porcelain = await gitOutput(deliveryRoot, ["status", "--porcelain", "--untracked-files=all"], {
+				signal,
+			});
 			return {
 				head,
 				parent,

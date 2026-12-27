@@ -2,6 +2,7 @@
 
 import { type Api, type Model, resolveModelThinkingLevel } from "@caupulican/pi-ai";
 import type { Agent, ThinkingLevel } from "../kernel/index.ts";
+import { type PathMetadata, syntheticSourceName } from "../kernel/source-info.ts";
 import {
 	type ExtensionImportAuthority,
 	isExtensionAllowedAtRuntime,
@@ -10,7 +11,7 @@ import {
 import type { Extension } from "./extensions/index.ts";
 import type { ModelRegistry } from "./models/model-registry.ts";
 import { findInitialModel, resolveProfileModelSettings } from "./models/model-resolver.ts";
-import type { ResourceLoader } from "./resource-loader.ts";
+import type { ReconcilableExtensionCandidate, ResourceLoader } from "./resource-loader.ts";
 import type { SettingsManager } from "./settings/settings-manager.ts";
 import { matchesResourceProfilePattern } from "./settings/settings-rules.ts";
 import type { ResourceProfileFilterSettings, ResourceProfileKind } from "./settings/settings-schema.ts";
@@ -98,6 +99,57 @@ export class ProfileFilterController {
 	deriveToolProfileFilter(): Required<ResourceProfileFilterSettings> {
 		const filter = this.deps.getSettingsManager().getResourceProfileFilter("tools");
 		return { allow: filter.allow ?? [], block: filter.block ?? [] };
+	}
+
+	areToolProfileFiltersEqual(
+		previous: Required<ResourceProfileFilterSettings> | undefined,
+		next: Required<ResourceProfileFilterSettings> | undefined,
+	): boolean {
+		const a = previous ?? { allow: [], block: [] };
+		const b = next ?? { allow: [], block: [] };
+		return (
+			a.allow.length === b.allow.length &&
+			a.block.length === b.block.length &&
+			a.allow.every((value, index) => value === b.allow[index]) &&
+			a.block.every((value, index) => value === b.block[index])
+		);
+	}
+
+	planReconciledExtensions(options: {
+		candidates: readonly ReconcilableExtensionCandidate[];
+		extensions: readonly Extension[];
+		explicitLivePaths: ReadonlySet<string>;
+		hasPlan: boolean;
+		isAdmitted: (path: string, scope?: PathMetadata["scope"]) => boolean;
+	}): Map<string, { authority: "loaded" | ExtensionImportAuthority; baseDir: string; metadata?: PathMetadata }> {
+		const { candidates, extensions, explicitLivePaths, hasPlan, isAdmitted } = options;
+		const cwd = this.deps.getCwd();
+		const targetPlans = new Map<
+			string,
+			{ authority: "loaded" | ExtensionImportAuthority; baseDir: string; metadata?: PathMetadata }
+		>();
+		for (const ext of extensions) {
+			const retain = !hasPlan || ext.sourceInfo.source === "inline" || syntheticSourceName(ext.path) !== undefined;
+			if (retain && isAdmitted(ext.path, ext.sourceInfo.scope)) {
+				targetPlans.set(ext.path, { authority: "loaded", baseDir: ext.sourceInfo.baseDir ?? "" });
+			}
+		}
+		for (const path of explicitLivePaths) {
+			const scope = this.deps.getResourceLoader().getLoadedExtension(path)?.sourceInfo.scope;
+			if (isAdmitted(path, scope) && this.isExtensionPathAllowed(path, "explicit", cwd)) {
+				targetPlans.set(path, { authority: "explicit", baseDir: cwd });
+			}
+		}
+		for (const { path, authority, baseDir, metadata } of candidates) {
+			if (
+				!targetPlans.has(path) &&
+				isAdmitted(path, metadata?.scope) &&
+				this.isExtensionPathAllowed(path, authority, baseDir)
+			) {
+				targetPlans.set(path, { authority, baseDir, metadata });
+			}
+		}
+		return targetPlans;
 	}
 
 	isToolOrCommandAllowedByProfile(name: string): boolean {

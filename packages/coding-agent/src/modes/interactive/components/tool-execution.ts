@@ -43,23 +43,18 @@ export interface ToolExecutionOptions {
 	/** Lazy display transform applied to the result only when materialized for display. */
 	transformResult?: (result: ToolExecutionResult) => ToolExecutionResult;
 }
-
 /** Private presentation evidence. An extension or retained tool payload cannot supply this marker. */
 const DISPLAY_NOTICE = Symbol("displayNotice");
-
 export interface ToolExecutionResult {
 	content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
 	isError: boolean;
 	details?: unknown;
 	[DISPLAY_NOTICE]?: true;
 }
-
 type MonotonicClock = () => number;
-
 function monotonicNow(): number {
 	return performance.now();
 }
-
 function formatToolDuration(durationMs: number): string {
 	if (durationMs < 1) return "<1ms";
 	if (durationMs < 1_000) return `${Math.round(durationMs)}ms`;
@@ -69,17 +64,14 @@ function formatToolDuration(durationMs: number): string {
 	if (totalSeconds < 3_600) return `${Math.floor(totalSeconds / 60)}m ${totalSeconds % 60}s`;
 	return `${Math.floor(totalSeconds / 3_600)}h ${Math.floor((totalSeconds % 3_600) / 60)}m`;
 }
-
 /** One allocation per action detail; render reads the monotonic clock without scheduling per-tool timers. */
 class ToolTimingComponent implements Component {
 	private readonly clock: MonotonicClock;
 	private startedAt: number | undefined;
 	private endedAt: number | undefined;
-
 	constructor(clock: MonotonicClock) {
 		this.clock = clock;
 	}
-
 	start(): void {
 		if (this.startedAt !== undefined) return;
 		const now = this.clock();
@@ -87,18 +79,15 @@ class ToolTimingComponent implements Component {
 		this.startedAt = now;
 		this.endedAt = undefined;
 	}
-
 	finish(): void {
 		if (this.startedAt === undefined || this.endedAt !== undefined) return;
 		const now = this.clock();
 		if (!Number.isFinite(now)) return;
 		this.endedAt = Math.max(this.startedAt, now);
 	}
-
 	hasStarted(): boolean {
 		return this.startedAt !== undefined;
 	}
-
 	getText(): string | undefined {
 		if (this.startedAt === undefined) return undefined;
 		const current = this.endedAt ?? this.clock();
@@ -107,41 +96,33 @@ class ToolTimingComponent implements Component {
 		const label = this.endedAt === undefined ? text.elapsed : text.took;
 		return `${label} ${formatToolDuration(Math.max(0, current - this.startedAt))}`;
 	}
-
 	render(width: number): string[] {
 		const text = this.getText();
 		return text ? [truncateToWidth(theme.fg("muted", text), Math.max(0, width), "...")] : [];
 	}
-
 	invalidate(): void {}
 }
-
 /** Let a tool suppress its collapsed result while preventing its result body from leaking. */
 class CollapsedToolResultHintComponent implements Component {
 	private readonly resultPreview: Component;
 	private readonly hint: Text;
-
 	constructor(resultPreview: Component) {
 		this.resultPreview = resultPreview;
 		this.hint = new Text(formatCollapsedToolOutputHint(theme), 0, 0);
 	}
-
 	render(width: number): string[] {
 		const hasPreview = this.resultPreview.render(width).some((line) => stripAnsi(line).trim().length > 0);
 		return hasPreview ? this.hint.render(width) : [];
 	}
-
 	invalidate(): void {
 		this.resultPreview.invalidate();
 		this.hint.invalidate();
 	}
 }
-
 // Components only use built-in definitions for display (renderers, grouping), so one
 // toolset per cwd is shared instead of allocating a full toolset per scrollback component.
 const MAX_BUILT_IN_DEFINITION_CWDS = 32;
 const builtInDefinitionsByCwd = new Map<string, ReturnType<typeof createAllToolDefinitions>>();
-
 function getBuiltInToolDefinitions(cwd: string): ReturnType<typeof createAllToolDefinitions> {
 	let definitions = builtInDefinitionsByCwd.get(cwd);
 	if (definitions) {
@@ -158,7 +139,6 @@ function getBuiltInToolDefinitions(cwd: string): ReturnType<typeof createAllTool
 	}
 	return definitions;
 }
-
 /** Tools whose calls narrate the root's orchestration in the root chat. */
 const ORCHESTRATION_TOOLS: ReadonlySet<string> = new Set(["delegate", "create_goal", "goal"]);
 const DELEGATE_PROGRESS_ACTIONS: ReadonlySet<string> = new Set(["start", "follow_up", "send", "race", "slices"]);

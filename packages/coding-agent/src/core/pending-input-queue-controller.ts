@@ -44,7 +44,6 @@ export interface PendingQueueSnapshot {
 	followUp: string[];
 	commands: string[];
 }
-
 /** One queued message as the operator submitted it: its text and any images it carried. */
 export interface QueuedInput {
 	text: string;
@@ -53,7 +52,6 @@ export interface QueuedInput {
 	/** Ranges of `text` the owner pasted; set on a taken input only while `text` is the owner's original submission. */
 	pasted?: readonly OwnerTextRange[];
 }
-
 /** The admitted form of a queued input: the text, images and owner evidence the agent receives. What its delivery decides is registered with the owner-input ledger against the input's identity (`whenDelivered`), never here. */
 export interface QueuedInputAdmission {
 	text: string;
@@ -89,10 +87,8 @@ interface PendingEntry extends QueuedInput {
 	/** Its context changed before it was handed on: kept in full for recovery, never handed on. */
 	held?: boolean;
 }
-
 /** How far a run's authority reaches, lowest first: a third party's, the owner's from a phone, the owner's at the terminal. */
 const AUTHORITY_RANK: Readonly<Record<TurnAuthority, number>> = { "third-party": 0, "remote-owner": 1, owner: 2 };
-
 /** The authority an entry decides for the run that takes it (`RunTurnOrigin`): a third party's words, the owner's words from an owner channel, or the owner's typed words. An extension's own message or an agent's mail decides nothing. Owner-channel words registered without their verified origin are unreadable, so they decide a third party's. */
 function entryAuthority(entry: PendingEntry): TurnAuthority | undefined {
 	if (entry.origin) return isThirdPartyWords(entry.origin) ? "third-party" : undefined;
@@ -100,10 +96,8 @@ function entryAuthority(entry: PendingEntry): TurnAuthority | undefined {
 	if (isOwnerChannelInputId(entry.inputId)) return "third-party";
 	return isOwnerSpokenInputId(entry.inputId) ? "owner" : undefined;
 }
-
 /** Abort reason of a pending input the operator took back, cleared or cancelled before admission. */
 export const PENDING_INPUT_WITHDRAWN = new Error("The pending input was withdrawn before admission.");
-
 export interface PendingInputQueueDeps {
 	readonly agent: Agent;
 	readonly skillVault: SkillVaultController;
@@ -135,7 +129,6 @@ export interface PendingInputQueueDeps {
 	/** The durable records of the undelivered input (`QueuedInputPersistenceController`). */
 	readonly record?: PendingInputRecord;
 }
-
 /** Where the undelivered input is recorded for a restart. Each call carries its complete set, in submission order, as submitted. */
 export interface PendingInputRecord {
 	/** Select a borrowed history baseline before any queue reconciliation can publish on a new branch. */
@@ -151,7 +144,6 @@ export interface PendingInputRecord {
 	/** Whether the own-turn record as last written names `inputId`: a restart restores that prompt held. */
 	keepsOwnTurnInput(inputId: OwnerInputId): boolean;
 }
-
 /** Why an input was held instead of being handed on: its context changed, no run delivered it, or the session closed first. */
 export type PendingInputHoldReason = "context_changed" | "undelivered" | "closed";
 
@@ -162,7 +154,6 @@ export interface PendingInputContext {
 	/** Advanced by every branch navigation; ordinary turns and compaction leave it unchanged. */
 	readonly branchGeneration: number;
 }
-
 /** Owns the three "pending input" queues that fill while the agent is mid-turn -- steering, follow-up, and extension-command -- plus the command/skill-command text preparation shared by `prompt()` and the queued path. Extracted from AgentSession (see scripts/check-coordinator-boundaries.mjs, which enforces the coordinator's line-count ceiling) because this already read as one responsibility: everything here is about deciding what to do with input that arrives while a turn is in flight, and delivering it once one ends. AgentSession still owns eventing (`_emitQueueUpdate`/`_emit`) and calls back into this controller for the underlying queue mechanics; this class has no event/emit dependency. */
 export class PendingInputQueueController implements ForegroundInputPort {
 	/** Submission order per kind; an entry admits only after every earlier entry of its kind. */
@@ -183,14 +174,12 @@ export class PendingInputQueueController implements ForegroundInputPort {
 	private readonly _steerListeners = new Set<() => void>();
 	private readonly _steerDecisionListeners = new Set<() => void>();
 	private readonly deps: PendingInputQueueDeps;
-
 	constructor(deps: PendingInputQueueDeps) {
 		this.deps = deps;
 		registerSteerParticipant(this);
 		deps.ownerInputs.onDelivered(({ id }) => this._delivered(id));
 		deps.ownerInputs.onUndelivered?.((id, end) => end.state === "refused" && this._delivered(id, true));
 	}
-
 	/** The foreground owner hands this queue's admitted input to runs from here on (`ForegroundRecoveryController.bindInput`). */
 	bindForeground(
 		foreground: Pick<
@@ -201,12 +190,10 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		this._foreground = foreground;
 		foreground.bindInput(this);
 	}
-
 	matchesSessionId(sessionId: string): boolean {
 		const context = this.deps.getInputContext?.();
 		return !context || context.sessionId === sessionId;
 	}
-
 	onSteerQueued(listener: () => void): () => void {
 		if (this._closed) return () => undefined;
 		this._steerListeners.add(listener);
@@ -214,12 +201,10 @@ export class PendingInputQueueController implements ForegroundInputPort {
 			this._steerListeners.delete(listener);
 		};
 	}
-
 	/** A steer the session's model has not read yet: still deciding, or admitted and waiting for the steering poll. */
 	hasUnreadSteer(): boolean {
 		return !this._closed && this._steering.some((entry) => !entry.held && !this._isUncertain(entry));
 	}
-
 	/** Waits until no steer awaits its admission decision (admitted, promoted, held, withdrawn, or the queue closed), on the decision events, bounded by the reported `STEER_DECISION_DEADLINE_MS`. */
 	async waitForPendingSteerDecision(
 		signal?: AbortSignal,
@@ -250,23 +235,19 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		});
 		return end.kind === "satisfied" ? "decided" : end.kind === "timed_out" ? "timed_out" : "aborted";
 	}
-
 	private _notifySteerQueued(): void {
 		for (const listener of [...this._steerListeners]) {
 			listener();
 		}
 	}
-
 	private _notifySteerDecision(): void {
 		for (const listener of [...this._steerDecisionListeners]) {
 			listener();
 		}
 	}
-
 	get count(): number {
 		return this._visibleEntries().length + this._queuedExtensionCommands.length;
 	}
-
 	/** Inputs a run will still deliver on its own. A held input (its context changed, no run delivered it, or it was restored after a restart) waits for the owner to take it back, so it is pending for display but never keeps the session from settling. */
 	get deliverableCount(): number {
 		return (
@@ -274,7 +255,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 			this._queuedExtensionCommands.length
 		);
 	}
-
 	/** The text the owner sees for an input: the third party's words under their sender for a framed message, and the words the owner's phone sent (never the channel's header line) for an owner-channel input. */
 	private _ownerText(entry: PendingEntry): string {
 		const uncertain = this._isUncertain(entry);
@@ -285,11 +265,9 @@ export class PendingInputQueueController implements ForegroundInputPort {
 				: entry.text;
 		return uncertain ? `Write unresolved: ${text}` : text;
 	}
-
 	private _isUncertain(entry: PendingEntry): boolean {
 		return this.deps.ownerInputs.stateOf(entry.inputId) === "uncertain";
 	}
-
 	/** One row per accepted input, including unresolved writes retained outside the ordinary queue. */
 	private _visibleEntries(): PendingEntry[] {
 		const ordinaryCount = this._steering.length + this._followUp.length;
@@ -302,7 +280,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 			})
 			.sort((left, right) => left.id - right.id);
 	}
-
 	/** An unresolved input keeps its original file's record; navigation cannot publish it into another session. */
 	private _recordableEntries(entries: readonly PendingEntry[]): RecordableQueuedInput[] {
 		const context = this.deps.getInputContext?.();
@@ -318,23 +295,19 @@ export class PendingInputQueueController implements ForegroundInputPort {
 			})
 			.map(recordableQueuedInput);
 	}
-
 	getSteering(): readonly string[] {
 		return this._visibleEntries()
 			.filter((entry) => entry.kind === "steer")
 			.map((entry) => this._ownerText(entry));
 	}
-
 	getFollowUp(): readonly string[] {
 		return this._visibleEntries()
 			.filter((entry) => entry.kind === "followUp")
 			.map((entry) => this._ownerText(entry));
 	}
-
 	getCommands(): readonly string[] {
 		return this._closed ? [] : this._queuedExtensionCommands;
 	}
-
 	snapshot(): PendingQueueSnapshot {
 		return {
 			steering: this.getSteering() as string[],
@@ -342,7 +315,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 			commands: [...this.getCommands()],
 		};
 	}
-
 	resolveExtensionCommand(text: string) {
 		const parsed = parseSlashCommand(text);
 		if (!parsed) return;
@@ -350,11 +322,9 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		const command = runner.getCommand(parsed.name);
 		if (command) return { runner, command, args: parsed.args };
 	}
-
 	expandPrompt(text: string): string {
 		return expandPromptTemplate(this.expandSkillCommand(text), this.deps.getPromptTemplates());
 	}
-
 	/** Route explicit /skill:name through the same host-owned vault as model tool calls. */
 	private expandSkillCommand(text: string): string {
 		const parsed = parseSlashCommand(text);
@@ -372,7 +342,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		}
 		return args || `Use loaded skill ${JSON.stringify(skillName)} for this request.`;
 	}
-
 	/** Reject extension commands before expanding a queued message. */
 	prepareQueuedMessageText(text: string): string {
 		const resolved = this.resolveExtensionCommand(text);
@@ -383,7 +352,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		}
 		return this.expandPrompt(text);
 	}
-
 	async executeExtensionCommand(
 		{ runner, command, args }: { runner: ExtensionRunner; command: ResolvedCommand; args: string },
 		runtimeLease?: RuntimeWorkLease,
@@ -436,7 +404,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 			});
 		}
 	}
-
 	private _createQueuedUserMessage(entry: PendingEntry, admission: QueuedInputAdmission): AgentMessage {
 		const { text, images, queuedGoalAuthority, ownerOriginalText, ownerPasted } = admission;
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }, ...(images ?? [])];
@@ -453,7 +420,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 			this.deps.noteOwnerAuthoredMessage?.(message, ownerOriginalText, ownerPasted);
 		return message;
 	}
-
 	/** Queue a steering message (already expanded, no extension command check). */
 	queueSteer(
 		text: string,
@@ -463,7 +429,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 	): void {
 		this.admit(this.register("steer", text, images), { text, images, queuedGoalAuthority, ownerOriginalText });
 	}
-
 	/** Queue a follow-up message (already expanded, no extension command check). */
 	queueFollowUp(
 		text: string,
@@ -473,7 +438,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 	): void {
 		this.admit(this.register("followUp", text, images), { text, images, queuedGoalAuthority, ownerOriginalText });
 	}
-
 	/** Accept a queued input now, as submitted, before anything decides its admission. It is pending from here: counted, projected, takeable and clearable. Its place in its kind's order is fixed. `inputId` is the identity its submission was accepted under; a queued input accepted here is minted one now, and a turn with no submission (the host's own) gets a host identity, never the owner's. `pasted` are the ranges of `text` the owner pasted: taking the input back or restoring it after a restart keeps them. `ownerChannel` names the owner channel an owner-channel input came from (`PromptOptions.ownerChannel`). */
 	register(
 		kind: "steer" | "followUp",
@@ -502,7 +466,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		if (!this._holdIfStale(entry) && kind === "steer") this._notifySteerQueued();
 		return { id: entry.id, inputId: entry.inputId, signal: entry.abort.signal };
 	}
-
 	/** A prompt accepted under `inputId` that runs as its own turn instead of queuing is recorded, as submitted, from now until it is delivered, ends any other way, or queues after all (`_preparing`). Nothing is tracked once the queue closed. */
 	trackOwnTurn(
 		inputId: OwnerInputId,
@@ -519,7 +482,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		this.deps.ownerInputs.whenUndelivered(inputId, (end) => this._leavePreparing(inputId, end.state !== "held"));
 		this._ownTurnChanged();
 	}
-
 	/** Claim a direct prompt's original context only after unhandled input hooks finish. Stale input stays held. */
 	claimOwnTurn(inputId: OwnerInputId): boolean {
 		const entry = this._preparing.find((candidate) => candidate.inputId === inputId);
@@ -534,14 +496,12 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		this._hold(entry, "context_changed");
 		return false;
 	}
-
 	/** The submission of a prompt being prepared ended without delivering it after the queue closed. The own-turn record is not rewritten once the session is disposed, so a prompt it names is restored held by the next session, and it ends held here too. Called from the submission's own end, after its run returned, so no run of this session can still deliver it. False when the queue is open, the prompt is not being prepared, or the record does not name it: its submission ends it. */
 	holdClosedPreparing(inputId: OwnerInputId): boolean {
 		if (!this._closed || !this._preparing.some((entry) => entry.inputId === inputId)) return false;
 		if (this.deps.record?.keepsOwnTurnInput(inputId) !== true) return false;
 		return this.deps.ownerInputs.end(inputId, { state: "held", reason: "closed" });
 	}
-
 	/** Retire preparation after delivery, explicit withdrawal, or a confirmed transfer to the queued record. */
 	private _leavePreparing(inputId: OwnerInputId, force = false): boolean {
 		const index = this._preparing.findIndex((entry) => entry.inputId === inputId);
@@ -549,13 +509,11 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		this._ownTurnChanged();
 		return true;
 	}
-
 	private _hasQueuedInput(inputId: OwnerInputId): boolean {
 		return [this._steering, this._followUp, this._owned, this._awaitingPersistence].some((entries) =>
 			entries.some((entry) => entry.inputId === inputId),
 		);
 	}
-
 	private _removePreparation(index: number, force: boolean): boolean {
 		const { inputId } = this._preparing[index]!;
 		if (this.deps.ownerInputs.stateOf(inputId) === "uncertain") return false;
@@ -569,12 +527,10 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		this._preparing.splice(index, 1);
 		return true;
 	}
-
 	/** Report the prompts being prepared, as submitted and in submission order, to the own-turn record. */
 	private _ownTurnChanged(): void {
 		this.deps.record?.recordOwnTurnInput(this._recordableEntries(this._preparing));
 	}
-
 	/** Keep input held for resubmission. Notify custody after insertion, before persistence and presentation callbacks. */
 	keep(
 		kind: "steer" | "followUp",
@@ -602,7 +558,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		this._changed();
 		return { id: entry.id, inputId, signal: entry.abort.signal };
 	}
-
 	/** A kept input (`keep`) is submitted as a queued input: it leaves the queue, taken back, and its words are pending again as the submission accepted under `inputId` (`register`), in one change of the durable record. Undefined, with nothing changed, when it is no longer kept (taken back or cleared meanwhile): nothing is submitted. */
 	resubmit(
 		kept: PendingInputHandle,
@@ -615,14 +570,12 @@ export class PendingInputQueueController implements ForegroundInputPort {
 	): PendingInputHandle | undefined {
 		return this._dropKept(kept) ? this.register(kind, text, images, origin, inputId, pasted) : undefined;
 	}
-
 	/** A kept input (`keep`) is submitted as something that does not queue (an extension command): it leaves the queue. */
 	takeKept(kept: PendingInputHandle): boolean {
 		if (!this._dropKept(kept)) return false;
 		this._changed();
 		return true;
 	}
-
 	/** Remove a kept input from the queue as taken back by its submission, leaving the record's rewrite to the caller. */
 	private _dropKept(kept: PendingInputHandle): boolean {
 		const entry = this._keptEntry(kept);
@@ -630,13 +583,11 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		this._takeBack(entry, "submitted");
 		return true;
 	}
-
 	/** The entry `handle` names while it is a held input nothing handed on, matched by its identity as well as its number. */
 	private _keptEntry(handle: PendingInputHandle): PendingEntry | undefined {
 		const entry = this._findEntry(handle);
 		return entry?.held && !entry.message && !this._isUncertain(entry) ? entry : undefined;
 	}
-
 	/** A pending entry as submitted, in the context it is accepted in now, with the next submission number. */
 	private _newEntry(
 		inputId: OwnerInputId,
@@ -664,7 +615,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 			...(context ? { context } : {}),
 		};
 	}
-
 	/** Re-create inputs recorded by an earlier process as held pending inputs, in their recorded order and under their recorded identities: visible, takeable and editable, never handed to the agent on their own. The record they came from is the durable truth, so no change is reported unless `recordChanged`: the caller left out inputs the record still named, and the record is written once, now, without them. */
 	restore(
 		inputs: ReadonlyArray<{
@@ -699,7 +649,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		}
 		if (recordChanged) this._changed(onCommitted && (() => onCommitted(restoredIds)));
 	}
-
 	/** Snapshot undelivered inputs in submission order, including inputs read by a run whose user entries have yet to commit. */
 	private _changed(afterCommit?: () => void): void {
 		const entries = [...this._steering, ...this._followUp, ...this._owned, ...this._awaitingPersistence].sort(
@@ -711,7 +660,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		if (this.deps.record) this.deps.record.recordQueuedInput(this._recordableEntries(entries), onCommitted);
 		else onCommitted();
 	}
-
 	private readonly _settleQueuedPreparations = (afterCommit?: () => void): void => {
 		let retired = false;
 		for (let index = this._preparing.length - 1; index >= 0; index--) {
@@ -721,7 +669,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		if (retired) this._ownTurnChanged();
 		afterCommit?.();
 	};
-
 	/** Admit a registered input into the agent's queue, after every earlier input of its kind. Returns false when the input is no longer pending (taken, cleared or withdrawn): it is never enqueued. */
 	admit(handle: PendingInputHandle, admission: QueuedInputAdmission): boolean {
 		const entry = this._findEntry(handle);
@@ -732,7 +679,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		if (entry.kind === "steer") this._notifySteerDecision();
 		return true;
 	}
-
 	/** The input runs as its own turn instead of joining the queue: ownership moves to that turn. Its signal is NOT aborted -- the turn is valid. False when the input is no longer pending here (taken, cleared, withdrawn, held, or the queue closed); the caller must not run it then. Until its message is persisted the input stays owned in the durable record, so a turn that never delivers it can give it back. */
 	promote(handle: PendingInputHandle): boolean {
 		const entry = this._findEntry(handle);
@@ -749,7 +695,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		if (entry.kind === "steer") this._notifySteerDecision();
 		return true;
 	}
-
 	/** The delivered event (the ledger's): the user entry of this input is persisted. A run read it, or its own turn sent it; either way it leaves the durable record now. What its delivery decides runs in the ledger. No other point delivers. */
 	private _delivered(inputId: OwnerInputId, includeQueued = false): void {
 		this._leavePreparing(inputId, true);
@@ -763,13 +708,11 @@ export class PendingInputQueueController implements ForegroundInputPort {
 			return void this._changed();
 		}
 	}
-
 	/** The turn that took this input ended without delivering it (cancelled, closed, failed before its run): the input returns to the pending queue as held input, complete and visible, at its submission position. False when no turn owns it, which includes an input that was delivered. */
 	reclaim(handle: PendingInputHandle): boolean {
 		const entry = this._findEntry(handle, "owned");
 		return entry !== undefined && this._returnOwned(entry, "undelivered");
 	}
-
 	/** An input its own turn took returns to the pending queue at its submission position, held for `reason`. */
 	private _returnOwned(entry: PendingEntry, reason: PendingInputHoldReason): boolean {
 		if (this._isUncertain(entry)) return false;
@@ -779,7 +722,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		if (entry.kind === "steer") this._notifySteerDecision();
 		return true;
 	}
-
 	/** Keep an input whose context changed: complete, pending and recoverable, never handed on. */
 	hold(handle: PendingInputHandle): void {
 		const entry = this._findEntry(handle);
@@ -788,7 +730,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		this._admitInOrder();
 		if (entry.kind === "steer") this._notifySteerDecision();
 	}
-
 	/** Drop a registered input that will not be admitted (cancelled, handled, refused), ending it as `end` says. A
 	 * decided or held input is never withdrawn: it keeps its place in the queue. */
 	withdraw(handle: PendingInputHandle, end: OwnerInputEnd): boolean {
@@ -799,11 +740,9 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		if (entry.kind === "steer") this._notifySteerDecision();
 		return true;
 	}
-
 	private _awaitingDecision(entry: PendingEntry | undefined): entry is PendingEntry {
 		return !!entry && !entry.admission && !entry.held && !this._isUncertain(entry);
 	}
-
 	private _withdrawAwaiting(entry: PendingEntry, end: OwnerInputEnd): boolean {
 		if (!this._awaitingDecision(entry)) return false;
 		this._removeEntry(entry);
@@ -811,7 +750,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		this.deps.ownerInputs.end(entry.inputId, end);
 		return true;
 	}
-
 	/** An owner interrupt: every input whose admission is still undecided is cancelled, each with its one notice carrying its full text (nothing keeps it after this). Decided and held inputs keep their place. */
 	cancelAwaiting(): void {
 		let removed = false;
@@ -826,7 +764,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 			this._notifySteerDecision();
 		}
 	}
-
 	/** The session is disposed: every input not yet handed to the agent is held (whatever still decides its admission is cancelled), complete and visible, and nothing is handed on afterwards. The durable record is not rewritten, so a resumed session restores them held. Input the agent already holds is held by the run that ends with the session, and a prompt being prepared by its submission's end (`holdClosedPreparing`), once nothing can deliver it. */
 	close(): void {
 		this._closed = true;
@@ -838,7 +775,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 			if (!entry.message && !entry.held) this._hold(entry, "closed");
 		}
 	}
-
 	/** The session's context changed (a branch navigation): every input accepted in the old context and not yet consumed is held, complete, including one already handed to the agent -- that exact message is withdrawn from the agent's queue, every other queued message keeps its place. Input a run already consumed belongs to that run's history and is left alone. */
 	reconcileContext(): void {
 		this.deps.record?.beginBranch();
@@ -857,14 +793,12 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		this._admitInOrder();
 		this._notifySteerDecision();
 	}
-
 	/** Input admitted to the agent's queue that no further round will deliver (its run ended without a consumer): that exact message is withdrawn from the agent's queue and the input is held, complete, in the pending queue. Every other queued message keeps its place. */
 	holdUndelivered(): void {
 		for (const entry of [...this._steering, ...this._followUp]) {
 			if (!entry.held && this._takeBackFromAgent(entry)) this._hold(entry, "undelivered");
 		}
 	}
-
 	/** Withdraws the entry's exact message from the agent's queue and resets it to submitted form; false when gone. */
 	private _takeBackFromAgent(entry: PendingEntry): boolean {
 		if (this._isUncertain(entry) || !entry.message || !this.deps.agent.withdrawQueuedMessage(entry.message))
@@ -872,7 +806,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		this._resetEntry(entry);
 		return true;
 	}
-
 	/** Resets a handed entry to submitted form and retracts any unpersisted transcript echo; true when an echo left. */
 	private _resetEntry(entry: PendingEntry): boolean {
 		const withdrew = Boolean(entry.displayed && entry.message);
@@ -885,24 +818,20 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		entry.images = entry.original.images;
 		return withdrew;
 	}
-
 	private _contextCurrent(entry: PendingEntry): boolean {
 		return !entry.context || (this.deps.isInputContextCurrent?.(entry.context) ?? true);
 	}
-
 	private _holdIfStale(entry: PendingEntry): boolean {
 		if (this._contextCurrent(entry)) return false;
 		this._hold(entry, "context_changed");
 		return true;
 	}
-
 	/** The input as submitted, a framed third-party message shown as the owner sees it. */
 	private _ownerVisibleOriginal(entry: PendingEntry): QueuedInput {
 		return entry.origin
 			? { ...entry.original, text: ownerVisibleQueuedText(entry.origin.text, entry.origin) }
 			: { ...entry.original };
 	}
-
 	/** Keep the input for its owner: what decides its admission is cancelled, it ends held in the ledger, and its one notice is given. */
 	private _hold(entry: PendingEntry, reason: PendingInputHoldReason, returnToQueue = false): void {
 		if (returnToQueue) this._insertEntry(entry);
@@ -912,26 +841,22 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		this.deps.ownerInputs.end(entry.inputId, { state: "held", reason });
 		this.deps.onInputHeld?.(this._ownerVisibleOriginal(entry), reason);
 	}
-
 	private _findEntry({ id, inputId }: PendingInputHandle, scope?: "owned"): PendingEntry | undefined {
 		const matches = (entry: PendingEntry) => entry.id === id && entry.inputId === inputId;
 		return scope === "owned"
 			? this._owned.find(matches)
 			: (this._steering.find(matches) ?? this._followUp.find(matches));
 	}
-
 	/** A preparation can join after newer submissions: preserve its original position within its kind. */
 	private _insertEntry(entry: PendingEntry): void {
 		const entries = entry.kind === "steer" ? this._steering : this._followUp;
 		entries.push(entry);
 		entries.sort((left, right) => left.id - right.id);
 	}
-
 	private _removeEntry(entry: PendingEntry): void {
 		this._steering = this._steering.filter((candidate) => candidate !== entry);
 		this._followUp = this._followUp.filter((candidate) => candidate !== entry);
 	}
-
 	/** Each kind's decided inputs, up to the first one still awaiting its decision, go to the agent's queue while a run consumes it. With none, they wait admitted, and the foreground owner hands them to the next run that consumes, or starts a delivery run for them once the foreground is idle: no admitted input waits on a queue no run reads. */
 	private _admitInOrder(): void {
 		if (this._closed) return;
@@ -941,12 +866,10 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		}
 		this.handOff();
 	}
-
 	/** Whether a decided input waits to be handed: the next input of its kind, every earlier one handed or held. */
 	hasHandableInput(): boolean {
 		return !this._closed && !this._admittedEntries().next().done;
 	}
-
 	/** Each kind stops at its first undecided input. Context and authority are checked at handoff. */
 	private *_admittedEntries(): Generator<PendingEntry> {
 		for (const entries of [this._steering, this._followUp]) {
@@ -957,7 +880,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 			}
 		}
 	}
-
 	/** Enqueue each kind's decided inputs up to the first one still awaiting its decision: a run consumes the agent's queue. A third party's words never join a live run the owner decided, typed at the terminal or sent from a verified owner channel: they wait, admitted, and the delivery run that starts once that run ends opens with them (`ForegroundRecoveryController.serviceWaitingInput`). The owner's own later words are not held behind them. Once the owner's words from an owner channel are involved (one waits, or the live run is the remote owner's), words wait by rank (`AUTHORITY_RANK`): behind a live run whose authority reaches further than theirs, and, with no live run, behind the furthest-reaching words waiting, so the delivery run about to start takes those words only. An owner-channel approval entry (none of the owner's words) joins only a live run of its own authority, the remote owner's, and otherwise waits for the delivery run. */
 	handOff(): void {
 		if (this._closed) return;
@@ -1001,17 +923,14 @@ export class PendingInputQueueController implements ForegroundInputPort {
 			} else this.deps.agent.followUp(entry.message);
 		}
 	}
-
 	/** Queue an extension command to execute after the current agent run. */
 	queueExtensionCommand(text: string): void {
 		this._queuedExtensionCommands.push(text);
 	}
-
 	/** Pop the next queued extension command, if any. Caller is responsible for the isStreaming gate. */
 	shiftCommand(): string | undefined {
 		return this._closed ? undefined : this._queuedExtensionCommands.shift();
 	}
-
 	/** Moves an admitted input from pending queues into `_awaitingPersistence` when a run starts reading it. */
 	noteRead(message: AgentMessage): boolean {
 		const inputId = ownerInputIdOf(message);
@@ -1027,7 +946,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		this._awaitingPersistence.push(entry);
 		return true;
 	}
-
 	private _takeAwaiting(messages: readonly AgentMessage[]): PendingEntry[] {
 		if (this._closed) return [];
 		const dropped = new Set(messages.flatMap((m) => ownerInputIdOf(m) ?? []));
@@ -1035,7 +953,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		if (returned.length) this._awaitingPersistence = this._awaitingPersistence.filter((e) => !returned.includes(e));
 		return returned;
 	}
-
 	/** Hold dropped `_awaitingPersistence` entries undelivered, reporting queue update and echo withdrawal. */
 	holdUnpersisted(messages: readonly AgentMessage[], onHeld?: () => void): { held: boolean; withdrewEcho: boolean } {
 		const returned = this._takeAwaiting(messages);
@@ -1049,7 +966,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		onHeld?.();
 		return { held: true, withdrewEcho };
 	}
-
 	/** Requeue dropped `_awaitingPersistence` entries in submission order. */
 	returnUnpersisted(messages: readonly AgentMessage[]): boolean {
 		const returned = this._takeAwaiting(messages);
@@ -1068,7 +984,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		}
 		return true;
 	}
-
 	/** Take every queued steering and follow-up message, images included, out of both this controller and the agent's queue, by identity: a host turn queued on the agent is not an input and keeps its place. Extension commands stay queued: they execute against the session, not as prompt text. */
 	takeMessages(): { steering: QueuedInput[]; followUp: QueuedInput[] } {
 		const steering = this._takeEntries("steer", "taken back", true);
@@ -1078,14 +993,12 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		this._notifySteerDecision();
 		return { steering, followUp };
 	}
-
 	/** Take every queued input with its images, and every queued extension command, emptying all queues. */
 	takeAll(): { steering: QueuedInput[]; followUp: QueuedInput[]; commands: string[] } {
 		const commands = this._queuedExtensionCommands;
 		this._queuedExtensionCommands = [];
 		return { ...this.takeMessages(), commands };
 	}
-
 	/** Clear all three queues (each input's exact message withdrawn from the agent's queue) and return what was cleared. */
 	clear(): PendingQueueSnapshot {
 		const steering = this._takeEntries("steer", "cleared").map((input) => input.text);
@@ -1096,7 +1009,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		this._notifySteerDecision();
 		return { steering, followUp, commands };
 	}
-
 	/** Take one kind's inputs back as the owner sees them (an admitted one in its delivered form), each withdrawn by identity: anything still deciding its admission is cancelled, and a handed input's exact message leaves the agent's queue. A handed input the agent no longer holds is a run's already and stays to be delivered: it is not taken. */
 	private _takeEntries(kind: "steer" | "followUp", reason: string, forReuse = false): QueuedInput[] {
 		const taken: QueuedInput[] = [];
@@ -1120,7 +1032,6 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		}
 		return taken;
 	}
-
 	private _takeBack(entry: PendingEntry, reason: string): void {
 		entry.abort.abort(PENDING_INPUT_WITHDRAWN);
 		this._removeEntry(entry);

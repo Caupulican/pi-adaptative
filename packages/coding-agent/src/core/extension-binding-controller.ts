@@ -40,6 +40,7 @@ import type {
 	ExtensionContext,
 	ExtensionErrorListener,
 	ExtensionRunner,
+	ExtensionRuntime,
 	ExtensionUIContext,
 	SendUserMessageOptions,
 	SessionStartEvent,
@@ -210,6 +211,19 @@ export class ExtensionBindingController {
 
 	setRetiringProviderRunner(runner: ExtensionRunner | undefined): void {
 		this.retiringProviderRunner = runner;
+	}
+
+	/** Host-only provider cleanup for an unloading extension generation. */
+	unregisterExtensionProviders(runtime: ExtensionRuntime, extensionPath: string): void {
+		const registry = this.deps.getModelRegistry();
+		const names = runtime.getProvidersForExtension(extensionPath);
+		const entries = names.map((name) => ({
+			name,
+			generation: runtime.providerRegistrations.get(name)?.generation ?? registry.getProviderGeneration(name),
+		}));
+		if (entries.length > 0) registry.unregisterProvidersIfGenerationMatches(entries, this.reloadProviderTx);
+		for (const name of names) runtime.providerRegistrations.delete(name);
+		this.deps.refreshCurrentModelFromRegistry();
 	}
 
 	async bindExtensions(bindings: ExtensionBindings): Promise<void> {
@@ -498,6 +512,16 @@ export class ExtensionBindingController {
 						.unregisterProvidersIfGenerationMatches([{ name, generation }], this.reloadProviderTx);
 					this.deps.refreshCurrentModelFromRegistry();
 					return true;
+				},
+				setProviderModelScope: (provider, modelIds) => {
+					assertResourceMutation();
+					if (this.retiringProviderRunner === runner) {
+						throw new Error("Retiring extension cannot modify provider model scopes during shutdown.");
+					}
+					const registry = this.deps.getModelRegistry();
+					if (this.reloadProviderTx)
+						registry.setProviderModelScopeInTransaction(provider, modelIds, this.reloadProviderTx);
+					else registry.setProviderModelScope(provider, modelIds);
 				},
 			},
 		);

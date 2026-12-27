@@ -27,6 +27,14 @@ interface ProviderStackEntry extends ProviderLayerSnapshot {
 	reset?: boolean;
 }
 
+interface ScopeStackEntry {
+	token: symbol;
+	scope: Set<string> | undefined;
+	committed?: boolean;
+}
+
+const cloneScope = (scope: Set<string> | undefined): Set<string> | undefined => (scope ? new Set(scope) : undefined);
+
 interface ReplayState {
 	config: ProviderConfigInput | undefined;
 	apiOwner: ProviderLayerSnapshot | undefined;
@@ -84,6 +92,9 @@ export class ProviderMutationStack {
 	private readonly bases = new Map<string, ProviderLayerSnapshot>();
 	private readonly stacks = new Map<string, ProviderStackEntry[]>();
 	private readonly txKeys = new Map<symbol, Set<string>>();
+	private readonly scopeBases = new Map<string, Set<string> | undefined>();
+	private readonly scopeStacks = new Map<string, ScopeStackEntry[]>();
+	private readonly scopeTxKeys = new Map<symbol, Set<string>>();
 	private nextEntryId = 0;
 
 	begin(): symbol {
@@ -96,21 +107,26 @@ export class ProviderMutationStack {
 		return Boolean(this.stacks.get(name)?.some((entry) => !entry.committed));
 	}
 
-	record(
+	recordWrite(
 		name: string,
-		token: symbol,
-		priorPositions: ProviderPositionSnapshot,
-		priorConfig: ProviderConfigInput | undefined,
-		rawConfig: ProviderConfigInput | undefined,
-		priorGen: number,
-		appliedGen: number,
-		committed = false,
+		token: symbol | undefined,
+		data: {
+			priorPositions: ProviderPositionSnapshot;
+			appliedPositions?: ProviderPositionSnapshot;
+			priorConfig: ProviderConfigInput | undefined;
+			rawConfig: ProviderConfigInput | undefined;
+			priorGen: number;
+			appliedGen: number;
+		},
 	): void {
+		const { priorPositions, appliedPositions, priorConfig, rawConfig, priorGen, appliedGen } = data;
+		const committed = token === undefined;
+		const entryToken = token ?? Symbol("external-write");
 		if (!committed) {
-			let keys = this.txKeys.get(token);
+			let keys = this.txKeys.get(entryToken);
 			if (!keys) {
 				keys = new Set();
-				this.txKeys.set(token, keys);
+				this.txKeys.set(entryToken, keys);
 			}
 			keys.add(name);
 		}
@@ -128,40 +144,87 @@ export class ProviderMutationStack {
 			this.stacks.set(name, stack);
 		} else {
 			const prevReplay = replayState(this.bases.get(name), stack);
-			if (prevReplay.apiOwner) prevReplay.apiOwner.apiPositions = new Map(priorPositions.apiPositions);
-			if (prevReplay.oauthOwner) prevReplay.oauthOwner.oauthPositions = new Map(priorPositions.oauthPositions);
+			if (prevReplay.apiOwner && priorPositions.apiPositions.size > 0)
+				prevReplay.apiOwner.apiPositions = new Map(priorPositions.apiPositions);
+			if (prevReplay.oauthOwner && priorPositions.oauthPositions.size > 0)
+				prevReplay.oauthOwner.oauthPositions = new Map(priorPositions.oauthPositions);
 		}
-		const reserveApi =
+		const activeApiMove =
+			entryConfig !== undefined &&
+			(entryConfig.streamSimple !== undefined ||
+				(priorConfig?.streamSimple !== undefined &&
+					entryConfig.api !== undefined &&
+					entryConfig.api !== priorConfig.api));
+		const dormantApiMove =
 			stack.some((entry) => !entry.committed) &&
 			entryConfig?.api !== undefined &&
 			entryConfig.streamSimple === undefined &&
 			(priorConfig?.streamSimple === undefined || entryConfig.api === priorConfig.api);
-		const apiPositions = reserveApi
-			? new Map<string, number>([[entryConfig.api!, reserveApiProviderOrder()]])
-			: new Map<string, number>();
+		const apiPositions =
+			activeApiMove && appliedPositions && appliedPositions.apiPositions.size > 0
+				? new Map(appliedPositions.apiPositions)
+				: dormantApiMove
+					? new Map<string, number>([[entryConfig.api!, reserveApiProviderOrder()]])
+					: new Map<string, number>();
+		const oauthPositions =
+			entryConfig?.oauth !== undefined && appliedPositions && appliedPositions.oauthPositions.size > 0
+				? new Map(appliedPositions.oauthPositions)
+				: new Map<string, number>();
 		stack.push({
 			entryId: ++this.nextEntryId,
-			token,
+			token: entryToken,
 			config: entryConfig,
 			generation: appliedGen,
 			reset,
 			apiPositions,
-			oauthPositions: new Map(),
+			oauthPositions,
 			...(committed ? { committed: true } : {}),
 		});
+		if (committed) this.drainCommittedPrefix(name, stack);
 	}
 
-	recordCommitted(
+	recordScope(
 		name: string,
-		priorPositions: ProviderPositionSnapshot,
-		priorConfig: ProviderConfigInput | undefined,
-		rawConfig: ProviderConfigInput | undefined,
-		priorGen: number,
-		appliedGen: number,
+		priorScope: Set<string> | undefined,
+		nextScope: Set<string> | undefined,
+		token?: symbol,
 	): void {
-		this.record(name, Symbol("external-write"), priorPositions, priorConfig, rawConfig, priorGen, appliedGen, true);
-		const stack = this.stacks.get(name);
-		if (stack) this.drainCommittedPrefix(name, stack);
+		if (token !== undefined) {
+			let keys = this.scopeTxKeys.get(token);
+			if (!keys) {
+				keys = new Set();
+				this.scopeTxKeys.set(token, keys);
+			}
+			keys.add(name);
+			let stack = this.scopeStacks.get(name);
+			if (!stack) {
+				this.scopeBases.set(name, cloneScope(priorScope));
+				stack = [];
+				this.scopeStacks.set(name, stack);
+			}
+			stack.push({ token, scope: cloneScope(nextScope) });
+			return;
+		}
+		const stack = this.scopeStacks.get(name);
+		if (!stack?.some((entry) => !entry.committed)) {
+			this.scopeStacks.delete(name);
+			this.scopeBases.delete(name);
+			return;
+		}
+		stack.push({ token: Symbol("external-scope-write"), scope: cloneScope(nextScope), committed: true });
+		this.drainCommittedScopePrefix(name, stack);
+	}
+
+	private drainCommittedScopePrefix(name: string, stack: ScopeStackEntry[]): void {
+		let count = 0;
+		while (count < stack.length && stack[count]?.committed === true) count++;
+		if (count === 0) return;
+		this.scopeBases.set(name, cloneScope(stack[count - 1]!.scope));
+		stack.splice(0, count);
+		if (stack.length === 0) {
+			this.scopeStacks.delete(name);
+			this.scopeBases.delete(name);
+		}
 	}
 
 	private forEachTxEntry(token: symbol, visit: (name: string, stack: ProviderStackEntry[]) => void): void {
@@ -199,16 +262,28 @@ export class ProviderMutationStack {
 			for (const entry of stack) if (entry.token === token) entry.committed = true;
 			this.drainCommittedPrefix(name, stack);
 		});
+		const scopeKeys = this.scopeTxKeys.get(token);
+		if (!scopeKeys) return;
+		this.scopeTxKeys.delete(token);
+		for (const name of scopeKeys) {
+			const stack = this.scopeStacks.get(name);
+			if (!stack?.some((entry) => entry.token === token)) continue;
+			for (const entry of stack) if (entry.token === token) entry.committed = true;
+			this.drainCommittedScopePrefix(name, stack);
+		}
 	}
 
-	rollback(token: symbol): Array<{
-		name: string;
-		restore: ProviderLayerSnapshot;
-		wasTop: boolean;
-		keepLiveApi: boolean;
-		keepLiveOAuth: boolean;
-	}> {
-		const restores: Array<{
+	rollback(token: symbol): {
+		providers: Array<{
+			name: string;
+			restore: ProviderLayerSnapshot;
+			wasTop: boolean;
+			keepLiveApi: boolean;
+			keepLiveOAuth: boolean;
+		}>;
+		scopes: Array<{ name: string; scope: Set<string> | undefined }>;
+	} {
+		const providers: Array<{
 			name: string;
 			restore: ProviderLayerSnapshot;
 			wasTop: boolean;
@@ -232,7 +307,7 @@ export class ProviderMutationStack {
 				this.stacks.delete(name);
 				this.bases.delete(name);
 				if (base)
-					restores.push({
+					providers.push({
 						name,
 						restore: { ...base, config: after.config },
 						wasTop: true,
@@ -244,7 +319,7 @@ export class ProviderMutationStack {
 			const apiOwnerChanged = before.apiOwnerId !== after.apiOwnerId || before.config?.api !== after.config?.api;
 			const oauthOwnerChanged = before.oauthOwnerId !== after.oauthOwnerId;
 			if (wasTop || apiOwnerChanged || oauthOwnerChanged || !isDeepStrictEqual(before.config, after.config)) {
-				restores.push({
+				providers.push({
 					name,
 					restore: {
 						config: after.config,
@@ -259,7 +334,29 @@ export class ProviderMutationStack {
 			}
 			this.drainCommittedPrefix(name, stack);
 		});
-		return restores;
+		const scopes: Array<{ name: string; scope: Set<string> | undefined }> = [];
+		const scopeKeys = this.scopeTxKeys.get(token);
+		if (scopeKeys) {
+			this.scopeTxKeys.delete(token);
+			for (const name of scopeKeys) {
+				const stack = this.scopeStacks.get(name);
+				if (!stack?.some((entry) => entry.token === token)) continue;
+				const wasTop = stack.at(-1)?.token === token;
+				const remaining = stack.filter((entry) => entry.token !== token);
+				stack.length = 0;
+				stack.push(...remaining);
+				if (stack.length === 0) {
+					const base = this.scopeBases.get(name);
+					this.scopeStacks.delete(name);
+					this.scopeBases.delete(name);
+					if (wasTop) scopes.push({ name, scope: cloneScope(base) });
+					continue;
+				}
+				if (wasTop) scopes.push({ name, scope: cloneScope(stack.at(-1)!.scope) });
+				this.drainCommittedScopePrefix(name, stack);
+			}
+		}
+		return { providers, scopes };
 	}
 
 	/** An external non-transactional write becomes the authoritative owner for this name. */
@@ -272,6 +369,9 @@ export class ProviderMutationStack {
 		this.stacks.clear();
 		this.bases.clear();
 		this.txKeys.clear();
+		this.scopeStacks.clear();
+		this.scopeBases.clear();
+		this.scopeTxKeys.clear();
 	}
 }
 

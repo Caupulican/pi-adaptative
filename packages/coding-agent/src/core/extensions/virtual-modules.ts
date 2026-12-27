@@ -32,9 +32,11 @@ export const PI_AI_EXTENSION_SUBPATHS = {
 	"api-registry": "ai/src/api-registry.ts",
 	"abort-signals": "ai/src/utils/abort-signals.ts",
 	"bedrock-provider": "ai/src/bedrock-provider.ts",
+	"command-code-catalog": "ai/src/providers/command-code-catalog.ts",
 	"event-stream": "ai/src/utils/event-stream.ts",
 	"env-api-keys": "ai/src/env-api-keys.ts",
 	faux: "ai/src/providers/faux.ts",
+	"history-work": "ai/src/history-work.ts",
 	"json-parse": "ai/src/utils/json-parse.ts",
 	models: "ai/src/models.ts",
 	oauth: "ai/src/oauth.ts",
@@ -45,6 +47,7 @@ export const PI_AI_EXTENSION_SUBPATHS = {
 	"session-resources": "ai/src/session-resources.ts",
 	"streaming-lines": "ai/src/utils/streaming-lines.ts",
 	"text-tool-protocol": "ai/src/utils/tool-repair/text-protocol.ts",
+	"timer-port": "ai/src/timer-port.ts",
 	"tool-repair-registry": "ai/src/utils/tool-repair/registry.ts",
 	"typebox-helpers": "ai/src/utils/typebox-helpers.ts",
 	types: "ai/src/types.ts",
@@ -52,9 +55,16 @@ export const PI_AI_EXTENSION_SUBPATHS = {
 	uuid: "ai/src/utils/uuid.ts",
 	validation: "ai/src/utils/validation.ts",
 	"validation-path": "ai/src/utils/validation-path.ts",
+	"value-guards": "ai/src/utils/value-guards.ts",
 } as const;
 
 export type PiAiExtensionSubpath = keyof typeof PI_AI_EXTENSION_SUBPATHS;
+
+export const PI_TUI_EXTENSION_SUBPATHS = {
+	"terminal-raw-mode": "tui/src/terminal-raw-mode.ts",
+} as const;
+
+export type PiTuiExtensionSubpath = keyof typeof PI_TUI_EXTENSION_SUBPATHS;
 
 /**
  * The host program's own module instances, by the specifiers extensions import them under. Extensions
@@ -86,6 +96,7 @@ export function extensionModuleAliases<T>(modules: {
 	tui: T;
 	coreSubpaths: Record<string, T>;
 	aiSubpaths: Record<string, T>;
+	tuiSubpaths: Record<string, T>;
 	typebox: T;
 	compile: T;
 	value: T;
@@ -98,12 +109,13 @@ export function extensionModuleAliases<T>(modules: {
 		for (const [name, entry] of Object.entries(modules.aiSubpaths)) aliases[`${scope}/pi-ai/${name}`] = entry;
 		aliases[`${scope}/pi-ai`] = modules.ai;
 		aliases[scope === "@caupulican" ? "@caupulican/pi-adaptative" : `${scope}/pi-coding-agent`] = modules.agent;
+		for (const [name, entry] of Object.entries(modules.tuiSubpaths)) aliases[`${scope}/pi-tui/${name}`] = entry;
 		aliases[`${scope}/pi-tui`] = modules.tui;
 	}
 	for (const name of ["typebox", "@sinclair/typebox"]) {
-		aliases[name] = modules.typebox;
 		aliases[`${name}/compile`] = modules.compile;
 		aliases[`${name}/value`] = modules.value;
+		aliases[name] = modules.typebox;
 	}
 	return aliases;
 }

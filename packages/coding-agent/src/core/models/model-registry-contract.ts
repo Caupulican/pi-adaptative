@@ -97,7 +97,10 @@ export interface ModelRegistryContract extends ModelResolverModelSource {
 export function createBoundModelRegistryView(
 	registry: ModelRegistryContract,
 	assertActive: () => void,
-	writers: Pick<ModelRegistryContract, "registerProvider" | "unregisterProvider" | "unregisterProviders">,
+	writers: Pick<
+		ModelRegistryContract,
+		"registerProvider" | "unregisterProvider" | "unregisterProviders" | "setProviderModelScope"
+	>,
 ): ModelRegistryContract {
 	const wrap =
 		<T extends object, A extends unknown[], R>(target: T, fn: (this: T, ...args: A) => R) =>
@@ -141,7 +144,7 @@ export function createBoundModelRegistryView(
 		resolveSelectionModel: wrap(registry, registry.resolveSelectionModel),
 		getError: wrap(registry, registry.getError),
 		getKnownCredentialValues: wrap(registry, registry.getKnownCredentialValues),
-		setProviderModelScope: wrap(registry, registry.setProviderModelScope),
+		setProviderModelScope: wrap(writers, writers.setProviderModelScope),
 		getProviderModelScope: wrap(registry, registry.getProviderModelScope),
 		getAuthenticatedProviders: wrap(registry, registry.getAuthenticatedProviders),
 		canUseResolvedRequestAuth: (model, auth): auth is Extract<ResolvedRequestAuth, { ok: true }> => {

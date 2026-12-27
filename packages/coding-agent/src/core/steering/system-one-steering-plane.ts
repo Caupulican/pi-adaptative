@@ -70,7 +70,6 @@ export function isCertificateSemanticallyPassed(cert: SteeringCertificate): bool
 		(!cert.failed_semantic_predicates || cert.failed_semantic_predicates.length === 0)
 	);
 }
-
 /**
  * The error a failed engine or router call surfaces as. In every steering mode a call that returned no
  * judgment is an outage, so callers apply the authority line to it instead of meeting an unclassified
@@ -90,7 +89,6 @@ function engineCallFailure(
 		{ cause: err },
 	);
 }
-
 export interface SystemOneSteeringPlaneDeps {
 	readonly decisionEngine?: SemanticDecisionEngine;
 	readonly router?: DecisionEngineRouter;
@@ -103,15 +101,12 @@ export interface SystemOneSteeringPlaneDeps {
 	/** The session's accounting origin, taken when a checkpoint asks, so its spend is the turn that asked. */
 	readonly captureOrigin?: () => AccountingOrigin;
 }
-
 /** Recent certificates whose trace a consumer may still extend; older ones keep the plane's trace only. */
 const CERTIFICATE_TRACE_LIMIT = 64;
-
 /** A completion gate id (`JEV-outcomes_achieved`, `JEV-CHALLENGE-hidden_assumption`) as its predicate name. */
 function completionPredicate(gateId: string): string {
 	return gateId.replace(/^JEV-(?:CHALLENGE-)?/u, "");
 }
-
 export class SystemOneSteeringPlane {
 	private evaluationObserver?: SemanticEvaluationObserver;
 	readonly certificates: SteeringCertificateStore;
@@ -128,14 +123,12 @@ export class SystemOneSteeringPlane {
 	private readonly l1Cache = new SteeringL1Cache();
 	/** Traces for recent certificates so consumers can attach downstream gates. */
 	private readonly certificateTraces = new Map<string, { evaluationId: string; trace: SemanticDecisionTrace }>();
-
 	constructor(deps: SystemOneSteeringPlaneDeps = {}) {
 		this.certificates = deps.certificates ?? new SteeringCertificateStore(deps.persistentPath);
 		this.policy = deps.policy ?? DEFAULT_STEERING_POLICY;
 		this.router = deps.router;
 		this.bands = noulBandThresholds(deps.thresholds);
 		this.captureOrigin = deps.captureOrigin;
-
 		if (deps.decisionEngine) {
 			this.decisionEngine = deps.decisionEngine;
 		} else if (deps.adapter) {
@@ -143,7 +136,6 @@ export class SystemOneSteeringPlane {
 			this.decisionEngine = new TypeSafeSystemOneDecisionEngine(deps.adapter, model, this.bands);
 		}
 	}
-
 	/** Derives the checkpoint's directive from its answers and the doubts about those answers. */
 	private composeDirective(
 		checkpointId: string,
@@ -151,12 +143,10 @@ export class SystemOneSteeringPlane {
 		unsettledPredicates: readonly string[] | undefined,
 	): SteeringDirective {
 		const reasonCodes: string[] = [];
-
 		if (checkpointId === "JEV-004") {
 			const completionPlausible = noulProbability(answers.completion_plausible);
 			const gapSuspected = noulProbability(answers.capability_gap_suspected);
 			const missingWork = readObjectiveWorkClass(answers, unsettledPredicates);
-
 			if (completionPlausible === undefined || gapSuspected === undefined || !missingWork) {
 				throw new SteeringProtocolError(
 					`Checkpoint ${checkpointId} missing required answers for directive composition`,
@@ -164,7 +154,6 @@ export class SystemOneSteeringPlane {
 					answers,
 				);
 			}
-
 			if (completionPlausible >= STEERING_CUTS.routeCompletionPlausible) {
 				return { action: "completion_candidate", reasonCodes: ["completion_plausible"] };
 			}
@@ -193,25 +182,21 @@ export class SystemOneSteeringPlane {
 			}
 			return { action: "implement", reasonCodes: ["work_remaining"] };
 		}
-
 		if (checkpointId === "JEV-007" || checkpointId === "JEV-008") {
 			const needsCap = noulProbability(answers.needs_capability);
 			const gapRemains = noulProbability(answers.gap_remains);
-
 			if (checkpointId === "JEV-007" && needsCap === undefined) {
 				throw new SteeringProtocolError("Checkpoint JEV-007 missing needs_capability answer", checkpointId);
 			}
 			if (checkpointId === "JEV-008" && gapRemains === undefined) {
 				throw new SteeringProtocolError("Checkpoint JEV-008 missing gap_remains answer", checkpointId);
 			}
-
 			// Each checkpoint asks only its own question; the other is not asked and proves nothing.
 			if ([needsCap, gapRemains].some((p) => p !== undefined && p >= STEERING_CUTS.capabilityNeed)) {
 				return { action: "synthesize_capability", reasonCodes: ["capability_gap_proven"] };
 			}
 			return { action: "continue_current_work", reasonCodes: ["existing_capability_adequate"] };
 		}
-
 		if (checkpointId === "JEV-010") {
 			const adaptationClass = (answers.adaptation_class as { choice?: string } | undefined)?.choice;
 			if (!adaptationClass) throw new SteeringProtocolError("Missing adaptation_class answer", checkpointId);
@@ -222,7 +207,6 @@ export class SystemOneSteeringPlane {
 				metadata: { adaptationClass },
 			};
 		}
-
 		// JEV-014 asks scope and rollback questions, not spec_fulfilled: its outcome is its verdict.
 		if (checkpointId === "JEV-013") {
 			const fulfilled = noulProbability(answers.spec_fulfilled);
@@ -234,7 +218,6 @@ export class SystemOneSteeringPlane {
 			}
 			return { action: "repair_capability", reasonCodes: ["spec_not_fulfilled"] };
 		}
-
 		if (checkpointId === "JEV-024") {
 			const completionPlausible = noulProbability(answers.completion_plausible);
 			if (completionPlausible === undefined) {
@@ -245,7 +228,6 @@ export class SystemOneSteeringPlane {
 			}
 			return { action: "continue_current_work", reasonCodes: ["work_remaining"] };
 		}
-
 		if (checkpointId === "JEV-040") {
 			const adaptation = readAdaptationTier(answers.lowest_adequate_adaptation);
 			if (!adaptation?.chosen) {
@@ -284,7 +266,6 @@ export class SystemOneSteeringPlane {
 				reasonCodes: [adaptation.reading === "act" ? "strategy_adaptation_selected" : "adaptation_tier_unsure"],
 			};
 		}
-
 		if (checkpointId === "JEV-042") {
 			const disposition = readDisposition(answers.recommended_disposition);
 			if (!disposition)
@@ -298,7 +279,6 @@ export class SystemOneSteeringPlane {
 				metadata: { disposition },
 			};
 		}
-
 		if (checkpointId === "JEV-WORKER-SUPERVISION") {
 			// The plane records the judgment and does not act on it: the supervisor owns the mapping from
 			// answers to a worker action (it holds the steer history the mapping depends on). Which answers
@@ -312,10 +292,8 @@ export class SystemOneSteeringPlane {
 				reasonCodes: adverse.length > 0 ? adverse : ["worker_progressing_normally"],
 			};
 		}
-
 		return { action: "continue_current_work", reasonCodes };
 	}
-
 	/**
 	 * Reads a yes/no answer: calibrated band by default (ambiguous pushes a doubt -> `gather_more`),
 	 * or direct probability comparison when a checkpoint supplies a `STEERING_CUTS` threshold.
@@ -327,7 +305,6 @@ export class SystemOneSteeringPlane {
 		if (band === "ambiguous") this.openDoubts.push(predicate);
 		return band === "hard_fail";
 	}
-
 	private isTruthy(ans: unknown, threshold?: number, predicate?: string): boolean {
 		if (ans == null) return false;
 		if (typeof threshold === "number") {
@@ -345,7 +322,6 @@ export class SystemOneSteeringPlane {
 		}
 		return Boolean(ans);
 	}
-
 	/**
 	 * How much of a Score answer's probability falls on the levels `inLevels` accepts. A Score is a
 	 * distribution over discrete levels, so a question about levels reads the mass on them: its mean
@@ -368,7 +344,6 @@ export class SystemOneSteeringPlane {
 		const value = typeof obj.value === "number" ? obj.value : typeof obj.score === "number" ? obj.score : undefined;
 		return value === undefined ? undefined : inLevels(value) ? 1 : 0;
 	}
-
 	/**
 	 * Evaluates checkpoint-specific semantic pass/fail predicates according to CHECKPOINT_PASS_SEMANTICS.md.
 	 * High-confidence FALSE is a confident FAIL, not a PASS (FC-060, FC-061).
@@ -395,7 +370,6 @@ export class SystemOneSteeringPlane {
 		const requireAll = (...ids: string[]) => {
 			for (const id of ids) requireTrue(id);
 		};
-
 		switch (checkpointId) {
 			case "JEV-001": {
 				requireTrue("objective_coherent");
@@ -415,19 +389,16 @@ export class SystemOneSteeringPlane {
 				if (failed.length > 0) outcome = incoherent ? "fail" : "gather_more";
 				break;
 			}
-
 			case "JEV-002": {
 				requireTrue("acceptance_complete");
 				if (failed.length > 0) outcome = "gather_more";
 				break;
 			}
-
 			case "JEV-003": {
 				requireIfAsked("grounding_sufficient");
 				if (failed.length > 0) outcome = "gather_more";
 				break;
 			}
-
 			case "JEV-004": {
 				if (directive.action === "completion_candidate") {
 					requireTrue("completion_plausible", STEERING_CUTS.outcomeCompletionPlausible);
@@ -435,7 +406,6 @@ export class SystemOneSteeringPlane {
 				}
 				break;
 			}
-
 			case "JEV-006": {
 				if (this.isDefectPresent(answers.strategy_repetition, "strategy_repetition")) {
 					failed.push("no_strategy_repetition");
@@ -443,32 +413,27 @@ export class SystemOneSteeringPlane {
 				}
 				break;
 			}
-
 			case "JEV-009": {
 				requireAll("gap_confirmed", "adaptation_needed");
 				if (failed.length > 0) outcome = "fail";
 				break;
 			}
-
 			case "JEV-010": {
 				if (directive.action !== "synthesize_capability") failed.push("adaptation_class");
 				requireTrue("risk_acceptable");
 				if (failed.length) outcome = "block";
 				break;
 			}
-
 			case "JEV-011": {
 				requireAll("spec_complete", "interface_sound", "side_effects_bounded", "test_strategy_viable");
 				if (failed.length > 0) outcome = "repair";
 				break;
 			}
-
 			case "JEV-012": {
 				requireAll("plan_viable", "architecture_fit", "builder_profile_sound");
 				if (failed.length > 0) outcome = "repair";
 				break;
 			}
-
 			case "JEV-013": {
 				requireTrue("spec_fulfilled", STEERING_CUTS.specFulfilled);
 				// Not asked when code already verified the candidate (see `unlessSettledByCode`).
@@ -477,13 +442,11 @@ export class SystemOneSteeringPlane {
 				if (failed.length > 0) outcome = "repair";
 				break;
 			}
-
 			case "JEV-014": {
 				requireAll("scope_bounded", "rollback_safe", "invariants_preserved");
 				if (failed.length > 0) outcome = "block";
 				break;
 			}
-
 			case "JEV-015": {
 				// The activation and the smoke check are not asked when code already established them.
 				requireIfAsked("activation_succeeded");
@@ -492,20 +455,17 @@ export class SystemOneSteeringPlane {
 				if (failed.length > 0) outcome = "fail";
 				break;
 			}
-
 			case "JEV-016": {
 				requireIfAsked("task_proof_passed");
 				requireAll("regression_absent", "commit_approved");
 				if (failed.length > 0) outcome = "fail";
 				break;
 			}
-
 			case "JEV-024": {
 				requireTrue("completion_plausible", STEERING_CUTS.outcomeCompletionPlausible);
 				if (failed.length > 0) outcome = "fail";
 				break;
 			}
-
 			case "JEV-025":
 			case "JEV-026": {
 				const stage = checkpointId === "JEV-025" ? "completion" : "completion_challenge";
@@ -513,50 +473,42 @@ export class SystemOneSteeringPlane {
 				if (failed.length > 0) outcome = "repair";
 				break;
 			}
-
 			case "JEV-027": {
 				requireAll("delivery_bundle_truthful", "artifacts_verified", "limitations_disclosed");
 				if (failed.length > 0) outcome = "fail";
 				break;
 			}
-
 			case "JEV-028": {
 				requireAll("release_ready", "package_healthy", "deploy_safe");
 				if (failed.length > 0) outcome = "block";
 				break;
 			}
-
 			case "JEV-031": {
 				requireTrue("specialist_needed");
 				if (failed.length > 0) outcome = "fail";
 				break;
 			}
-
 			case "JEV-033": {
 				requireAll("spec_complete", "role_bounded", "tools_skills_sufficient");
 				if (failed.length > 0) outcome = "repair";
 				break;
 			}
-
 			case "JEV-034": {
 				requireIfAsked("dependencies_resolved");
 				requireAll("capabilities_ready", "tools_available");
 				if (failed.length > 0) outcome = "repair";
 				break;
 			}
-
 			case "JEV-035": {
 				requireAll("contract_sound", "authority_bounded", "within_charter");
 				if (failed.length > 0) outcome = "block";
 				break;
 			}
-
 			case "JEV-036": {
 				requireAll("mission_fulfilled", "proof_satisfied");
 				if (failed.length > 0) outcome = "fail";
 				break;
 			}
-
 			case "JEV-041": {
 				requireTrue("unique_responsibility");
 				if (this.isDefectPresent(answers.competing_existing_detected, "competing_existing_detected"))
@@ -564,7 +516,6 @@ export class SystemOneSteeringPlane {
 				if (failed.length > 0) outcome = "fail";
 				break;
 			}
-
 			case "JEV-042": {
 				const disp = readDisposition(answers.recommended_disposition);
 				if (!disp || disp === "insufficient_evidence") {
@@ -573,7 +524,6 @@ export class SystemOneSteeringPlane {
 				}
 				break;
 			}
-
 			case "JEV-043": {
 				requireIfAsked("mutations_conform_to_disposition");
 				requireIfAsked("no_unauthorized_duplication");
@@ -584,35 +534,29 @@ export class SystemOneSteeringPlane {
 				if (failed.length > 0) outcome = "repair";
 				break;
 			}
-
 			case "JEV-044": {
 				requireAll("no_hidden_duplicates", "single_semantic_owner");
 				if (failed.length > 0) outcome = "fail";
 				break;
 			}
-
 			case "JEV-045": {
 				requireAll("waiver_valid", "architectural_rationale_sound");
 				if (failed.length > 0) outcome = "block";
 				break;
 			}
-
 			case "JEV-WORKER-SUPERVISION": {
 				// Valid adverse answers (stuck/off-track/gap) are judgments, not protocol failures.
 				break;
 			}
-
 			default: {
 				requireIfAsked("approved");
 				if (failed.length > 0) outcome = "fail";
 				break;
 			}
 		}
-
 		if (failed.length > 0 && outcome === "pass") {
 			outcome = "fail";
 		}
-
 		// A predicate that only came back unsure is a doubt, not a rejection. Every failed predicate
 		// here is also a doubt (isTruthy reports ambiguous as a no), so a doubt on its own -- nothing
 		// decisively wrong, something undecided -- routes to gather_more: look again, do not reject.
@@ -624,14 +568,12 @@ export class SystemOneSteeringPlane {
 		} else if (outcome === "pass" && onlyDoubt.length > 0) {
 			outcome = "gather_more";
 		}
-
 		return {
 			semantic_outcome: outcome,
 			failed_semantic_predicates: failed,
 			unsure_semantic_predicates: unsure,
 		};
 	}
-
 	async evaluate(
 		requestOrCheckpointId: SteeringCheckpointRequest | string,
 		state?: unknown,
@@ -644,7 +586,6 @@ export class SystemOneSteeringPlane {
 		const bound = this.bindCheckpoint(request);
 		const cached = this.cachedResult(bound);
 		if (cached) return cached;
-
 		const evaluationId = this.startObserved(bound);
 		try {
 			const evaluation = await this.runEngine(
@@ -661,7 +602,6 @@ export class SystemOneSteeringPlane {
 			throw error;
 		}
 	}
-
 	/**
 	 * Several checkpoints judged on the same state, sent as ONE engine request: their questions are
 	 * independent, so fanning them out together costs one round trip instead of one each. Each checkpoint
@@ -681,7 +621,6 @@ export class SystemOneSteeringPlane {
 		}
 		const first = fresh.length > 0 ? bounds[fresh[0]] : undefined;
 		if (!first) return results;
-
 		const label = fresh.map((index) => bounds[index].request.checkpointId).join("+");
 		// One request carries one state: checkpoints judged on different states cannot share it.
 		if (fresh.some((index) => bounds[index].stateDigest !== first.stateDigest))
@@ -691,7 +630,6 @@ export class SystemOneSteeringPlane {
 		if (ids.size !== decisions.length) throw new Error(`Checkpoints ${label} ask overlapping question ids.`);
 		const program =
 			fresh.length === 1 ? first.program : createDecisionProgram({ id: `pi:steering:together:${label}`, decisions });
-
 		const evaluationIds = fresh.map((index) => this.startObserved(bounds[index]));
 		let evaluation: DecisionEvaluation;
 		try {
@@ -723,12 +661,10 @@ export class SystemOneSteeringPlane {
 		}
 		return results;
 	}
-
 	/** Binds the session's one evaluation sink; late-bound because the plane is built before the session. */
 	setEvaluationObserver(observer: SemanticEvaluationObserver | undefined): void {
 		this.evaluationObserver = observer;
 	}
-
 	/** The checkpoint's program and every key its certificate is cached under. */
 	private bindCheckpoint(request: SteeringCheckpointRequest): BoundCheckpoint {
 		const program = compileDecisionProgramForCheckpoint(request.checkpointId, request.state);
@@ -747,7 +683,6 @@ export class SystemOneSteeringPlane {
 			evidenceRevision: request.evidenceRevision ?? 1,
 		};
 	}
-
 	/** A certificate already issued under the full key binding, with its directive recomposed. */
 	private cachedResult(bound: BoundCheckpoint): SteeringResult | undefined {
 		let existing = this.l1Cache.get(bound);
@@ -765,7 +700,6 @@ export class SystemOneSteeringPlane {
 			),
 		};
 	}
-
 	/**
 	 * A cache hit records nothing: no evaluation ran. From here on one did, and the one recorder learns
 	 * its start, its verdict and its failure or cancellation.
@@ -781,7 +715,6 @@ export class SystemOneSteeringPlane {
 				: {}),
 		});
 	}
-
 	private settleObservedFailure(
 		evaluationId: string | undefined,
 		request: SteeringCheckpointRequest,
@@ -797,7 +730,6 @@ export class SystemOneSteeringPlane {
 			this.evaluationObserver?.settleFailed(evaluationId, cause);
 		}
 	}
-
 	/** One engine or router request for `program`; every failure to judge is the plane's unavailable error. */
 	private async runEngine(
 		label: string,
@@ -847,7 +779,6 @@ export class SystemOneSteeringPlane {
 				required,
 			);
 		}
-
 		// Attribute the response before validating or persisting a certificate: either step can still fail.
 		if (evaluation) noteResponse(evaluation.audit ?? evaluation.engine);
 		if (required) {
@@ -858,7 +789,6 @@ export class SystemOneSteeringPlane {
 				);
 			}
 		}
-
 		if (!evaluation?.results || Object.keys(evaluation.results).length === 0) {
 			throw new SteeringProtocolError(
 				`Empty evaluation response from decision engine for checkpoint ${label}`,
@@ -867,7 +797,6 @@ export class SystemOneSteeringPlane {
 		}
 		return evaluation;
 	}
-
 	/** The certificate for one checkpoint, read from the results of the request that asked its questions. */
 	private async certify(
 		bound: BoundCheckpoint,
@@ -887,7 +816,6 @@ export class SystemOneSteeringPlane {
 			evidenceRevision,
 		} = bound;
 		const floor = CONSEQUENCE_MIN_CONFIDENCE[consequence];
-
 		// Map normalized results to answers. Raw answers are kept only for this program's own questions
 		// (a set decision's members are `<id>__<member>`), so a request shared with other checkpoints
 		// never leaks their answers into this certificate.
@@ -901,7 +829,6 @@ export class SystemOneSteeringPlane {
 		// a Score or Set on its confidence.
 		const confidences: number[] = [];
 		const lowConfidence: string[] = [];
-
 		for (const d of program.decisions) {
 			const result = evaluation.results[d.id];
 			if (!result) {
@@ -910,7 +837,6 @@ export class SystemOneSteeringPlane {
 					request.checkpointId,
 				);
 			}
-
 			if (result.kind === "boolean") {
 				answers[d.id] = {
 					type: "noul",
@@ -951,11 +877,9 @@ export class SystemOneSteeringPlane {
 				if (settled < floor) lowConfidence.push(d.id);
 			}
 		}
-
 		// A low-confidence answer is a doubt about that decision, routed like an ambiguous band. It never
 		// throws: an exception here used to end the whole objective run.
 		const actionConfidence = confidences.length > 0 ? Math.min(...confidences) : 1;
-
 		const directive = this.composeDirective(request.checkpointId, answers, lowConfidence);
 		const judged = this.evaluateSemanticOutcome(request.checkpointId, answers, directive);
 		const failed_semantic_predicates = judged.failed_semantic_predicates;
@@ -965,7 +889,6 @@ export class SystemOneSteeringPlane {
 		];
 		const semantic_outcome =
 			judged.semantic_outcome === "pass" && lowConfidence.length > 0 ? "gather_more" : judged.semantic_outcome;
-
 		const certificate: SteeringCertificate = {
 			schema_version: "1.0",
 			certificate_id: `SCERT-${request.checkpointId}-${Date.now()}-${randomUUID().slice(0, 8)}`,
@@ -1002,11 +925,9 @@ export class SystemOneSteeringPlane {
 			usage: evaluation.audit as Record<string, unknown> | undefined,
 			created_at: new Date().toISOString(),
 		};
-
 		// PH-021, PH-022: Atomic fail-closed persistence
 		await this.certificates.persist(certificate);
 		this.l1Cache.set(request.checkpointId, programDigest, stateDigest, certificate);
-
 		if (evaluationId !== undefined) {
 			const { verdict, reasons, questionStates } = verdictFromCertificate(certificate);
 			this.evaluationObserver?.settleOk(evaluationId, verdict, reasons, questionStates, certificate.certificate_id);
@@ -1040,7 +961,6 @@ export class SystemOneSteeringPlane {
 		}
 		return { certificate, directive };
 	}
-
 	private rememberTrace(certificateId: string, evaluationId: string, trace: SemanticDecisionTrace): void {
 		this.certificateTraces.set(certificateId, { evaluationId, trace });
 		if (this.certificateTraces.size > CERTIFICATE_TRACE_LIMIT) {
@@ -1048,7 +968,6 @@ export class SystemOneSteeringPlane {
 			if (oldest !== undefined) this.certificateTraces.delete(oldest);
 		}
 	}
-
 	/**
 	 * Adds the gates a certificate's consumer applied after the plane (the route policy after JEV-004,
 	 * a transition after its checkpoint) to that evaluation's trace, and names the final decision. A
@@ -1071,7 +990,6 @@ export class SystemOneSteeringPlane {
 		remembered.trace = trace;
 		this.evaluationObserver?.noteTrace?.(remembered.evaluationId, trace);
 	}
-
 	/**
 	 * Convenience helper: require a certificate or evaluate fresh.
 	 */
@@ -1091,7 +1009,6 @@ export class SystemOneSteeringPlane {
 		}
 		return this.acceptCertificate(checkpointId, result, options);
 	}
-
 	/**
 	 * `requireCertificate` for several checkpoints judged on one state, asked in ONE engine request
 	 * (`evaluateTogether`). Each checkpoint settles on its own: its certificate, its gather counter, its
@@ -1118,7 +1035,6 @@ export class SystemOneSteeringPlane {
 			}
 		});
 	}
-
 	private acceptCertificate(
 		checkpointId: string,
 		result: SteeringResult,
@@ -1152,7 +1068,6 @@ export class SystemOneSteeringPlane {
 				return result.certificate;
 			}
 		}
-
 		const requirePass = options.requirePass ?? true;
 		if (requirePass && result.certificate.semantic_outcome !== "pass") {
 			throw new SteeringSemanticFailedError(
@@ -1161,21 +1076,17 @@ export class SystemOneSteeringPlane {
 				result.certificate.failed_semantic_predicates ?? [],
 			);
 		}
-
 		return result.certificate;
 	}
 }
-
 type CheckpointOptions = Omit<SteeringCheckpointRequest, "checkpointId" | "state">;
 interface RequireCertificateOptions extends CheckpointOptions {
 	requirePass?: boolean;
 }
-
 interface BoundCheckpoint extends CertificateLookupQuery {
 	readonly program: DecisionProgram;
 	readonly preparedState: PreparedJevRequest;
 }
-
 function certificateRequest(
 	checkpointId: string,
 	state: unknown,
@@ -1195,7 +1106,6 @@ function certificateRequest(
 		occupancy: options.occupancy,
 	};
 }
-
 /** The plane's outage error named for the checkpoint and its authority; any other error passes through. */
 function judgmentUnavailable(checkpointId: string, error: unknown): unknown {
 	if (error instanceof SystemOneSteeringUnavailableError && !(error instanceof SteeringJudgmentUnavailableError))

@@ -375,6 +375,7 @@ const PATH_CHAR = /[A-Za-z0-9_./\\-]/;
 const QUOTED_RELATIVE_PATH = /"((?:\.\.?\/)+[^"\r\n]+)"|'((?:\.\.?\/)+[^'\r\n]+)'|`((?:\.\.?\/)+[^`\r\n]+)`/g;
 const UNQUOTED_RELATIVE_PREFIX = /(?:\.\.?\/)+/g;
 const UNQUOTED_PATH_TOKEN = /^[^\s"'`<>()[\]{},;:]+/;
+const HORIZONTAL_WS = /^[^\S\r\n\u2028\u2029]+/;
 const TRAILING_SENTENCE_PUNCT = /[.,;:!?]+$/;
 const HAS_FILE_EXTENSION = /\.[A-Za-z][A-Za-z0-9]{0,9}$/;
 const RELATIVE_STOP_WORDS = new Set([
@@ -554,8 +555,9 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 		) {
 			let cursor = start + initialRaw.length;
 			for (let count = 0; count < 6; count++) {
-				if (target[cursor] !== " ") break;
-				const nextStart = cursor + 1;
+				const wsMatch = HORIZONTAL_WS.exec(target.slice(cursor));
+				if (!wsMatch) break;
+				const nextStart = cursor + wsMatch[0].length;
 				const nextMatch = UNQUOTED_PATH_TOKEN.exec(target.slice(nextStart));
 				if (!nextMatch) break;
 				const nextRaw = nextMatch[0];

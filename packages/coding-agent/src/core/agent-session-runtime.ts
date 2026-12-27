@@ -21,6 +21,7 @@ import type {
 	SessionShutdownEvent,
 	SessionStartEvent,
 } from "./extensions/index.ts";
+import { getWithSessionExtensionPath } from "./extensions/runner.ts";
 import { recoverGoalUsage } from "./goals/session-goal-state.ts";
 import { interfaceText } from "./language/interface-text.ts";
 import { type OwnerTextRange, ownerPasteRestorer } from "./learning/owner-evidence-ledger.ts";
@@ -644,7 +645,9 @@ export class AgentSessionRuntime implements ActiveSessionContext {
 				try {
 					this.flushDiscardedWarnings();
 					if (!this.replacementActivation.signal.aborted && options.withSession) {
-						await options.withSession(this.session.createReplacedSessionContext());
+						await options.withSession(
+							this.session.createReplacedSessionContext(getWithSessionExtensionPath(options.withSession)),
+						);
 					}
 				} catch (callbackError) {
 					throw new SessionReplacementCallbackError(callbackError);

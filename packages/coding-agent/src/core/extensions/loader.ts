@@ -30,6 +30,7 @@ import {
 	getHostExtensionModules,
 	PI_AGENT_CORE_EXTENSION_SUBPATHS,
 	PI_AI_EXTENSION_SUBPATHS,
+	PI_TUI_EXTENSION_SUBPATHS,
 } from "./virtual-modules.ts";
 
 export { createExtensionRuntime, loadExtensionFromFactory } from "./factory-runtime.ts";
@@ -111,6 +112,7 @@ function getAliases(): Record<string, string> {
 		ai: resolveWorkspaceOrImport("ai/src/index.ts", "@caupulican/pi-ai"),
 		aiSubpaths: subpaths("pi-ai", PI_AI_EXTENSION_SUBPATHS),
 		tui: resolveWorkspaceOrImport("tui/src/index.ts", "@caupulican/pi-tui"),
+		tuiSubpaths: subpaths("pi-tui", PI_TUI_EXTENSION_SUBPATHS),
 		typebox: typeboxEntry,
 		compile: typeboxCompileEntry,
 		value: typeboxValueEntry,

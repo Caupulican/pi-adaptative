@@ -9,9 +9,11 @@ import * as bundledPiAi from "@caupulican/pi-ai";
 import * as bundledPiAiAbortSignals from "@caupulican/pi-ai/abort-signals";
 import * as bundledPiAiApiRegistry from "@caupulican/pi-ai/api-registry";
 import * as bundledPiAiBedrockProvider from "@caupulican/pi-ai/bedrock-provider";
+import * as bundledPiAiCommandCodeCatalog from "@caupulican/pi-ai/command-code-catalog";
 import * as bundledPiAiEnvApiKeys from "@caupulican/pi-ai/env-api-keys";
 import * as bundledPiAiEventStream from "@caupulican/pi-ai/event-stream";
 import * as bundledPiAiFaux from "@caupulican/pi-ai/faux";
+import * as bundledPiAiHistoryWork from "@caupulican/pi-ai/history-work";
 import * as bundledPiAiJsonParse from "@caupulican/pi-ai/json-parse";
 import * as bundledPiAiModels from "@caupulican/pi-ai/models";
 import * as bundledPiAiOauth from "@caupulican/pi-ai/oauth";
@@ -22,6 +24,7 @@ import * as bundledPiAiSessionResources from "@caupulican/pi-ai/session-resource
 import * as bundledPiAiStream from "@caupulican/pi-ai/stream";
 import * as bundledPiAiStreamingLines from "@caupulican/pi-ai/streaming-lines";
 import * as bundledPiAiTextToolProtocol from "@caupulican/pi-ai/text-tool-protocol";
+import * as bundledPiAiTimerPort from "@caupulican/pi-ai/timer-port";
 import * as bundledPiAiToolRepairRegistry from "@caupulican/pi-ai/tool-repair-registry";
 import * as bundledPiAiTypeboxHelpers from "@caupulican/pi-ai/typebox-helpers";
 import * as bundledPiAiTypes from "@caupulican/pi-ai/types";
@@ -29,7 +32,9 @@ import * as bundledPiAiUsage from "@caupulican/pi-ai/usage";
 import * as bundledPiAiUuid from "@caupulican/pi-ai/uuid";
 import * as bundledPiAiValidation from "@caupulican/pi-ai/validation";
 import * as bundledPiAiValidationPath from "@caupulican/pi-ai/validation-path";
+import * as bundledPiAiValueGuards from "@caupulican/pi-ai/value-guards";
 import * as bundledPiTui from "@caupulican/pi-tui";
+import * as bundledPiTuiTerminalRawMode from "@caupulican/pi-tui/terminal-raw-mode";
 import * as bundledTypebox from "typebox";
 import * as bundledTypeboxCompile from "typebox/compile";
 import * as bundledTypeboxValue from "typebox/value";
@@ -37,6 +42,7 @@ import {
 	extensionModuleAliases,
 	type PiAgentCoreExtensionSubpath,
 	type PiAiExtensionSubpath,
+	type PiTuiExtensionSubpath,
 	registerHostExtensionModules,
 } from "../core/extensions/virtual-modules.ts";
 import * as bundledPiCodingAgent from "../index.ts";
@@ -99,9 +105,11 @@ const piAiVirtualSubpaths: Record<PiAiExtensionSubpath, unknown> = {
 	"api-registry": bundledPiAiApiRegistry,
 	"abort-signals": bundledPiAiAbortSignals,
 	"bedrock-provider": bundledPiAiBedrockProvider,
+	"command-code-catalog": bundledPiAiCommandCodeCatalog,
 	"event-stream": bundledPiAiEventStream,
 	"env-api-keys": bundledPiAiEnvApiKeys,
 	faux: bundledPiAiFaux,
+	"history-work": bundledPiAiHistoryWork,
 	"json-parse": bundledPiAiJsonParse,
 	models: bundledPiAiModels,
 	oauth: bundledPiAiOauth,
@@ -112,6 +120,7 @@ const piAiVirtualSubpaths: Record<PiAiExtensionSubpath, unknown> = {
 	"session-resources": bundledPiAiSessionResources,
 	"streaming-lines": bundledPiAiStreamingLines,
 	"text-tool-protocol": bundledPiAiTextToolProtocol,
+	"timer-port": bundledPiAiTimerPort,
 	"tool-repair-registry": bundledPiAiToolRepairRegistry,
 	"typebox-helpers": bundledPiAiTypeboxHelpers,
 	types: bundledPiAiTypes,
@@ -119,6 +128,11 @@ const piAiVirtualSubpaths: Record<PiAiExtensionSubpath, unknown> = {
 	uuid: bundledPiAiUuid,
 	validation: bundledPiAiValidation,
 	"validation-path": bundledPiAiValidationPath,
+	"value-guards": bundledPiAiValueGuards,
+};
+
+const piTuiVirtualSubpaths: Record<PiTuiExtensionSubpath, unknown> = {
+	"terminal-raw-mode": bundledPiTuiTerminalRawMode,
 };
 
 registerHostExtensionModules(
@@ -129,6 +143,7 @@ registerHostExtensionModules(
 		ai: bundledPiAi,
 		aiSubpaths: piAiVirtualSubpaths,
 		tui: bundledPiTui,
+		tuiSubpaths: piTuiVirtualSubpaths,
 		typebox: bundledTypebox,
 		compile: bundledTypeboxCompile,
 		value: bundledTypeboxValue,

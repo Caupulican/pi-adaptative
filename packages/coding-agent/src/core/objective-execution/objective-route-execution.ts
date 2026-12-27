@@ -477,7 +477,7 @@ function buildDurableAttemptOrder(
 ): Map<string, number> {
 	const attemptOrder = new Map<string, number>();
 	const taskId = obligation.durableTaskId ?? obligation.taskId;
-	const orderedIds = snapshot.tasks[taskId]?.attemptIds ?? Object.keys(snapshot.attempts);
+	const orderedIds = snapshot.tasks[taskId]?.attemptIds ?? [];
 	for (let i = 0; i < orderedIds.length; i++) {
 		const id = orderedIds[i];
 		if (!attemptOrder.has(id)) attemptOrder.set(id, i);

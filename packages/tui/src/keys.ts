@@ -21,9 +21,7 @@
 // =============================================================================
 // Global Kitty Protocol State
 // =============================================================================
-
 let _kittyProtocolActive = false;
-
 /**
  * Set the global Kitty keyboard protocol state.
  * Called by ProcessTerminal after detecting protocol support.
@@ -31,18 +29,15 @@ let _kittyProtocolActive = false;
 export function setKittyProtocolActive(active: boolean): void {
 	_kittyProtocolActive = active;
 }
-
 /**
  * Query whether Kitty keyboard protocol is currently active.
  */
 export function isKittyProtocolActive(): boolean {
 	return _kittyProtocolActive;
 }
-
 // =============================================================================
 // Type-Safe Key Identifiers
 // =============================================================================
-
 type Letter =
 	| "a"
 	| "b"
@@ -70,9 +65,7 @@ type Letter =
 	| "x"
 	| "y"
 	| "z";
-
 type Digit = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9";
-
 type SymbolKey =
 	| "`"
 	| "-"
@@ -225,13 +218,11 @@ export const Key = {
 	lessthan: "<" as const,
 	greaterthan: ">" as const,
 	question: "?" as const,
-
 	// Single modifiers
 	ctrl: <K extends BaseKey>(key: K): `ctrl+${K}` => `ctrl+${key}`,
 	shift: <K extends BaseKey>(key: K): `shift+${K}` => `shift+${key}`,
 	alt: <K extends BaseKey>(key: K): `alt+${K}` => `alt+${key}`,
 	super: <K extends BaseKey>(key: K): `super+${K}` => `super+${key}`,
-
 	// Combined modifiers
 	ctrlShift: <K extends BaseKey>(key: K): `ctrl+shift+${K}` => `ctrl+shift+${key}`,
 	shiftCtrl: <K extends BaseKey>(key: K): `shift+ctrl+${K}` => `shift+ctrl+${key}`,
@@ -245,16 +236,13 @@ export const Key = {
 	superShift: <K extends BaseKey>(key: K): `super+shift+${K}` => `super+shift+${key}`,
 	altSuper: <K extends BaseKey>(key: K): `alt+super+${K}` => `alt+super+${key}`,
 	superAlt: <K extends BaseKey>(key: K): `super+alt+${K}` => `super+alt+${key}`,
-
 	// Triple modifiers
 	ctrlShiftAlt: <K extends BaseKey>(key: K): `ctrl+shift+alt+${K}` => `ctrl+shift+alt+${key}`,
 	ctrlShiftSuper: <K extends BaseKey>(key: K): `ctrl+shift+super+${K}` => `ctrl+shift+super+${key}`,
 } as const;
-
 // =============================================================================
 // Constants
 // =============================================================================
-
 const SYMBOL_KEYS = new Set([
 	"`",
 	"-",

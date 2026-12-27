@@ -23,7 +23,7 @@ export async function readWorktreeStatus(cwd: string, signal?: AbortSignal): Pro
 	return new Promise((resolve) => {
 		execFile(
 			"git",
-			["status", "--porcelain=v1", "-z"],
+			["status", "--porcelain=v1", "-z", "--untracked-files=all"],
 			{
 				cwd,
 				encoding: "utf8",
