@@ -100,7 +100,6 @@ interface FffInitOptions {
 	enableHomeDirScanning?: boolean;
 	enableFsRootScanning?: boolean;
 }
-
 interface FffFileFinderConstructor {
 	create(options: FffInitOptions): FffResult<FffFileFinder>;
 	isAvailable?: () => boolean;
@@ -158,7 +157,6 @@ function safePeekFinder(backend: FffSearchBackend, cwd: string): FffFileFinder |
 		return undefined;
 	}
 }
-
 /**
  * Acquire an FFF finder only when all three routing stages accept it. A backend that
  * supports non-blocking acquisition (peekFinder) is consulted without awaiting: a cold
@@ -195,29 +193,23 @@ export async function resolveRoutedFffFinder(options: {
 			pathResolvable,
 			gitignoreInTree,
 		});
-
 	if (route(true, searchPathRelativeToCwd !== undefined, false).backend !== "fff") return undefined;
 	if (searchPathRelativeToCwd === undefined) return undefined;
 	if (route(true, true, await options.readGitignoreInTree()).backend !== "fff") return undefined;
-
 	const finder = nonBlocking ? peeked : await finderPromise;
 	if (!finder || route(true, true, false).backend !== "fff") return undefined;
 	return { finder, searchPathRelativeToCwd };
 }
 
 type ModuleRequire = (id: string) => unknown;
-
 const DEFAULT_WAIT_FOR_SCAN_MS = 15_000;
 const MAX_FINDER_CACHE_SIZE = 8;
 const FFF_GITIGNORE_SKIP_DIRS = new Set([".git", "node_modules"]);
-
 let loadedFffModule: FffModule | null | undefined;
-
 function isFffResult<T>(value: unknown): value is FffResult<T> {
 	if (!isNonNullObject(value)) return false;
 	return value.ok === true || value.ok === false;
 }
-
 function isFffModule(value: unknown): value is FffModule {
 	if (!isNonNullObject(value)) return false;
 	const fileFinder = value.FileFinder;
@@ -236,7 +228,6 @@ export function loadFffModule(requires?: readonly ModuleRequire[]): FffModule | 
 		}
 		return null;
 	}
-
 	if (loadedFffModule !== undefined) return loadedFffModule;
 	const loaded = loadAvailableFffNodePackage();
 	loadedFffModule = isFffModule(loaded) ? loaded : null;
@@ -250,24 +241,20 @@ async function ensureFffModule(): Promise<FffModule | null> {
 	loadedFffModule = isFffModule(installed) ? installed : null;
 	return loadedFffModule;
 }
-
 function isFffRuntimeDisabled(): boolean {
 	const value = process.env.PI_FFF_DISABLED ?? process.env.PI_SEARCH_BACKEND;
 	if (!value) return false;
 	return value === "1" || value.toLowerCase() === "true" || value.toLowerCase() === "disabled";
 }
-
 function isRootScanningEnabled(): boolean {
 	const value = process.env.PI_FFF_ENABLE_ROOT_SCAN;
 	return value === "1" || value?.toLowerCase() === "true";
 }
-
 function destroyFinder(finder: FffFileFinder | undefined): void {
 	if (finder && !finder.isDestroyed) {
 		finder.destroy();
 	}
 }
-
 /** FFF matches a bare name at any depth and a slash-containing pattern as written. */
 export function fffGlobPattern(pattern: string): string {
 	return pattern.includes("/") ? pattern : `**/${pattern}`;
@@ -292,14 +279,12 @@ export async function hasGitignoreInTree(rootPath: string): Promise<boolean> {
 	while (stack.length > 0) {
 		const current = stack.pop();
 		if (!current) continue;
-
 		let entries: Dirent[];
 		try {
 			entries = await readdir(current, { withFileTypes: true });
 		} catch {
 			return true;
 		}
-
 		for (const entry of entries) {
 			if (entry.isFile() && entry.name === ".gitignore") return true;
 			if (entry.isDirectory() && !FFF_GITIGNORE_SKIP_DIRS.has(entry.name)) {
@@ -337,18 +322,14 @@ export class DefaultFffSearchBackend implements FffSearchBackend {
 	private readonly deps: FffFinderDeps;
 	private disposed = false;
 	private disposePromise: Promise<void> | undefined;
-
 	constructor(deps: FffFinderDeps = realFffFinderDeps) {
 		this.deps = deps;
 	}
-
 	async getFinder(basePath: string): Promise<FffFileFinder | undefined> {
 		if (this.disposed || isFffRuntimeDisabled()) return undefined;
-
 		const normalizedBasePath = path.resolve(basePath);
 		const cached = this.finders.get(normalizedBasePath);
 		if (cached) return cached;
-
 		const created = this.createFinder(normalizedBasePath);
 		void created.then(
 			(finder) => {
@@ -374,7 +355,6 @@ export class DefaultFffSearchBackend implements FffSearchBackend {
 		this.evictIfNeeded();
 		return created;
 	}
-
 	peekFinder(basePath: string): FffFileFinder | undefined {
 		if (this.disposed || isFffRuntimeDisabled()) return undefined;
 		const normalizedBasePath = path.resolve(basePath);
@@ -388,7 +368,6 @@ export class DefaultFffSearchBackend implements FffSearchBackend {
 		);
 		return undefined;
 	}
-
 	/** Stop new lookups and join every in-flight cold load before releasing its finders. */
 	dispose(): Promise<void> {
 		if (this.disposePromise) return this.disposePromise;
@@ -401,7 +380,6 @@ export class DefaultFffSearchBackend implements FffSearchBackend {
 		);
 		return this.disposePromise;
 	}
-
 	private evictIfNeeded(): void {
 		while (this.finders.size > MAX_FINDER_CACHE_SIZE) {
 			const firstKey = this.finders.keys().next().value;
@@ -412,7 +390,6 @@ export class DefaultFffSearchBackend implements FffSearchBackend {
 			void first?.then(destroyFinder, () => undefined);
 		}
 	}
-
 	private async createFinder(basePath: string): Promise<FffFileFinder | undefined> {
 		let fff = await this.deps.ensureFffModule();
 		if (!fff) return undefined;
@@ -422,7 +399,6 @@ export class DefaultFffSearchBackend implements FffSearchBackend {
 			fff = loadedFffModule;
 			if (!fff || (fff.FileFinder.isAvailable && !fff.FileFinder.isAvailable())) return undefined;
 		}
-
 		const created = fff.FileFinder.create({
 			basePath,
 			aiMode: true,
@@ -430,7 +406,6 @@ export class DefaultFffSearchBackend implements FffSearchBackend {
 			enableFsRootScanning: isRootScanningEnabled(),
 		});
 		if (!isFffResult<FffFileFinder>(created) || !created.ok) return undefined;
-
 		const scan = await created.value.waitForScan(DEFAULT_WAIT_FOR_SCAN_MS);
 		if (!scan.ok) {
 			destroyFinder(created.value);

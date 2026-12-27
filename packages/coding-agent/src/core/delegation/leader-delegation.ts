@@ -91,13 +91,11 @@ function boundedString(value: unknown, label: string, max: number): string {
 	if (value.length > max) throw new Error(`${label} is longer than ${max} characters.`);
 	return trimmed;
 }
-
 function positiveNumber(value: unknown, label: string, max: number): number {
 	if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || value > max)
 		throw new Error(`${label} must be a positive number no larger than ${max}.`);
 	return value;
 }
-
 /**
  * A project-relative path in one spelling: forward slashes, no `.` segments. An absolute path or one that climbs out of
  * the project is refused, so a write scope can never name a place outside it.
@@ -114,7 +112,6 @@ export function normalizeProjectPath(value: string): string | undefined {
 function pathWithin(parent: string, child: string): boolean {
 	return parent === "." || child === parent || child.startsWith(`${parent}/`);
 }
-
 /** The `bot lead` fields, validated against their bounds; the first violation is the error the root reads. */
 export function leadRequestFrom(input: {
 	readonly goal?: unknown;
@@ -327,7 +324,6 @@ export interface BriefBot {
 }
 
 const BRIEF_CONTEXT_ELISION = "\n[context shortened to fit the brief]";
-
 /**
  * The leader's first message for a delegation. It fits the dispatch bound: the context is cut first, then the list of
  * bots the leader owns; the goal, requirements, constraints and scope are always whole (their own bounds keep them small).
@@ -576,7 +572,6 @@ export function composeDelegationOutcome(input: DelegationOutcomeInput): Outcome
 function goalOf(title: string): string {
 	return title.replace(/^Lead: /, "");
 }
-
 /** Who a notice is for: the orchestrator, or the parent leader of a goal the leader handed on. */
 export type NoticeAddressee = "orchestrator" | "parent_leader";
 
@@ -584,14 +579,12 @@ export type NoticeAddressee = "orchestrator" | "parent_leader";
 function goalPhrase(title: string, to: NoticeAddressee): string {
 	return `the goal "${goalOf(title)}"${to === "parent_leader" ? " you handed on" : ""}`;
 }
-
 /** The answer line: a bot action ask for the orchestrator, a bot_message send for a leader (it reaches the leader as an update). */
 function answerLine(to: NoticeAddressee, leader: string, goalLine: string): string {
 	return to === "orchestrator"
 		? `Answer with bot action ask (agentId ${leader}); ${goalLine} goes on with that turn.`
 		: `Answer with bot_message action send (agentId ${leader}); ${goalLine} goes on with that message.`;
 }
-
 /** The notice a goal's Outcome sends when it ends, to the orchestrator or to the parent leader. */
 export function leaderOutcomeNotice(input: {
 	readonly title: string;

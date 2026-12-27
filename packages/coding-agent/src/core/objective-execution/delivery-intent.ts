@@ -147,7 +147,6 @@ function statFsId(path: string): { id: string; isDir: boolean; isFile: boolean }
 		return undefined;
 	}
 }
-
 function fileUrlToRawPath(endpoint: string, platform: NodeJS.Platform = process.platform): string | undefined {
 	try {
 		const url = new URL(endpoint);
@@ -215,7 +214,6 @@ export function resolveLocalGitDestinationSync(
 		}
 		const pathInfo = statFsId(canonicalPath);
 		if (!pathInfo?.isDir) return undefined;
-
 		const resolvedGit = resolvePhysicalGitDirAtRootSync(canonicalPath, true);
 		if (!resolvedGit) return undefined;
 		const { gitDir, commonDir } = resolvedGit;
@@ -226,7 +224,6 @@ export function resolveLocalGitDestinationSync(
 		if (!statFsId(join(gitDir, "HEAD"))?.isFile) return undefined;
 		const objectsInfo = statFsId(join(commonDir, "objects"));
 		if (!objectsInfo?.isDir) return undefined;
-
 		return Object.freeze({
 			canonicalPath,
 			pathId: pathInfo.id,
@@ -331,7 +328,6 @@ function gitReadOpts(repoRoot: string) {
 		env: { ...withoutInheritedGitLocation(), GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" },
 	};
 }
-
 function gitSync(repoRoot: string, args: readonly string[]) {
 	return deliveryIntentGitSyncSeam.spawnProcessSync("git", [...SAFE_GIT_READ_ARGS, ...args], gitReadOpts(repoRoot));
 }
@@ -592,11 +588,9 @@ export function compileDeliveryIntent(input: {
 	const unresolved: DeliveryUnresolved[] = [];
 	const admission = input.admission;
 	const baselineDirty = admission?.baselineDirty === true;
-
 	const commit: false | GitCommitIntent = input.grantCommit
 		? { exact: true, ...(input.git?.commit_message ? { message: input.git.commit_message } : {}) }
 		: false;
-
 	const requireEndpoint =
 		input.git?.push_endpoint !== undefined ||
 		admission?.upstream?.endpoint !== undefined ||
@@ -627,7 +621,6 @@ export function compileDeliveryIntent(input: {
 		}
 		return admission?.repoRoot ? resolveSinglePushTargetSync(admission.repoRoot, remote) : undefined;
 	};
-
 	let push: false | GitPushIntent = false;
 	if (input.grantPush) {
 		const remote = input.git?.push_remote ?? admission?.upstream?.remote;
@@ -652,7 +645,6 @@ export function compileDeliveryIntent(input: {
 			};
 		}
 	}
-
 	const tagName = input.git?.tag_name;
 	const tagPush = input.git?.tag_push === true;
 	let tag: false | GitTagIntent = false;
@@ -681,7 +673,6 @@ export function compileDeliveryIntent(input: {
 			}
 		} else tag = { exact: true, name: tagName, push: false };
 	}
-
 	let packagePublish: false | PackagePublishIntent = false;
 	if (input.grantPublish) {
 		const packageName =
@@ -700,14 +691,12 @@ export function compileDeliveryIntent(input: {
 			} else packagePublish = { packageName, version, ...(registry ? { registry } : {}) };
 		}
 	}
-
 	const adapters = input.release?.deploy_adapters ?? [];
 	const deploy: DeployAdapterIntent[] = [];
 	for (const target of input.deployTargets) {
 		const adapter = adapters.find((entry) => entry.target === target && entry.adapterId.length > 0);
 		if (adapter) deploy.push({ target, adapterId: adapter.adapterId });
 	}
-
 	let githubRelease: false | GithubReleaseIntent = false;
 	if (input.grantGithubRelease) {
 		const repository = input.release?.github_repository?.trim();
@@ -715,7 +704,6 @@ export function compileDeliveryIntent(input: {
 		if (repository && githubTag) githubRelease = { repository, tag: githubTag };
 		unresolved.push({ action: "github_release", error: "github_release_unsupported" });
 	}
-
 	return {
 		git: { commit, push, tag },
 		packagePublish,
@@ -750,7 +738,6 @@ function readDefaultNpmRegistry(repoRoot: string, npmCommand?: readonly string[]
 		return undefined;
 	}
 }
-
 function gitText(repoRoot: string, args: readonly string[]): string {
 	return execFileSync("git", [...SAFE_GIT_READ_ARGS, ...args], gitReadOpts(repoRoot)).trim();
 }

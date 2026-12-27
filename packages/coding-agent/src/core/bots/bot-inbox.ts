@@ -62,7 +62,6 @@ export const MAX_BOT_INBOX_BYTES = 1024 * 1024;
 /** Refused records kept, the newest: what the chat shows of messages that did not reach the bot. */
 const MAX_REFUSED_KEPT = 8;
 const PROJECT_TAKEN = /^\d{15}-[0-9a-f-]{36}\.project\.mail\.taken\.json$/;
-
 const WAITING = /^\d{15}-[0-9a-f-]{36}\.json$/;
 const REFUSED = /^\d{15}-[0-9a-f-]{36}\.refused\.json$/;
 const STOP = /^\d{15}-[0-9a-f-]{36}\.stop\.json$/;
@@ -77,7 +76,6 @@ const MAIL_REFUSING = /^\d{15}-[0-9a-f-]{36}(?:\.project)?\.mail\.refusing\.json
 const MAIL_GIVEN = /^\d{15}-[0-9a-f-]{36}(?:\.project)?\.mail\.given\.json$/;
 /** Either kind of stop. */
 const ANY_STOP = /^\d{15}-[0-9a-f-]{36}\.(?:scoped\.)?stop\.json$/;
-
 /** How the owner asked the words to reach a running turn (`BotOperatorMessageOptions.mode`). */
 export type BotInboxMode = "follow_up" | "queue" | "start";
 
@@ -156,7 +154,6 @@ function parseSender(value: unknown): BotInboxSender | undefined {
 		...(typeof value.sessionId === "string" ? { sessionId: value.sessionId } : {}),
 	};
 }
-
 /**
  * A record's words: the owner's in a plain record, under a recorded origin in a mail record. A mail record's origin must
  * be one the host records (`isRecordedDeliveryOrigin`): no file in the inbox names the owner's words as its origin.
@@ -206,7 +203,6 @@ function parseMessage(
 			: {}),
 	};
 }
-
 function validScheduledExpiry(value: unknown, bound: boolean, origin?: TurnOriginRecord): value is number {
 	return (
 		bound &&
@@ -216,7 +212,6 @@ function validScheduledExpiry(value: unknown, bound: boolean, origin?: TurnOrigi
 		value > 0
 	);
 }
-
 /** Persist the reply before its first delivery so later turns cannot change a retry. */
 export function snapshotBotInboxReply(
 	item: BotInboxItem,
@@ -237,7 +232,6 @@ function parseRefusal(
 		return undefined;
 	return { ...message, refusedAt: value.refusedAt, reason: value.reason };
 }
-
 function parseStop(value: unknown, agentId: string, scoped: boolean): BotInboxStop | undefined {
 	if (
 		!isPlainRecord(value) ||
@@ -253,16 +247,13 @@ function parseStop(value: unknown, agentId: string, scoped: boolean): BotInboxSt
 	if (!from || !scope) return undefined;
 	return { version: 1, id: value.id, agentId, reasonCode: value.reasonCode, at: value.at, from, scope };
 }
-
 const isIdList = (value: unknown): value is string[] =>
 	Array.isArray(value) && value.every((item) => typeof item === "string");
-
 /** A scoped stop's `scope`: the attempt and plan ids it ends. */
 function parseScope(value: unknown): FleetStopScope | undefined {
 	if (!isPlainRecord(value) || !isIdList(value.attempts) || !isIdList(value.plans)) return undefined;
 	return { kind: "scoped", attempts: value.attempts, plans: value.plans };
 }
-
 /**
  * The owner told of an inbox record that did not read (`tellUnreadableHomeRecord`), and, for a record set aside that
  * still names a mail's origin, `setAsideMail` given that origin and the reason in English: the mail's sender is
@@ -384,7 +375,6 @@ function waitingNames(dir: string): string[] {
 		...homeRecordNames(dir, MAIL_REFUSING),
 	];
 }
-
 /** Whether a message waits for the bot's session, or a mail it took whose turn has not ended; from the names alone. */
 export function botInboxWaiting(agentDir: string, agentId: string): boolean {
 	return waitingNames(botInboxDir(agentDir, agentId)).length > 0;
@@ -399,7 +389,6 @@ export function botInboxOwnerWordsWaiting(agentDir: string, agentId: string): bo
 }
 
 type HeldMailLookup = { state: "found"; item: BotInboxItem } | { state: "absent" | "moving" };
-
 /**
  * Whether the bot's inbox holds the mail whose origin names `ref`: waiting, or given to a turn that has not ended. Read
  * without setting anything aside, as the process that sent it reads it while another hosts the bot. A record renamed
@@ -445,7 +434,6 @@ function findHeldMail(dir: string, agentId: string, ref: string, includeRefused 
 	// Still moving after three reads: it is in hand, and a later pass reads it again.
 	return { state: "moving" };
 }
-
 /** A replay must name the same words and origin; only project-bound mail pins its sending directory. */
 function assertMatchingMail(item: BotInboxItem, input: Parameters<typeof enqueueBotInbox>[1]): void {
 	const held = item.message;
@@ -459,7 +447,6 @@ function assertMatchingMail(item: BotInboxItem, input: Parameters<typeof enqueue
 	)
 		throw new Error("The bot mail replay reference is already held for different input.");
 }
-
 /**
  * The stops waiting for the process that hosts the bot's session, oldest first: the newest whole stop (another, if two
  * writers raced) and every scoped stop.
@@ -536,11 +523,9 @@ export class BotInboxFullError extends BotOwnerError {
 function messageIdFromKey(key: string): string {
 	return [key.slice(0, 8), key.slice(8, 12), key.slice(12, 16), key.slice(16, 20), key.slice(20)].join("-");
 }
-
 function messageStem(at: number, id: string): string {
 	return `${String(at).padStart(15, "0")}-${id}`;
 }
-
 /**
  * Writes the owner's message, or words under a recorded `origin` (a mail record), for the process hosting the bot's
  * session. Refused in the owner's words (`BotInboxFullError`) when the queue is full (by count or by bytes, both kinds
@@ -629,7 +614,6 @@ function writeBotInboxMessage(agentDir: string, input: Parameters<typeof enqueue
 	else write();
 	return { file, message };
 }
-
 /** Exact evidence that the inbox accepted one project-bound occurrence, including a turn refused or already taken. */
 export function readNamedBotReceipt(
 	agentDir: string,

@@ -23,7 +23,6 @@ import type { ExecutionState, Observation } from "./types.ts";
 import { unsettledQuestionId, verdictAt } from "./unsettled-ladder.ts";
 
 export { decodeGitCQuoted, parseDiffGitHeader };
-
 export const COMPLETION_ACCOUNT_LIMITS = {
 	changes: 50,
 	pathsPerChange: 50,
@@ -36,15 +35,12 @@ export const COMPLETION_ACCOUNT_LIMITS = {
 	/** Evidence ids listed back to the model when it must cite some. */
 	listedEvidenceIds: 30,
 } as const;
-
 const evidenceIds = Type.Array(Type.String({ minLength: 1, maxLength: 200 }), {
 	minItems: 1,
 	maxItems: COMPLETION_ACCOUNT_LIMITS.evidenceIdsPerClaim,
 	description: "Ids of the goal evidence (or harness verification runs) the claim stands on, from `get`.",
 });
-
 const changePath = Type.String({ minLength: 1, maxLength: COMPLETION_ACCOUNT_LIMITS.pathChars });
-
 export const completionAccountSchema = Type.Object(
 	{
 		changes: Type.Array(
@@ -143,11 +139,9 @@ export const completionAccountSchema = Type.Object(
 			"complete: your account of a goal that changed the repository. Needed so completion rests on your reasoning and your evidence, not on a guess about the diff. Cause is required for a bug fix: the defect's cause and how the change removes it.",
 	},
 );
-
 type CompletionAccountInput = Static<typeof completionAccountSchema>;
 type CompletionAccountChange = Omit<CompletionAccountInput["changes"][number], "path"> & { path: string };
 export type CompletionAccount = Omit<CompletionAccountInput, "changes"> & { changes: CompletionAccountChange[] };
-
 /**
  * What the goal tools advertise: a short shape only, because every request carries the tool schemas and the full
  * schema weighed about 700 tokens on each. The account is checked against {@link completionAccountSchema} when it
@@ -156,14 +150,11 @@ export type CompletionAccount = Omit<CompletionAccountInput, "changes"> & { chan
 export function completionAccountInputSchema(description: string) {
 	return Type.Object({}, { additionalProperties: true, description });
 }
-
 /** The locations a malformed account is refused with, at most; the rest are counted. */
 export const MAX_ACCOUNT_ERRORS = 12;
-
 /** The account's compact shape and a minimal valid account, sent back with a malformed one. */
 export const COMPLETION_ACCOUNT_SHAPE =
 	'account {changes:[{path:string|string[], reason, serves:[requirementId|changedPath], evidenceIds?:[id]}], assumptions:[{claim, evidenceIds:[id]}], regressions:[{path, evidenceIds:[id]}], cause?:{claim, evidenceIds:[id], paths?:[changedPath]}}; no other keys; minimal {"changes":[],"assumptions":[],"regressions":[]}';
-
 /**
  * The account, or every location where it departs from its schema: one entry per JSON path (a union such as `path`
  * reports one mistake under several branches), at most {@link MAX_ACCOUNT_ERRORS} of them, and how many there were.
@@ -189,9 +180,7 @@ export function parseCompletionAccount(
 	if (errors.length === 0) return { errors: ["account: does not match its shape"], total: 1 };
 	return { errors: errors.slice(0, MAX_ACCOUNT_ERRORS), total: errors.length };
 }
-
 export type AccountTopic = "scope" | "assumption" | "regression" | "cause" | "mask";
-
 /** One stated claim and the evidence System One reads it against. */
 export interface AccountClaim {
 	readonly topic: AccountTopic;
@@ -202,7 +191,6 @@ export interface AccountClaim {
 	/** Same claim over the same evidence: how many times it has already been left unsettled. */
 	readonly fingerprint: string;
 }
-
 /** What the account is checked against: the host's own record of the work. */
 export interface AccountContext {
 	readonly objective: string;
@@ -220,12 +208,10 @@ export interface AccountOptions {
 	readonly repositoryOutcome: boolean;
 	readonly isBugFix: boolean;
 }
-
 function normalizePath(path: string): string {
 	const native = process.platform === "win32" ? path.replaceAll("\\", "/") : path;
 	return native.replace(/^\.\//, "").replace(/\/+$/, "");
 }
-
 /** Resolve one file identity; a shared suffix must never stand for several files. */
 function resolvePath(path: string, candidates: readonly string[]): string | undefined {
 	const normalized = normalizePath(path);
@@ -237,13 +223,11 @@ function resolvePath(path: string, candidates: readonly string[]): string | unde
 	});
 	return suffix.length === 1 ? suffix[0] : undefined;
 }
-
 /** Keep observed repository identities; normalize an older recorded alias only when it is unique. */
 export function completionChangedPaths(observed: readonly string[], recorded: readonly string[]): string[] {
 	const paths = [...new Set(observed)];
 	return [...new Set([...paths, ...recorded.map((path) => resolvePath(path, paths) ?? path)])];
 }
-
 /** The paths named by a patch's `diff --git` headers, preserving any repository qualification. */
 export function patchPaths(patch: string): string[] {
 	const paths: string[] = [];
@@ -256,7 +240,6 @@ export function patchPaths(patch: string): string[] {
 	}
 	return paths;
 }
-
 /** One changed file's complete part of the captured patch. */
 export function diffForPath(patch: string, path: string, omittedChars = 0): string | undefined {
 	const sections = patch.split(/^(?=diff --git )/m);
@@ -275,9 +258,7 @@ export function diffForPath(patch: string, path: string, omittedChars = 0): stri
 	if (section === undefined) return undefined;
 	return omittedChars > 0 && section === sections.at(-1) ? undefined : section;
 }
-
 const MAX_CLAIM_PATCH_SLICE_CHARS = 16_000;
-
 /**
  * Splits a single file's diff along hunk/line boundaries only when its serialized size would exceed
  * a single evaluation batch request, preserving every character of the diff across source-backed claims.
@@ -310,13 +291,11 @@ function chunkFileDiffForBudget(fileDiff: string, maxChars = MAX_CLAIM_PATCH_SLI
 	}
 	return chunks.length > 0 ? chunks : [fileDiff];
 }
-
 interface ResolvedEvidence {
 	readonly id: string;
 	readonly text: string;
 	readonly verified: boolean;
 }
-
 function observationEvidence(observation: Observation, topic?: AccountTopic): ResolvedEvidence {
 	const verified =
 		observation.source.trust === "authoritative" &&
@@ -331,7 +310,6 @@ function observationEvidence(observation: Observation, topic?: AccountTopic): Re
 		verified,
 	};
 }
-
 function resolveEvidence(
 	id: string,
 	state: AccountContext["state"],
@@ -360,17 +338,14 @@ function resolveEvidence(
 		state.observations.find((item) => item.id === id) ?? state.observations.find((item) => item.id === `OBS-${id}`);
 	return observation ? { ...observationEvidence(observation, topic), id } : undefined;
 }
-
 const REGRESSION_PROOF =
 	"Cite fresh evidence of the behavior. Where parts interact, show the sequence and combined outcome in one workflow. Separate component successes leave the interaction unverified.";
-
 function citedEvidenceIds(state: AccountContext["state"]): string[] {
 	return [
 		...state.observations.map((observation) => observation.id.replace(/^OBS-/, "")),
 		...state.verification.map((run) => run.id),
 	].slice(0, COMPLETION_ACCOUNT_LIMITS.listedEvidenceIds);
 }
-
 const PATH_CHAR = /[A-Za-z0-9_./\\-]/;
 const QUOTED_RELATIVE_PATH = /"((?:\.\.?\/)+[^"\r\n]+)"|'((?:\.\.?\/)+[^'\r\n]+)'|`((?:\.\.?\/)+[^`\r\n]+)`/g;
 const UNQUOTED_RELATIVE_PREFIX = /(?:\.\.?\/)+/g;
@@ -378,39 +353,31 @@ const UNQUOTED_PATH_TOKEN = /[^\s"'`<>()[\]{},;:]+/y;
 const HORIZONTAL_WS = /[^\S\r\n\u2028\u2029]+/y;
 const TRAILING_SENTENCE_PUNCT = /[.,;:!?]+$/;
 const HAS_FILE_EXTENSION = /\.[A-Za-z][A-Za-z0-9]{0,9}$/;
-const CLAUSE_PREDICATE_VERBS = new Set(
-	"is are was were has have had does do did suppresses silences ignores disables bypasses exempts skips uses adds keeps kept mentions".split(
-		" ",
-	),
+const clauseWords = (list: string, include: Iterable<string> = []) => new Set([...include, ...list.split(" ")]);
+const CLAUSE_PREDICATE_VERBS = clauseWords(
+	"is are was were has have had does do did suppresses silences ignores disables bypasses exempts skips uses adds keeps kept mentions",
 );
-const SUPPRESSION_VERBS = new Set([
-	...CLAUSE_PREDICATE_VERBS,
-	..."suppress suppressed silence silenced ignore ignored disable disabled bypass bypassed exempt exempted skipped use add keep mention".split(
-		" ",
-	),
-]);
-const CLAUSE_CONJUNCTIONS = new Set(
-	"and or nor but yet so while whereas although though because since unless until when whenever where wherever if then before after however therefore thus hence instead otherwise meanwhile".split(
-		" ",
-	),
+const SUPPRESSION_VERBS = clauseWords(
+	"suppress suppressed silence silenced ignore ignored disable disabled bypass bypassed exempt exempted skipped use add keep mention",
+	CLAUSE_PREDICATE_VERBS,
 );
-const NON_CLAUSE_END_WORDS = new Set(
-	"vs via with from for in on at to by of as not no that which into onto a an the".split(" "),
+const CLAUSE_CONJUNCTIONS = clauseWords(
+	"and or nor but yet so while whereas although though because since unless until when whenever where wherever if then before after however therefore thus hence instead otherwise meanwhile",
 );
-const CLAUSE_SUBJECT_MODIFIERS = new Set(
-	"will would can could may might must shall should only also still already intentionally explicitly deliberately safely directly".split(
-		" ",
-	),
+const CLAUSE_DISCOURSE_ADVERBS = clauseWords("however therefore thus hence instead otherwise meanwhile though then");
+const NON_CLAUSE_END_WORDS = clauseWords(
+	"vs via with from for in on at to by of as not no that which into onto a an the",
+);
+const CLAUSE_SUBJECT_MODIFIERS = clauseWords(
+	"will would can could may might must shall should only also still already intentionally explicitly deliberately safely directly",
 );
 const RELATIVE_STOP_WORDS = new Set([...SUPPRESSION_VERBS, ...CLAUSE_CONJUNCTIONS, ...NON_CLAUSE_END_WORDS]);
 const RELATIVE_SEGMENT = /^(?:\.\.?|[A-Za-z0-9_.-]+)$/;
-
 function normalizeRelativeMention(mention: string, byNormalized: ReadonlyMap<string, string[]>): string | null {
 	if (/(?:^|\/)\.\.(?:\/|$)/.test(mention)) return null;
 	const stripped = mention.replace(/^(?:\.\/)+/, "").replace(/\/+$/, "");
 	return byNormalized.has(stripped) ? stripped : null;
 }
-
 function relativePrefixStart(text: string, idx: number): number | undefined {
 	if (idx <= 0 || text[idx - 1] !== "/") return undefined;
 	let pos = idx;
@@ -429,14 +396,12 @@ function relativePrefixStart(text: string, idx: number): number | undefined {
 	if (pos > 0 && PATH_CHAR.test(text[pos - 1]!)) return undefined;
 	return pos;
 }
-
 interface BoundedSpan {
 	start: number;
 	end: number;
 	relativePrefixed: boolean;
 	relativePrefixStart?: number;
 }
-
 function boundedOccurrences(text: string, token: string): BoundedSpan[] {
 	if (!token) return [];
 	const spans: BoundedSpan[] = [];
@@ -469,7 +434,6 @@ function boundedOccurrences(text: string, token: string): BoundedSpan[] {
 	}
 	return spans;
 }
-
 /** Resolve all bounded path mentions in `claim` once, letting the longest matching span consume its interval. */
 export function resolveClaimedPaths(claim: string, allPaths: readonly string[]): Set<string> {
 	const target = process.platform === "win32" ? claim.replaceAll("\\", "/") : claim;
@@ -549,7 +513,14 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 		if (target[cur] !== ",") return undefined;
 		for (let p = cur + 1, count = 0; count < 12; count++) {
 			const k = readTok(p);
-			if (!k || k[4] || isPath(k) || CLAUSE_CONJUNCTIONS.has(k[3])) return undefined;
+			if (
+				!k ||
+				k[4] ||
+				isPath(k) ||
+				CLAUSE_PREDICATE_VERBS.has(k[3]) ||
+				(CLAUSE_CONJUNCTIONS.has(k[3]) && !CLAUSE_DISCOURSE_ADVERBS.has(k[3]))
+			)
+				return undefined;
 			if (target[k[0]] === ",") {
 				let a = k[0] + 1;
 				for (let n = readTok(a); n && CLAUSE_SUBJECT_MODIFIERS.has(n[3]); n = readTok(a)) {
@@ -720,13 +691,10 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 	}
 	return claimed;
 }
-
 export const COMPLETION_ACCOUNT_GUIDANCE = `Complete repository work with \`account\`: { changes: [{ path, reason, serves: [requirement id or supported file], evidenceIds? }], assumptions: [{ claim, evidenceIds }], regressions: [{ path, evidenceIds }], cause: { claim, evidenceIds, paths? } for a bug fix }. Cover every changed file. path accepts a string or up to ${COMPLETION_ACCOUNT_LIMITS.pathsPerChange} explicit paths sharing reason, serves and evidenceIds. No directories, globs or ambiguous suffixes. For interacting parts, name the sequence and combined outcome in regressions.path and cite evidence showing them together. Use ids from \`get\`. cause.paths selects complete diffs. Never shrink production code to fit review limits.`;
-
 function fingerprintOf(statement: string, evidence: string): string {
 	return domainSha256(statement, evidence).slice(0, 16);
 }
-
 /**
  * Everything code can decide about an account, and the claims left for System One. A failure here is
  * one specific thing the model can fix; nothing is guessed about the diff.
@@ -980,13 +948,11 @@ export function checkCompletionAccount(
 	}
 	return { failures, claims };
 }
-
 /** Where the count of unsettled claims is kept, so a resumed session does not start asking again from zero. */
 export interface AccountPassStore {
 	read(): Readonly<Record<string, number>>;
 	write(fingerprint: string, passes: number): void;
 }
-
 /** System One's side: the same fixed "does the evidence show it / contradict it" pair the unsettled ladder asks. */
 export interface AccountJudge {
 	evaluateUnsettledItems(
@@ -994,18 +960,15 @@ export interface AccountJudge {
 		signal?: AbortSignal,
 	): Promise<Record<string, unknown>>;
 }
-
 interface AccountJudgment {
 	refuted: readonly AccountClaim[];
 	unsettled: readonly AccountClaim[];
 	evidenceFailure?: CompletionRejectionDetail;
 }
-
 function probabilityOf(answer: unknown): number | undefined {
 	const value = (answer as { noul?: unknown } | undefined)?.noul;
 	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
-
 /**
  * Every claim is evaluated with its complete evidence. A claim is contradicted only on a decisive reading
  * against it (the same band the unsettled ladder settles on), supported when the evidence is read as showing
@@ -1054,7 +1017,6 @@ export async function judgeAccountClaims(
 	});
 	return { refuted, unsettled };
 }
-
 /**
  * Unsettled account claims hold the objective transition. Repetition changes recovery guidance, never proof.
  */

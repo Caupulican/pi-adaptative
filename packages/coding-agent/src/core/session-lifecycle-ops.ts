@@ -1058,12 +1058,7 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			...options,
 			beforeReload: () => {
 				options?.beforeReload?.();
-				this._foregroundLifecycle.reload();
-				this._reflection.invalidateCurrentTurnCueStateCache();
-				this.agent.state.messages = this.sessionManager.buildSessionContext().messages;
-				this.agent.resetSanitizerPrefixHorizon();
-				this._cache.resetHistory();
-				this._compaction.cancelIdlePreparation();
+				this._resetBeforeReload();
 			},
 		});
 	}

@@ -132,6 +132,13 @@ export class CacheCustody {
 	get deferredCount(): number {
 		return this.queue.length;
 	}
+	/** Release all per-conversation custody state for a terminated worker conversation. */
+	evictConversation(conversation: string): void {
+		this.tokens.delete(conversation);
+		const prefix = `${conversation}\u0001`;
+		for (const map of [this.reasoning, this.lastSent])
+			for (const key of map.keys()) if (key.startsWith(prefix)) map.delete(key);
+	}
 
 	/**
 	 * The reasoning a request on `lane` of `conversation` sends. `base` is the conversation's own level

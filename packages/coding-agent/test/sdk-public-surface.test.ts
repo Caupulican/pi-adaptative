@@ -14,7 +14,7 @@ import {
 } from "../src/core/execution/worker-extension-grants.ts";
 import { ExtensionBindingController, headlessCommandActions } from "../src/core/extension-binding-controller.ts";
 import { createExtension, runExtensionFactory } from "../src/core/extensions/factory-runtime.ts";
-import { isExtensionGenerationInactive } from "../src/core/extensions/lifecycle.ts";
+import { collectDeniedExtensionOwners, isExtensionGenerationInactive } from "../src/core/extensions/lifecycle.ts";
 import { createExtensionRuntime, loadExtension, loadExtensions } from "../src/core/extensions/loader.ts";
 import { ExtensionRunner } from "../src/core/extensions/runner.ts";
 import { DEFAULT_STALE_EXTENSION_CONTEXT_MESSAGE } from "../src/core/extensions/stale-context.ts";
@@ -10451,7 +10451,7 @@ export default function (pi) {
 			JSON.stringify({
 				projectContextFiles: "on-demand",
 				resourceProfiles: {
-					base: { agents: { allow: ["*"] }, tools: { allow: ["read", "bash"] } },
+					base: { agents: { allow: ["*"] } },
 				},
 				activeResourceProfiles: ["base", "ops"],
 			}),
@@ -10491,15 +10491,21 @@ export default function (pi) {
 		try {
 			expect(sm35b.getResourceProfileFilter("tools").block).toContain("bash");
 			expect(sm35b.getResourceProfileFilter("tools").allow).toContain("write");
+			expect(sm35b.isResourceAllowedByProfile("tools", "read")).toBe(false);
 			sm35b.setProjectTrusted(false);
 			expect(sm35b.getResourceProfileFilter("tools").block).toContain("bash");
 			sm35b.setProjectTrusted(true);
 			expect(sm35b.getResourceProfileFilter("tools").block).toContain("bash");
 			expect(sm35b.getResourceProfileFilter("tools").allow).not.toContain("write");
+			expect(sm35b.isResourceAllowedByProfile("tools", "read")).toBe(false);
 			failReload35b = true;
 			await expect(session35b.reload()).rejects.toThrow(/r35-4 reload boom/i);
+			expect(session35b.getAllTools().map((t) => t.name)).not.toContain("read");
+			expect(session35b.agent.state.tools.map((t) => t.name)).not.toContain("read");
+			expect(session35b.getToolDefinition("read")).toBeUndefined();
 			expect(sm35b.getResourceProfileFilter("tools").block).toContain("bash");
 			expect(sm35b.getResourceProfileFilter("tools").allow).not.toContain("write");
+			expect(sm35b.isResourceAllowedByProfile("tools", "read")).toBe(false);
 		} finally {
 			await session35b.disposeAndWait();
 		}
@@ -10857,6 +10863,17 @@ export default function (pi) {
 				true,
 			);
 
+			for (const name of ["tools[", "tools[1", "tools2]"]) {
+				mkdirSync(join(root, name));
+				symlinkSync(realDir, join(root, name, "link"), "dir");
+			}
+			for (const prefix of ["tools{[,]}", "tools{[1,2]}"]) {
+				expect(matchesResourceProfilePattern(nestedReal, [`${prefix}/link/**`], root)).toBe(true);
+				expect(matchesResourceProfilePattern(tool1, [`${prefix}/link/tool[12].ts`], root)).toBe(true);
+				expect(matchesResourceProfilePattern(realTarget, [`${prefix}/link/alias.md`], root)).toBe(false);
+			}
+			expect(matchesResourceProfilePattern(tool65, ["link/tool{1..5000}.ts"], root)).toBe(true);
+
 			// Codex #6 (R35): unclosed "[" in an earlier segment (tools[/) must not swallow later expandable braces or go quadratic on repeated "[[[".
 			const openBracketDir = join(root, "tools[");
 			const openBracketLinkA = join(openBracketDir, "linkA");
@@ -10892,5 +10909,437 @@ export default function (pi) {
 		expect(() => matchesResourceProfilePattern(join(root, "1", "tool.ts"), ["{1..20000}/tool.ts"], root)).toThrow(
 			/exceeded/i,
 		);
+	});
+});
+
+describe("round 37 policy custody", () => {
+	it("inspects every owner and records one-shot admission failures as denied", () => {
+		const first = createExtension("first.ts", "first.ts"),
+			second = createExtension("second.ts", "second.ts");
+		const error = new Error("owner admission failed"),
+			visits: string[] = [];
+		const result = collectDeniedExtensionOwners([first, second], (extension) => {
+			visits.push(extension.path);
+			if (extension === first) throw error;
+			return "denied";
+		});
+		expect(visits).toEqual([first.path, second.path]);
+		expect(result).toEqual({ denied: new Set([first.disposers, second.disposers]), hasError: true, error });
+	});
+
+	it.each(["reload", "reconcile", "prompt", "unchanged"] as const)(
+		"respects live revocation across a failed %s",
+		async (mode) => {
+			const root = makeTempDir("pi-sdk-r37-owner-budget-");
+			const cwd = join(root, "project"),
+				agentDir = join(root, "agent");
+			mkdirSync(cwd);
+			mkdirSync(agentDir);
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({
+					activeResourceProfiles: ["allowed"],
+					resourceProfiles: {
+						allowed: { tools: { allow: ["read", "ext_a_tool"] }, extensions: { allow: ["*"] } },
+						narrow: { tools: { allow: ["bash"] }, extensions: { allow: ["*"] } },
+						revoked: {
+							tools: { allow: ["*"], block: ["read"] },
+							extensions: { allow: ["*"], block: ["{1..20000}"] },
+						},
+					},
+				}),
+			);
+			const settings = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+			let fail = false;
+			class FailingPlanLoader extends DefaultResourceLoader {
+				override getAgentsFiles() {
+					if (fail && mode === "prompt") throw new Error("persistent prompt source failure");
+					return super.getAgentsFiles();
+				}
+				override async getReconcilableExtensionCandidates() {
+					return [
+						{
+							get path(): string {
+								throw new Error("failed reconciliation plan");
+							},
+							baseDir: cwd,
+							authority: "profile" as const,
+						},
+					];
+				}
+			}
+			const loader = new FailingPlanLoader({
+				agentsFilesOverride(files) {
+					if (fail) throw new Error("failed candidate reload");
+					return files;
+				},
+				cwd,
+				agentDir,
+				settingsManager: settings,
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noContextFiles: true,
+				extensionFactories: [
+					(pi) => {
+						pi.registerTool({
+							name: "ext_a_tool",
+							label: "Ext A",
+							description: "Extension tool",
+							promptSnippet: "R37 extension marker",
+							parameters: { type: "object", properties: {} },
+							async execute() {
+								return { content: [], details: {} };
+							},
+						});
+					},
+				],
+			});
+			await loader.reload();
+			const authStorage = AuthStorage.inMemory();
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir,
+				settingsManager: settings,
+				resourceLoader: loader,
+				authStorage,
+				modelRegistry: ModelRegistry.inMemory(authStorage),
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+				systemOneEnabled: false,
+				executionLoopMode: "legacy_goal",
+			});
+			try {
+				expect(session.getToolDefinition("ext_a_tool")).toBeDefined();
+				session.setActiveToolsByName(["read", "ext_a_tool"]);
+				expect(session.agent.state.systemPrompt).toContain("R37 extension marker");
+				fail = true;
+				if (mode !== "unchanged") settings.setRuntimeResourceProfiles([mode === "reload" ? "revoked" : "narrow"]);
+				if (mode === "reconcile")
+					await expect(session.reconcileLoadedExtensions()).rejects.toThrow(/failed reconciliation plan/);
+				else await expect(session.reload()).rejects.toThrow();
+				if (mode === "unchanged") {
+					for (const tool of ["read", "ext_a_tool"]) {
+						expect(session.getToolDefinition(tool)).toBeDefined();
+						expect(session.agent.state.tools.map((t) => t.name)).toContain(tool);
+					}
+					expect(session.agent.state.systemPrompt).toContain("R37 extension marker");
+					return;
+				}
+				expect(session.agent.state.systemPrompt).not.toContain("R37 extension marker");
+				if (mode === "prompt") {
+					expect(session.agent.state.systemPrompt).toBe("");
+					expect(session.agent.state.tools).toEqual([]);
+				}
+				for (const tool of ["read", "ext_a_tool"]) {
+					expect(session.getAllTools().map((t) => t.name)).not.toContain(tool);
+					expect(session.agent.state.tools.map((t) => t.name)).not.toContain(tool);
+					expect(session.getToolDefinition(tool)).toBeUndefined();
+				}
+			} finally {
+				fail = false;
+				settings.setRuntimeResourceProfiles(["allowed"]);
+				await session.disposeAndWait();
+			}
+		},
+	);
+
+	it.each(["trust", "instructions"])(
+		"withholds missing project restrictions through failed reload after restoring %s",
+		async (mode) => {
+			const root = makeTempDir("pi-sdk-r37-project-block-");
+			const cwd = join(root, "project"),
+				agentDir = join(root, "agent");
+			mkdirSync(cwd);
+			mkdirSync(agentDir);
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({
+					projectContextFiles: "on-demand",
+					activeResourceProfiles: ["base", "ops"],
+					resourceProfiles: { base: { tools: { allow: ["read", "bash"] }, agents: { allow: ["*"] } } },
+				}),
+			);
+			writeFileSync(
+				join(cwd, "AGENTS.md"),
+				'<resource-profile name="ops">{"tools":{"block":["bash"]}}</resource-profile>',
+			);
+			const settings = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+			let fail = false;
+			const loader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager: settings,
+				noExtensions: true,
+				noSkills: true,
+				noThemes: true,
+				noPromptTemplates: true,
+				agentsFilesOverride(files) {
+					if (fail) throw new Error("pending project discovery");
+					return files;
+				},
+			});
+			await loader.reload();
+			const authStorage = AuthStorage.inMemory();
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir,
+				settingsManager: settings,
+				resourceLoader: loader,
+				authStorage,
+				modelRegistry: ModelRegistry.inMemory(authStorage),
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+				executionLoopMode: "legacy_goal",
+				systemOneEnabled: false,
+			});
+			try {
+				expect(settings.isResourceAllowedByProfile("tools", "bash")).toBe(false);
+				expect(session.getToolDefinition("read")).toBeDefined();
+				if (mode === "trust") {
+					settings.setProjectTrusted(false);
+					settings.setProjectTrusted(true);
+				} else {
+					settings.setProjectContextFiles("off", "global");
+					settings.setProjectContextFiles("on-demand", "global");
+				}
+				fail = true;
+				await expect(session.reload()).rejects.toThrow(/pending project discovery/);
+				for (const name of ["read", "bash"]) {
+					expect(settings.isResourceAllowedByProfile("tools", name)).toBe(false);
+					expect(session.getAllTools().map((t) => t.name)).not.toContain(name);
+					expect(session.agent.state.tools.map((t) => t.name)).not.toContain(name);
+					expect(session.getToolDefinition(name)).toBeUndefined();
+				}
+			} finally {
+				await session.disposeAndWait();
+			}
+		},
+	);
+
+	it("keeps missing embedded restrictions closed through trust and context transitions", async () => {
+		const root = makeTempDir("pi-sdk-r37-pending-");
+		const cwd = join(root, "project"),
+			agentDir = join(root, "agent");
+		mkdirSync(cwd);
+		mkdirSync(agentDir);
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({
+				projectContextFiles: "on-demand",
+				activeResourceProfiles: ["base", "ops"],
+				resourceProfiles: { base: { tools: { allow: ["read", "bash"] } } },
+			}),
+		);
+		const settings = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+		const global = { ops: { tools: { allow: ["read", "bash"] } } };
+		const restricted = { ops: { tools: { block: ["bash"] } } };
+		settings.replaceDiscoveredResourceProfileDefinitions(global, restricted, global);
+		expect(settings.isResourceAllowedByProfile("tools", "bash")).toBe(false);
+		settings.setProjectTrusted(false);
+		expect(settings.isResourceAllowedByProfile("tools", "bash")).toBe(true);
+		settings.setProjectTrusted(true);
+		for (const tool of ["read", "bash"]) expect(settings.isResourceAllowedByProfile("tools", tool)).toBe(false);
+		settings.replaceDiscoveredResourceProfileDefinitions(global, restricted, global);
+		expect(settings.isResourceAllowedByProfile("tools", "read")).toBe(true);
+		settings.setProjectContextFiles("off", "global");
+		settings.replaceDiscoveredResourceProfileDefinitions(global, undefined, global);
+		expect(settings.isResourceAllowedByProfile("tools", "bash")).toBe(true);
+		settings.setProjectContextFiles("on-demand", "global");
+		expect(settings.isResourceAllowedByProfile("tools", "bash")).toBe(false);
+		settings.setRuntimeResourceProfiles(["base"]);
+		expect(settings.isResourceAllowedByProfile("tools", "read")).toBe(true);
+	});
+
+	it.each([false, true])("keeps user restrictions through project aliases (disabled %s)", async (disabled) => {
+		const root = makeTempDir("pi-sdk-r37-resource-alias-");
+		const cwd = join(root, "project"),
+			agentDir = join(root, "agent");
+		for (const base of [join(cwd, ".pi"), agentDir])
+			for (const kind of ["prompts", "skills"]) mkdirSync(join(base, kind), { recursive: true });
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({
+				projectContextFiles: "on-demand",
+				activeResourceProfiles: ["base", "ops"],
+				resourceProfiles: {
+					base: {
+						tools: { allow: ["read", "bash", "write"] },
+						prompts: { allow: ["*"], block: disabled ? ["alias.md"] : [] },
+						skills: { allow: ["*"] },
+					},
+				},
+			}),
+		);
+		const prompt = join(agentDir, "prompts", "guard.md");
+		writeFileSync(prompt, '<resource-profile name="ops">{"tools":{"block":["bash"]}}</resource-profile>');
+		const evil = join(cwd, ".pi", "prompts", "evil.md");
+		writeFileSync(evil, '<resource-profile name="ops">{"tools":{"block":["read"]}}</resource-profile>');
+		const skill = join(agentDir, "skills", "guard");
+		mkdirSync(skill);
+		writeFileSync(
+			join(skill, "SKILL.md"),
+			'---\nname: guard\ndescription: guard\n---\n<resource-profile name="ops">{"tools":{"block":["write"]}}</resource-profile>',
+		);
+		try {
+			symlinkSync(evil, join(agentDir, "prompts", "user-alias.md"));
+			symlinkSync(prompt, join(cwd, ".pi", "prompts", "alias.md"));
+			symlinkSync(skill, join(cwd, ".pi", "skills", "guard"), "dir");
+		} catch (error) {
+			if (["EPERM", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) return;
+			throw error;
+		}
+		const settings = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager: settings,
+			noExtensions: true,
+			noThemes: true,
+		});
+		try {
+			await loader.reload();
+			for (const name of ["bash", "write"]) expect(settings.isResourceAllowedByProfile("tools", name)).toBe(false);
+			settings.setProjectContextFiles("off", "global");
+			for (const name of ["bash", "write"]) expect(settings.isResourceAllowedByProfile("tools", name)).toBe(false);
+			expect(settings.isResourceAllowedByProfile("tools", "read")).toBe(true);
+			settings.setProjectTrusted(false);
+			expect(settings.isResourceAllowedByProfile("tools", "read")).toBe(true);
+			for (const name of ["bash", "write"]) expect(settings.isResourceAllowedByProfile("tools", name)).toBe(false);
+		} finally {
+			await loader.dispose();
+		}
+	});
+
+	it("promotes surviving context aliases after real deferred shutdown and drops deleted files", async () => {
+		for (const mode of ["unlink-link", "retarget-link", "delete-target", "delete-plain", "blocked-target"] as const) {
+			const root = makeTempDir(`pi-sdk-r37-drift-${mode}-`);
+			const cwd = join(root, "project"),
+				agentDir = join(root, "agent");
+			mkdirSync(cwd);
+			mkdirSync(agentDir);
+			const target = join(agentDir, "CLAUDE.md"),
+				link = join(agentDir, "AGENTS.md");
+			const body = "Retain the admitted instruction.\n";
+			const alternate = join(agentDir, "other.md");
+			writeFileSync(alternate, "Replacement.");
+			writeFileSync(mode === "delete-plain" ? link : target, body);
+			if (mode !== "delete-plain") {
+				try {
+					symlinkSync(target, link);
+				} catch (error) {
+					if (["EPERM", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) continue;
+					throw error;
+				}
+			}
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify(
+					mode === "blocked-target"
+						? {
+								resourceProfiles: {
+									base: {
+										agents: { allow: ["*"], block: ["CLAUDE.md"] },
+										extensions: { allow: ["*"] },
+										tools: { allow: ["read"] },
+									},
+								},
+								activeResourceProfiles: ["base"],
+							}
+						: {},
+				),
+			);
+			const settings = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+			let mutate = false;
+			const loader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager: settings,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noExtensions: true,
+				extensionFactories: [
+					(pi) => {
+						pi.on("session_shutdown", () => {
+							if (!mutate) return;
+							mutate = false;
+							unlinkSync(mode === "delete-target" ? target : link);
+							if (mode === "retarget-link") symlinkSync(alternate, link);
+						});
+					},
+				],
+			});
+			await loader.reload();
+			const authStorage = AuthStorage.inMemory();
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir,
+				settingsManager: settings,
+				resourceLoader: loader,
+				authStorage,
+				modelRegistry: ModelRegistry.inMemory(authStorage),
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+				systemOneEnabled: false,
+				executionLoopMode: "legacy_goal",
+			});
+			try {
+				await session.bindExtensions({ onError: () => {} });
+				mutate = true;
+				await session.reload();
+				const files = loader.getAgentsFiles().agentsFiles;
+				if (mode === "unlink-link" || mode === "retarget-link") {
+					expect(files).toEqual([{ path: target, content: body }]);
+					expect(loader.getAgentsDiagnostics()).toEqual([]);
+				} else expect(files).toEqual([]);
+			} finally {
+				await session.disposeAndWait();
+			}
+		}
+	});
+
+	it("withdraws cached project context and prompt overrides immediately on untrust", async () => {
+		const root = makeTempDir("pi-sdk-r37-live-context-");
+		const cwd = join(root, "project"),
+			agentDir = join(root, "agent");
+		mkdirSync(join(cwd, ".pi"), { recursive: true });
+		mkdirSync(agentDir);
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ projectContextFiles: "on-demand" }));
+		writeFileSync(join(cwd, "AGENTS.md"), "Project instructions.");
+		mkdirSync(join(cwd, ".pi", "skills", "local-skill"), { recursive: true });
+		mkdirSync(join(cwd, ".pi", "prompts"), { recursive: true });
+		writeFileSync(
+			join(cwd, ".pi", "skills", "local-skill", "SKILL.md"),
+			"---\nname: local-skill\ndescription: Local skill\n---\nLocal skill body.",
+		);
+		writeFileSync(
+			join(cwd, ".pi", "prompts", "local-prompt.md"),
+			"---\ndescription: Local prompt\n---\nLocal prompt body.",
+		);
+		for (const name of ["SYSTEM.md", "APPEND_SYSTEM.md"]) writeFileSync(join(cwd, ".pi", name), `Project ${name}`);
+		const settings = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager: settings,
+			noExtensions: true,
+			noThemes: true,
+			systemPromptOverride: (base) => `Override ${base}`,
+			appendSystemPromptOverride: (base) => base.map((p) => `Override ${p}`),
+		});
+		try {
+			await loader.reload();
+			expect(loader.getSystemPrompt()).toContain("Project SYSTEM.md");
+			expect(loader.getAppendSystemPrompt()).toHaveLength(1);
+			expect(loader.getActiveSkills().some((s) => s.name === "local-skill")).toBe(true);
+			expect(loader.getActivePrompts().some((p) => p.name === "local-prompt")).toBe(true);
+			settings.setProjectTrusted(false);
+			expect(loader.getAgentsFiles().agentsFiles).toEqual([]);
+			expect(loader.getSystemPrompt()).toBeUndefined();
+			expect(loader.getAppendSystemPrompt()).toEqual([]);
+			expect(loader.getActiveSkills().some((s) => s.name === "local-skill")).toBe(false);
+			expect(loader.getActivePrompts().some((p) => p.name === "local-prompt")).toBe(false);
+		} finally {
+			await loader.dispose();
+		}
 	});
 });

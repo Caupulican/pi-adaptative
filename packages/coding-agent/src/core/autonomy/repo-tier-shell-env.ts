@@ -3,6 +3,7 @@ import { classifyPosixShellInvocation, type ShellOptFlag } from "../../kernel/to
 import type { ShellToken, StrippedPosixHereDocuments } from "../../kernel/tool-contracts/shell-command-parser.ts";
 import { commandBasename, type EdgeOperation } from "./edge-policy.ts";
 import {
+	detectGitEnvHookBypass,
 	type ExpandedShellArg,
 	poisonVarMap,
 	type ReadonlyShellVarMap,
@@ -380,4 +381,122 @@ export function mapHereDocTargets(
 
 export function isUnsafeUnjudgedShellExecution(unjudged: readonly string[]): boolean {
 	return unjudged.some((u) => UNSAFE_UNJUDGED_RE.test(u));
+}
+
+const GIT_NO_VERIFY_LONG_RE = /^--no-v(?:e(?:r(?:i(?:f(?:y)?)?)?)?)?$/i;
+const GIT_HOOKS_PATH_CFG_RE = /^core\.hookspath\s*(?:=|$)/i;
+const GIT_HOOK_SPECS: Record<string, readonly [boolean, string, string, string, string]> = {
+	commit: [
+		true,
+		"mFCct",
+		"Su",
+		"message file reuse-message reedit-message template author date fixup squash trailer pathspec-from-file cleanup",
+		"all amend allow-empty allow-empty-message branch dry-run edit gpg-sign include interactive long no-edit no-gpg-sign no-post-rewrite no-status no-verify null only patch porcelain quiet reedit reset-author short signoff staged status untracked-files verbose verify",
+	],
+	am: [
+		true,
+		"pC",
+		"S",
+		"directory exclude include whitespace patch-format quoted-cr empty",
+		"3way abort allow-empty committer-date-is-author-date continue gpg-sign ignore-date ignore-space-change interactive keep keep-cr keep-non-patch message-id no-gpg-sign no-scissors no-verify quiet reject resolved scissors show-current-patch signoff skip utf8",
+	],
+	merge: [
+		false,
+		"mFsX",
+		"S",
+		"message file strategy strategy-option into-name cleanup",
+		"abort allow-unrelated-histories autocommit commit continue edit ff ff-only gpg-sign log no-commit no-edit no-ff no-gpg-sign no-log no-overwrite-ignore no-progress no-rerere-autoupdate no-squash no-stat no-summary no-verify overwrite-ignore progress quiet quit rerere-autoupdate signoff squash stat summary verbose verify verify-signatures",
+	],
+	push: [
+		false,
+		"o",
+		"",
+		"repo receive-pack exec push-option",
+		"all atomic delete dry-run follow-tags force force-if-includes force-with-lease ipv4 ipv6 mirror no-atomic no-force-if-includes no-force-with-lease no-recurse-submodules no-signed no-thin no-verify porcelain progress prune quiet set-upstream signed tags thin verbose verify",
+	],
+	rebase: [
+		false,
+		"sXCx",
+		"S",
+		"onto strategy strategy-option exec empty",
+		"abort apply autostash committer-date-is-author-date continue edit-todo force-rebase fork-point gpg-sign ignore-date ignore-whitespace interactive keep-base keep-empty merge no-autostash no-ff no-fork-point no-gpg-sign no-keep-empty no-reapply-cherry-picks no-rerere-autoupdate no-stat no-verify quiet quit reapply-cherry-picks rebase-merges rerere-autoupdate reset-author-date root show-current-patch signoff skip stat update-refs verbose verify",
+	],
+	"cherry-pick": [
+		false,
+		"msX",
+		"S",
+		"mainline strategy strategy-option cleanup",
+		"abort allow-empty allow-empty-message continue edit ff gpg-sign keep-redundant-commits no-commit no-gpg-sign no-rerere-autoupdate no-verify quit rerere-autoupdate signoff skip",
+	],
+};
+
+export function detectGitHookBypass(
+	args: readonly ExpandedShellArg[],
+	parsed: { subcommand: string; rest: string[] },
+	shellVars: ReadonlyShellVarMap,
+	envCleared = false,
+): string | undefined {
+	const subIdx = args.length - 1 - parsed.rest.length;
+	for (let i = 1; i < subIdx; i++) {
+		const arg = args[i]!.value;
+		const cfg =
+			arg === "-c" || arg === "--config-env"
+				? args[++i]?.value
+				: arg.startsWith("-c") && arg.length > 2
+					? arg.slice(2)
+					: arg.startsWith("--config-env=")
+						? arg.slice(13)
+						: undefined;
+		if (!cfg && GIT_GLOBAL_SKIP_OPTS.has(arg) && args[++i]?.maySplit) return `passes splitting argument to ${arg}`;
+		if (cfg && GIT_HOOKS_PATH_CFG_RE.test(cfg.trim())) return "overrides core.hooksPath via git config flag";
+	}
+	const envBypass = detectGitEnvHookBypass(shellVars, envCleared);
+	if (envBypass) return envBypass;
+	const spec = Object.hasOwn(GIT_HOOK_SPECS, parsed.subcommand) ? GIT_HOOK_SPECS[parsed.subcommand] : undefined;
+	if (!spec) return undefined;
+	const [shortN, shortReq, shortOpt, longList, boolLongList] = spec;
+	const valueLongs = longList.split(" ");
+	const allLongs = [...valueLongs, ...boolLongList.split(" ")];
+	const takesValue = (name: string) => {
+		const matches = allLongs.filter((o) => o.startsWith(name));
+		return valueLongs.includes(name) || (matches.length === 1 && valueLongs.includes(matches[0]!));
+	};
+	const restArgs = args.slice(subIdx + 1);
+	for (let i = 0; i < restArgs.length; i++) {
+		const argObj = restArgs[i]!;
+		const arg = argObj.value;
+		if (arg === "--" && !argObj.unresolved) break;
+		if (argObj.unresolved) {
+			if (!argObj.maySplit && arg.startsWith("--")) {
+				const eq = arg.indexOf("=");
+				const name = eq > 2 ? arg.slice(2, eq) : "";
+				if (name && !name.includes("$?") && takesValue(name)) continue;
+			}
+			return "runs git hook-bearing command with unresolved option argument";
+		}
+		if (GIT_NO_VERIFY_LONG_RE.test(arg)) return `bypasses git hooks via ${arg}`;
+		if (arg.startsWith("--")) {
+			const eq = arg.indexOf("=");
+			const name = eq >= 0 ? arg.slice(2, eq) : arg.slice(2);
+			if (name && eq < 0 && takesValue(name)) {
+				if (restArgs[i + 1]?.maySplit) return `passes splitting argument to ${arg}`;
+				i++;
+			}
+			continue;
+		}
+		if (!arg.startsWith("-") || arg.length < 2) continue;
+		for (let j = 1; j < arg.length; j++) {
+			const ch = arg[j]!;
+			if (shortN && ch === "n") return "bypasses git hooks via -n";
+			if (shortReq.includes(ch)) {
+				if (j === arg.length - 1) {
+					if (restArgs[i + 1]?.maySplit) return `passes splitting argument to -${ch}`;
+					i++;
+				}
+				break;
+			}
+			if (shortOpt.includes(ch)) break;
+		}
+	}
+	return undefined;
 }

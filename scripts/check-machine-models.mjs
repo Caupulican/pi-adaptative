@@ -57,6 +57,22 @@ import {
 	SESSION_BUNDLE_CASCADES,
 	sessionBundleLifecycleModel,
 } from "../packages/coding-agent/src/kernel/session/session-bundle-lifecycle-model.ts";
+import {
+	BOUND_DELIVERY_LIFECYCLE_CASCADES,
+	boundDeliveryLifecycleModel,
+} from "../packages/coding-agent/test/models/bound-delivery-lifecycle-model.ts";
+import {
+	POLICY_RELOAD_AUTHORITY_CASCADES,
+	policyReloadAuthorityModel,
+} from "../packages/coding-agent/test/models/policy-reload-authority-model.ts";
+import {
+	RESPONSIBILITY_OBLIGATION_CASCADES,
+	responsibilityObligationModel,
+} from "../packages/coding-agent/test/models/responsibility-obligation-model.ts";
+import {
+	SESSION_REPLACEMENT_SHUTDOWN_CASCADES,
+	sessionReplacementShutdownModel,
+} from "../packages/coding-agent/test/models/session-replacement-shutdown-model.ts";
 import { exploreGraph, summarizeModel } from "../packages/coding-agent/src/kernel/machine-model-explore.ts";
 import { checkLiveness, livenessShapeFailures } from "../packages/coding-agent/src/kernel/machine-model-liveness.ts";
 import { crashLabel, modelShapeFailures, projectMachine } from "../packages/coding-agent/src/kernel/machine-model.ts";
@@ -83,6 +99,10 @@ const MODELS = [
 	{ spec: providerAdmissionModel, cascades: PROVIDER_ADMISSION_CASCADES },
 	{ spec: backgroundToolTaskModel, cascades: BACKGROUND_TOOL_TASK_CASCADES },
 	{ spec: harnessCompositionModel, cascades: HARNESS_COMPOSITION_CASCADES },
+	{ spec: policyReloadAuthorityModel, cascades: POLICY_RELOAD_AUTHORITY_CASCADES },
+	{ spec: boundDeliveryLifecycleModel, cascades: BOUND_DELIVERY_LIFECYCLE_CASCADES },
+	{ spec: sessionReplacementShutdownModel, cascades: SESSION_REPLACEMENT_SHUTDOWN_CASCADES },
+	{ spec: responsibilityObligationModel, cascades: RESPONSIBILITY_OBLIGATION_CASCADES },
 ];
 const selected = modelName === undefined ? MODELS : MODELS.filter(({ spec }) => spec.name === modelName);
 if (!selected.length) throw new Error(`Unknown model ${modelName}. Available: ${MODELS.map(({ spec }) => spec.name).join(", ")}`);

@@ -7,19 +7,15 @@ import { LOOKUP_TOOL_NAME } from "./tool-contracts/lookup-tool-name.ts";
 import { isEffectfulReadOnlyProgram, readOnlyShellPrograms } from "./tool-contracts/read-only-shell-policy.ts";
 
 /* ── Single-flight async coordination (shared with utils/* and core/models) ── */
-
 interface KeyedOperationRecord<TResult> {
 	readonly promise: Promise<TResult>;
 }
-
 /** Shares one exact-key async transaction; `retire()` drops admission without fencing owner side effects. */
 export class KeyedSingleFlight<TResult> {
 	private readonly inFlight = new Map<string, KeyedOperationRecord<TResult>>();
-
 	run(key: string, operation: (isCurrent: () => boolean) => Promise<TResult>): Promise<TResult> {
 		const active = this.inFlight.get(key);
 		if (active) return active.promise;
-
 		const deferred = Promise.withResolvers<TResult>();
 		const record = { promise: deferred.promise };
 		this.inFlight.set(key, record);
@@ -35,7 +31,6 @@ export class KeyedSingleFlight<TResult> {
 		}
 		return deferred.promise;
 	}
-
 	retire(key: string): void {
 		this.inFlight.delete(key);
 	}
@@ -48,7 +43,6 @@ export type SessionRole = "main" | "worker";
 export const PI_SESSION_ROLE_ENV = "PI_SESSION_ROLE";
 const PI_WORKTREE_LANE_ENV = "PI_WORKTREE_LANE";
 const WORKTREE_LANE_KEY_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-
 // shortcut: mirrors core/worktree-sync/lane-binding.ts until it imports from kernel.
 /** Derive this process's session role from the environment (env-injectable for tests). */
 export function getSessionRole(env: NodeJS.ProcessEnv = process.env): SessionRole {
@@ -77,7 +71,6 @@ export function isWorkerSession(env: NodeJS.ProcessEnv = process.env): boolean {
 }
 
 /* ── Owner paste-provenance ranges (shared with core/security and core/learning) ── */
-
 /** A range of the owner's original text in UTF-16 code-unit offsets, `end` exclusive. */
 export interface OwnerTextRange {
 	readonly start: number;
@@ -100,7 +93,6 @@ export function normalizeOwnerRanges(ranges: readonly OwnerTextRange[] | undefin
 }
 
 /* ── Tool observationality classification (shared with core/secrets and core/model-router) ── */
-
 const READ_ONLY_TOOL_NAMES = new Set([
 	"read",
 	LOOKUP_TOOL_NAME,
@@ -117,18 +109,15 @@ const READ_ONLY_TOOL_NAMES = new Set([
 	"read_url_content",
 	"read_browser_page",
 ]);
-
 const SHELL_TOOL_NAMES = new Set(["bash", "powershell", "exec", "execute", "run", "run_command", "shell"]);
 const MUTATING_TOOL_NAME_RE =
 	/(bash|powershell|exec|execute|run|shell|write|edit|patch|replace|delete|remove|move|rename|create|mkdir|touch|install|commit|push|publish|deploy|apply)/i;
-
 function getShellCommand(args: unknown): string | undefined {
 	if (!args || typeof args !== "object") return undefined;
 	const record = args as Record<string, unknown>;
 	const command = record.command ?? record.cmd ?? record.shellCommand;
 	return typeof command === "string" ? command.trim() : undefined;
 }
-
 /** Classify a tool call's effect without consulting model registries or session state. */
 export function classifyToolEffect(
 	toolName: string,
@@ -152,7 +141,6 @@ export function isProvablyObservationalToolCall(toolName: string, args?: unknown
 }
 
 /* ── Tool path-argument extraction (shared with core/secrets and core/autonomy) ── */
-
 const PATH_ARGUMENT_KEYS = ["path", "file_path", "filePath", "cwd", "directory", "dir", "target"] as const;
 const PATH_LIST_ARGUMENT_KEYS = ["paths", "files", "referenced_image_paths"] as const;
 
@@ -204,7 +192,6 @@ export function extractBuiltinToolPathArguments(toolName: string, params: unknow
 }
 
 /* ── Shell search invocation scope parser (shared with core/secrets and core/tools) ── */
-
 const RG_LONG_VALUE_FLAGS = new Set([
 	"--after-context",
 	"--before-context",
@@ -256,11 +243,9 @@ export interface ShellSearchInvocationScope {
 
 /** Dotenv names an exclusion glob must cover to keep a descent out of dotenv files. */
 const DOTENV_NAMES = [".env", ".env.local", ".env.production"];
-
 function excludesDotenv(globs: readonly string[]): boolean {
 	return globs.some((glob) => DOTENV_NAMES.every((name) => minimatch(name, glob, { dot: true, matchBase: true })));
 }
-
 interface RgArguments {
 	filesMode: boolean;
 	hasPatternOption: boolean;
@@ -272,13 +257,11 @@ interface RgArguments {
 	/** `--hidden`, `-.`, `-u`, `--unrestricted` or a `--no-ignore*` option: hidden or ignored files are searched too. */
 	searchesHidden: boolean;
 }
-
 function addRgGlob(parsed: RgArguments, glob: string | undefined): void {
 	if (!glob) return;
 	if (glob.startsWith("!")) parsed.negativeGlobs.push(glob.slice(1));
 	else parsed.positiveGlobs.push(glob);
 }
-
 function parseRgArguments(args: string[]): RgArguments {
 	const parsed: RgArguments = {
 		filesMode: false,
@@ -291,7 +274,6 @@ function parseRgArguments(args: string[]): RgArguments {
 		searchesHidden: false,
 	};
 	let pastDoubleDash = false;
-
 	for (let index = 0; index < args.length; index++) {
 		const arg = args[index];
 		if (pastDoubleDash) {
@@ -357,10 +339,8 @@ function parseRgArguments(args: string[]): RgArguments {
 		}
 		parsed.positionals.push(arg);
 	}
-
 	return parsed;
 }
-
 function rgTargets(parsed: RgArguments): string[] {
 	return parsed.filesMode
 		? parsed.positionals
@@ -368,7 +348,6 @@ function rgTargets(parsed: RgArguments): string[] {
 			? parsed.positionals
 			: parsed.positionals.slice(1);
 }
-
 interface GrepArguments {
 	recursive: boolean;
 	hasScopeFilter: boolean;
@@ -376,7 +355,6 @@ interface GrepArguments {
 	positiveGlobs: string[];
 	negativeGlobs: string[];
 }
-
 function parseGrepArguments(args: string[]): GrepArguments {
 	const recursive = args.some(
 		(arg, index) =>
@@ -391,7 +369,6 @@ function parseGrepArguments(args: string[]): GrepArguments {
 	const positionals: string[] = [];
 	const valueFlags = new Set(["-A", "-B", "-C", "-D", "-d", "-e", "-f", "-m", "--regexp", "--file"]);
 	let pastDoubleDash = false;
-
 	for (let index = 0; index < args.length; index++) {
 		const arg = args[index];
 		if (pastDoubleDash) {
@@ -440,7 +417,6 @@ function parseGrepArguments(args: string[]): GrepArguments {
 		}
 		if (!arg.startsWith("-")) positionals.push(arg);
 	}
-
 	return {
 		recursive,
 		hasScopeFilter,
@@ -449,7 +425,6 @@ function parseGrepArguments(args: string[]): GrepArguments {
 		negativeGlobs,
 	};
 }
-
 /** One owner for filesystem targets, include globs, and stdin across both shell search guards. */
 export function parseShellSearchInvocationScope(
 	searchTool: ShellContentSearchTool,
@@ -470,7 +445,6 @@ export function parseShellSearchInvocationScope(
 			mayReadDotenv: !parsed.filesMode && parsed.searchesHidden && !excludesDotenv(parsed.negativeGlobs),
 		};
 	}
-
 	const parsed = parseGrepArguments(args);
 	return {
 		targets: parsed.targets,

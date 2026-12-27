@@ -345,7 +345,6 @@ export interface RuntimeBuilderDeps
 	readonly standing: Readonly<Record<"ownsHistory" | "curatesOwnerSkills", boolean>>;
 	/** Live agent — the snapshot/doctor read and restore its `state.tools` / `state.systemPrompt`. */
 	getAgent(): Agent;
-	/** Workspace root, passed to the tool-definition factory and the extension runner. */
 	getCwd(): string;
 	/** The announcer is the persistent shell session key. Task shells rebind only their own key, keeping this lock and order. */
 	readonly mutationIdentity: { readonly mutationScope: string; readonly mutationAnnouncer: string };
@@ -355,7 +354,6 @@ export interface RuntimeBuilderDeps
 	getAgentDir(): string;
 	/** Where the session's orchestration bundle lives: the System One tool's evidence store is built from it. */
 	getOrchestrationHome(): OrchestrationHome;
-	/** Session log, passed to the extension runner. */
 	getSessionManager(): SessionManager;
 	/** The session's System One usage delivery: the root systemone reviewer records its paid responses through it. */
 	getSemanticUsage(): SystemOneUsageSink;
@@ -363,7 +361,6 @@ export interface RuntimeBuilderDeps
 	getSettingsManager(): RuntimeBuilderSettingsSource;
 	/** Branch System One bound this task to. Worktree sync rebases and lands onto it. */
 	integrationBranch?(): string | undefined;
-	/** Model registry, passed to the extension runner and profile model re-resolution. */
 	getModelRegistry(): ModelRegistry;
 	/** Host routing pool for explicit stronger-peer reviews. */
 	getScopedModelCandidates?(selectedRef?: string, options?: AdvisorPoolOptions): readonly Model<Api>[];
@@ -373,7 +370,6 @@ export interface RuntimeBuilderDeps
 	getResourceLoader(): ResourceLoader;
 	/** Host-owned transient skill lifecycle shared by tool execution and context projection. */
 	readonly skillVault: SkillVaultController;
-	/** Live extension runner (host-owned; pervasive). */
 	getExtensionRunner(): ExtensionRunner;
 	/** Store the extension runner AND update the Agent's mutable `_extensionRunnerRef.current` (both together). */
 	setExtensionRunner(runner: ExtensionRunner): void;
@@ -426,8 +422,8 @@ export interface RuntimeBuilderDeps
 	normalizePromptGuidelines(guidelines: string[] | undefined): string[];
 	/** Lazy because the binding owner is constructed after this builder. */
 	extensionBinding(): RuntimeExtensionBinding;
-	/** Notify extensions-changed listeners after a single-extension live op. */
 	notifyExtensionsChanged(): void;
+	onSafetyRemoval?(reason: string): void;
 	/** Session-scoped tool-output artifact store for artifact-producing tools and artifact_retrieve (gated on the profile). */
 	getToolArtifactStore(): ArtifactStore;
 	/** The session's context-GC store, where `artifact_retrieve context:<key>` originals live. */
@@ -436,18 +432,12 @@ export interface RuntimeBuilderDeps
 	getDecisionLedger?(): DecisionLedgerStore | undefined;
 	/** Session-owned slow-tool registry. Optional only for narrow RuntimeBuilder test/embedding seams. */
 	getToolTaskDependencies?(): ToolTaskDependencies;
-	/**
-	 * Admission of a sub-call of an admitted `lookup` or `execute` call, through the session's own tool gate. Absent,
-	 * the lookup tool is not registered (a tool that would refuse everything is not offered) and scripts get no tools.
-	 */
+	/** Admission of a sub-call of an admitted `lookup` or `execute` call, through the session's own tool gate. Absent, the lookup tool is not registered (a tool that would refuse everything is not offered) and scripts get no tools. */
 	admitNestedToolCall?: NestedCallAdmitter;
 	getRuntimeUpdateTool?(): ToolDefinition | undefined;
 	getSelfCompactTool?(): ToolDefinition | undefined;
 	getProactivityTool?(): ToolDefinition | undefined;
-	/**
-	 * The lane tools the session's standing is given: a root's routine, bot, channel reply and plan, a bot's `task_watch`
-	 * and `plan`; a lane whose tool is not open is absent. The builder offers each the access policy allows, by its name.
-	 */
+	/** The lane tools the session's standing is given: a root's routine, bot, channel reply and plan, a bot's `task_watch` and `plan`; a lane whose tool is not open is absent. The builder offers each the access policy allows, by its name. */
 	getBackgroundLaneTools?(): readonly ToolDefinition[];
 	/** Lazily resolve durable image storage only for a persisted/configured session. */
 	getSessionImageStore(): Pick<SessionImageStore, "retainContent"> | undefined;
@@ -464,7 +454,6 @@ export interface RuntimeBuilderDeps
 	getSelfCompactionView?(): SelfCompactionView;
 	/** Under ICM, what the provider wire carries instead of the rebuilt session context; undefined otherwise. */
 	getContinuousChatAudit?(): ContinuousChatAudit | undefined;
-	/** Goal-tool state accessors. */
 	getGoalStateSnapshot(): GoalState | undefined;
 	getOrdinaryOpeningEntryId?(): string | undefined;
 	initiativeEdits?(): import("./models/initiative-proof.ts").InitiativeEdits | undefined;
@@ -478,7 +467,6 @@ export interface RuntimeBuilderDeps
 	getCompletionRuleRefusal?(toolCallId: string): RuleHookRefusal | undefined;
 	/** Queue items the owner must decide (the session's owner items message). */
 	deliverToOwner?(items: readonly string[]): void;
-	/** System One semantic control plane controller. */
 	getSystemOneController?(): SystemOneController | undefined;
 	/** System One's configured on/off (independent of a missing credential or evaluator) and the choices it runs on. */
 	readonly systemOne?: { readonly enabled: boolean; readonly source?: SystemOneSessionSource };
@@ -493,7 +481,6 @@ export interface RuntimeBuilderDeps
 		AskQuestionToolOptions,
 		"isHandoff" | "getRequestText" | "consultStrongerModel" | "recordOwnerFollowUp"
 	>;
-	/** Diagnostic readiness gate for adaptive runtime components. */
 	getAdaptiveReadiness?(): AdaptiveRuntimeReadiness | undefined;
 	/** Record an edge grant the model cited from the operator's own words (goal grant_edge). */
 	grantEdgeFromInstructions?(grant: {
@@ -537,11 +524,9 @@ export interface RuntimeBuilderDeps
 	getWorkerClaimSnapshot(taskId: string, attemptId: string): WorkerClaimSnapshotPayload | undefined;
 	/** Exact attempt result only, never the task's currently selected generation. */
 	getWorkerResult?(attemptId: string): WorkerResultContract | undefined;
-	/** Confirm a managed dispatch's caller-stable canonical lane id was registered durably before the
-	 * goal binds it (`BackgroundLaneController.resolveManagedLaneId`). */
+	/** Confirm a managed dispatch's caller-stable canonical lane id was registered durably before the goal binds it (`BackgroundLaneController.resolveManagedLaneId`). */
 	resolveManagedLaneId(callerLaneId: string): string | undefined;
-	/** Model-fitness probe for the model_fitness tool. `toolCallId` is the idempotency token
-	 * for spawned-usage reportId — present only for the LLM tool-call path (see model-fitness.ts). */
+	/** Model-fitness probe for the model_fitness tool. `toolCallId` is the idempotency token for spawned-usage reportId — present only for the LLM tool-call path (see model-fitness.ts). */
 	runModelFitness(args: {
 		model: string;
 		trials?: number;
@@ -551,8 +536,7 @@ export interface RuntimeBuilderDeps
 	resolveCurationModelIfFit(): Model<Api> | undefined;
 	/** One-shot, tool-less LLM call — the reflex-brain interpreter rides this. */
 	runIsolatedCompletion(opts: IsolatedCompletionOptions): Promise<IsolatedCompletionResult>;
-	/** Roll reflex-brain spend into spawned-usage accounting. `reportId` is REQUIRED: every
-	 * caller derives a stable id from the work unit's identity so a retry cannot double-count. */
+	/** Roll reflex-brain spend into spawned-usage accounting. `reportId` is REQUIRED: every caller derives a stable id from the work unit's identity so a retry cannot double-count. */
 	addSpawnedUsage(
 		usage: Usage,
 		opts: { label?: string; sourceSessionId?: string; reportId: string },
@@ -584,10 +568,7 @@ interface RuntimeToolAccessPolicy {
 }
 
 export type { RuntimeReloadOptions };
-/**
- * Owns the tool-registry build and the self-modification-safe extension reload extracted from
- * {@link AgentSession}. See the module header for the snapshot-ownership and host-binding boundaries.
- */
+/** Owns the tool-registry build and the self-modification-safe extension reload extracted from {@link AgentSession}. See the module header for the snapshot-ownership and host-binding boundaries. */
 export class RuntimeBuilder {
 	/** The canonical host-only source and exact-value redactor shared with model request boundaries. */
 	get credentialExposureBoundary(): CredentialExposureBoundary {
@@ -750,11 +731,7 @@ export class RuntimeBuilder {
 			reason: `Dangerous script "${script.name}" requires host authorization.`,
 		};
 	}
-	/**
-	 * Resolve the construction and activation policy once for a runtime generation. This is the
-	 * UAC choke point: callers must consult it before invoking a tool factory, not merely before
-	 * placing an already-created definition in the live registry.
-	 */
+	/** Resolve the construction and activation policy once for a runtime generation. This is the UAC choke point: callers must consult it before invoking a tool factory, not merely before placing an already-created definition in the live registry. */
 	private _toolAccessRules(live = false) {
 		const historyCompanions = this.deps.standing.ownsHistory && !this.deps.getOrchestrationProfile?.();
 		const grantedExtensionTools = this._workerExtensionToolNames;
@@ -815,12 +792,7 @@ export class RuntimeBuilder {
 			},
 		};
 	}
-	/**
-	 * Read-only: why each tool this runtime decided on is not on its active surface, as each rule decided it: the access
-	 * policy, a setting that switches the tool off, the model capability filter (for the session model, and for the
-	 * routed model while a routed turn runs), and profile grants no registered tool binds. A run's tool manifest keeps
-	 * those its requests did not offer.
-	 */
+	/** Read-only: why each tool this runtime decided on is not on its active surface, as each rule decided it: the access policy, a setting that switches the tool off, the model capability filter (for the session model, and for the routed model while a routed turn runs), and profile grants no registered tool binds. A run's tool manifest keeps those its requests did not offer. */
 	getToolOmissions(): readonly ToolDecision[] {
 		return [
 			...this._capabilityOmissions,
@@ -1046,15 +1018,38 @@ export class RuntimeBuilder {
 		const next = this._computeLaneTools(toolAccess.allows, this._baseToolDefinitions, this._backgroundLaneToolNames);
 		this._backgroundLaneToolNames = next.laneNames;
 	}
-	private _pruneToolSurface(prevDefs: Map<string, ToolDefinitionEntry>, denied: ReadonlySet<object>): void {
+	private _pruneToolSurface(
+		prevDefs: Map<string, ToolDefinitionEntry>,
+		denied: ReadonlySet<object>,
+		assertCurrent = () => {},
+	): void {
 		const { _toolDefinitions: d, _toolRegistry: r, _toolPromptSnippets: s, _toolPromptGuidelines: g } = this;
 		const a = this.deps.getAgent();
-		const res = pruneToolSurfaceAfterPolicyDrift(d, r, s, g, a.state.tools, prevDefs, denied, (n) =>
+		const p = a.state.tools;
+		const { tools, hasError, error, ...m } = pruneToolSurfaceAfterPolicyDrift(d, r, s, g, p, prevDefs, denied, (n) =>
 			this._isToolAllowedAtRuntime(n),
 		);
-		const { tools, hasError, error, ...m } = res;
 		Object.assign(this, m);
 		a.state.tools = tools;
+		const requested = this.deps.getRequestedActiveToolNames();
+		const changed =
+			tools.length !== p.length || m._toolPromptSnippets.size !== s.size || m._toolPromptGuidelines.size !== g.size;
+		try {
+			this.deps.setActiveToolsByName(
+				tools.map((t) => t.name),
+				assertCurrent,
+			);
+			this.deps.setRequestedActiveToolNames(requested);
+		} catch (cause) {
+			assertCurrent();
+			a.state.tools = [];
+			a.state.systemPrompt = "";
+			this.deps.setBaseSystemPrompt("");
+			this.deps.setRequestedActiveToolNames(requested);
+			this.deps.onSafetyRemoval?.("policy-drift tool surface clear");
+			throw cause;
+		}
+		if (changed) this.deps.onSafetyRemoval?.("policy-drift tool surface prune");
 		if (hasError) throw error;
 	}
 	refreshToolRegistry(options?: {
@@ -1071,15 +1066,6 @@ export class RuntimeBuilder {
 		const derivedFilter = profileFilter.deriveToolProfileFilter();
 		const filterChanged = !profileFilter.areToolProfileFiltersEqual(currentFilter, derivedFilter);
 		const runner = this.deps.getExtensionRunner();
-		const preDeniedOwners = runner.getDeniedExtensionOwners();
-		const hasDeniedTool = [...this._toolDefinitions.values()].some((e) => e.owner && preDeniedOwners.has(e.owner));
-		const mustRebuild = this._policyRebuildPending;
-		if (options?.reconcileIfChanged && !filterChanged && !hasDeniedTool && !mustRebuild) return;
-		this._policyRebuildPending = false;
-		if (filterChanged) {
-			this.deps.setToolProfileFilter(derivedFilter);
-			this._toolSurfaceNeedsRebuild = true;
-		}
 		const agent = this.deps.getAgent();
 		const prev = {
 			baseDefs: this._baseToolDefinitions,
@@ -1097,7 +1083,20 @@ export class RuntimeBuilder {
 			baseSysPrompt: this.deps.getBaseSystemPrompt(),
 			requested: this.deps.getRequestedActiveToolNames(),
 		};
+		let preDeniedOwners = new Set<object>();
+		let preFailed = false;
 		try {
+			const inspected = runner.inspectDeniedExtensionOwners();
+			preDeniedOwners = inspected.denied;
+			preFailed = inspected.hasError;
+			if (preFailed) throw inspected.error;
+			const hasDeniedTool = [...this._toolDefinitions.values()].some((e) => e.owner && preDeniedOwners.has(e.owner));
+			if (options?.reconcileIfChanged && !filterChanged && !hasDeniedTool && !this._policyRebuildPending) return;
+			this._policyRebuildPending = false;
+			if (filterChanged) {
+				this.deps.setToolProfileFilter(derivedFilter);
+				this._toolSurfaceNeedsRebuild = true;
+			}
 			const previousRegistryNames = new Set(prev.registry.keys());
 			const previousActiveToolNames = mapToolNamesForPlatform(this.requestedTools);
 			const toolAccess = this._createToolAccessPolicy();
@@ -1195,11 +1194,10 @@ export class RuntimeBuilder {
 				? mapToolNamesForPlatform(options.activeToolNames)
 				: [...previousActiveToolNames];
 			const nextActiveToolNames = requestedBase.filter((name) => isAllowedTool(name));
-			if (this.deps.getSettingsManager().getEdgeSettings().mode === "yolo") {
+			if (this.deps.getSettingsManager().getEdgeSettings().mode === "yolo")
 				for (const name of ["bash", "write", "edit", "delegate"])
 					if (toolRegistry.has(name) && isAllowedTool(name) && !nextActiveToolNames.includes(name))
 						nextActiveToolNames.push(name);
-			}
 			const persistentAutoActivated: string[] = [];
 			if (!allowedToolNames && options?.includeAllExtensionTools)
 				for (const tool of wrappedExtensionTools) persistentAutoActivated.push(tool.name);
@@ -1248,10 +1246,14 @@ export class RuntimeBuilder {
 			this.deps.setRequestedActiveToolNames([...new Set([...requestedBase, ...persistentAutoActivated])]);
 			options?.assertCommitted?.();
 			const postFilter = profileFilter.deriveToolProfileFilter();
-			const postDenied = runner.getDeniedExtensionOwners();
+			const postInspection = runner.inspectDeniedExtensionOwners();
+			if (postInspection.hasError) {
+				for (const owner of postInspection.denied) preDeniedOwners.add(owner);
+				throw postInspection.error;
+			}
 			const drifted =
 				!profileFilter.areToolProfileFiltersEqual(derivedFilter, postFilter) ||
-				[...postDenied].some((owner) => !preDeniedOwners.has(owner));
+				[...postInspection.denied].some((owner) => !preDeniedOwners.has(owner));
 			if (drifted) {
 				if (options?.reconcileIfChanged)
 					throw new Error("Tool policy changed during corrective refresh; unstable runtime generation.");
@@ -1274,14 +1276,17 @@ export class RuntimeBuilder {
 			this.deps.setRequestedActiveToolNames(prev.requested);
 			this.deps.setUnboundToolGrantWarnings([...prev.warnings]);
 			const postFilter = profileFilter.deriveToolProfileFilter();
-			const deniedOwners = runner.getDeniedExtensionOwners();
+			const { denied: deniedOwners, hasError: ownerHasError } = preFailed
+				? { denied: preDeniedOwners, hasError: true }
+				: runner.inspectDeniedExtensionOwners();
+			for (const owner of preDeniedOwners) deniedOwners.add(owner);
 			const postChanged = !profileFilter.areToolProfileFiltersEqual(currentFilter, postFilter);
-			if (postChanged || deniedOwners.size > 0) {
+			if (postChanged || deniedOwners.size > 0 || ownerHasError || this._toolSurfaceNeedsRebuild) {
 				if (postChanged || !profileFilter.areToolProfileFiltersEqual(derivedFilter, postFilter))
 					this.deps.setToolProfileFilter(postFilter);
 				this._toolSurfaceNeedsRebuild = true;
 				this._policyRebuildPending = postChanged && !options?.reconcileIfChanged;
-				this._pruneToolSurface(prev.defs, deniedOwners);
+				this._pruneToolSurface(prev.defs, deniedOwners, assertCurrent);
 			} else if (filterChanged) this.deps.setToolProfileFilter(currentFilter);
 			throw error;
 		}
@@ -1321,13 +1326,8 @@ export class RuntimeBuilder {
 		snapshot: ReloadRuntimeSnapshot,
 		options?: { skipProviders?: boolean; skipSettings?: boolean; assertCurrent?: () => void },
 	): void {
-		const preservedSettings = options?.skipSettings
-			? true
-			: Boolean(
-					this.deps
-						.getSettingsManager()
-						.restoreReloadSnapshot(snapshot.settings, { preserveRuntimeProfiles: true }),
-				);
+		if (!options?.skipSettings)
+			this.deps.getSettingsManager().restoreReloadSnapshot(snapshot.settings, { preserveRuntimeProfiles: true });
 		if (!options?.skipProviders) this.deps.getModelRegistry().restoreReloadSnapshot(snapshot.modelRegistry);
 		this.deps.profileFilter().restoreReloadSnapshot(snapshot.profileFilter);
 		const restoredFilter = snapshot.toolProfileFilter
@@ -1358,35 +1358,31 @@ export class RuntimeBuilder {
 		this.deps.setBaseSystemPrompt(snapshot.baseSystemPrompt);
 		this.deps.getSessionManager().branch(snapshot.sessionLeafId);
 		this.deps.extensionBinding().applyExtensionBindings(snapshot.extensionRunner);
-		if (preservedSettings) {
-			const profileFilter = this.deps.profileFilter();
-			const derivedFilter = profileFilter.deriveToolProfileFilter();
-			const filterChanged = !profileFilter.areToolProfileFiltersEqual(restoredFilter, derivedFilter);
-			const deniedOwners = snapshot.extensionRunner.getDeniedExtensionOwners();
-			if (filterChanged || deniedOwners.size > 0) {
-				if (filterChanged) this.deps.setToolProfileFilter(derivedFilter);
-				this._toolSurfaceNeedsRebuild = true;
-				this._pruneToolSurface(snapshot.toolDefinitions, deniedOwners);
-				this.refreshToolRegistry({
-					activeToolNames: snapshot.requestedActiveToolNames,
-					assertCurrent: options?.assertCurrent ?? (() => {}),
-				});
-			}
+		const profileFilter = this.deps.profileFilter();
+		const derivedFilter = profileFilter.deriveToolProfileFilter();
+		const filterChanged = !profileFilter.areToolProfileFiltersEqual(restoredFilter, derivedFilter);
+		const ownerCheck = snapshot.extensionRunner.inspectDeniedExtensionOwners();
+		if (filterChanged || ownerCheck.denied.size > 0 || ownerCheck.hasError || this._toolSurfaceNeedsRebuild) {
+			if (filterChanged) this.deps.setToolProfileFilter(derivedFilter);
+			this._toolSurfaceNeedsRebuild = true;
+			this._pruneToolSurface(snapshot.toolDefinitions, ownerCheck.denied, options?.assertCurrent);
+			if (ownerCheck.hasError) throw ownerCheck.error;
+			this.refreshToolRegistry({
+				activeToolNames: snapshot.requestedActiveToolNames,
+				assertCurrent: options?.assertCurrent ?? (() => {}),
+			});
 		}
 	}
 	private _doctorReloadRuntime(): void {
 		assertNoExtensionReloadErrors(this.deps.getResourceLoader().getExtensions().errors, "doctor");
 		const missingActiveTools = this.deps.getActiveToolNames().filter((name) => !this._toolRegistry.has(name));
-		if (missingActiveTools.length > 0) {
+		if (missingActiveTools.length > 0)
 			throw new Error(
 				`Extension reload failed doctor: active tool(s) missing after reload: ${missingActiveTools.join(", ")}`,
 			);
-		}
-		for (const tool of this.deps.getAgent().state.tools) {
-			if (!this._toolDefinitions.has(tool.name)) {
+		for (const tool of this.deps.getAgent().state.tools)
+			if (!this._toolDefinitions.has(tool.name))
 				throw new Error(`Extension reload failed doctor: tool ${tool.name} missing from definition registry`);
-			}
-		}
 		this.deps.createAgentContextSnapshot();
 		this.deps.getContextUsage();
 	}
@@ -2606,6 +2602,7 @@ export class RuntimeBuilder {
 			const filterChanged = !profileFilter.areToolProfileFiltersEqual(prevFilter, nextFilter);
 			const prev = new Set(extensions.map((ext) => ext.path));
 			this.deps.setToolProfileFilter(nextFilter);
+			if (filterChanged) this._toolSurfaceNeedsRebuild = true;
 			try {
 				const plans = profileFilter.planReconciledExtensions({
 					candidates,
@@ -2641,7 +2638,10 @@ export class RuntimeBuilder {
 				}
 				this.deps.notifyExtensionsChanged();
 			} catch (err) {
-				this.deps.setToolProfileFilter(prevFilter);
+				const derived = profileFilter.deriveToolProfileFilter();
+				const changed = !profileFilter.areToolProfileFiltersEqual(prevFilter, derived);
+				this.deps.setToolProfileFilter(changed ? derived : prevFilter);
+				if (changed) this._toolSurfaceNeedsRebuild = true;
 				throw err;
 			}
 		});
@@ -2679,10 +2679,7 @@ export class RuntimeBuilder {
 	previewTaskAutomationContext(): TaskAutomationContextPlan {
 		return this._taskAutomationAdapter.previewContext();
 	}
-	/**
-	 * Whether executing the call reaches the edge again with no call: a `task_automation` run of a dangerous automation
-	 * passes its toolkit authorizer (`enforceEdgeOperation`), which holds it once more on a remote-owner run.
-	 */
+	/** Whether executing the call reaches the edge again with no call: a `task_automation` run of a dangerous automation passes its toolkit authorizer (`enforceEdgeOperation`), which holds it once more on a remote-owner run. */
 	holdsAgainAtExecution(call: { readonly toolName: string; readonly args: unknown }): boolean {
 		if (call.toolName !== "task_automation" || typeof call.args !== "object" || call.args === null) return false;
 		const { action, name } = call.args as { action?: unknown; name?: unknown };

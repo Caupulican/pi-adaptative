@@ -5,24 +5,39 @@ import { canonicalizeParentPath, canonicalizePath } from "../utils/paths.ts";
 import type { ResourceProfileKind, ResourceProfileLookupOptions } from "./settings/settings-schema.ts";
 import { CONFIG_DIR_NAME, getBundledExtensionsDir } from "./storage/runtime-config.ts";
 
-/** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
+export interface ResourcePolicyEvaluator {
+	isExplicitlyDisabled(resourcePath: string, baseDir?: string | readonly string[]): boolean;
+	isAllowed(resourcePath: string, baseDir?: string | readonly string[]): boolean;
+}
+type PathMemo = Map<string, string>;
+function memoCanon(path: string, memo?: PathMemo, parent = false): string {
+	const fn = parent ? canonicalizeParentPath : canonicalizePath;
+	if (!memo) return fn(path);
+	const key = parent ? `\0p:${path}` : path;
+	let hit = memo.get(key);
+	if (hit === undefined) {
+		hit = fn(path);
+		memo.set(key, hit);
+	}
+	return hit;
+}
 export interface ExtensionImportAuthoritySettingsSource {
 	getActiveResourceProfileNames(): string[];
 	hasExplicitActiveResourceProfileSelection?(): boolean;
+	createResourcePolicyEvaluator?(k: ResourceProfileKind, o?: ResourceProfileLookupOptions): ResourcePolicyEvaluator;
 	isResourceAllowedByProfile(
-		kind: ResourceProfileKind,
-		resourcePath: string,
-		baseDir?: string | readonly string[],
-		options?: ResourceProfileLookupOptions,
+		k: ResourceProfileKind,
+		p: string,
+		b?: string | readonly string[],
+		o?: ResourceProfileLookupOptions,
 	): boolean;
 	isResourceExplicitlyDisabled(
-		kind: ResourceProfileKind,
-		resourcePath: string,
-		baseDir?: string | readonly string[],
-		options?: ResourceProfileLookupOptions,
+		k: ResourceProfileKind,
+		p: string,
+		b?: string | readonly string[],
+		o?: ResourceProfileLookupOptions,
 	): boolean;
 }
-
 /** Resolve all applicable profile match base directories for a resource path (including project root and `.pi`). */
 export function resolveResourceProfileBaseDirs(
 	resourcePath: string,
@@ -32,6 +47,7 @@ export function resolveResourceProfileBaseDirs(
 		readonly cwd?: string;
 		readonly agentDir?: string;
 	} = {},
+	canon?: PathMemo,
 ): string[] {
 	const bases = new Set<string>();
 	const add = (dir: string | undefined) => {
@@ -40,7 +56,7 @@ export function resolveResourceProfileBaseDirs(
 	add(context.baseDir);
 	const projectDir = context.cwd ? resolve(context.cwd) : undefined;
 	const resolvedPath = resourcePath.startsWith("<") ? undefined : resolve(resourcePath);
-	const canonicalPath = resolvedPath ? canonicalizePath(resolvedPath) : undefined;
+	const canonicalPath = resolvedPath ? memoCanon(resolvedPath, canon) : undefined;
 	const inProject =
 		projectDir !== undefined &&
 		(context.scope === "project" ||
@@ -114,11 +130,11 @@ export function hasProfileExtensionImportAuthority(settingsManager: ExtensionImp
 	return settingsManager.getActiveResourceProfileNames().length > 0;
 }
 
-function uniquePathCandidates(resourcePath: string): string[] {
+function uniquePathCandidates(resourcePath: string, canon?: PathMemo): string[] {
 	if (resourcePath.startsWith("<")) return [resourcePath];
 	const resolvedPath = resolve(resourcePath);
 	return [
-		...new Set([resourcePath, resolvedPath, canonicalizeParentPath(resolvedPath), canonicalizePath(resolvedPath)]),
+		...new Set([resourcePath, resolvedPath, memoCanon(resolvedPath, canon, true), memoCanon(resolvedPath, canon)]),
 	];
 }
 
@@ -126,21 +142,36 @@ function mergeResourceBaseDirs(
 	candidatePath: string,
 	baseDir: string | readonly string[],
 	baseContext?: { readonly scope?: string; readonly cwd?: string; readonly agentDir?: string },
+	canon?: PathMemo,
 ): string | readonly string[] {
 	const merged = new Set<string>(
-		typeof baseDir === "string" ? (baseDir ? [resolve(baseDir)] : []) : baseDir.map((entry) => resolve(entry)),
+		typeof baseDir === "string" ? (baseDir ? [resolve(baseDir)] : []) : baseDir.map((e) => resolve(e)),
 	);
-	for (const base of resolveResourceProfileBaseDirs(candidatePath, {
-		baseDir: typeof baseDir === "string" ? baseDir || undefined : undefined,
-		scope: baseContext?.scope,
-		cwd: baseContext?.cwd,
-		agentDir: baseContext?.agentDir,
-	})) {
-		merged.add(base);
-	}
+	const ctx = { ...baseContext, baseDir: typeof baseDir === "string" ? baseDir || undefined : undefined };
+	for (const base of resolveResourceProfileBaseDirs(candidatePath, ctx, canon)) merged.add(base);
 	return merged.size > 0 ? [...merged] : baseDir;
 }
-
+function isCandidateDisabled(
+	settings: ExtensionImportAuthoritySettingsSource,
+	kind: ResourceProfileKind,
+	resourcePath: string,
+	baseDir: string | readonly string[],
+	baseContext?: { readonly scope?: string; readonly cwd?: string; readonly agentDir?: string },
+	options?: ResourceProfileLookupOptions,
+	ev?: ResourcePolicyEvaluator,
+	canon?: PathMemo,
+): boolean {
+	for (const candidate of uniquePathCandidates(resourcePath, canon)) {
+		const bases = mergeResourceBaseDirs(candidate, baseDir, baseContext, canon);
+		if (
+			ev
+				? ev.isExplicitlyDisabled(candidate, bases)
+				: settings.isResourceExplicitlyDisabled(kind, candidate, bases, options)
+		)
+			return true;
+	}
+	return false;
+}
 export function isResourceExplicitlyDisabledWithCanonical(
 	settings: ExtensionImportAuthoritySettingsSource,
 	kind: ResourceProfileKind,
@@ -149,19 +180,25 @@ export function isResourceExplicitlyDisabledWithCanonical(
 	baseContext?: { readonly scope?: string; readonly cwd?: string; readonly agentDir?: string },
 	options?: ResourceProfileLookupOptions,
 ): boolean {
-	for (const candidate of uniquePathCandidates(resourcePath)) {
-		if (
-			settings.isResourceExplicitlyDisabled(
-				kind,
-				candidate,
-				mergeResourceBaseDirs(candidate, baseDir, baseContext),
-				options,
-			)
-		) {
-			return true;
-		}
-	}
-	return false;
+	const ev = settings.createResourcePolicyEvaluator?.(kind, options);
+	return isCandidateDisabled(settings, kind, resourcePath, baseDir, baseContext, options, ev, new Map());
+}
+/** Hoisted per-pass resource allow check (shares profile evaluation and canonical path memo across a list). */
+export function createResourcePathAllower(
+	settings: ExtensionImportAuthoritySettingsSource,
+	kind: ResourceProfileKind,
+	baseContext?: { readonly scope?: string; readonly cwd?: string; readonly agentDir?: string },
+	options?: ResourceProfileLookupOptions,
+) {
+	const ev = settings.createResourcePolicyEvaluator?.(kind, options);
+	const canon: PathMemo = new Map();
+	return (resourcePath: string, baseDir: string | readonly string[] = ""): boolean => {
+		if (isCandidateDisabled(settings, kind, resourcePath, baseDir, baseContext, options, ev, canon)) return false;
+		const bases = mergeResourceBaseDirs(resourcePath, baseDir, baseContext, canon);
+		return ev
+			? ev.isAllowed(resourcePath, bases)
+			: settings.isResourceAllowedByProfile(kind, resourcePath, bases, options);
+	};
 }
 
 /** Single import-boundary policy shared by startup discovery, reconciliation, and live loading. */
@@ -173,26 +210,16 @@ export function isExtensionPathAllowedForImport(
 	options?: ResourceProfileLookupOptions,
 	baseContext?: { readonly scope?: string; readonly cwd?: string; readonly agentDir?: string },
 ): boolean {
-	if (
-		isResourceExplicitlyDisabledWithCanonical(
-			settingsManager,
-			"extensions",
-			extensionPath,
-			baseDir,
-			baseContext,
-			options,
-		)
-	) {
+	const ev = settingsManager.createResourcePolicyEvaluator?.("extensions", options);
+	const canon: PathMemo = new Map();
+	if (isCandidateDisabled(settingsManager, "extensions", extensionPath, baseDir, baseContext, options, ev, canon))
 		return false;
-	}
 	if (authority === "default-on") return true;
 	if (authority === "profile" && !hasProfileExtensionImportAuthority(settingsManager)) return false;
-	return settingsManager.isResourceAllowedByProfile(
-		"extensions",
-		extensionPath,
-		mergeResourceBaseDirs(extensionPath, baseDir, baseContext),
-		options,
-	);
+	const bases = mergeResourceBaseDirs(extensionPath, baseDir, baseContext, canon);
+	return ev
+		? ev.isAllowed(extensionPath, bases)
+		: settingsManager.isResourceAllowedByProfile("extensions", extensionPath, bases, options);
 }
 
 export function getExtensionImportPolicyDenial(
@@ -215,15 +242,7 @@ export function isResourcePathAllowedWithCanonical(
 	baseContext?: { readonly scope?: string; readonly cwd?: string; readonly agentDir?: string },
 	options?: ResourceProfileLookupOptions,
 ): boolean {
-	if (isResourceExplicitlyDisabledWithCanonical(settings, kind, resourcePath, baseDir, baseContext, options)) {
-		return false;
-	}
-	return settings.isResourceAllowedByProfile(
-		kind,
-		resourcePath,
-		mergeResourceBaseDirs(resourcePath, baseDir, baseContext),
-		options,
-	);
+	return createResourcePathAllower(settings, kind, baseContext, options)(resourcePath, baseDir);
 }
 
 export function denialForPathAndCanonical(

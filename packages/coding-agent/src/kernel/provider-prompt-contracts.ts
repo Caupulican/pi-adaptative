@@ -34,9 +34,7 @@ const COMMS_STATE_CLASS_LEAD = {
 	review: "Review",
 	plan: "Plan (the harness runs, retries and combines the steps, never poll)",
 } as const;
-
 type CommsStateClass = keyof typeof COMMS_STATE_CLASS_LEAD;
-
 /** Host state codes (`h CODE[,CODE]`) and error format (`err c= f= h= x=`). No semicolons in texts (join delimiter). */
 export const COMMS_STATE_GLOSSARY = {
 	QUEUED: ["pending", "dependencies, capacity or reservations not clear yet"],
@@ -92,7 +90,6 @@ function commsStateLine(stateClass: CommsStateClass): string {
 	const entries = Object.entries(COMMS_STATE_GLOSSARY).filter(([, [codeClass]]) => codeClass === stateClass);
 	return `- ${COMMS_STATE_CLASS_LEAD[stateClass]}: ${entries.map(([code, [, text]]) => `${code} ${text}`).join("; ")}.`;
 }
-
 /** Root prompt comms glossary (one line per state class; `plan` codes only while `plan` is active). */
 function commsGlossaryPrompt(plan: boolean): string {
 	const classes = (Object.keys(COMMS_STATE_CLASS_LEAD) as CommsStateClass[]).filter(
@@ -107,7 +104,6 @@ function commsGlossaryPrompt(plan: boolean): string {
 		`- Hints: ${COMMS_HINT_CODES.join(", ")}.`,
 	].join("\n");
 }
-
 /** Director role wording differing between root and bot (`directorRolePrompt`). */
 interface DirectorWords {
 	readonly role: string;
@@ -115,7 +111,6 @@ interface DirectorWords {
 	readonly writes: (configDir: string | undefined) => string;
 	readonly owns: string;
 }
-
 /** Root writes agent defs/instructions and handles approvals; bots write inside cwd (or `configDir`) with no live approvals. */
 const DIRECTOR_WORDS: Readonly<Record<"root" | "bot", DirectorWords>> = {
 	root: {
@@ -132,7 +127,6 @@ const DIRECTOR_WORDS: Readonly<Record<"root" | "bot", DirectorWords>> = {
 		owns: "integration, verification, security and every answer in this conversation",
 	},
 };
-
 /** Director role flags for sessions that can delegate (`root`, `delegationGate`, `writes`, `writesConfigDir`). */
 export interface DirectorRole {
 	readonly root: boolean;
@@ -295,11 +289,9 @@ export const WORKER_NO_SELF_REVIEW_RULE =
 /** The fields a report carries, as the report tool and the text envelope both name them. */
 const WORKER_REPORT_FIELDS_RULE =
 	"Finish by calling submit_report: status completed or blocked, summary (a few sentences), blockers, findings ([{ summary, confidence }] where confidence is 0..1), inconclusive, changes ([{ file, what }]), and, when the task lists requirement ids, one entry per id with the evidence you rely on; an unsettled item that belongs to one requirement goes in inconclusiveRequirements with that requirement's id, and only the others in inconclusive; list each check you ran and each file you changed. Calling it ends your task. A plain text answer is accepted but the host cannot check it.";
-
 /** The only way a write-capable worker without usable write/edit tools can change a file: actions in a text answer. */
 const WORKER_REPORT_ACTIONS_FALLBACK_RULE =
 	'Fallback when write/edit tools are unavailable: answer in text with STRICT JSON holding "summary", "status" and "actions": [{"op":"write","path":"<relative path>","content":"<full file content>"},{"op":"edit","path":"<relative path>","old":"<exact text>","new":"<replacement>"}].';
-
 /** Copy only host-printed receipt IDs; use checks: [] when none were printed. */
 const WORKER_REPORT_RECEIPTS_RULE =
 	"For submit_report.checks, copy only receipt IDs (c-...) printed by the host in your tool results or report request; never invent one and never rerun a command solely to get one. If no command receipts were printed, use checks: [].";

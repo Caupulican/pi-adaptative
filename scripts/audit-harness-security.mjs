@@ -31,7 +31,8 @@ import {
 } from "../packages/coding-agent/src/kernel/storage/bounded-file.ts";
 import {
 	classifyPosixShellInvocation,
-	tokenHasPosixExpansion,
+	possibleScriptRange,
+	tokenPosixExpansion,
 } from "../packages/coding-agent/src/kernel/tool-contracts/posix-shell-options.ts";
 import { pathContains } from "../packages/coding-agent/src/kernel/utils/paths.ts";
 import { stripAnsi } from "../packages/coding-agent/src/utils/ansi.ts";
@@ -2153,7 +2154,7 @@ function extractExecPayloads(command, segStart, segEnd, insideDouble, execDepth,
 				isRedirTarget: nextIsRedir,
 				hasQuote,
 				hasQuoteOrEscape,
-				unresolved: tokenHasPosixExpansion({ kind: "arg", value: text, raw }),
+				...tokenPosixExpansion({ kind: "arg", value: text, raw }),
 			});
 			nextIsRedir = false;
 			if (wordEndedByRedir) {
@@ -2196,24 +2197,19 @@ function extractExecPayloads(command, segStart, segEnd, insideDouble, execDepth,
 			const shellWords = [w];
 			for (let arg = readNextArg(); arg; arg = readNextArg()) shellWords.push(arg);
 			const inv = classifyPosixShellInvocation(
-				shellWords.map((word) => ({ value: word.text, unresolved: word.unresolved })),
+				shellWords.map((word) => ({ value: word.text, unresolved: word.unresolved, wordCountUncertain: word.wordCountUncertain })),
 			);
 			if (!inv || inv.kind === "query") return [];
 			const firstUnresolved = shellWords.findIndex((word, idx) => idx > 0 && word.unresolved);
-			const unresolvedOption =
-				inv.unresolved &&
-				(inv.kind !== "inline" ||
-					inv.scriptIndex === undefined ||
-					(firstUnresolved > 0 &&
-						(firstUnresolved < inv.scriptIndex || (firstUnresolved === inv.scriptIndex && inv.optionsOpen))));
-			if (unresolvedOption) {
+			const range = possibleScriptRange(inv, firstUnresolved, shellWords.length);
+			if (range) {
 				if (budget) {
 					budget.incomplete = true;
-					budget.unresolvedOption = true;
+					if (inv.optionsOpen) budget.unresolvedOption = true;
+					else budget.unresolvedWordCount = true;
 				}
-				const start = firstUnresolved > 0 ? firstUnresolved : 1;
 				const payloads = [];
-				for (let k = start; k < shellWords.length; k++) payloads.push(...asExecPayload(shellWords[k]));
+				for (let k = range.start; k <= range.end; k++) payloads.push(...asExecPayload(shellWords[k]));
 				return payloads;
 			}
 			return inv.kind === "inline" && inv.scriptIndex !== undefined ? asExecPayload(shellWords[inv.scriptIndex]) : [];
@@ -2962,7 +2958,9 @@ function auditPackageJson(cwdReal, coverage, findings) {
 						? `Script "${label}" had unresolved shell options and exceeded the command-substitution depth budget; inspection was incomplete (command omitted).`
 						: budget.unresolvedOption
 							? `Script "${label}" had unresolved shell options before the payload; exact option parsing was incomplete (command omitted).`
-							: `Script "${label}" exceeded command-substitution inspection budget; deeper substitutions were not inspected (command omitted).`;
+							: budget.unresolvedWordCount
+								? `Script "${label}" had unresolved shell operand expansion before the payload; exact script selection was incomplete (command omitted).`
+								: `Script "${label}" exceeded command-substitution inspection budget; deeper substitutions were not inspected (command omitted).`;
 				findings.push({
 					severity: "warning",
 					category: "incomplete-script-inspection",

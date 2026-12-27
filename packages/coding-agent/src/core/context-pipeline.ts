@@ -173,6 +173,8 @@ export interface ContextPipelineDeps {
 	recordCacheDecision?(decision: Omit<CacheDecisionRow, "sessionId" | "cwd">): void;
 	/** Issue the cache custody token for an admitted sent-prefix rewrite: the next request's break is priced. `lane` is the custody lane key; omitted, the foreground lane. */
 	sanctionCacheBreak?(kind: string, reason: string, target?: CustodyTarget): void;
+	/** Drop per-conversation cache custody state when a worker conversation is evicted. */
+	evictCustodyConversation?(conversation: string): void;
 	/** Root dir the host-keyed {@link FitnessStore} and per-session gc/artifact storage live under. */
 	getAgentDir(): string;
 	/** Workspace root, passed to the context-gc pass. */
@@ -306,6 +308,11 @@ export class ContextPipeline {
 	}
 	evictPathAliasConversation(conversationKey: string): void {
 		this._pathAliasRuntime?.evictConversation(conversationKey);
+		const sid =
+			this._workerContextPolicyLanes.get(conversationKey)?.sessionId ?? this.deps.getSessionManager().getSessionId();
+		this.deps.evictCustodyConversation?.(
+			conversationKey.includes("/") ? conversationKey : `${sid}/${conversationKey}`,
+		);
 	}
 
 	/** Session-scoped, filesystem-backed artifact store for first-capture-then-bound tool output (grep/find/run_toolkit_script -- see tool-output-artifacts.md). Lazily created and cached so every tool construction in this session shares one store instance. `packToolOutput()` registers a reference (the packing tool call's id) at pack time and fails closed, so packed artifacts are never prematurely collected. `releaseGcPackedArtifactReferences()` (called from `applyContextGc()`) hands that reference to the retained context original that still cites the artifact once context-gc packs the result out of live context (or releases it when no original is kept), and opportunistically reclaims now-unreferenced artifacts via `cleanup()`. Cross-session retention is enforced when either payload store is first used. Active sessions hold PID-marked leases; inactive stores are pruned by age, count, and bytes. A forked session inherits branch records (background tool task terminals) whose artifacts live in its ancestors' stores, so lookups read through to each ancestor session's artifacts directory, nearest first, on confirmed absence; every mutation stays on this session's store. The first lookup that reaches the ancestors leases their runs until disposal, the same first-use protection this session's own run gets; an ancestor's lease failure surfaces on that inherited lookup, never on this session's own writes. */

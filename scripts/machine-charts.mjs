@@ -17,12 +17,19 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { repoRoot as root } from "./lib/cli-flags.mjs";
+import { SESSION_REPLACEMENT_MACHINE } from "../packages/coding-agent/src/core/agent-session-runtime.ts";
+import { COMPACTION_OPERATION_MACHINE } from "../packages/coding-agent/src/core/compaction/compaction-operation.ts";
 import { WORKER_OUTCOME_MACHINE } from "../packages/coding-agent/src/core/delegation/worker-outcome-machine.ts";
+import { POLICY_SURFACE_MACHINE } from "../packages/coding-agent/src/core/extensions/lifecycle.ts";
 import { FLEET_STOP_MACHINE } from "../packages/coding-agent/src/core/fleet/fleet-admission-machine.ts";
+import { FOREGROUND_SUBMISSION_MACHINE } from "../packages/coding-agent/src/core/foreground-submission.ts";
+import { DEPLOY_BINDING_MACHINE } from "../packages/coding-agent/src/core/objective-execution/release-delivery.ts";
 import { PLAN_NODE_MACHINE } from "../packages/coding-agent/src/core/plan/plan-node-machine.ts";
 import { remoteJobDeliveryModel } from "../packages/coding-agent/src/core/remote/remote-job-delivery-model.ts";
 import { exploreGraph } from "../packages/coding-agent/src/kernel/machine-model-explore.ts";
 import { projectMachine } from "../packages/coding-agent/src/kernel/machine-model.ts";
+import { outboxIdempotencyModel } from "../packages/coding-agent/src/kernel/outbox-model.ts";
+import { SEND_NOW_MACHINE } from "../packages/coding-agent/src/modes/interactive/queued-message-controller.ts";
 
 const outputDir = join(root, "docs/machines");
 
@@ -64,10 +71,21 @@ function listedCharts() {
 
 /** CI already has the exhaustive placer projection. The standalone command must compute it. */
 function chartFiles(projection = projectMachine(remoteJobDeliveryModel, exploreGraph(remoteJobDeliveryModel))) {
+	const outboxProjection = {
+		...projectMachine(outboxIdempotencyModel, exploreGraph(outboxIdempotencyModel)),
+		name: "outbox-idempotency",
+	};
 	const charts = [
 		{ machine: WORKER_OUTCOME_MACHINE, source: "packages/coding-agent/src/core/delegation/worker-outcome-machine.ts" },
 		{ machine: PLAN_NODE_MACHINE, source: "packages/coding-agent/src/core/plan/plan-node-machine.ts" },
 		{ machine: FLEET_STOP_MACHINE, source: "packages/coding-agent/src/core/fleet/fleet-admission-machine.ts" },
+		{ machine: FOREGROUND_SUBMISSION_MACHINE, source: "packages/coding-agent/src/core/foreground-submission.ts" },
+		{ machine: SEND_NOW_MACHINE, source: "packages/coding-agent/src/modes/interactive/queued-message-controller.ts" },
+		{ machine: DEPLOY_BINDING_MACHINE, source: "packages/coding-agent/src/core/objective-execution/release-delivery.ts" },
+		{ machine: POLICY_SURFACE_MACHINE, source: "packages/coding-agent/src/core/extensions/lifecycle.ts" },
+		{ machine: SESSION_REPLACEMENT_MACHINE, source: "packages/coding-agent/src/core/agent-session-runtime.ts" },
+		{ machine: COMPACTION_OPERATION_MACHINE, source: "packages/coding-agent/src/core/compaction/compaction-operation.ts" },
+		{ machine: outboxProjection, source: "packages/coding-agent/src/kernel/outbox-model.ts (projection)" },
 		{
 			machine: projection,
 			source: "packages/coding-agent/src/core/remote/remote-job-delivery-model.ts (placer projection)",

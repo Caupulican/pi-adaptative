@@ -139,3 +139,28 @@ it("inspects nested shell payloads after unresolved POSIX option expansions", as
 	expect((await assess(`bash -c 'echo ok' *.ts`)).kind).toBe("none");
 	expect((await assess(`opts=-e; bash "$opts" -c 'echo ok'`)).kind).toBe("none");
 });
+
+it("bounds nested script candidates at the first argument that cannot disappear", async () => {
+	const backend = createNativeTaskDirectoryBackend();
+	const assess = (command: string) =>
+		assessCredentialExposureAsync("bash", { command }, process.cwd(), undefined, undefined, backend);
+	for (const operand of ["$e", '"$@"', `"\${arr[@]}"`, `"\${e:-$@}"`, "$a $b"]) {
+		for (const end of ["--", "-"]) {
+			const command = `bash -c ${end} ${operand} 'grep -r needle .'`;
+			expect((await assess(command)).kind, command).toBe("search");
+		}
+	}
+	for (const command of [
+		`bash -c -o $e 'grep -r needle .'`,
+		`bash -c -- "$e" 'grep -r needle .'`,
+		`bash -c - "$e" 'grep -r needle .'`,
+		`bash -c -- "\${e:-"hi"}" 'grep -r needle .'`,
+		`bash -c -- $a "$b" 'grep -r needle .'`,
+		`bash -- "$f" 'grep -r needle .'`,
+		`fish -c "$e" 'grep -r needle .'`,
+		`fish -- "$f" 'grep -r needle .'`,
+	]) {
+		const result = await assess(command);
+		expect(result.kind, command).toBe(command.includes("-o $e") ? "search" : "none");
+	}
+});

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
@@ -47,7 +47,11 @@ import {
 } from "../src/core/objective-execution/delivery-proof.ts";
 import { applyLocalCommitCharter } from "../src/core/objective-execution/local-commit-delivery.ts";
 import { ObjectiveExecutionController } from "../src/core/objective-execution/objective-execution-controller.ts";
-import { createRepoReleaseDelivery } from "../src/core/objective-execution/release-delivery.ts";
+import {
+	createRepoReleaseDelivery,
+	type TrustedDeployAdapter,
+	TrustedDeployAdapterRegistry,
+} from "../src/core/objective-execution/release-delivery.ts";
 import { emptyProjection } from "../src/core/orchestration/task-runtime-projection.ts";
 import { goalObjectiveId } from "../src/core/orchestration/work-state-projection.ts";
 import { DEFAULT_STEERING_POLICY, SystemOneSteeringPlane } from "../src/core/steering/index.ts";
@@ -2555,6 +2559,11 @@ it("R35 #1 handles slash conjunctions, article-named destinations, and slash-ref
 		"do not push to new/v1 or deploy to staging",
 		"do not push origin/main or deploy to staging",
 		"do not push to origin/release or deploy to staging",
+		"do not push to release/v1 or deploy to staging",
+		"do not push release/v1 or deploy to staging",
+		"do not push to the release/v1 or deploy to staging",
+		"do not push to origin release/v1 or deploy to staging",
+		"do not push origin release/v1 or deploy to staging",
 	]) {
 		const c = compile(prompt);
 		expect(c.git.push).toBe(false);
@@ -2609,10 +2618,19 @@ it("R35 #2 redacts scheme-relative query/hash creds, multi-@ SCP runs, comma-lis
 	const longPairs = Array.from({ length: 500 }, (_, i) => `k${i}:v${i}`).join(",");
 	const longSchemeRaw = ["https://", longPairs, ",", scp("user", "alpha,beta:gamma", "host:repo")].join("");
 	const longSchemeMsg = ["push failed ", longSchemeRaw].join("");
-	expect(sanitizeDeliveryEndpoint(longSchemeRaw)).toBe("https://host:repo");
-	expect(sanitizeDeliveryErrorText(longSchemeMsg, [longSchemeRaw])).toBe("push failed https://host:repo");
-	expect(sanitizeDeliveryErrorText(longSchemeMsg)).toBe("push failed https://host:repo");
+	expect(sanitizeDeliveryEndpoint(longSchemeRaw)).toBe("[REDACTED]");
+	expect(sanitizeDeliveryErrorText(longSchemeMsg, [longSchemeRaw])).toBe("push failed [REDACTED]");
+	expect(sanitizeDeliveryErrorText(longSchemeMsg)).toBe("push failed [REDACTED]");
 	expect(sanitizeDeliveryRegistry(longSchemeRaw)).toBe("");
+	const longSchemeValid = ["https://", longPairs, ",", scp("user", "alpha,beta:gamma", "host.invalid:8443/repo")].join(
+		"",
+	);
+	const longValidMsg = ["push failed ", longSchemeValid].join("");
+	expect(sanitizeDeliveryEndpoint(longSchemeValid)).toBe("https://host.invalid:8443/repo");
+	expect(sanitizeDeliveryErrorText(longValidMsg, [longSchemeValid])).toBe(
+		"push failed https://host.invalid:8443/repo",
+	);
+	expect(sanitizeDeliveryErrorText(longValidMsg)).toBe("push failed https://host.invalid:8443/repo");
 
 	const deepNested = ["https://one.invalid/".repeat(12), scp("user", "alpha?beta:gamma", "host:repo")].join("");
 	const deepMsg = ["push failed ", deepNested].join("");
@@ -2733,6 +2751,8 @@ it("R35 #7 reads deploy and observe fields once in createRepoReleaseDelivery dir
 			candidateUntrackedPaths: [],
 			attributedPaths: [],
 			release: execRel,
+			expectedDeployRevision: "rev-x1",
+			expectedArtifactDigest: "sha256:111",
 		});
 		expect(res.deploy).toEqual([
 			{
@@ -2740,11 +2760,219 @@ it("R35 #7 reads deploy and observe fields once in createRepoReleaseDelivery dir
 				detail: {
 					target: "staging",
 					deploymentId: "dep-x1",
-					deployedRevision: "rev-x1",
-					artifactDigest: "sha256:111",
 				},
 			},
 		]);
 		expect([idG2.count, depIdG2.count, revG2.count, digG2.count]).toEqual([1, 1, 1, 1]);
+	}
+});
+
+it("R37 redacts whole SCP spans across query, fragment, commas and nested schemes", () => {
+	const scp = (password: string, host = "host:repo") => ["user", ":", password, "@", host].join("");
+	const nested = ["https://", "u", ":1234?", "beta:gamma", "@two.invalid/repo"].join("");
+	const tails = [
+		scp("alpha?beta:gamma"),
+		scp("alpha#beta:gamma"),
+		scp("alpha?gamma"),
+		scp("alpha,beta?gamma"),
+		scp("alpha,beta:gamma"),
+		nested,
+	];
+	for (const repeat of [1, 2, 12]) {
+		for (const prefix of ["https://one.invalid/", "//one.invalid/"]) {
+			for (const tail of tails) {
+				const raw = [prefix.repeat(repeat), tail].join("");
+				const msg = ["push failed ", raw].join("");
+				for (const output of [
+					sanitizeDeliveryEndpoint(raw),
+					sanitizeDeliveryErrorText(msg, [raw]),
+					sanitizeDeliveryErrorText(msg),
+					sanitizeDeliveryRegistry(raw),
+				]) {
+					for (const secret of ["alpha", "beta", "gamma", "1234"]) expect(output).not.toContain(secret);
+				}
+			}
+		}
+	}
+	const multi = scp("alpha@beta:gamma,delta:epsilon");
+	for (const out of [
+		sanitizeDeliveryEndpoint(multi),
+		sanitizeDeliveryErrorText(multi, [multi]),
+		sanitizeDeliveryErrorText(multi),
+		sanitizeDeliveryRegistry(multi),
+	]) {
+		for (const secret of ["alpha", "beta", "gamma", "delta", "epsilon"]) expect(out).not.toContain(secret);
+	}
+	for (const prefix of ["https://one.invalid/pkg,", "//one.invalid/pkg,"]) {
+		for (const password of ["alpha,beta:gamma", "alpha?beta:gamma"]) {
+			const raw = prefix + scp(password);
+			expect(sanitizeDeliveryErrorText(raw)).toBe(`${prefix}host:repo`);
+			expect(sanitizeDeliveryEndpoint(raw)).toBe(`${prefix}host:repo`);
+			expect(sanitizeDeliveryErrorText(raw, [raw])).toBe(`${prefix}host:repo`);
+		}
+	}
+	const queryAuth = ["https://", "u", ":1234?", "beta,gamma:delta", "@host:repo"].join("");
+	for (const out of [sanitizeDeliveryEndpoint(queryAuth), sanitizeDeliveryErrorText(queryAuth)]) {
+		for (const secret of ["1234", "beta", "gamma", "delta"]) expect(out).not.toContain(secret);
+	}
+});
+
+it("R37 scans repeated closing-bracket username candidates with bounded work", () => {
+	for (const prefix of ["https://", ""]) {
+		const raw = [prefix, "a]".repeat(4000), "a", ":", "v", "@host:repo"].join("");
+		const start = Date.now();
+		for (const out of [
+			sanitizeDeliveryEndpoint(raw),
+			sanitizeDeliveryErrorText(raw, [raw]),
+			sanitizeDeliveryErrorText(raw),
+		]) {
+			expect(out).not.toContain("a:v");
+			expect(out).not.toContain("@");
+		}
+		expect(Date.now() - start).toBeLessThan(1000);
+	}
+});
+
+it("R37 binds deployment and single-use proof to the selected adapter registration", async () => {
+	const calls = new Map<string, [number, number]>();
+	const adapter = (id: string, revision = "revision"): TrustedDeployAdapter => {
+		const counts: [number, number] = [0, 0];
+		calls.set(id, counts);
+		return {
+			id,
+			targets: ["staging"],
+			async deploy() {
+				counts[0]++;
+				return { id: "deployment" };
+			},
+			async observe() {
+				counts[1]++;
+				return { deploymentId: "deployment", deployedRevision: revision };
+			},
+		};
+	};
+	const a = adapter("A"),
+		b = adapter("B");
+	const mutable = [adapter("static")];
+	const staticRelease = createRepoReleaseDelivery(tmpdir(), { adapters: mutable })!;
+	mutable.push(b);
+	await staticRelease.deploy!("staging");
+	expect(await staticRelease.proveDeploy!("staging")).toMatchObject({ deploymentId: "deployment" });
+	const registry = new TrustedDeployAdapterRegistry();
+	registry.register(a);
+	registry.register(b);
+	const release = createRepoReleaseDelivery(tmpdir(), { adapters: registry })!;
+	const charter = (adapterId?: string) =>
+		compileExecutionCharter({
+			objectiveId: "r37-bind",
+			initialGrants: {
+				release: {
+					deploy_targets: ["staging"],
+					...(adapterId === undefined ? {} : { deploy_adapters: [{ target: "staging", adapterId }] }),
+				},
+			},
+		});
+	const deliver = (adapterId?: string) =>
+		executeDelivery({ charter: charter(adapterId), candidateUntrackedPaths: [], attributedPaths: [], release });
+	expect((await deliver("B")).deploy).toEqual([
+		{ state: "proven", detail: { target: "staging", deploymentId: "deployment" } },
+	]);
+	expect(calls.get("A")).toEqual([0, 0]);
+	expect(calls.get("B")).toEqual([1, 1]);
+	for (const id of ["C", undefined])
+		expect((await deliver(id)).deploy).toMatchObject([{ state: "failed", error: "deploy_adapter_unavailable" }]);
+	await expect(release.proveDeploy!("staging", "B")).rejects.toThrow("deploy_proof_unavailable");
+	await release.deploy!("staging", "B");
+	await expect(release.proveDeploy!("staging", "A")).rejects.toThrow("deploy_binding_invalid");
+	await expect(release.proveDeploy!("staging", "B")).rejects.toThrow("deploy_proof_unavailable");
+	await release.deploy!("staging", "B");
+	const replacement = adapter("B");
+	registry.register(replacement);
+	await expect(release.proveDeploy!("staging", "B")).rejects.toThrow("deploy_binding_invalid");
+	expect(calls.get("B")).toEqual([0, 0]);
+	registry.register(adapter("B", ""));
+	const emptyRevision = await executeDelivery({
+		charter: charter("B"),
+		candidateUntrackedPaths: [],
+		attributedPaths: [],
+		release,
+		expectedDeployRevision: "revision",
+	});
+	expect(emptyRevision.deploy).toMatchObject([{ state: "failed", error: "deploy_revision_mismatch" }]);
+});
+
+it("R37 stale concurrent deployments cannot consume a newer binding", async () => {
+	let finish: ((value: { id: string }) => void) | undefined;
+	let first = true;
+	const release = createRepoReleaseDelivery(tmpdir(), {
+		adapters: [
+			{
+				id: "B",
+				targets: ["staging"],
+				deploy: async () => {
+					if (!first) return { id: "new" };
+					first = false;
+					return new Promise<{ id: string }>((resolve) => {
+						finish = resolve;
+					});
+				},
+				observe: async () => ({ deploymentId: "new" }),
+			},
+		],
+	})!;
+	const old = release.deploy!("staging", "B");
+	await release.deploy!("staging", "B");
+	const rejected = expect(old).rejects.toThrow("deploy_binding_invalid");
+	finish!({ id: "old" });
+	await rejected;
+	expect(await release.proveDeploy!("staging", "B")).toEqual({ target: "staging", deploymentId: "new" });
+});
+
+it("R37 releases package staging directories after pack or publish while retaining proof metadata", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-r37-package-"));
+	try {
+		writeFileSync(join(root, "package.json"), JSON.stringify({ name: "r37-fixture", version: "1.0.0" }));
+		const fakeNpm = join(root, "fake-npm.mjs"),
+			marker = join(root, "packed-dir");
+		writeFileSync(
+			fakeNpm,
+			[
+				'import { createHash } from "node:crypto";',
+				'import { readFileSync, writeFileSync } from "node:fs";',
+				'import { join } from "node:path";',
+				'const args = process.argv.slice(2), mode = readFileSync("mode", "utf8");',
+				'if (args[0] === "pack") {',
+				'  const dir = args[args.indexOf("--pack-destination") + 1];',
+				'  writeFileSync("packed-dir", dir);',
+				'  if (mode === "pack-fail") process.exit(1);',
+				'  writeFileSync(join(dir, "fixture.tgz"), "artifact");',
+				'  process.stdout.write(JSON.stringify([{ filename: "fixture.tgz" }]));',
+				'} else if (args[0] === "publish" && mode === "publish-fail") process.exit(1);',
+				'else if (args[0] === "view") process.stdout.write(JSON.stringify({ shasum: createHash("sha1").update("artifact").digest("hex"), integrity: "sha512-" + createHash("sha512").update("artifact").digest("base64") }));',
+			].join("\n"),
+		);
+		for (const mode of ["success", "pack-fail", "publish-fail"]) {
+			writeFileSync(join(root, "mode"), mode);
+			const release = createRepoReleaseDelivery(root, {
+				packageIntent: { packageName: "r37-fixture", version: "1.0.0", registry: "https://registry.invalid" },
+				npmCommand: [process.execPath, fakeNpm],
+			})!;
+			if (mode === "pack-fail") await expect(release.preparePublish!()).rejects.toThrow();
+			else {
+				const prepared = await release.preparePublish!();
+				expect(existsSync(readFileSync(marker, "utf8"))).toBe(true);
+				if (mode === "publish-fail") await expect(release.publish!()).rejects.toThrow();
+				else {
+					expect(await release.publish!()).toMatchObject({ id: prepared.id });
+					expect(await release.provePublish!(prepared.id)).toMatchObject({
+						publicationId: prepared.id,
+						integrity: prepared.integrity,
+					});
+				}
+			}
+			expect(existsSync(readFileSync(marker, "utf8"))).toBe(false);
+		}
+	} finally {
+		rmSync(root, { recursive: true, force: true });
 	}
 });

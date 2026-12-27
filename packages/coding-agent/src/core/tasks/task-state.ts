@@ -83,16 +83,13 @@ export class TaskStepsError extends Error {
 function isTaskStepStatus(value: unknown): value is TaskStepStatus {
 	return TASK_STEP_STATUSES.some((status) => status === value);
 }
-
 function isTaskStepPriority(value: unknown): value is TaskStepPriority {
 	return TASK_STEP_PRIORITIES.some((priority) => priority === value);
 }
-
 function hasOptionalString(record: Record<string, unknown>, key: string, maxLength: number): boolean {
 	const value = record[key];
 	return value === undefined || (typeof value === "string" && value.length <= maxLength);
 }
-
 function hasOptionalNormalizedString(record: Record<string, unknown>, key: string, maxLength: number): boolean {
 	const value = record[key];
 	return (
@@ -100,7 +97,6 @@ function hasOptionalNormalizedString(record: Record<string, unknown>, key: strin
 		(typeof value === "string" && value.length > 0 && value.length <= maxLength && value.trim() === value)
 	);
 }
-
 function isBoundedStringArray(value: unknown, maxItems: number, maxLength: number): value is readonly string[] {
 	return (
 		Array.isArray(value) &&
@@ -108,7 +104,6 @@ function isBoundedStringArray(value: unknown, maxItems: number, maxLength: numbe
 		value.every((item) => typeof item === "string" && item.length > 0 && item.length <= maxLength)
 	);
 }
-
 function isTaskStep(value: unknown): value is TaskStep {
 	if (!isPlainRecord(value)) return false;
 	return (

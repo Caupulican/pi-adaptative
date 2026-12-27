@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { CompactionPreparation, CompactionResult } from "../../kernel/compaction/compaction.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { getL2aPolicyRuntimePort } from "../../kernel/l2a-policy-ports.ts";
+import { defineMachine } from "../../kernel/machine-spec.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
 import type { UsageComponent } from "../../kernel/usage-components.ts";
 import type { EvidenceRetentionDecision } from "./evidence-retention-planner.ts";
@@ -29,6 +30,22 @@ type Phase =
 	| { kind: "generating" | "applying"; journal: OpenTransaction; checkpoint?: Checkpoint }
 	| { kind: "committed"; journal: OpenTransaction; checkpoint: Checkpoint }
 	| { kind: "finalized"; checkpoint?: Checkpoint };
+type CompactionPhase = Phase["kind"];
+const COMPACTION_TRANSITIONS = {
+	admitted: { prepare: "preparing", finish: "finalized" },
+	preparing: { generate: "generating", finish: "finalized" },
+	generating: { generate: "generating", begin_apply: "applying", finish: "finalized" },
+	applying: { commit: "committed", finish: "finalized" },
+	committed: { generate: "generating", finish: "finalized" },
+	finalized: {},
+} as const satisfies Record<CompactionPhase, Partial<Record<string, CompactionPhase>>>;
+type CompactionEvent = { [P in CompactionPhase]: keyof (typeof COMPACTION_TRANSITIONS)[P] }[CompactionPhase];
+export const COMPACTION_OPERATION_MACHINE = defineMachine<CompactionPhase, CompactionEvent>({
+	name: "compaction-operation",
+	states: Object.keys(COMPACTION_TRANSITIONS) as CompactionPhase[],
+	initial: "admitted",
+	transitions: COMPACTION_TRANSITIONS,
+});
 
 /** Admission needs the durable change, while foreground recovery needs the next turn decision. */
 export interface AutomaticCompactionDecision {
@@ -86,26 +103,29 @@ export class CompactionOperation {
 		return { checkpointId: this.checkpoint?.latestCompactionEntryId, continueTurn, skipReason };
 	}
 	assertCurrent(): void {
-		if (this.signal.aborted || this.phase.kind === "finalized") throw new Error("Compaction cancelled");
+		if (this.signal.aborted || !COMPACTION_OPERATION_MACHINE.can(this.phase.kind, "finish"))
+			throw new Error("Compaction cancelled");
 		this.assertScope();
 		this.assertBranch();
 		if (this.signal.aborted) throw new Error("Compaction cancelled");
 	}
 	prepare(): void {
 		this.assertCurrent();
-		if (this.phase.kind !== "admitted") throw new Error("Compaction already prepared");
-		this.phase = { kind: "preparing" };
+		const kind = COMPACTION_OPERATION_MACHINE.next(this.phase.kind, "prepare");
+		if (kind !== "preparing") throw new Error("Compaction already prepared");
+		this.phase = { kind };
 	}
 	generate({ firstKeptEntryId, tokensBefore, summarizerInputTokens }: Preparation): void {
 		this.assertCurrent();
 		const prior = this.phase;
+		if (COMPACTION_OPERATION_MACHINE.next(prior.kind, "generate") !== "generating")
+			throw new Error("Compaction has no current preparation");
 		// A threshold retry may follow an insufficient checkpoint. Its commit remains authoritative until replaced.
 		if (prior.kind === "committed") {
 			this.phase = { ...prior, kind: "generating" };
 			return;
 		}
 		if (prior.kind === "generating") return;
-		if (prior.kind !== "preparing") throw new Error("Compaction has no current preparation");
 		const journal = { compactionId: randomUUID(), startedAt: Date.now() };
 		// Persisted-entry observers can close the session before either append returns.
 		this.manager.appendCompactionStart(
@@ -124,25 +144,23 @@ export class CompactionOperation {
 			summarizerInputTokens: summarizerInputTokens ?? null,
 		}));
 	}
-
 	/** Capture this exact application for the journal's synchronous commit callback. */
 	beginApply(applied: CompactionResult, result = applied): (entryId: string) => void {
 		this.assertCurrent();
 		const prior = this.phase;
-		if (prior.kind !== "generating") throw new Error("Compaction has no current result to apply");
+		if (COMPACTION_OPERATION_MACHINE.next(prior.kind, "begin_apply") !== "applying" || prior.kind !== "generating")
+			throw new Error("Compaction has no current result to apply");
 		const applying = { ...prior, kind: "applying" as const };
 		this.phase = applying;
 		return (entryId) => {
 			if (this.phase !== applying) return;
+			const kind = COMPACTION_OPERATION_MACHINE.next(this.phase.kind, "commit");
+			if (kind !== "committed") return;
 			this.usageComponents.length = 0;
 			this.phase = {
-				kind: "committed",
+				kind,
 				journal: applying.journal,
-				checkpoint: {
-					latestCompactionEntryId: entryId,
-					applied,
-					result,
-				},
+				checkpoint: { latestCompactionEntryId: entryId, applied, result },
 			};
 		};
 	}
@@ -151,9 +169,10 @@ export class CompactionOperation {
 	}
 	finish(outcome: "success" | "failure" | "cancelled", error?: unknown): void {
 		const prior = this.phase;
-		if (prior.kind === "finalized") return;
+		const kind = COMPACTION_OPERATION_MACHINE.next(prior.kind, "finish");
+		if (kind !== "finalized") return;
 		// Claim the terminal before publication, even when a listener re-enters close() or publication fails.
-		this.phase = { kind: "finalized", checkpoint: this.checkpoint };
+		this.phase = { kind, checkpoint: this.checkpoint };
 		if (!("journal" in prior)) return;
 		const fallback = prior.checkpoint?.applied.deterministic;
 		const { terminalOutcome, terminalError, invalidSuccess, extra } =

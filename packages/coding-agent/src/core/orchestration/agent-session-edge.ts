@@ -153,7 +153,6 @@ function requireValidEdgeScope(scopeKey: unknown, kind: "grant" | "revoke"): str
 	}
 	return parsed.scopeKey;
 }
-
 /** The branch's edge grant and revoke records in order, from any reader of the session's history. */
 export function edgeRecordsOnBranch(reader: Pick<SessionManager, "getCustomEntriesOnBranch">): readonly SessionEntry[] {
 	return reader.getCustomEntriesOnBranch([EDGE_GRANT_CUSTOM_TYPE, EDGE_REVOKE_CUSTOM_TYPE]);
@@ -207,13 +206,11 @@ function thirdPartyRunOrigin(deps: Pick<SessionEdgeDeps, "getRunOrigin">): TurnO
 	const origin = deps.getRunOrigin?.();
 	return isThirdPartyOrigin(origin) ? origin : undefined;
 }
-
 /** The run's origin when the run in progress was opened from an owner channel (the owner's phone). */
 function remoteOwnerRunOrigin(deps: Pick<SessionEdgeDeps, "getRunOrigin">): TurnOriginRecord | undefined {
 	const origin = deps.getRunOrigin?.();
 	return isRemoteOwnerOrigin(origin) ? origin : undefined;
 }
-
 /** The grants a run opened from an owner channel uses: the owner's standing grants (typed `/edge allow` and `edge.thirdPartyAllow`) and the owner's answers to the edge prompt. Never a grant derived from words (one cited from instructions, or System One's reading of the owner's request), and never the defaulted `edge.allow` classes, which stand for the owner at the terminal. */
 export function remoteOwnerEdgeGrants(
 	deps: Pick<SessionEdgeDeps, "getEdgeRecords" | "getThirdPartySettingsAllow">,
@@ -281,7 +278,6 @@ const OWNER_DRAFT_FINAL_STATES: ReadonlySet<OutwardDraftState> = new Set([
 	"dismissed",
 	"expired",
 ]);
-
 /** How long a draft held on a remote-owner run waits for an answer, from `preparedAt`; derived, nothing is written. */
 export const OWNER_DRAFT_EXPIRY_MS = 24 * 60 * 60 * 1000;
 
@@ -336,7 +332,6 @@ function stringField(data: object, key: string): string | undefined {
 	const value = Reflect.get(data, key);
 	return typeof value === "string" && value.length > 0 ? value : undefined;
 }
-
 function decisionBy(data: object): OwnerDecisionByRecord | undefined {
 	const by: unknown = Reflect.get(data, "by");
 	if (typeof by !== "object" || by === null) return undefined;
@@ -369,7 +364,6 @@ function isOutwardDraftRecord(data: unknown): data is OutwardDraftRecord {
 		)
 	);
 }
-
 /** Each kept draft on `branch` with its state. A draft stays pending until the owner's own words follow it: the owner's run that answers them releases it by performing its operations (a recorded state), and once that run has ended a draft it did not perform is dismissed. `ownerRunLive` names whether the run in progress is the owner's (its latest owner words are still being answered). Owner-channel answers (`context`): a denial is final; a draft held on a remote-owner run expires `OWNER_DRAFT_EXPIRY_MS` after it was prepared; the latest approval is active while its delivery is still queued (no owner-channel entry with its `ref` on the branch and `isApprovalDeliveryPending(ref)`) or while the run that delivery opened and decided is the run in progress (a later run inheriting its origin does not count), and has lapsed otherwise, so the draft reads as it would without it. A state record of a state this build does not know is skipped, never thrown on. */
 export function outwardDraftStates(
 	branch: readonly SessionEntry[],
@@ -543,7 +537,6 @@ interface ThirdPartyRefusal {
 	readonly reason: string;
 	readonly correction: string;
 }
-
 function heldToolReason(head: string, operations: readonly EdgeOperation[], tail: string): string {
 	return boundedHeldLine(
 		head,
@@ -553,7 +546,6 @@ function heldToolReason(head: string, operations: readonly EdgeOperation[], tail
 		MAX_TOOL_FAILURE_DIAGNOSTIC_CHARS,
 	);
 }
-
 /** The prepared form of operations a run carrying a third party's words may not run: one durable draft and one owner notice (`prepareOutward`), and a tool result that says what was held and from whom (the bounded diagnostic) and how the owner releases it (the correction, shown as the record's next action). */
 function prepareOutward(
 	deps: SessionEdgeDeps,
@@ -584,7 +576,6 @@ function prepareOutward(
 		].join(" "),
 	};
 }
-
 /** The gate of a run that carries a third party's words, in front of every other edge rule (YOLO included: it is not a grant). The owner's own decisions are refused; outward operations run only under the owner's standing grants and are prepared otherwise. Deterministic: no model takes part. */
 async function enforceThirdPartyEdge(
 	deps: SessionEdgeDeps,
@@ -630,10 +621,8 @@ async function enforceThirdPartyEdge(
 	});
 	return { block: true, ...prepareOutward(deps, origin, toolName, ungranted, { toolName, args }) };
 }
-
 const REMOTE_OWNER_GATE = "remote-owner gate";
 const REMOTE_OWNER_ENDED = "the phone owner's authority ended";
-
 /** The live check of a remote-owner run: the owner channel that opened it must still hold the owner's authority. */
 function remoteOwnerEnded(
 	deps: SessionEdgeDeps,
@@ -647,7 +636,6 @@ function remoteOwnerEnded(
 		correction: "Stop and report what is left; the owner continues from the terminal or a new message.",
 	};
 }
-
 function remoteOwnerTypedOnly(deps: SessionEdgeDeps, toolName: string, why: string): ThirdPartyRefusal {
 	deps.noteToolRefusal?.({ tool: toolName, code: "remote-owner-typed-only", owner: REMOTE_OWNER_GATE, detail: why });
 	return {
@@ -655,7 +643,6 @@ function remoteOwnerTypedOnly(deps: SessionEdgeDeps, toolName: string, why: stri
 		correction: "Tell the owner what is needed; they do it at the terminal.",
 	};
 }
-
 /** Admits the call once when the owner approved exactly it from the owner channel for this run: the digest of the complete call equals an active approval's `callDigest`, the approval's delivery opened and decided the run in progress, and the draft has not expired. The approval is claimed for this call (`claimApprovedCall`) in the same synchronous step as the branch read, so a parallel call with the same arguments finds it claimed (`in-use`) and a repeat after the call started finds it released; `released` itself is written when the call's body starts, and a refusal by a later gate or a call the loop never starts frees the approval again. Arguments that cannot be tracked (not an object) or bound (not JSON data), and a call whose execution would be held again (`holdsAgainAtExecution`, read now: the automation may have changed since the hold), admit nothing: the call is held or refused. */
 function consumeOwnerApproval(
 	deps: Pick<SessionEdgeDeps, "getBranch" | "getLiveRun" | "claimApprovedCall" | "holdsAgainAtExecution">,
@@ -682,7 +669,6 @@ function consumeOwnerApproval(
 	}
 	return held;
 }
-
 /** The refusal of a call whose matching approval an identical call admitted earlier still holds. */
 function approvalInUse(deps: SessionEdgeDeps, toolName: string, held: "in-use" | "unrecorded"): ThirdPartyRefusal {
 	deps.noteToolRefusal?.({
@@ -704,7 +690,6 @@ function approvalInUse(deps: SessionEdgeDeps, toolName: string, held: "in-use" |
 					"Wait for that call's result. If it started, the approval is spent; if it never started, the approval admits this call when it is issued again.",
 			};
 }
-
 /** The hold of a remote-owner run: one durable draft bound to the complete call (when there is one), the session notice and the presentation on the owner's phone (`prepareOutward`), and a tool result that says what waits for approval. */
 function admitOrHoldForOwner(
 	deps: SessionEdgeDeps,
@@ -773,7 +758,6 @@ function admitOrHoldForOwner(
 				].join(" "),
 	};
 }
-
 /** The gate of a run opened from an owner channel (the owner's listed identity on a chat platform), in front of every other edge rule (YOLO included: it stands for the owner at the terminal). In order: the live check; the hardline and `edge.deny` patterns in every mode (a block refused, a confirmation held, never granted); the typed-only table and settings authority, refused; the operations the outward classifier names (destructive and conditional ones included) and the harness actions it does not classify, each against `remoteOwnerEdgeGrants`; the owner's approval of exactly this call, consumed once; otherwise a held draft. No confirmation handler and no owner follow-up take part, and no model decides. While the owner channel holds the owner's full authority (`isOwnerChannelFull`) the typed-only table, settings authority and unclassified actions refuse or hold nothing: the operations are the ones the terminal classifies (none past the boundary in YOLO), against the session's grants, and the boundary, the approval and the hold stay as they are. */
 async function enforceRemoteOwnerEdge(
 	deps: SessionEdgeDeps,
@@ -858,7 +842,6 @@ async function enforceRemoteOwnerEdge(
 	const refusal = admitOrHoldForOwner(deps, origin, toolName, ungranted, { toolName, args });
 	return refusal ? { block: true, ...refusal } : undefined;
 }
-
 /** Revoke a session or instruction grant; a settings grant is the machine's. Returns whether one was removed. */
 export function recordEdgeRevoke(deps: SessionEdgeDeps, edgeClass: EdgeClass, scopeKey?: string): boolean {
 	const validatedScope = requireValidEdgeScope(scopeKey, "revoke");
@@ -928,7 +911,6 @@ async function resolveEdgeConditions(
 	}
 	return withPurpose(operations, purpose);
 }
-
 /** Enforce the edge for one tool call. Ordinary work and granted classes pass; an ungranted class returns a refusal immediately. A call the owner's own run is allowed to make releases the pending drafts it performs. */
 export async function enforceSessionEdge(
 	deps: SessionEdgeDeps,

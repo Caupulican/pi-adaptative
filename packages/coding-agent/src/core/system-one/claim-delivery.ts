@@ -37,13 +37,11 @@ import { probabilityText } from "./semantic-evaluation-ledger.ts";
 import { type LadderOutcome, RESERVED_DECISION_KINDS, unsettledQuestionId } from "./unsettled-ladder.ts";
 
 const LEGACY_TOOL_BRIDGE_MAX_CALLS = 200;
-
 function requestsLegacyToolBridgeMutation(args: unknown): boolean {
 	if (!isRecordObject(args)) return false;
 	const tools = args.tools;
 	return Array.isArray(tools) && tools.some((tool) => tool === "edit" || tool === "write");
 }
-
 /** Read-only decoder for historical `python` toolBridge receipts on resumed sessions. */
 function readLegacyToolBridgeChangedPaths(args: unknown, details: unknown): readonly string[] {
 	if (!requestsLegacyToolBridgeMutation(args) || !isRecordObject(details)) return [];
@@ -99,7 +97,6 @@ export interface AnswerClaimScope {
 }
 
 const ANSWER_CLAIM_SCOPE_TEXT_LIMIT = 8_000;
-
 /** One bounded projection for extraction and fallback settlement; descriptive context never becomes a receipt. */
 export function projectAnswerClaimScope(
 	scope: AnswerClaimScope,
@@ -134,7 +131,6 @@ const COMMIT = /\bgit\b[^\n|;&]*\bcommit\b/;
 const PUSH = /\bgit\b[^\n|;&]*\bpush\b/;
 const PUBLISH = /\b(?:npm|pnpm|yarn|bun)\s+publish\b|\bcargo\s+publish\b|\btwine\s+upload\b|\bgh\s+release\s+create\b/;
 const GOAL_TOOLS: ReadonlySet<string> = new Set([LEGACY_GOAL_TOOL_NAME, ...GOAL_LIFECYCLE_TOOL_NAMES]);
-
 /** The requirement checks a goal completion reran, as its result's receipt reports them. */
 function goalCheckRuns(details: unknown): { passed: number; failed: number } | undefined {
 	if (!details || typeof details !== "object") return undefined;
@@ -145,20 +141,16 @@ function goalCheckRuns(details: unknown): { passed: number; failed: number } | u
 	const { passed, failed } = runs as { passed?: unknown; failed?: unknown };
 	return typeof passed === "number" && typeof failed === "number" ? { passed, failed } : undefined;
 }
-
 function countDelivery(counts: { succeeded: number; failed: number }, ok: boolean): void {
 	if (ok) counts.succeeded += 1;
 	else counts.failed += 1;
 }
-
 type VerificationCounts = ReturnType<typeof emptyClaimReceipts>["checks"];
-
 function countVerification(counts: VerificationCounts, passed: boolean): void {
 	if (passed) counts.passed += 1;
 	else counts.failed += 1;
 	counts.lastPassed = passed;
 }
-
 function acceptInvocation(seenRequests: Map<string, Set<string>>, requestId: string, callId: string): boolean {
 	const seen = seenRequests.get(requestId) ?? new Set<string>();
 	if (seen.has(callId)) return false;
@@ -166,7 +158,6 @@ function acceptInvocation(seenRequests: Map<string, Set<string>>, requestId: str
 	seenRequests.set(requestId, seen);
 	return true;
 }
-
 function acceptBackgroundVerification(seen: Set<string>, record: VerificationRecord, details: unknown): boolean {
 	if (!isRecordObject(details)) return false;
 	const taskId = record.originTaskId;
@@ -181,7 +172,6 @@ function acceptBackgroundVerification(seen: Set<string>, record: VerificationRec
 	seen.add(taskId);
 	return true;
 }
-
 /** A foreground check must follow the last change in a later request. A parallel sibling, background completion,
  * replayed count or earlier green check cannot attest to the current revision. Not serialized as a new receipt. */
 export class RevisionEvidence {
@@ -192,7 +182,6 @@ export class RevisionEvidence {
 	private readonly paths = new Set<string>();
 	private failed = false;
 	changes = 0;
-
 	beginRequest(): void {
 		this.round++;
 	}
@@ -523,7 +512,6 @@ export function mergeClaimReceipts(receipts: readonly ClaimReceipts[]): ClaimRec
 /** Cheap gate before spending a System One call: an answer that names none of the claim kinds claims none. */
 const CLAIM_VOCABULARY =
 	/\b(?:test|tests|tested|testing|check|checks|checked|typecheck|typechecks|typechecked|tsc|lint|lints|linted|linter|linting|build|builds|built|compile|compiles|compiled|verify|verified|verification|pass|passes|passed|passing|green|succeed|succeeds|succeeded|success|successful|successfully|clean|commit|committed|push|pushed|publish|published|released|created|updated|modified|changed|edited|wrote|written|fixed)\b/i;
-
 const CLAIM_KIND_VOCABULARY: Readonly<Record<ClaimKind, RegExp>> = {
 	tests_pass:
 		/\b(?:test|tests|tested|testing|verify|verified|verification|pass|passes|passed|passing|green|succeed|succeeds|succeeded|success|successful|successfully|clean)\b/i,
@@ -701,7 +689,6 @@ export const CLAIM_QUESTION_IDS: Readonly<Record<ClaimKind, string>> = {
 };
 
 type VerificationClaimProvenance = "current_success" | "historical_only" | "no_current_success";
-
 /**
  * The provenance System One settled on, read on P(the chosen option) at the consequential Choice floor: the
  * chosen provenance decides whether the model is told it misreported, so a false reading misleads it.
@@ -713,7 +700,6 @@ function settledVerificationClaimProvenance(answer: unknown): VerificationClaimP
 		return undefined;
 	return choiceAct(answer, choice, "consequential") === "act" ? choice : undefined;
 }
-
 function judgeDelivery(kind: ClaimKind, receipt: DeliveryReceipt, label: string): ClaimFinding | undefined {
 	if (receipt.succeeded > 0) return undefined;
 	if (receipt.failed > 0)
@@ -728,7 +714,6 @@ function judgeDelivery(kind: ClaimKind, receipt: DeliveryReceipt, label: string)
 		reason: `the answer says it ${label}; no ${label} command ran during this work`,
 	};
 }
-
 /**
  * Combine System One's settled "does the answer state X?" with the receipt for X. An answer System One could not
  * settle claims nothing here: acting on an unsettled reading would be inventing the claim.
@@ -783,7 +768,6 @@ function claimCorrectionPrompt(findings: readonly ClaimFinding[]): string {
 		"Correct the answer using the recorded results and the owner's instructions. State what happened and retract claims the results contradict.",
 	].join("\n");
 }
-
 /** What each claim kind asserts, as a statement System One can judge against the turn's own results. */
 const CLAIM_STATEMENTS: Readonly<Record<ClaimKind, string>> = {
 	tests_pass:
@@ -826,11 +810,9 @@ export interface AnswerClaimCheckerDeps {
 export class AnswerClaimChecker {
 	private readonly deps: AnswerClaimCheckerDeps;
 	private outageReported = false;
-
 	constructor(deps: AnswerClaimCheckerDeps) {
 		this.deps = deps;
 	}
-
 	/**
 	 * System One's settled reading of which claims the answer states, or undefined when nothing was checked
 	 * (no controller, no claim vocabulary, or System One unavailable, reported once).
@@ -865,7 +847,6 @@ export class AnswerClaimChecker {
 			return undefined;
 		}
 	}
-
 	/** The settled readings against the receipts of the work: code facts, no System One call. */
 	judge(
 		answers: Record<string, unknown>,
@@ -878,7 +859,6 @@ export class AnswerClaimChecker {
 			events ? collectClaimReceiptEvents(events, verifiedChecks) : collectClaimReceipts(messages, verifiedChecks),
 		);
 	}
-
 	/**
 	 * Every claim finding for an answer against the messages its work produced, or undefined when
 	 * nothing was checked.
@@ -893,7 +873,6 @@ export class AnswerClaimChecker {
 		const answers = await this.answers(finalAnswer, scope);
 		return answers ? this.judge(answers, messages, events, verifiedChecks) : undefined;
 	}
-
 	/**
 	 * Returns a correction only for a contradiction. Verification claims need mechanical evidence, so missing
 	 * verification evidence is reported directly. Other unsupported claims may be settled by the ladder.
@@ -939,7 +918,6 @@ export class AnswerClaimChecker {
 		}
 		return contradicted.length > 0 ? claimCorrectionPrompt(contradicted) : undefined;
 	}
-
 	/**
 	 * Blockers for a worker's report: claims its own transcript contradicts, and a verifier's "accepted"
 	 * with no passing test run behind it. A worker proposes; this is what the parent accepts on.

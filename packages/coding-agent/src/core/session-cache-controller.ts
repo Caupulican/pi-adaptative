@@ -74,10 +74,12 @@ export interface SessionCacheControllerDeps {
 	getContextUsage(): ContextUsage | undefined;
 	getDecisionLedger(): DecisionLedgerStore | undefined;
 	isLiveReloadBusy?(): boolean;
+	isLiveReloadDisposed?(): boolean;
 	isLiveReloadCompacting?(): boolean;
 	getLiveReloadGeneration?(): number;
 	prepareLiveReload?(): Promise<void>;
 	liveExtensionChange?(path: string | undefined, action: "unload" | "load" | "reconcile"): Promise<void>;
+	isProjectTrusted?(): boolean;
 	advancePromptDate(): boolean;
 	drainDeferredSkills?(reason: string): readonly string[];
 	refreshBaseSystemPrompt(): boolean;
@@ -112,9 +114,11 @@ export class SessionCacheController {
 	readonly knowledge: CacheKnowledge;
 	readonly liveReload: LiveReloadCustody;
 	lastSentRequest: LastSentRequest | undefined;
+	private lastProjectTrusted: boolean | undefined;
 
 	constructor(deps: SessionCacheControllerDeps) {
 		this.deps = deps;
+		this.lastProjectTrusted = deps.isProjectTrusted?.();
 		this.guard = new CacheLaneGuard({
 			getSessionId: () => this.deps.getSessionId(),
 			getCwd: () => this.deps.getCwd(),
@@ -132,23 +136,38 @@ export class SessionCacheController {
 			deps.warn,
 			deps.liveExtensionChange,
 			deps.prepareLiveReload,
+			deps.isLiveReloadDisposed,
 		);
 	}
 
-	refreshSettingsPrompt(): void {
-		this.requestPromptRefresh("settings-prompt");
+	refreshSettingsPrompt(options?: { mandatory?: boolean; reason?: string }): void {
+		const trusted = this.deps.isProjectTrusted?.();
+		const revoked = this.lastProjectTrusted === true && trusted === false;
+		if (trusted !== undefined) this.lastProjectTrusted = trusted;
+		const opts =
+			options?.mandatory || revoked
+				? { mandatory: true, sanctionKind: "safety_removal", reason: options?.reason ?? "project trust revoked" }
+				: undefined;
+		this.requestPromptRefresh("settings-prompt", undefined, opts);
 	}
 
 	refreshLiveSkills(refresh: () => void): void {
 		this.requestPromptRefresh("skills", refresh);
 	}
 
-	private requestPromptRefresh(kind: string, refresh?: () => void): void {
-		this.liveReload.requestPromptChange(kind, () => {
-			refresh?.();
-			const changed = this.deps.refreshBaseSystemPrompt();
-			return changed && !this.isSystemPromptCold();
-		});
+	private requestPromptRefresh(
+		kind: string,
+		refresh?: () => void,
+		options?: Parameters<LiveReloadCustody["requestPromptChange"]>[2],
+	): void {
+		this.liveReload.requestPromptChange(
+			kind,
+			() => {
+				refresh?.();
+				return this.deps.refreshBaseSystemPrompt() && !this.isSystemPromptCold();
+			},
+			options,
+		);
 	}
 
 	recordLastSentRequest({

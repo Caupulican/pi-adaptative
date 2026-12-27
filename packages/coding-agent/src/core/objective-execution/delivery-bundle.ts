@@ -430,7 +430,6 @@ const RECOVERY_DETAIL_FIELDS = [
 	"repository",
 	"deploymentId",
 ] as const;
-
 const RECOVERY_FIELD_MAX = 200;
 const RECOVERY_WARNING_MAX = 1200;
 const stripInvisible = (s: string) => s.replace(/[\p{Cf}\p{Cs}]+/gu, "");
@@ -441,7 +440,6 @@ const collapseCtrl = (s: string) =>
 const capText = (s: string, max = RECOVERY_FIELD_MAX) => (s.length > max ? `${s.slice(0, max - 3)}...` : s);
 const cleanText = (s: string, max = RECOVERY_FIELD_MAX) =>
 	capText(collapseCtrl(redactKnownSecrets(sanitizeDeliveryErrorText(stripInvisible(s)))), max);
-
 const INVALID_INTEGRITY_CHAR_RE = /[\r\n\t\v\f\u0085\u2028\u2029\p{Cc}\p{Cf}\p{Cs}]/u;
 export function isValidPackageIntegrity(value: unknown): value is string {
 	return typeof value === "string" && value.trim().length > 0 && !INVALID_INTEGRITY_CHAR_RE.test(value);
@@ -466,7 +464,6 @@ function formatPreparedPackageArtifact(snap: {
 		integrity: cleanText(snap.integrity),
 	};
 }
-
 function readPreparedFields(prepared: unknown) {
 	const rec = prepared && typeof prepared === "object" ? (prepared as Record<string, unknown>) : undefined;
 	if (!rec) return undefined;

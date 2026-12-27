@@ -1,5 +1,6 @@
 import { copyFileSync, existsSync, constants as fsConstants, mkdirSync, unlinkSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
+import { defineMachine } from "../kernel/machine-spec.ts";
 import { SessionManager } from "../kernel/session/session-manager.ts";
 import { writeTerminalWarnings } from "../kernel/terminal-warnings.ts";
 import { resolvePath } from "../utils/paths.ts";
@@ -234,6 +235,30 @@ type ReplacementState =
 	  }
 	| { phase: "rolling_back"; failedAt: "teardown" | "activation"; cause: unknown }
 	| { phase: "restored" | "recovery_failed"; failure: SessionReplacementRuntimeError };
+type ReplacementPhase = ReplacementState["phase"];
+const REPLACEMENT_TRANSITIONS = {
+	preparing: { prepare: "setup" },
+	setup: { acquire: "acquiring" },
+	acquiring: { retire: "retiring" },
+	retiring: { activate: "activating", rollback: "rolling_back" },
+	restoring: { activate: "activating" },
+	activating: { rebind: "rebinding", rollback: "rolling_back" },
+	rebinding: { start: "starting", rollback: "rolling_back" },
+	starting: { commit: "committed", rollback: "rolling_back" },
+	committed: {},
+	rolling_back: { restored: "restored", recovery_failed: "recovery_failed" },
+	restored: {},
+	recovery_failed: {},
+} as const satisfies Record<ReplacementPhase, Partial<Record<string, ReplacementPhase>>>;
+type ReplacementEvent = {
+	[P in ReplacementPhase]: keyof (typeof REPLACEMENT_TRANSITIONS)[P];
+}[ReplacementPhase];
+export const SESSION_REPLACEMENT_MACHINE = defineMachine<ReplacementPhase, ReplacementEvent>({
+	name: "session-replacement",
+	states: Object.keys(REPLACEMENT_TRANSITIONS) as ReplacementPhase[],
+	initial: "preparing",
+	transitions: REPLACEMENT_TRANSITIONS,
+});
 /** One attempt under the runtime's admission lock. A restore already owns the original bundle leases. */
 class SessionReplacement {
 	readonly sessionManager: SessionManager;
@@ -245,49 +270,54 @@ class SessionReplacement {
 	get current(): Readonly<ReplacementState> {
 		return this.state;
 	}
+	private require<P extends ReplacementPhase>(ev: ReplacementEvent, msg: string, cause?: { cause?: unknown }) {
+		if (!SESSION_REPLACEMENT_MACHINE.next(this.state.phase, ev)) throw new Error(msg, cause);
+		return this.state as {
+			[K in P]: ReplacementState extends infer S
+				? S extends { phase: infer Q }
+					? K extends Q
+						? S
+						: never
+					: never
+				: never;
+		}[P];
+	}
 	prepared(runtime: PreparedAgentSessionRuntime): void {
-		if (this.state.phase !== "preparing") throw new Error("Replacement is already prepared.");
+		this.require<"preparing">("prepare", "Replacement is already prepared.");
 		this.state = { phase: "setup", runtime };
 	}
 	acquire(): void {
-		if (this.state.phase !== "setup") throw new Error("Replacement setup is incomplete.");
-		this.state = { ...this.state, phase: "acquiring" };
+		this.state = { ...this.require<"setup">("acquire", "Replacement setup is incomplete."), phase: "acquiring" };
 	}
 	retire(): void {
-		if (this.state.phase !== "acquiring") throw new Error("Replacement does not own its leases.");
-		this.state = { ...this.state, phase: "retiring" };
+		const prev = this.require<"acquiring">("retire", "Replacement does not own its leases.");
+		this.state = { ...prev, phase: "retiring" };
 	}
 	activate(): PreparedAgentSessionRuntime {
-		if (this.state.phase !== "retiring" && this.state.phase !== "restoring")
-			throw new Error("Replacement cannot activate before retirement.");
-		this.state = { ...this.state, phase: "activating" };
-		return this.state.runtime;
+		const prev = this.require<"retiring" | "restoring">("activate", "Replacement cannot activate before retirement.");
+		this.state = { phase: "activating", runtime: prev.runtime };
+		return prev.runtime;
 	}
 	rebind(result: CreateAgentSessionRuntimeResult): void {
-		if (this.state.phase !== "activating") throw new Error("Replacement is not activating.");
 		// Take ownership before checking cancellation, even if the host will never install this result.
-		this.state = { ...this.state, phase: "rebinding", result };
+		const prev = this.require<"activating">("rebind", "Replacement is not activating.");
+		this.state = { ...prev, phase: "rebinding", result };
 	}
 	startResources(): void {
-		if (this.state.phase !== "rebinding") throw new Error("Replacement has not rebound.");
-		this.state = { ...this.state, phase: "starting" };
+		this.state = { ...this.require<"rebinding">("start", "Replacement has not rebound."), phase: "starting" };
 	}
 	commit(signal: AbortSignal): void {
-		if (this.state.phase !== "starting") throw new Error("Replacement resources have not started.");
+		const prev = this.require<"starting">("commit", "Replacement resources have not started.");
 		signal.throwIfAborted();
-		this.state = { ...this.state, phase: "committed" };
+		this.state = { ...prev, phase: "committed" };
 	}
 	beginRollback(cause: unknown) {
-		const failed = this.state;
-		if (
-			failed.phase !== "retiring" &&
-			failed.phase !== "activating" &&
-			failed.phase !== "rebinding" &&
-			failed.phase !== "starting"
-		)
-			throw new Error("Replacement is outside the rollback boundary.", { cause });
-		const failedAt = failed.phase === "retiring" ? "teardown" : "activation";
-		this.state = { phase: "rolling_back", failedAt, cause };
+		const failed = this.require<"retiring" | "activating" | "rebinding" | "starting">(
+			"rollback",
+			"Replacement is outside the rollback boundary.",
+			{ cause },
+		);
+		this.state = { phase: "rolling_back", failedAt: failed.phase === "retiring" ? "teardown" : "activation", cause };
 		return {
 			sessionManager: this.sessionManager,
 			runtime: failed.runtime,
@@ -297,10 +327,10 @@ class SessionReplacement {
 		};
 	}
 	finishRollback(recovery: RestoreOutcome): SessionReplacementRuntimeError {
-		if (this.state.phase !== "rolling_back") throw new Error("Replacement is not rolling back.");
+		const prev = this.require<"rolling_back">(recovery.phase, "Replacement is not rolling back.");
 		const failure = new SessionReplacementRuntimeError(
-			this.state.failedAt,
-			this.state.cause,
+			prev.failedAt,
+			prev.cause,
 			recovery.phase === "restored",
 			recovery.error,
 			recovery.phase === "recovery_failed" ? recovery.undeliveredWarnings : undefined,

@@ -481,8 +481,10 @@ export abstract class SessionWiringCore {
 			advancePromptDate: () => this._systemPromptBuilder.advancePromptDate(),
 			drainDeferredSkills: (reason) => this._skillVault.drainDeferredAtColdMoment(reason),
 			isLiveReloadBusy: () => this._disposed || this._foregroundRecovery.isForegroundOccupied,
+			isLiveReloadDisposed: () => this._disposed,
 			isLiveReloadCompacting: () => this._compaction.isRunning() || this._treeNavigator.isRunning(),
 			getLiveReloadGeneration: () => this._branchGeneration,
+			isProjectTrusted: () => this.settingsManager.isProjectTrusted(),
 			prepareLiveReload: () => this._compaction.cancelIdlePreparationAndWait(),
 			liveExtensionChange: async (path, action) => {
 				if (action === "reconcile") return this._runtimeBuilder.reconcileLoadedExtensions();

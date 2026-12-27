@@ -105,6 +105,7 @@ import {
 	hasExplicitActiveResourceProfileSelection,
 	hasExplicitEmptyActiveResourceProfileSelection,
 	hasLegacyStreamStallBounds,
+	isRelativeProfilePath,
 	isResourceDisabledByTopLevelOverrides,
 	isThinkingLevel,
 	isValidMemorySystem,
@@ -127,6 +128,7 @@ import type {
 	AdvisorSettings,
 	AutoLearnSettings,
 	AutonomySettings,
+	SettingsReloadSnapshot as BaseSettingsReloadSnapshot,
 	BedrockScopeSettings,
 	CodeModeSettings,
 	ContextCurationSettings,
@@ -179,7 +181,6 @@ import type {
 	SettingsError,
 	SettingsErrorScope,
 	SettingsReloadRestoreOptions,
-	SettingsReloadSnapshot,
 	SettingsScope,
 	StreamStallModelClass,
 	StreamStallSettings,
@@ -235,6 +236,8 @@ export {
 	type SettingsSnapshot,
 	type SettingsStorage,
 } from "./settings-storage.ts";
+
+type SettingsReloadSnapshot = BaseSettingsReloadSnapshot & { discoveredProfilesSynced?: boolean };
 export class SettingsManager {
 	private storage: SettingsStorage;
 	private globalSettings: Settings;
@@ -246,6 +249,7 @@ export class SettingsManager {
 	private runtimeResourceProfilesVersion = 0;
 	private inlineResourceProfileDefinitions: Record<string, ProfileDefinitionInput> = {};
 	private inlineResourceProfileDefinitionsVersion = 0;
+	private discoveredProfilesSynced = false;
 	private discoveredResourceProfileDefinitions: Record<string, ResourceProfileSettings> = {};
 	private projectTrustDiscoveredResourceProfileDefinitions: Record<string, ResourceProfileSettings> | undefined =
 		undefined;
@@ -253,6 +257,7 @@ export class SettingsManager {
 	settings: Settings;
 	private projectTrusted: boolean;
 	private projectTrustedVersion = 0;
+	private profilePolicyVersion = 0;
 	private modifiedFields = new Set<keyof Settings>(); // Track global fields modified during session
 	private modifiedNestedFields = new Map<keyof Settings, Set<string>>(); // Track global nested field modifications
 	private modifiedProjectFields = new Set<keyof Settings>(); // Track project fields modified during session
@@ -373,13 +378,43 @@ export class SettingsManager {
 		ignoreProject = false,
 	): Record<string, ResourceProfileSettings> {
 		if (ignoreProject || !this.projectTrusted) return this.discoveredResourceProfileDefinitions;
-		if (this.areProjectInstructionsEnabled() && this.projectDiscoveredResourceProfileDefinitions !== undefined)
-			return this.projectDiscoveredResourceProfileDefinitions;
-		return (
-			this.projectTrustDiscoveredResourceProfileDefinitions ??
-			extractProfileBlocksOnly(this.discoveredResourceProfileDefinitions)
-		);
+		return this.areProjectInstructionsEnabled()
+			? (this.projectDiscoveredResourceProfileDefinitions ?? {})
+			: (this.projectTrustDiscoveredResourceProfileDefinitions ?? {});
 	}
+	private isTrustedDiscoveryPending(options?: ResourceProfileLookupOptions): boolean {
+		if (
+			options?.ignoreProject ||
+			options?.includeDiscovered === false ||
+			options?.discoveredDefinitions !== undefined ||
+			!this.projectTrusted
+		)
+			return false;
+		return this.areProjectInstructionsEnabled()
+			? this.projectDiscoveredResourceProfileDefinitions === undefined
+			: this.projectTrustDiscoveredResourceProfileDefinitions === undefined &&
+					(this.discoveredProfilesSynced || this.projectTrustedVersion > 0);
+	}
+	private retainedEmbeddedBlockOverlay(
+		kind: ResourceProfileKind,
+		entries: ReturnType<SettingsManager["resolveActiveResourceProfileEntries"]>,
+		options?: ResourceProfileLookupOptions,
+	): string[] {
+		if (!this.isTrustedDiscoveryPending(options)) return [];
+		const maps = [extractProfileBlocksOnly(this.discoveredResourceProfileDefinitions)];
+		if (this.areProjectInstructionsEnabled() && this.projectTrustDiscoveredResourceProfileDefinitions)
+			maps.push(extractProfileBlocksOnly(this.projectTrustDiscoveredResourceProfileDefinitions));
+		const eligible = entries.filter(
+			({ ref, profile }) => !isRelativeProfilePath(ref.trim()) && (!profile || profile.source === "embedded"),
+		);
+		return [
+			...new Set([
+				...eligible.flatMap(({ ref }) => maps.flatMap((map) => map[ref.trim()]?.[kind]?.block ?? [])),
+				...(kind !== "themes" && eligible.length ? ["*"] : []),
+			]),
+		];
+	}
+
 	private buildProfileRegistry(
 		{ external, names } = this.profileSelection(this.configuredProfileNames()),
 		cwd = this.storage.getProfileResolutionBaseDir?.() ?? process.cwd(),
@@ -423,7 +458,7 @@ export class SettingsManager {
 		for (const message of messages) this.reportProfileDiagnostic("global", message);
 		return registry;
 	}
-	resolveActiveResourceProfiles(cwd?: string, options?: ResourceProfileLookupOptions) {
+	private resolveActiveResourceProfileEntries(cwd?: string, options?: ResourceProfileLookupOptions) {
 		const ignoreProject = options?.ignoreProject === true;
 		const names = this.configuredProfileNames(ignoreProject);
 		if (names?.length === 0) return [];
@@ -441,7 +476,10 @@ export class SettingsManager {
 			temporaryDiscovered !== undefined
 				? this.buildProfileRegistry(selection, cwd, temporaryDiscovered, ignoreProject)
 				: this.refreshProfileRegistry(selection, cwd);
-		return registry.active.map((entry) => entry.profile);
+		return registry.active;
+	}
+	resolveActiveResourceProfiles(cwd?: string, options?: ResourceProfileLookupOptions) {
+		return this.resolveActiveResourceProfileEntries(cwd, options).map((entry) => entry.profile);
 	}
 	resolveProfileRef(profileRef: string, registry = this.getProfileRegistry()) {
 		return registry.resolveProfileRef(profileRef, this.storage.getProfileResolutionBaseDir?.() ?? process.cwd());
@@ -463,8 +501,15 @@ export class SettingsManager {
 	}
 	private recomputeSettings(): void {
 		this.settings = this.mergeEffectiveSettings();
+		if (!this.areProjectInstructionsEnabled()) this.projectDiscoveredResourceProfileDefinitions = undefined;
+		this.profilePolicyVersion += 1;
 		this.refreshProfileRegistry();
 		this.notifyChanges();
+	}
+	/** Monotonic version covering profile policy, trust, and project-instruction admission state. */
+	getResourcePolicyVersion(): string {
+		const enabled = this.areProjectInstructionsEnabled() ? 1 : 0;
+		return `${this.profilePolicyVersion}:${this.projectTrustedVersion}:${enabled}:${this.isProjectTrusted() ? 1 : 0}`;
 	}
 	/** Subscribe to effective-settings transitions. Listeners start synchronously; returned promises are not awaited. */
 	subscribeChanges(listener: () => void): () => void {
@@ -488,7 +533,6 @@ export class SettingsManager {
 		}
 		this.changeListeners.notifyDetached((listener) => listener());
 	}
-	/** Create a SettingsManager that loads from files */
 	static create(
 		cwd: string,
 		agentDir: string = getAgentDir(),
@@ -500,7 +544,6 @@ export class SettingsManager {
 	sibling(): SettingsManager {
 		return SettingsManager.fromStorage(this.storage, { projectTrusted: this.projectTrusted });
 	}
-	/** Create a SettingsManager from an arbitrary storage backend */
 	static fromStorage(storage: SettingsStorage, options: SettingsManagerCreateOptions = {}): SettingsManager {
 		const projectTrusted = options.projectTrusted ?? true;
 		const globalLoad = SettingsManager.tryLoadFromStorage(storage, "global");
@@ -526,7 +569,6 @@ export class SettingsManager {
 			directoryProfileLoad.error,
 		);
 	}
-	/** Create an in-memory SettingsManager (no file I/O) */
 	static inMemory(settings: Partial<Settings> = {}): SettingsManager {
 		const storage = new InMemorySettingsStorage();
 		const initialSettings = migrateSettings(structuredClone(settings) as Record<string, unknown>);
@@ -583,22 +625,6 @@ export class SettingsManager {
 		// are diagnosed/strictly denied through the normal active-profile path.
 		return this.getActiveResourceProfileNames().length > 0;
 	}
-	/** Aggregate ONLY the active profiles' contribution to a resource kind's filter — the user's own legacy `disabledResources` list is not merged in. Includes the strict-UAC deny-all (an authority-bearing kind no active profile mentions is denied outright); that denial is profile-driven too. Shared by `getResourceProfileFilter` (which merges the legacy disable list on top) and `isResourceDeniedByActiveProfile` (which must attribute a denial to the profile ALONE — a user-only disable must never be reported as "withheld by the active resource profile"). */
-	private computeProfileOnlyResourceFilter(
-		kind: ResourceProfileKind,
-		options?: ResourceProfileLookupOptions,
-	): Required<ResourceProfileFilterSettings> {
-		const profiles = this.resolveActiveResourceProfiles(undefined, options);
-		const filter = mergeResourceProfileFilters(profiles.map((profile) => profile?.resources[kind]));
-		// Strict UAC: an active profile set is the COMPLETE grant. An authority-bearing kind that no
-		// active profile explicitly mentions is denied outright — grant-all must be said out loud
-		// via `allow: ["*"]`. Themes are exempt (cosmetic, no authority). With no active profile,
-		// behavior is unchanged: profiles are the opt-in least-privilege boundary.
-		if (profiles.length > 0 && kind !== "themes" && !filter.allow.length && !filter.block.length) {
-			return { allow: [], block: ["*"] };
-		}
-		return filter;
-	}
 	private resourceDisableLayers(ignoreProject = false): Settings[] {
 		return ignoreProject
 			? [this.globalSettings, this.directoryProfileSettings, this.runtimeOverrides]
@@ -615,35 +641,50 @@ export class SettingsManager {
 			this.resourceDisableLayers(ignoreProject).map((layer) => collectLegacyDisabledFilterFromSettings(layer, kind)),
 		);
 	}
+	/** Hoist legacy filters, active profiles, and deny overlays once per evaluation pass. */
+	createResourcePolicyEvaluator(kind: ResourceProfileKind, options?: ResourceProfileLookupOptions) {
+		const ignoreProject = options?.ignoreProject === true;
+		const layers = this.resourceDisableLayers(ignoreProject);
+		const userDisabled = this.legacyResourceFilter(kind, ignoreProject).block ?? [];
+		const entries = this.resolveActiveResourceProfileEntries(undefined, options);
+		const overlay = this.retainedEmbeddedBlockOverlay(kind, entries, options);
+		let profileOnly = mergeResourceProfileFilters(entries.map(({ profile }) => profile?.resources[kind]));
+		// Strict UAC: active profiles are the complete grant; unmentioned non-theme kinds deny outright.
+		if (entries.length > 0 && kind !== "themes" && !profileOnly.allow.length && !profileOnly.block.length)
+			profileOnly = { allow: [], block: ["*"] };
+		const profileFilter = mergeResourceProfileFilters([profileOnly, { block: overlay }]);
+		const fullFilter = mergeResourceProfileFilters([{ block: userDisabled }, profileFilter]);
+		const explicitBlocks = entries.flatMap(({ profile }) => profile?.resources[kind]?.block ?? []);
+		const isExplicitlyDisabled = (resourcePath: string, baseDir: string | readonly string[] = "") =>
+			matchesResourceProfilePattern(resourcePath, userDisabled, baseDir) ||
+			layers.some((layer) => isResourceDisabledByTopLevelOverrides(layer, kind, resourcePath, baseDir)) ||
+			matchesResourceProfilePattern(resourcePath, overlay, baseDir) ||
+			matchesResourceProfilePattern(resourcePath, explicitBlocks, baseDir);
+		return {
+			profileFilter,
+			fullFilter,
+			isExplicitlyDisabled,
+			isAllowed: (resourcePath: string, baseDir: string | readonly string[] = "") =>
+				!isExplicitlyDisabled(resourcePath, baseDir) &&
+				resourceProfileAllowsPath(fullFilter, resourcePath, baseDir),
+		};
+	}
 	getResourceProfileFilter(
 		kind: ResourceProfileKind,
 		options?: ResourceProfileLookupOptions,
 	): Required<ResourceProfileFilterSettings> {
-		return mergeResourceProfileFilters([
-			this.legacyResourceFilter(kind, options?.ignoreProject === true),
-			this.computeProfileOnlyResourceFilter(kind, options),
-		]);
+		return this.createResourcePolicyEvaluator(kind, options).fullFilter;
 	}
-	/** Explicit off-switch for passive default-on resources. Unlike the strict profile grant, an omitted allow entry is not a disable: only disabledResources, the resource selector's negative filters, or an authored profile block wins. This keeps default-on cosmetic resources available without weakening the import boundary for ordinary authority-bearing extensions. */
+	/** Explicit off-switch for passive default-on resources. */
 	isResourceExplicitlyDisabled(
 		kind: ResourceProfileKind,
 		resourcePath: string,
 		baseDir: string | readonly string[] = "",
 		options?: ResourceProfileLookupOptions,
 	): boolean {
-		const ignoreProject = options?.ignoreProject === true;
-		const userDisabled = this.legacyResourceFilter(kind, ignoreProject).block;
-		if (matchesResourceProfilePattern(resourcePath, userDisabled ?? [], baseDir)) return true;
-		for (const layer of this.resourceDisableLayers(ignoreProject)) {
-			if (isResourceDisabledByTopLevelOverrides(layer, kind, resourcePath, baseDir)) return true;
-		}
-		for (const profile of this.resolveActiveResourceProfiles(undefined, options)) {
-			const explicitBlocks = profile?.resources[kind]?.block ?? [];
-			if (matchesResourceProfilePattern(resourcePath, explicitBlocks, baseDir)) return true;
-		}
-		return false;
+		return this.createResourcePolicyEvaluator(kind, options).isExplicitlyDisabled(resourcePath, baseDir);
 	}
-	/** Profile grants the user's own disable list overrides. RATIFIED precedence: a user disable (`disabledResources` / `!` overrides) is a hard off-switch that always WINS over a profile allow (the legacy disabled filter merges into every profile filter as a block, and blocks beat allows). This helper only SURFACES the conflict so a granted-but-disabled resource doesn't look like a broken grant. */
+	/** Profile grants the user's own disable list overrides (user disable always wins over a profile allow). */
 	getProfileGrantsOverriddenByUserDisable(kind: ResourceProfileKind): string[] {
 		const disabled = this.legacyResourceFilter(kind).block ?? [];
 		if (disabled.length === 0) return [];
@@ -665,10 +706,7 @@ export class SettingsManager {
 		baseDir: string | readonly string[] = "",
 		options?: ResourceProfileLookupOptions,
 	): boolean {
-		return (
-			!this.isResourceExplicitlyDisabled(kind, resourcePath, baseDir, options) &&
-			resourceProfileAllowsPath(this.getResourceProfileFilter(kind, options), resourcePath, baseDir)
-		);
+		return this.createResourcePolicyEvaluator(kind, options).isAllowed(resourcePath, baseDir);
 	}
 	/** Whether the ACTIVE PROFILE alone denies this resource — the user's own legacy `disabledResources` list is ignored. A "withheld by the active resource profile" report must use this, not `isResourceAllowedByProfile`: that check merges the user's own disables in, so a plain user-disabled resource (no profile even mentioning it) would otherwise be misattributed to the profile. */
 	isResourceDeniedByActiveProfile(
@@ -676,7 +714,7 @@ export class SettingsManager {
 		resourcePath: string,
 		baseDir: string | readonly string[] = "",
 	): boolean {
-		return !resourceProfileAllowsPath(this.computeProfileOnlyResourceFilter(kind), resourcePath, baseDir);
+		return !resourceProfileAllowsPath(this.createResourcePolicyEvaluator(kind).profileFilter, resourcePath, baseDir);
 	}
 	/** Situational soul(s) of the currently active profile(s): a system-prompt identity prefix injected while the profile is active. Multiple active profiles' souls are concatenated. */
 	getActiveProfileSoul(): string | undefined {
@@ -707,11 +745,8 @@ export class SettingsManager {
 		const projectLoad = SettingsManager.tryLoadFromStorage(this.storage, "project", trusted);
 		this.projectSettings = projectLoad.settings;
 		this.projectSettingsLoadError = projectLoad.error;
-		if (projectLoad.error) {
-			this.recordError("project", projectLoad.error);
-		} else {
-			this.reportWorkerDelegationDiagnostics("project", this.projectSettings);
-		}
+		if (projectLoad.error) this.recordError("project", projectLoad.error);
+		else this.reportWorkerDelegationDiagnostics("project", this.projectSettings);
 		this.recomputeSettings();
 	}
 	async reload(): Promise<void> {
@@ -753,7 +788,6 @@ export class SettingsManager {
 		this.orchestratorSelection = undefined;
 		this.recomputeSettings();
 	}
-	/** Capture the complete in-memory settings generation before runtime reload mutates it. */
 	createReloadSnapshot(): SettingsReloadSnapshot {
 		return {
 			globalSettings: structuredClone(this.globalSettings),
@@ -767,6 +801,7 @@ export class SettingsManager {
 			inlineResourceProfileDefinitions: structuredClone(this.inlineResourceProfileDefinitions),
 			inlineResourceProfileDefinitionsVersion: this.inlineResourceProfileDefinitionsVersion,
 			discoveredResourceProfileDefinitions: structuredClone(this.discoveredResourceProfileDefinitions),
+			discoveredProfilesSynced: this.discoveredProfilesSynced,
 			projectTrustDiscoveredResourceProfileDefinitions: structuredClone(
 				this.projectTrustDiscoveredResourceProfileDefinitions,
 			),
@@ -823,6 +858,9 @@ export class SettingsManager {
 			this.inlineResourceProfileDefinitions = structuredClone(snapshot.inlineResourceProfileDefinitions);
 		}
 		this.discoveredResourceProfileDefinitions = structuredClone(snapshot.discoveredResourceProfileDefinitions);
+		this.discoveredProfilesSynced = keepTrust
+			? this.discoveredProfilesSynced
+			: (snapshot.discoveredProfilesSynced ?? false);
 		this.orchestratorSelection = snapshot.orchestratorSelection;
 		this.modifiedFields = new Set(snapshot.modifiedFields);
 		this.modifiedNestedFields = structuredClone(snapshot.modifiedNestedFields);
@@ -833,7 +871,6 @@ export class SettingsManager {
 		this.recomputeSettings();
 		return keepOverrides || keepTrust || keepProfiles || keepInline;
 	}
-	/** Apply additional overrides on top of current settings */
 	applyOverrides(overrides: Partial<Settings>): void {
 		const normalizedOverrides = { ...overrides };
 		if (Object.hasOwn(overrides, "workerDelegation")) {
@@ -845,7 +882,6 @@ export class SettingsManager {
 		this.runtimeOverridesVersion += 1;
 		this.recomputeSettings();
 	}
-	/** Select runtime-only resource profiles, e.g. from CLI/subagent launch options. */
 	setRuntimeResourceProfiles(profileNames: string[]): void {
 		this.runtimeResourceProfiles = normalizeResourceProfileNames(profileNames);
 		this.runtimeResourceProfilesVersion += 1;
@@ -860,6 +896,7 @@ export class SettingsManager {
 			profiles,
 		);
 		this.inlineResourceProfileDefinitionsVersion += 1;
+		this.profilePolicyVersion += 1;
 		this.refreshProfileRegistry();
 	}
 	/** Replace profile definitions discovered inside loaded resource files. Never writes to disk. */
@@ -868,6 +905,7 @@ export class SettingsManager {
 		projectProfiles?: Record<string, ResourceProfileSettings>,
 		projectTrustProfiles?: Record<string, ResourceProfileSettings>,
 	): void {
+		this.discoveredProfilesSynced = true;
 		this.discoveredResourceProfileDefinitions = { ...profiles };
 		this.projectTrustDiscoveredResourceProfileDefinitions =
 			this.projectTrusted && projectTrustProfiles !== undefined ? { ...projectTrustProfiles } : undefined;
@@ -875,6 +913,7 @@ export class SettingsManager {
 			this.projectTrusted && this.areProjectInstructionsEnabled() && projectProfiles !== undefined
 				? { ...projectProfiles }
 				: undefined;
+		this.profilePolicyVersion += 1;
 		this.refreshProfileRegistry();
 	}
 	/** Add profile definitions discovered after resource resolution, e.g. context agent files. Never writes to disk. */
@@ -906,6 +945,7 @@ export class SettingsManager {
 				projectProfiles,
 			);
 		}
+		this.profilePolicyVersion += 1;
 		this.refreshProfileRegistry();
 	}
 	private rewriteProfileSelections(scope: "session" | "reusable-file", oldName: string, newName?: string): void {
@@ -914,6 +954,7 @@ export class SettingsManager {
 			this.runtimeResourceProfilesVersion += 1;
 		}
 		if (scope === "session") {
+			this.profilePolicyVersion += 1;
 			if (this.runtimeResourceProfiles) this.recomputeSettings();
 			else this.refreshProfileRegistry();
 			return;
@@ -953,6 +994,7 @@ export class SettingsManager {
 			}
 			this.inlineResourceProfileDefinitions = next;
 			this.inlineResourceProfileDefinitionsVersion += 1;
+			this.profilePolicyVersion += 1;
 			this.refreshProfileRegistry();
 			return;
 		}
@@ -972,7 +1014,6 @@ export class SettingsManager {
 			writeFileSync(path, JSON.stringify(payload, null, 2), "utf-8");
 		});
 	}
-	/** Delete a profile from the selected scope. */
 	deleteProfile(profileName: string, scope: ProfilePersistenceScope): void {
 		const name = normalizeProfileName(profileName);
 		if (scope === "session") {
@@ -1025,7 +1066,6 @@ export class SettingsManager {
 		});
 		this.rewriteProfileSelections(scope, oldName, newName);
 	}
-	/** Set active profile selection in the selected scope. */
 	setActiveProfile(profileName: string | undefined, scope: Exclude<ProfilePersistenceScope, "reusable-file">): void {
 		const name = profileName ? normalizeProfileSelection(profileName) : undefined;
 		if (scope === "session") {
@@ -1068,6 +1108,7 @@ export class SettingsManager {
 			if (previous) this.inlineResourceProfileDefinitions[name] = structuredClone(previous);
 			else delete this.inlineResourceProfileDefinitions[name];
 			this.inlineResourceProfileDefinitionsVersion += 1;
+			this.profilePolicyVersion += 1;
 			this.refreshProfileRegistry();
 			return;
 		}
@@ -1087,7 +1128,6 @@ export class SettingsManager {
 					: snapshot.directoryProfileSettings;
 		this.updateScopedSection(scope, "resourceProfiles", (settings) => restoreDefinition(settings, previous));
 	}
-	/** Mark a global field as modified during this session */
 	private markModified(field: keyof Settings, nestedKey?: string): void {
 		this.modifiedFields.add(field);
 		if (nestedKey) {
@@ -1114,6 +1154,7 @@ export class SettingsManager {
 	private mutateProfileFiles(task: () => void): void {
 		if (isWorkerSession()) return;
 		task();
+		this.profilePolicyVersion += 1;
 	}
 	private enqueueWrite(scope: SettingsScope, task: () => void): void {
 		// Zero-footprint (worker session): this is the universal disk-write choke for every settings
@@ -1675,15 +1716,12 @@ export class SettingsManager {
 	getQuietStartup(): boolean {
 		return this.settings.quietStartup ?? true;
 	}
-	/** Repository instruction resources are off unless a settings layer opts in. Global resources always load. */
 	getProjectContextFiles(): "on-demand" | "off" {
 		return this.settings.projectContextFiles === "on-demand" ? "on-demand" : "off";
 	}
-	/** One authoritative admission decision for project AGENTS-family context and instruction-bearing resources. */
 	areProjectInstructionsEnabled(): boolean {
 		return this.getProjectContextFiles() === "on-demand";
 	}
-	/** Which settings layer last set `projectContextFiles`, if any. */
 	getProjectContextFilesScope(): SettingsScope | undefined {
 		if (this.directoryProfileSettings.projectContextFiles !== undefined) return "directoryProfile";
 		if (this.projectSettings.projectContextFiles !== undefined) return "project";

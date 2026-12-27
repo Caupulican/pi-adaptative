@@ -17,7 +17,8 @@ import {
 import { runWithPersistedOutputMask } from "../../kernel/tool-contracts/persisted-output-mask.ts";
 import {
 	classifyPosixShellInvocation,
-	tokenHasPosixExpansion,
+	possibleScriptRange,
+	tokenPosixExpansion,
 } from "../../kernel/tool-contracts/posix-shell-options.ts";
 import {
 	MAX_TRACKED_DIRECTORIES,
@@ -304,6 +305,7 @@ interface ShellInvocationSegment {
 	invocation: string[];
 	/** Parallel to `invocation`: true when the POSIX token can expand at runtime. */
 	unresolved: boolean[];
+	wordCountUncertain: boolean[];
 	/** The index of the program word: after assignments and unquoted compound-command words; the length when none. */
 	program: number;
 	/** Files read through input redirections (`<`, `N<`, `<>`). */
@@ -324,6 +326,7 @@ function parseShellInvocations(tokens: readonly ShellToken[], dialect: ShellComm
 	const segments: ShellInvocationSegment[] = [];
 	let invocation: string[] = [];
 	let unresolved: boolean[] = [];
+	let wordCountUncertain: boolean[] = [];
 	let program: number | undefined;
 	let inputs: string[] = [];
 	let nested: string[] = [];
@@ -331,7 +334,15 @@ function parseShellInvocations(tokens: readonly ShellToken[], dialect: ShellComm
 	let readsPipe = false;
 	const push = () => {
 		if (invocation.length > 0 || inputs.length > 0)
-			segments.push({ invocation, unresolved, program: program ?? invocation.length, inputs, nested, readsPipe });
+			segments.push({
+				invocation,
+				unresolved,
+				wordCountUncertain,
+				program: program ?? invocation.length,
+				inputs,
+				nested,
+				readsPipe,
+			});
 	};
 	for (const token of tokens) {
 		if (token.kind === "arg") {
@@ -343,7 +354,9 @@ function parseShellInvocations(tokens: readonly ShellToken[], dialect: ShellComm
 					(!token.quoted && COMPOUND_COMMAND_WORDS.has(token.value));
 				if (program === undefined && !prefix) program = invocation.length;
 				invocation.push(token.value);
-				unresolved.push(dialect === "posix" && tokenHasPosixExpansion(token));
+				const expansion = dialect === "posix" ? tokenPosixExpansion(token) : undefined;
+				unresolved.push(Boolean(expansion?.unresolved));
+				wordCountUncertain.push(Boolean(expansion?.wordCountUncertain));
 			}
 			redirectTarget = undefined;
 			continue;
@@ -359,6 +372,7 @@ function parseShellInvocations(tokens: readonly ShellToken[], dialect: ShellComm
 		push();
 		invocation = [];
 		unresolved = [];
+		wordCountUncertain = [];
 		program = undefined;
 		inputs = [];
 		nested = [];
@@ -471,6 +485,7 @@ interface ParsedInvocationCommand {
 	toolName: string;
 	args: string[];
 	unresolved: boolean[];
+	wordCountUncertain: boolean[];
 	searchTool?: ShellContentSearchTool;
 	envRisk?: "process_environment";
 	isInspectionCommand: boolean;
@@ -478,6 +493,7 @@ interface ParsedInvocationCommand {
 function parseInvocationCommand(
 	invocation: readonly string[],
 	unresolvedFlags: readonly boolean[],
+	wordCounts: readonly boolean[],
 	index: number,
 ): ParsedInvocationCommand {
 	const toolName = (invocation[index].split(/[\\/]/u).at(-1) ?? "").toLowerCase().replace(/\.exe$/u, "");
@@ -487,6 +503,7 @@ function parseInvocationCommand(
 		toolName,
 		args,
 		unresolved: unresolvedFlags.slice(index + 1),
+		wordCountUncertain: wordCounts.slice(index + 1),
 		searchTool: inspected.searchTool,
 		envRisk: inspected.risk,
 		isInspectionCommand: SHELL_INSPECTION_COMMANDS.has(toolName),
@@ -547,29 +564,31 @@ function nestedShellScripts(
 	toolName: string,
 	args: readonly string[],
 	unresolved: readonly boolean[],
+	wordCountUncertain: readonly boolean[],
 ): { lines: string[]; dialect: ShellCommandDialect } | undefined {
 	const mode = classifyPosixShellInvocation([
 		{ value: toolName, unresolved: false },
-		...args.map((value, index) => ({ value, unresolved: Boolean(unresolved[index]) })),
+		...args.map((value, index) => ({
+			value,
+			unresolved: Boolean(unresolved[index]),
+			wordCountUncertain: Boolean(wordCountUncertain[index]),
+		})),
 	]);
 	if (mode) {
-		const lines: string[] = [];
-		const add = (line: string) => {
-			if (line && !lines.includes(line)) lines.push(line);
-		};
-		if (mode.kind === "inline" && mode.scriptIndex !== undefined) add(mode.script);
-		if (mode.kind !== "query" && mode.unresolved) {
-			const first = unresolved.indexOf(true);
-			for (let i = first < 0 ? 0 : first; i < args.length; i++) {
-				const arg = args[i]!;
-				add(arg);
+		const lines = new Set<string>();
+		if (mode.kind === "inline" && mode.script) lines.add(mode.script);
+		const range = possibleScriptRange(mode, unresolved.indexOf(true) + 1, args.length + 1);
+		if (range) {
+			for (let i = range.start; i <= range.end; i++) {
+				const arg = args[i - 1]!;
+				if (arg) lines.add(arg);
 				if (mode.shell === "fish") {
 					const attached = /^--(?:init-)?command=(.+)$/su.exec(arg)?.[1] ?? fishAttachedCommand(arg);
-					if (attached) add(attached);
+					if (attached) lines.add(attached);
 				}
 			}
 		}
-		return lines.length > 0 ? { lines, dialect: "posix" } : undefined;
+		return lines.size ? { lines: [...lines], dialect: "posix" } : undefined;
 	}
 	if (toolName !== "powershell" && toolName !== "pwsh") return undefined;
 	const option = args.findIndex((arg) => /^-(?:c|command)$/iu.test(arg));
@@ -623,7 +642,12 @@ function* shellCredentialRisk(
 			(segment) =>
 				segment.program >= segment.invocation.length ||
 				DATA_ONLY_PROGRAMS.has(
-					parseInvocationCommand(segment.invocation, segment.unresolved, segment.program).toolName,
+					parseInvocationCommand(
+						segment.invocation,
+						segment.unresolved,
+						segment.wordCountUncertain,
+						segment.program,
+					).toolName,
 				),
 		);
 	for (const segment of segments) {
@@ -636,9 +660,9 @@ function* shellCredentialRisk(
 		}
 		const end = programsOnly ? Math.min(segment.program + 1, segment.invocation.length) : segment.invocation.length;
 		for (let index = programsOnly ? segment.program : 0; index < end; index++) {
-			const cmd = parseInvocationCommand(segment.invocation, segment.unresolved, index);
+			const cmd = parseInvocationCommand(segment.invocation, segment.unresolved, segment.wordCountUncertain, index);
 			if (cmd.envRisk) return cmd.envRisk;
-			const script = nestedShellScripts(cmd.toolName, cmd.args, cmd.unresolved);
+			const script = nestedShellScripts(cmd.toolName, cmd.args, cmd.unresolved, cmd.wordCountUncertain);
 			if (script) {
 				for (const line of script.lines) {
 					const risk = yield* nestedRisk(line, script.dialect);

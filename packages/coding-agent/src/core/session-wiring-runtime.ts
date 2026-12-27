@@ -403,6 +403,7 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 					target ?? (model ? { lane: cacheLaneKey(model.api, model.provider, model.id) } : {}),
 				);
 			},
+			evictCustodyConversation: (conversation) => this._cache.custody.evictConversation(conversation),
 			getAgentDir,
 			getCwd,
 			getActiveToolNames,
@@ -555,8 +556,6 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 			cwd: getCwd,
 			taskProjection: () => this._backgroundLanes.getTaskRuntimeSnapshot(),
 			foreground: () => this._foregroundRecovery,
-			onSkillHeadersUpdated: (reason, lane) =>
-				this._cache.custody.sanction("skill_headers", reason, lane ? { lane } : undefined),
 			warn: (message) => this._foregroundLifecycle.warn(message),
 		});
 		this._ownerReturnBrief = returnBrief;
@@ -583,13 +582,20 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 				ownsProcessSingletons: () => this._caps.ownsProcessSingletons,
 				onStopped: () => this._goals.markTerminalToolFailureBlocked("runtime_update"),
 				resume: (prepare) => this._durableCustomMessageTurns.continue(prepare, this._goals.getOwnershipGoalId()),
-				reload: async (path, ownerHandoff) => {
-					await this._compaction.cancelIdlePreparationAndWait();
-					await (path
-						? this._runtimeBuilder.reloadExtension(path, { ownerHandoff })
-						: this._runtimeBuilder.reload({ ownerHandoff }));
-					this._notifyExtensionsChanged();
-				},
+				reload: (path, ownerHandoff) =>
+					this._cache.liveReload.requestExactRuntime(
+						path ?? "runtime-update",
+						async () => {
+							await (path
+								? this._runtimeBuilder.reloadExtension(path, {
+										ownerHandoff,
+										beforeReload: () => this._resetBeforeReload(),
+									})
+								: this._reloadWithAuthority({ ownerHandoff }));
+							this._notifyExtensionsChanged();
+						},
+						{ ignoreBusy: ownerHandoff !== undefined },
+					),
 				appendNotice: (content) =>
 					this._messageDelivery.deliverCustomMessage(
 						{ customType: "runtime-update-notice", content, display: true },
@@ -972,6 +978,7 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 				this._systemPromptBuilder.normalizePromptGuidelines(guidelines),
 			extensionBinding: () => this._extensionBinding,
 			notifyExtensionsChanged: () => this._notifyExtensionsChanged(),
+			onSafetyRemoval: (reason: string) => this._cache.custody.sanction("safety_removal", reason),
 			getToolArtifactStore: () => this._getToolArtifactStore(),
 			getDecisionLedger,
 			admitNestedToolCall: (
@@ -1151,6 +1158,14 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 		_d: Parameters<typeof import("./learning/session-learning-decision.ts").appendLearningDecisionSnapshot>[1],
 	): string {
 		return "";
+	}
+	protected _resetBeforeReload(): void {
+		this._foregroundLifecycle.reload();
+		this._reflection.invalidateCurrentTurnCueStateCache();
+		this.agent.state.messages = this.sessionManager.buildSessionContext().messages;
+		this.agent.resetSanitizerPrefixHorizon();
+		this._cache.resetHistory();
+		this._compaction.cancelIdlePreparation();
 	}
 	protected override _reloadWithAuthority(_o?: RuntimeReloadOptions): Promise<void> {
 		return Promise.resolve();

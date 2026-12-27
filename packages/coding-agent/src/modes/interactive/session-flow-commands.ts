@@ -476,6 +476,35 @@ export function showTreeSelector(host: SessionFlowHost, initialSelectedId?: stri
 		return { component: selector, focus: selector };
 	});
 }
+const pendingTrustReloads = new WeakMap<object, () => void>();
+function cancelTrustReload(session: SessionFlowHost["session"] | undefined): void {
+	if (!session) return;
+	pendingTrustReloads.get(session)?.();
+	pendingTrustReloads.delete(session);
+}
+function scheduleTrustReload(host: SessionFlowHost): void {
+	const session = host.session;
+	if (!session?.nativeActivity) return;
+	cancelTrustReload(session);
+	pendingTrustReloads.set(
+		session,
+		session.nativeActivity.subscribeActivity(() => {
+			if (session.isStreaming || session.isCompacting || isForegroundTurnLive(session)) return;
+			cancelTrustReload(session);
+			if (host.session === session && !host.settingsManager.isProjectTrusted()) {
+				void host
+					.reload()
+					.then((ok) => {
+						if (ok) host.showStatus(interfaceText().sessions.trust.applied(false));
+						else if (host.session === session && !host.settingsManager.isProjectTrusted()) {
+							scheduleTrustReload(host);
+						}
+					})
+					.catch(() => {});
+			}
+		}),
+	);
+}
 export function showTrustSelector(host: SessionFlowHost): void {
 	const words = interfaceText().sessions.trust;
 	const cwd = host.sessionManager.getCwd();
@@ -489,10 +518,12 @@ export function showTrustSelector(host: SessionFlowHost): void {
 			onSelect: (trusted) => {
 				trustStore.set(cwd, trusted);
 				done();
+				if (trusted) cancelTrustReload(host.session);
 				// The decision applies to this session now: project settings, instructions and extensions load or drop.
 				host.settingsManager.setProjectTrusted(trusted);
 				void host.reload().then((reloaded) => {
 					host.showStatus(reloaded ? words.applied(trusted) : words.saved(trusted));
+					if (!reloaded && !trusted) scheduleTrustReload(host);
 				});
 			},
 			onCancel: () => {

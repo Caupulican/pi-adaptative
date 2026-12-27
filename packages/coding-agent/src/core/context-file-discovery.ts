@@ -4,7 +4,7 @@
  * at read time so subsequent symlink retargeting cannot promote project content to global.
  */
 
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import chalk from "chalk";
 import { canonicalizePath, resolvePath } from "../utils/paths.ts";
@@ -17,9 +17,9 @@ import { scanContextFileThreats, stripInvisibleUnicode } from "./security/contex
 import { collectResourceProfileBlocks, stripResourceProfileBlocks } from "./settings/resource-profile-blocks.ts";
 import type { ResourceProfileSettings } from "./settings/settings-schema.ts";
 
-export interface ResolvedPromptInput {
-	content: string | undefined;
-	blockedProjectPath: boolean;
+export interface SourcedPrompt {
+	content: string;
+	paths: string[];
 }
 
 export interface RawContextFile {
@@ -29,20 +29,99 @@ export interface RawContextFile {
 	isGlobal: boolean;
 	aliases?: Array<{ path: string; isGlobal: boolean }>;
 }
-
+export function resolveCanonicalRegularFile(filePath: string, cwd?: string): string | undefined {
+	try {
+		const target = realpathSync.native(resolvePath(filePath, cwd));
+		return statSync(target).isFile() ? target : undefined;
+	} catch {
+		return undefined;
+	}
+}
+export function projectAdmittedAgentsFiles(
+	files: readonly RawContextFile[],
+	isAllowed: (path: string) => boolean,
+	agentDir: string,
+) {
+	const agentsFiles: Array<{ path: string; content?: string }> = [];
+	const canonicalByPath = new Map<string, string>();
+	for (const file of files) {
+		const selected = selectAdmittedAgentsFile(file, isAllowed);
+		if (!selected) continue;
+		canonicalByPath.set(selected.path, file.canonicalPath);
+		agentsFiles.push(
+			selected.isGlobal && isGlobalAgentsFile(selected.path, agentDir, undefined, file.canonicalPath)
+				? { path: selected.path, content: sanitizeContextFileContent(selected.path, file.rawContent) }
+				: { path: selected.path },
+		);
+	}
+	return {
+		discoverablePaths: files.map((f) => f.path),
+		agentsFiles,
+		diagnostics: withheldAgentsDiagnostics(files.length - agentsFiles.length),
+		canonicalByPath,
+	};
+}
+/** Apply optional agents-files override, re-admit resulting paths, and backfill missing canonical targets. */
+export function finalizeAgentsProjection(
+	baseAgentsFiles: Array<{ path: string; content?: string }>,
+	proj: ReturnType<typeof projectAdmittedAgentsFiles>,
+	isAdmitted: (path: string) => boolean,
+	resolveCanonical: (path: string) => string | undefined,
+	override?: (base: { agentsFiles: Array<{ path: string; content?: string }> }) => {
+		agentsFiles: Array<{ path: string; content?: string }>;
+	},
+	swallowOverrideError = false,
+): { agentsFiles: Array<{ path: string; content?: string }>; canonicalByPath: Map<string, string> } {
+	let agentsFiles = baseAgentsFiles;
+	try {
+		if (override) {
+			agentsFiles = override({ agentsFiles: proj.agentsFiles }).agentsFiles.filter((f) => isAdmitted(f.path));
+		}
+	} catch (error) {
+		if (!swallowOverrideError) throw error;
+	}
+	for (const { path } of agentsFiles) {
+		if (proj.canonicalByPath.has(path)) continue;
+		const target = resolveCanonical(path);
+		if (target) proj.canonicalByPath.set(path, target);
+	}
+	return { agentsFiles, canonicalByPath: proj.canonicalByPath };
+}
+/** Read and sanitize a context file, reusing cached content when the target stat signature is unchanged. */
+export function readSanitizedContextFileCached(
+	cache: Map<string, { sig: string; content: string }>,
+	path: string,
+	target: string,
+): string | undefined {
+	try {
+		const s = statSync(target);
+		if (!s.isFile()) {
+			cache.delete(path);
+			return undefined;
+		}
+		const sig = `${target}\0${s.mtimeMs}\0${s.ctimeMs}\0${s.size}\0${s.ino}`;
+		const hit = cache.get(path);
+		if (hit?.sig === sig) return hit.content;
+		const content = sanitizeContextFileContent(path, readFileSync(target, "utf-8"));
+		cache.set(path, { sig, content });
+		return content;
+	} catch {
+		cache.delete(path);
+		return undefined;
+	}
+}
 /** Return the primary path spelling followed by any deduplicated alias spellings for the same canonical file. */
 export function contextFileSpellings(file: RawContextFile): Array<{ path: string; isGlobal: boolean }> {
 	const primary = { path: file.path, isGlobal: file.isGlobal };
 	return file.aliases?.length ? [primary, ...file.aliases] : [primary];
 }
-
 /**
  * Partition context files into surviving and drifted spellings against each file's read-time canonical path.
  * If only some spellings of a canonical file drifted, surviving spellings remain in `stable` with their own flags.
  */
 export function dropDriftedContextFiles(
 	files: readonly RawContextFile[],
-	resolveCanonical: (filePath: string) => string,
+	resolveCanonical: (filePath: string) => string | undefined,
 ): { stable: RawContextFile[]; dropped: RawContextFile[] } {
 	const stable: RawContextFile[] = [];
 	const dropped: RawContextFile[] = [];
@@ -50,7 +129,8 @@ export function dropDriftedContextFiles(
 		const kept: Array<{ path: string; isGlobal: boolean }> = [];
 		const drifted: Array<{ path: string; isGlobal: boolean }> = [];
 		for (const spelling of contextFileSpellings(file)) {
-			(resolveCanonical(spelling.path) === file.canonicalPath ? kept : drifted).push(spelling);
+			const target = resolveCanonical(spelling.path);
+			(target !== undefined && target === file.canonicalPath ? kept : drifted).push(spelling);
 		}
 		if (drifted.length === 0) {
 			stable.push(file);
@@ -65,7 +145,6 @@ export function dropDriftedContextFiles(
 	}
 	return { stable, dropped };
 }
-
 /** Return the first admitted path spelling for a context file, preserving that spelling's `isGlobal` flag. */
 export function selectAdmittedAgentsFile(
 	file: RawContextFile,
@@ -76,24 +155,38 @@ export function selectAdmittedAgentsFile(
 	}
 	return undefined;
 }
-
-export function resolvePromptInput(
-	input: string | undefined,
-	description: string,
-	isPathAdmitted: (path: string) => boolean,
-): ResolvedPromptInput {
-	if (!input) return { content: undefined, blockedProjectPath: false };
-	const resolvedInput = resolvePath(input);
-	if (!existsSync(resolvedInput)) return { content: input, blockedProjectPath: false };
-	if (!isPathAdmitted(resolvedInput)) return { content: undefined, blockedProjectPath: true };
-	try {
-		return { content: readFileSync(resolvedInput, "utf-8"), blockedProjectPath: false };
-	} catch (error) {
-		console.error(chalk.yellow(`Warning: Could not read ${description} file ${input}: ${error}`));
-		return { content: input, blockedProjectPath: false };
+/** Bind prompt text to both spellings at read time, even if an override later rewrites the text. */
+export function resolvePromptSources(
+	file: string,
+	sources: string[] | undefined,
+	fallback: () => string,
+	admit: (p: string) => boolean,
+): SourcedPrompt[] {
+	const append = file === "APPEND_SYSTEM.md";
+	let blocked = false;
+	const read = (input: string): SourcedPrompt[] => {
+		if (!input) return [];
+		const path = resolvePath(input);
+		if (!existsSync(path)) return [{ content: input, paths: [] }];
+		const paths = [path, canonicalizePath(path)];
+		if (!paths.every(admit)) {
+			blocked = true;
+			return [];
+		}
+		try {
+			return [{ content: readFileSync(paths[1]!, "utf-8"), paths }];
+		} catch (error) {
+			console.error(chalk.yellow(`Warning: Could not read ${file} file ${input}: ${error}`));
+			return [{ content: input, paths }];
+		}
+	};
+	if (sources) {
+		const explicit = sources.flatMap(read);
+		if (explicit.length || !blocked) return explicit;
 	}
+	const path = fallback();
+	return existsSync(path) ? read(path).filter((p) => !append || p.content) : [];
 }
-
 /** Strip Trojan-Source invisible/bidi controls (keep ZWNJ/ZWJ/LRM/RLM) and block threat findings. */
 export function sanitizeContextFileContent(filePath: string, content: string): string {
 	const profileFreeContent = stripResourceProfileBlocks(content);
@@ -105,7 +198,6 @@ export function sanitizeContextFileContent(filePath: string, content: string): s
 	console.error(chalk.yellow(`Warning: Blocked context file ${filePath}: ${findings.join(", ")}`));
 	return `[BLOCKED: ${filePath} contained potential prompt injection (${findings.join(", ")}). Content not loaded.]`;
 }
-
 /** Returns whether `filePath` resides directly inside `agentDir` (lexical and canonical target). */
 export function isGlobalAgentsFile(
 	filePath: string,
@@ -119,7 +211,6 @@ export function isGlobalAgentsFile(
 	const targetDir = normalizeBoundaryPath(dirname(canonicalFilePath ?? canonicalizePath(resolvedFilePath)), platform);
 	return lexicalDir === resolvedAgentDir && targetDir === resolvedAgentDir;
 }
-
 export function loadRawContextFilesFromDir(
 	dir: string,
 	options?: {
@@ -156,7 +247,6 @@ export function loadRawContextFilesFromDir(
 	}
 	return files;
 }
-
 /** Discover project/agent context files with raw content (profile blocks intact, unsanitized). */
 export function loadRawProjectContextFiles(options: {
 	cwd: string;
@@ -238,7 +328,6 @@ export function loadRawProjectContextFiles(options: {
 	}
 	return contextFiles;
 }
-
 /** Discover project/agent context files with sanitized content (profile blocks stripped, threat-scanned). */
 export function loadProjectContextFiles(options: {
 	cwd: string;
@@ -254,7 +343,6 @@ export function loadProjectContextFiles(options: {
 			: { path: file.path },
 	);
 }
-
 type AgentsPred = (file: RawContextFile) => boolean;
 type Adm = { globalNames?: readonly string[] } & Partial<Record<"isGlobal" | "isTrust" | "isProject", AgentsPred>>;
 /** Partition embedded `<resource-profile>` blocks from already-read context files by admission tier. */
@@ -287,7 +375,6 @@ export function collectAgentsEmbeddedProfiles(
 	}
 	return { agentEmbeddedProfiles, projectTrustAgentEmbeddedProfiles, projectAgentEmbeddedProfiles };
 }
-
 /** Warning diagnostic emitted when the active profile withholds discovered AGENTS/CLAUDE context files. */
 export function withheldAgentsDiagnostics(count: number): Array<{ type: "warning"; message: string }> {
 	if (count <= 0) return [];

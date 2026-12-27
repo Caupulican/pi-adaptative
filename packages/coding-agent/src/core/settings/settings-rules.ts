@@ -355,111 +355,7 @@ function isPathLikeResource(resourcePath: string, baseDir: string | readonly str
 	if (resourcePath.includes("/") || resourcePath.includes("\\") || isAbsolute(resourcePath)) return true;
 	return normalizeBaseDirs(baseDir).length > 0;
 }
-function canonicalizeGlobPrefix(dirPrefix: string, suffix: string, baseDir?: string): string | undefined {
-	const resolvedDir = baseDir ? resolvePath(dirPrefix, baseDir) : dirPrefix;
-	const directCanon = canonicalizePath(resolvedDir);
-	const canonicalDir = directCanon !== resolvedDir ? directCanon : canonicalizeParentPath(resolvedDir);
-	const escapedDir = escapeGlobLiteral(toPosixPath(canonicalDir));
-	const dirPrefixPosix = toPosixPath(dirPrefix);
-	if (!baseDir && toPosixPath(canonicalDir) === dirPrefixPosix && escapedDir === dirPrefixPosix) return undefined;
-	return `${escapedDir}${escapedDir.endsWith("/") ? "" : "/"}${toPosixPath(suffix)}`;
-}
 const MAX_BRACE_WORKLIST = 10_000;
-const BRACE_SEQ_RE = /^(?:-?\d+\.\.-?\d+|[a-zA-Z]\.\.[a-zA-Z])(?:\.\.-?\d+)?$/;
-function findFirstExpandableBrace(pattern: string): { start: number; end: number } | undefined {
-	const stack: Array<{ start: number; comma: boolean }> = [];
-	let best: { start: number; end: number } | undefined;
-	let noClosingBracket = false;
-	for (let i = 0; i < pattern.length; i++) {
-		const ch = pattern[i];
-		if (ch === "\\") i += 1;
-		else if (ch === "/") {
-			noClosingBracket = false;
-		} else if (ch === "[") {
-			if (noClosingBracket) continue;
-			let j = i + 1;
-			if (pattern[j] === "!" || pattern[j] === "^") j += 1;
-			if (pattern[j] === "]") j += 1;
-			while (j < pattern.length && pattern[j] !== "]" && pattern[j] !== "/") j += pattern[j] === "\\" ? 2 : 1;
-			if (j < pattern.length && pattern[j] === "]") i = j;
-			else noClosingBracket = true;
-		} else if (ch === "{") stack.push({ start: i, comma: false });
-		else if (ch === "," && stack.length > 0) stack[stack.length - 1]!.comma = true;
-		else if (ch === "}" && stack.length > 0) {
-			const top = stack.pop()!;
-			const expandable =
-				pattern[top.start - 1] !== "$" && (top.comma || BRACE_SEQ_RE.test(pattern.slice(top.start + 1, i)));
-			if (expandable && (!best || top.start < best.start)) best = { start: top.start, end: i };
-		}
-	}
-	return best;
-}
-function expandGlobPatternCandidates(pattern: string, baseDirs: readonly string[]): string[] {
-	const normalized = toPosixPath(pattern);
-	if (pattern.startsWith("!") || pattern.startsWith("#")) return [normalized];
-	const results = new Set([normalized]);
-	const add = (value: string | undefined) => {
-		if (value) results.add(value);
-	};
-	if (isAbsolute(pattern)) {
-		if (isExistingEntry(pattern)) add(escapeGlobLiteral(toPosixPath(canonicalizePathWithoutLeafSymlink(pattern))));
-	} else {
-		for (const dir of baseDirs) {
-			const resolved = resolvePath(pattern, dir);
-			if (isExistingEntry(resolved))
-				add(escapeGlobLiteral(toPosixPath(canonicalizePathWithoutLeafSymlink(resolved))));
-		}
-	}
-	const seen = new Set([normalized]);
-	const worklist = [normalized];
-	for (let wi = 0; wi < worklist.length; wi++) {
-		const p = worklist[wi]!;
-		let parsed: Minimatch;
-		try {
-			parsed = new Minimatch(p, { optimizationLevel: 0, nobrace: true });
-		} catch {
-			continue;
-		}
-		if (parsed.negate || parsed.comment || parsed.empty) continue;
-		const [row, rawParts] = [parsed.set[0], parsed.globParts[0]];
-		if (!row || !rawParts || rawParts.length !== row.length) continue;
-		const brace = findFirstExpandableBrace(p);
-		const braceSlice = brace ? p.slice(brace.start, brace.end + 1) : undefined;
-		const bracePart = brace ? rawParts.findIndex((part) => findFirstExpandableBrace(part) !== undefined) : -1;
-		const magicIndex = row.findIndex((part) => typeof part !== "string");
-		const stopAt =
-			brace && bracePart >= 0 ? (magicIndex >= 0 ? Math.min(magicIndex, bracePart) : bracePart) : magicIndex;
-		if (stopAt !== 0 && !(brace && bracePart < 0)) {
-			const prefixParts =
-				stopAt > 0
-					? row.slice(0, stopAt)
-					: row.length > 1 && typeof row[row.length - 1] === "string"
-						? row.slice(0, -1)
-						: undefined;
-			const suffix = stopAt > 0 ? rawParts.slice(stopAt).join("/") : escapeGlobLiteral(String(row[row.length - 1]));
-			const prefix = prefixParts?.filter((part): part is string => typeof part === "string");
-			if (prefixParts && prefix && prefix.length === prefixParts.length) {
-				const dirPrefix = prefix.length === 1 && prefix[0] === "" ? "/" : prefix.join("/");
-				if (isAbsolute(dirPrefix)) add(canonicalizeGlobPrefix(dirPrefix, suffix));
-				else for (const dir of baseDirs) add(canonicalizeGlobPrefix(dirPrefix, suffix, dir));
-			}
-		}
-		if (brace && braceSlice && (braceSlice.includes("/") || p.indexOf("/", brace.end) !== -1)) {
-			const remaining = MAX_BRACE_WORKLIST - seen.size;
-			const expanded = braceExpand(braceSlice, { braceExpandMax: remaining + 1 });
-			if (expanded.length > remaining)
-				throw new Error(`Glob pattern brace expansion exceeded ${MAX_BRACE_WORKLIST} entries: ${pattern}`);
-			for (const alt of expanded) {
-				const next = `${p.slice(0, brace.start)}${alt}${p.slice(brace.end + 1)}`;
-				if (!seen.has(next)) {
-					seen.add(next);
-					worklist.push(next);
-				}
-			}
-		}
-	}
-	return [...results];
-}
 function expandExactPatternCandidates(pattern: string, baseDirs: readonly string[]): string[] {
 	const normalized = toPosixPath(pattern);
 	const results = [normalized];
@@ -505,7 +401,7 @@ function getResourceProfileMatchCandidates(
 	return [...candidates];
 }
 // Cache default-option globs across files and reloads, never one entry per candidate.
-const resourceGlobs = new Map<string, { glob: Minimatch; count: number }>();
+const resourceGlobs = new Map<string, { glob: Minimatch; count: number; parsed?: Minimatch }>();
 export function matchesResourceProfilePattern(
 	resourcePath: string,
 	patterns: string[],
@@ -515,30 +411,79 @@ export function matchesResourceProfilePattern(
 	const candidates = getResourceProfileMatchCandidates(resourcePath, baseDir);
 	const baseDirs = normalizeBaseDirs(baseDir);
 	const nocase = process.platform === "win32" && isPathLikeResource(resourcePath, baseDirs);
+	const candidateSet = new Set(candidates.map((p) => (nocase ? p.toLowerCase() : p)));
+	const hasCandidate = (p: string) => candidateSet.has(nocase ? p.toLowerCase() : p);
+	const canonDirCache = new Map<string, string>();
+	const canonDir = (p: string) => {
+		let result = canonDirCache.get(p);
+		if (result === undefined) {
+			const direct = canonicalizePath(p);
+			result = toPosixPath(direct === p ? canonicalizeParentPath(p) : direct);
+			canonDirCache.set(p, result);
+		}
+		return result;
+	};
+	const cached = (pattern: string, nobrace = false, cache = true) => {
+		const key = `${nocase ? "i" : "s"}${nobrace ? "b" : "e"}:${pattern}`;
+		let entry = resourceGlobs.get(key);
+		if (entry) resourceGlobs.delete(key);
+		else {
+			const count =
+				nobrace || pattern.startsWith("#") || !pattern.includes("{")
+					? 1
+					: braceExpand(pattern.replace(/^!+/, ""), { braceExpandMax: MAX_BRACE_WORKLIST + 1 }).length;
+			if (count > MAX_BRACE_WORKLIST)
+				throw new Error(`Glob pattern brace expansion exceeded ${MAX_BRACE_WORKLIST} entries: ${pattern}`);
+			const options = nocase ? { nocase, windowsNoMagicRoot: false } : {};
+			entry = { glob: new Minimatch(pattern, { braceExpandMax: count, nobrace, ...options }), count };
+			if (!cache) return entry;
+		}
+		if (resourceGlobs.size >= 1024) resourceGlobs.delete(resourceGlobs.keys().next().value!);
+		resourceGlobs.set(key, entry);
+		return entry;
+	};
 	return patterns.some((pattern) => {
-		let remaining = MAX_BRACE_WORKLIST;
-		const fail = () => {
-			throw new Error(`Glob pattern brace expansion exceeded ${MAX_BRACE_WORKLIST} entries: ${pattern}`);
-		};
-		return expandGlobPatternCandidates(pattern, baseDirs).some((normalizedPattern) => {
-			const cacheKey = `${nocase ? "i:" : "s:"}${normalizedPattern}`;
-			let entry = resourceGlobs.get(cacheKey);
-			if (!entry) {
-				const unnegated = normalizedPattern.replace(/^!+/, "");
-				const count =
-					normalizedPattern.startsWith("#") || !unnegated.includes("{")
-						? 1
-						: braceExpand(unnegated, { braceExpandMax: remaining + 1 }).length;
-				if (count > remaining) fail();
-				const opts = { braceExpandMax: count, ...(nocase ? { nocase: true, windowsNoMagicRoot: false } : {}) };
-				entry = { glob: new Minimatch(normalizedPattern, opts), count };
-				if (resourceGlobs.size >= 1024) resourceGlobs.delete(resourceGlobs.keys().next().value!);
-				resourceGlobs.set(cacheKey, entry);
+		const normalized = toPosixPath(pattern);
+		const entry = cached(normalized);
+		if (candidates.some((p) => entry.glob.match(p))) return true;
+		if (normalized.startsWith("!") || normalized.startsWith("#") || (!baseDirs.length && !isAbsolute(normalized)))
+			return false;
+		const roots = isAbsolute(normalized) ? [""] : baseDirs;
+		for (const root of roots) {
+			const literal = root ? resolvePath(pattern, root) : pattern;
+			if (isExistingEntry(literal) && hasCandidate(toPosixPath(canonicalizePathWithoutLeafSymlink(literal))))
+				return true;
+		}
+		const parsed =
+			entry.parsed ??
+			new Minimatch(normalized, {
+				optimizationLevel: 0,
+				braceExpandMax: entry.count,
+				...(nocase ? { nocase: true, windowsNoMagicRoot: false } : {}),
+			});
+		if (!entry.parsed && entry.count <= 32) entry.parsed = parsed;
+		const magicPatterns = new Set<string>();
+		for (let i = 0; i < parsed.set.length; i++) {
+			const row = parsed.set[i];
+			const rawParts = parsed.globParts[i];
+			if (!row || !rawParts || rawParts.length !== row.length) continue;
+			const magic = row.findIndex((p) => typeof p !== "string");
+			if (magic === 0 || row.length <= 1) continue;
+			const end = magic < 0 ? row.length - 1 : magic;
+			const prefix = row.slice(0, end).join("/") || "/";
+			for (const root of roots) {
+				const dir = canonDir(root ? resolvePath(prefix, root) : prefix);
+				const slash = dir.endsWith("/") ? "" : "/";
+				if (magic < 0) {
+					if (hasCandidate(`${dir}${slash}${String(row[end])}`)) return true;
+				} else magicPatterns.add(`${escapeGlobLiteral(dir)}${slash}${rawParts.slice(end).join("/")}`);
 			}
-			if (entry.count > remaining) fail();
-			remaining -= entry.count;
-			return candidates.some((candidate) => entry.glob.match(candidate));
-		});
+		}
+		for (const pattern of magicPatterns) {
+			const { glob } = cached(pattern, true, magicPatterns.size <= 32);
+			if (candidates.some((p) => glob.match(p))) return true;
+		}
+		return false;
 	});
 }
 /** An explicit block overrides a matching allow. An empty allow list imposes no restriction. */

@@ -105,7 +105,6 @@ export interface GenerateBranchSummaryOptions {
 // ============================================================================
 // Entry Collection
 // ============================================================================
-
 /**
  * Collect entries that should be summarized when navigating from one position to another.
  *
@@ -127,11 +126,9 @@ export function collectEntriesForBranchSummary(
 	if (!oldLeafId) {
 		return { entries: [], commonAncestorId: null };
 	}
-
 	// Find common ancestor (deepest node that's on both paths)
 	const oldPath = new Set(session.getBranch(oldLeafId).map((e) => e.id));
 	const targetPath = session.getBranch(targetId);
-
 	// targetPath is root-first, so iterate backwards to find deepest common ancestor
 	let commonAncestorId: string | null = null;
 	for (let i = targetPath.length - 1; i >= 0; i--) {
@@ -140,21 +137,17 @@ export function collectEntriesForBranchSummary(
 			break;
 		}
 	}
-
 	// Collect entries from old leaf back to common ancestor
 	const entries: SessionEntry[] = [];
 	let current: string | null = oldLeafId;
-
 	while (current && current !== commonAncestorId) {
 		const entry = session.getEntry(current);
 		if (!entry) break;
 		entries.push(entry);
 		current = entry.parentId;
 	}
-
 	// Reverse to get chronological order
 	entries.reverse();
-
 	return { entries, commonAncestorId };
 }
 
@@ -175,7 +168,6 @@ export function prepareBranchEntries(entries: SessionEntry[], tokenBudget: numbe
 	const messages: AgentMessage[] = [];
 	const fileOps = createFileOps();
 	let totalTokens = 0;
-
 	// First pass: collect file ops from ALL entries (even if they don't fit in token budget)
 	// This ensures we capture cumulative file tracking from nested branch summaries
 	// Only extract from pi-generated summaries (fromHook !== true), not extension-generated ones
@@ -184,7 +176,6 @@ export function prepareBranchEntries(entries: SessionEntry[], tokenBudget: numbe
 			addPersistedFileOperations(fileOps, entry.details as BranchSummaryDetails);
 		}
 	}
-
 	// Second pass: walk from newest to oldest, adding messages until token budget.
 	// Append in reverse chronology and reverse once so large branches stay linear.
 	for (let i = entries.length - 1; i >= 0; i--) {
@@ -195,12 +186,9 @@ export function prepareBranchEntries(entries: SessionEntry[], tokenBudget: numbe
 				? createCompactionSummaryMessage(entry.summary, entry.tokensBefore, entry.timestamp, entry.details)
 				: getMessageFromEntryForCompaction(entry);
 		if (!message || message.role === "toolResult") continue;
-
 		// Extract file ops from assistant messages (tool calls)
 		extractFileOpsFromMessage(message, fileOps);
-
 		const tokens = estimateTokens(message);
-
 		// Check budget before adding
 		if (tokenBudget > 0 && totalTokens + tokens > tokenBudget) {
 			// If this is a summary entry, try to fit it anyway as it's important context
@@ -213,11 +201,9 @@ export function prepareBranchEntries(entries: SessionEntry[], tokenBudget: numbe
 			// Stop - we've hit the budget
 			break;
 		}
-
 		messages.push(message);
 		totalTokens += tokens;
 	}
-
 	messages.reverse();
 	return { messages, fileOps, totalTokens };
 }
@@ -225,37 +211,25 @@ export function prepareBranchEntries(entries: SessionEntry[], tokenBudget: numbe
 // ============================================================================
 // Summary Generation
 // ============================================================================
-
 const BRANCH_SUMMARY_PREAMBLE = `Prior branch explored, then returned here. Summary:
-
 `;
-
 const BRANCH_SUMMARY_PROMPT = `Summarize branch for later return. Exact format:
-
 ## Goal
 [User goal]
-
 ## Constraints & Preferences
 - [Constraints/preferences, or "(none)"]
-
 ## Progress
 ### Done
 - [x] [Completed work]
-
 ### In Progress
 - [ ] [Started, unfinished work]
-
 ### Blocked
 - [Blockers, if any]
-
 ## Key Decisions
 - **[Decision]**: [Rationale]
-
 ## Next Steps
 1. [Next action]
-
 Concise. Preserve exact paths/function names/errors.`;
-
 /**
  * Generate a summary of abandoned branch entries.
  *
@@ -280,22 +254,17 @@ export async function generateBranchSummary(
 		onUsage,
 		timers,
 	} = options;
-
 	// Token budget = context window minus reserved space for prompt + response
 	const contextWindow = model.contextWindow || 128000;
 	const tokenBudget = contextWindow - reserveTokens;
-
 	const { messages, fileOps } = prepareBranchEntries(entries, tokenBudget);
-
 	if (messages.length === 0) {
 		return { summary: "No content to summarize" };
 	}
-
 	// Transform to LLM-compatible messages, then serialize to text
 	// Serialization prevents the model from treating it as a conversation to continue
 	const llmMessages = convertToLlm(messages);
 	const conversationText = serializeConversation(llmMessages);
-
 	// Build prompt
 	let instructions: string;
 	if (replaceInstructions && customInstructions) {
@@ -306,7 +275,6 @@ export async function generateBranchSummary(
 		instructions = BRANCH_SUMMARY_PROMPT;
 	}
 	const promptText = `CHAT\n${conversationText}\n\nTASK\n${instructions}`;
-
 	const summarizationMessages = [
 		{
 			role: "user" as const,
@@ -314,7 +282,6 @@ export async function generateBranchSummary(
 			timestamp: Date.now(),
 		},
 	];
-
 	// Call LLM for summarization. Retry transient provider/watchdog failures so branch summaries
 	// use the same reliability doctrine as compaction instead of bypassing the host stream wrapper.
 	let response: AssistantMessage | undefined;
@@ -348,7 +315,6 @@ export async function generateBranchSummary(
 		}
 	}
 	if (!response) return { error: "Summarization failed", usage, usageComponents };
-
 	// Check if aborted, errored, or truncated
 	if (response.stopReason === "aborted") {
 		return { aborted: true, usage, usageComponents };
@@ -359,19 +325,15 @@ export async function generateBranchSummary(
 	if (response.stopReason === "length") {
 		return { error: "branch summary hit its output cap before completing", usage, usageComponents };
 	}
-
 	let summary = response.content
 		.filter((c): c is { type: "text"; text: string } => c.type === "text")
 		.map((c) => c.text)
 		.join("\n");
-
 	// Prepend preamble to provide context about the branch summary
 	summary = BRANCH_SUMMARY_PREAMBLE + summary;
-
 	// Compute file lists and append to summary
 	const { readFiles, modifiedFiles } = computeFileLists(fileOps);
 	summary += formatFileOperations(readFiles, modifiedFiles);
-
 	return {
 		summary: summary || "No summary generated",
 		readFiles,

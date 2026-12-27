@@ -70,7 +70,6 @@ export interface PendingControlRecovery {
 }
 
 const orphanedControlRecovery = new Map<string, RecoveryMaps>();
-
 /** Whether `channel` + `eventDigest` has any queued rollback or deferred reply awaiting recovery. */
 export function hasControlRecoveryFor(
 	rollbacks: ReadonlyMap<string, PendingControlRollback>,
@@ -161,7 +160,6 @@ function applyPendingDecisionReplyInState(
 	delete entry.replyPendingBy;
 	return "recorded";
 }
-
 /** Return true if any buffered rollback or reply belongs to `channel`. */
 export function hasChannelControlRecovery(
 	rollbacks: ReadonlyMap<string, PendingControlRollback>,
@@ -354,7 +352,6 @@ interface RecoveryMaps {
 	readonly rollbacks: Map<string, PendingControlRollback>;
 	readonly replies: Map<string, PendingDecisionReply>;
 }
-
 const INITIAL_ORPHAN_RETRY_MS = 1_000;
 const MAX_ORPHAN_RETRY_MS = 30_000;
 const orphanedRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -370,18 +367,15 @@ const pendingHolderReleases = new Map<
 		readonly delayMs: number;
 	}
 >();
-
 function holderReleaseKey(agentDir: string, channel: string, expected: ExpectedChannelHolder): string {
 	return `${agentDir}\0${channel}\0${expected.sessionId}\0${expected.pid}\0${expected.gen ?? ""}`;
 }
-
 function clearOrphanedRetry(agentDir: string): void {
 	const timer = orphanedRetryTimers.get(agentDir);
 	if (!timer) return;
 	clearTimeout(timer);
 	orphanedRetryTimers.delete(agentDir);
 }
-
 function runPendingHolderRelease(
 	agentDir: string,
 	channel: string,
@@ -458,7 +452,6 @@ function runPendingHolderRelease(
 			Math.min(MAX_ORPHAN_RETRY_MS, delayMs * 2),
 		);
 }
-
 /** Schedule bounded CAS release of `holder` when custody release fails or awaits orphaned recovery. */
 export function schedulePendingHolderRelease(
 	agentDir: string,
@@ -505,7 +498,6 @@ function triggerPendingHolderReleases(agentDir: string, channel: string): void {
 		);
 	}
 }
-
 function scheduleOrphanedRetry(agentDir: string, delayMs = INITIAL_ORPHAN_RETRY_MS): void {
 	if (orphanedRetryTimers.has(agentDir)) return;
 	const timer = setTimeout(() => {
@@ -529,7 +521,6 @@ function scheduleOrphanedRetry(agentDir: string, delayMs = INITIAL_ORPHAN_RETRY_
 	timer.unref?.();
 	orphanedRetryTimers.set(agentDir, timer);
 }
-
 /** Park unflushed rollbacks/replies keyed by `agentDir` when durable persistence fails at `stop()`. */
 export function storeOrphanedControlRecovery(agentDir: string, source: PendingControlRecovery): void {
 	if (source.rollbacks.size === 0 && source.replies.size === 0) return;
@@ -553,7 +544,6 @@ function moveRecoveryItems<T extends { readonly channel: string }>(
 		source.delete(key);
 	}
 }
-
 /** Take and clear orphaned control recovery state waiting for `agentDir` (optionally scoped by `canHold`). */
 export function takeOrphanedControlRecovery(
 	agentDir: string,
@@ -588,7 +578,6 @@ export function takeOrphanedControlRecovery(
 function controlRecoveryPath(agentDir: string, channel: string): string {
 	return join(controlRecoveryDir(agentDir), `${channel}.json`);
 }
-
 function sidecarExistsStrict(file: string): boolean {
 	try {
 		controlRecoveryFs.statSync(file);
@@ -598,7 +587,6 @@ function sidecarExistsStrict(file: string): boolean {
 		throw error;
 	}
 }
-
 /** True when a valid channel currently has a persisted recovery sidecar file on disk. */
 export function hasPersistedControlRecovery(agentDir: string, channel: string): boolean {
 	return isValidChannelName(channel) && sidecarExistsStrict(controlRecoveryPath(agentDir, channel));
@@ -670,7 +658,6 @@ function parseControlRecoveryStrict(
 	}
 	return { rollbacks, replies };
 }
-
 function readControlRecoveryStrict(
 	file: string,
 	channel: string,
@@ -681,7 +668,6 @@ function readControlRecoveryStrict(
 		channel,
 	);
 }
-
 /** Persist unflushed proved-unsent rollbacks and replies per channel to `channels/recovery/<channel>.json`. */
 export function persistControlRecovery(
 	agentDir: string,

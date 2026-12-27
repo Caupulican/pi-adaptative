@@ -76,7 +76,7 @@ type TransferEvent =
 	| "retire";
 
 /** Dispatch transfers custody to the prompt. Only its ledger can subsequently establish delivery. */
-const SEND_NOW = defineMachine<TransferState, TransferEvent>({
+export const SEND_NOW_MACHINE = defineMachine<TransferState, TransferEvent>({
 	name: "send-now",
 	states: transferStates,
 	initial: "interrupting",
@@ -111,7 +111,7 @@ interface RootTransfer {
 }
 
 function advanceTransfer(input: RootTransfer, event: TransferEvent): boolean {
-	const next = SEND_NOW.next(input.state, event);
+	const next = SEND_NOW_MACHINE.next(input.state, event);
 	if (!next) return false;
 	input.state = next;
 	return true;
@@ -188,8 +188,8 @@ export class QueuedMessageController {
 	holdPendingRootInput(): void {
 		const errors: unknown[] = [];
 		for (const input of this.pendingRoot) {
-			if (input.state !== "retiring" && !advanceTransfer(input, "retire")) continue;
 			if (!this.ownsSession(input)) continue;
+			if (input.state !== "retiring" && !advanceTransfer(input, "retire")) continue;
 			transfer: for (const kind of ["steering", "followUp"] as const) {
 				const messages = input.messages[kind];
 				while (messages.length) {
@@ -278,7 +278,7 @@ export class QueuedMessageController {
 			sessionId: session.sessionId,
 			sessionFile: session.sessionFile,
 			messages: session.takeQueuedMessages(),
-			state: SEND_NOW.initial,
+			state: SEND_NOW_MACHINE.initial,
 		};
 		this.host.compactionQueuedMessages = [];
 		const entries = [...input.messages.steering, ...input.messages.followUp];

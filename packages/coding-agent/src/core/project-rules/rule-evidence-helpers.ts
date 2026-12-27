@@ -17,6 +17,8 @@ const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 const PROOF_FIELDS = "objectiveId evidenceRevision sourceRevision acceptanceCriteria limitations ownerCorrection".split(
 	" ",
 );
+const CONCRETE_EVIDENCE_KEYS =
+	"filesAfterChange createdFiles fileContents acceptanceEvidence verificationMatrix deletedFiles".split(" ");
 const fmtPath = (p: string): string => (process.platform === "win32" ? normalizeSlashes(p) : p);
 export function boundedChange(patch: string | undefined, fileContents: Record<string, string>, created: boolean) {
 	if (patch !== undefined)
@@ -576,6 +578,8 @@ type YamlFlow = {
 	afterQ?: boolean;
 	quoteBuf?: string;
 };
+const pendingFlowMode = (f: YamlFlow): 0 | 1 | 2 =>
+	f.hasScope || !f.depth ? 0 : f.afterScope ? 2 : f.nodeStart || f.quote ? 1 : 0;
 type YamlTailKind = "block" | "pending" | "value" | '"' | "'" | YamlFlow;
 type YamlKind = YamlTailKind | `${"k" | "q"}${'"' | "'"}` | "qscope" | "qpending" | "qblock";
 const asQKind = (q: boolean, k: YamlTailKind): YamlKind =>
@@ -744,16 +748,17 @@ function yamlHeaderValueKind(lines: readonly string[], idx: number, limit: numbe
 	return undefined;
 }
 function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: boolean } {
-	const charTruncated = body.length > 8192;
-	const lines = body.slice(0, 8192).split("\n");
+	const [charTruncated, lines] = [body.length > 8192, body.slice(0, 8192).split("\n")];
 	const limit = Math.min(lines.length, 256);
-	let [sawBlank, bounded, hasScope, flowDepth, idx, noFenceUntil, dRew] = [false, false, false, 0, 0, -1, false];
+	let [sawBlank, bounded, hasScope, flowDepth, idx, noFenceUntil] = [false, false, false, 0, 0, -1];
+	let [rewMode, rewLine]: [0 | 1 | 2, number] = [0, -1];
 	let uStart: number | undefined,
 		flowKeyIndent = 0,
 		scopeKeyIndent: number | undefined;
 	const rewind = (u = limit) => {
 		const nf = Math.max(noFenceUntil, u);
-		[idx, q, flowDepth, uStart, noFenceUntil, sawBlank, dRew] = [uStart!, undefined, 0, undefined, nf, false, false];
+		[idx, q, flowDepth, uStart, noFenceUntil, sawBlank] = [uStart!, undefined, 0, undefined, nf, false];
+		[rewMode, rewLine] = [0, -1];
 		return false as const;
 	};
 	const anchors = new Set<string>();
@@ -762,10 +767,12 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 	let [flowNodeStart, flowAfterScope, flowAfterQ, pendingQ, qBlock] = [false, false, false, false, 0 as 0 | 1 | 2];
 	let blockScalarIndent: number | undefined, blockContentIndent: number | undefined, pendingIndent: number | undefined;
 	let q: { ch: '"' | "'"; indent: number; mode?: "k" | "q"; buf: string } | undefined;
-	const applyFlow = (flow: YamlFlow, line: string, keyIndent: number, setRew?: boolean) => {
-		if (setRew === undefined && dRew && !flow.hasScope && !flow.afterScope) return rewind(idx - 1);
+	const applyFlow = (flow: YamlFlow, line: string, keyIndent: number, fromDedent = false) => {
+		const nextMode = pendingFlowMode(flow);
+		if (rewMode && !flow.hasScope && !nextMode) return rewind(rewLine);
+		if (fromDedent && nextMode) rewLine = idx;
+		if (fromDedent || rewMode) rewMode = nextMode;
 		hasScope ||= !!flow.hasScope;
-		dRew = setRew ? !flow.hasScope && !!flow.afterScope : dRew && !flow.hasScope && !!flow.afterScope;
 		if (flow.depth > 0) {
 			uStart ??= idx;
 			[flowDepth, flowNodeStart, flowKeyIndent] = [flow.depth, flow.nodeStart, keyIndent];
@@ -808,19 +815,20 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 				const closedRe = isFlow ? /^(?:[ \t]*(?:[,\]}:]|$)|[ \t]+#)/ : YAML_END_RE;
 				const closed = close !== -1 && (isKey ? line[after] === ":" : closedRe.test(rest));
 				const rf = closed && isFlow ? scanFlow(line, close, flowDepth, false, true, isScope) : undefined;
-				const flowOk = !dedented || (isScope && /^[ \t]*:/.test(rest)) || !!rf?.hasScope || !!rf?.afterScope;
+				const flowOk = !dedented || !!(rf && (rf.hasScope || pendingFlowMode(rf)));
 				const ok =
 					closed && (isFlow ? flowOk : !rew || (isKey ? hasScope || isScope : prev.mode === "q" && isScope));
 				if (!ok) {
 					if (hasScope) break;
-					rewind(closed ? idx : limit);
+					rewind(rewMode ? rewLine : closed ? idx : limit);
 					continue;
 				}
 				q = undefined;
 				if (rf) applyFlow(rf, line, flowKeyIndent, dedented);
 				else {
 					if (!rew) uStart = undefined;
-					if (prev.mode === "q" && isScope) [scopeKeyIndent, dRew] = [prev.indent, rew];
+					if (prev.mode === "q" && isScope)
+						[scopeKeyIndent, rewMode, rewLine] = [prev.indent, rew ? 2 : 0, rew ? idx : -1];
 					else if (prev.mode === "k" && line[after] === ":") {
 						hasScope ||= isScope;
 						if (!rew) applyTail(line.slice(after + 1), line, prev.indent);
@@ -858,11 +866,11 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 			if (scopeKeyIndent !== undefined && !isBlank && !line.trimStart().startsWith("#")) {
 				hasScope ||= leadingSpaces === scopeKeyIndent && isYamlColon(line, leadingSpaces);
 				scopeKeyIndent = undefined;
-				if (dRew && !hasScope) {
-					rewind(idx - 1);
+				if (rewMode && !hasScope) {
+					rewind(rewLine);
 					continue;
 				}
-				dRew = false;
+				rewMode = 0;
 			}
 			const kind = !clipped && !isBlank ? yamlHeaderValueKind(lines, idx, limit, anchors) : undefined;
 			if (
@@ -878,7 +886,7 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 			applyKind(kind?.kind, line, kind?.indent ?? leadingSpaces, kind?.blockIndent, kind?.quoteBuf);
 		}
 		sawBlank = isBlank;
-		if (idx === limit - 1 && !hasScope && uStart !== undefined && uStart < idx) rewind();
+		if (idx === limit - 1 && !hasScope && uStart !== undefined && uStart < idx) rewind(rewMode ? rewLine : limit);
 	}
 	return { hasScope, exhausted: !bounded && (lines.length > 256 || charTruncated) };
 }
@@ -1186,15 +1194,7 @@ export function scopeChangeEvidence(
 	if (change.truncated === true || (hasContent && ctx?.truncatedFiles?.some(inScope))) out.truncated = true;
 	else if (out.truncated === undefined && typeof change.truncated === "boolean") out.truncated = change.truncated;
 	if (missingBlocked(typeof out.patch === "string" ? delSecs : undefined)) return unpart;
-	const hasConcrete =
-		typeof out.patch === "string" ||
-		[
-			"filesAfterChange",
-			"createdFiles",
-			"fileContents",
-			"acceptanceEvidence",
-			"verificationMatrix",
-			"deletedFiles",
-		].some((k) => nonEmpty(out[k]));
-	return hasConcrete && hasAllScoped(cov) ? { value: out } : unpart;
+	return hasAllScoped(cov) && (typeof out.patch === "string" || CONCRETE_EVIDENCE_KEYS.some((k) => nonEmpty(out[k])))
+		? { value: out }
+		: unpart;
 }

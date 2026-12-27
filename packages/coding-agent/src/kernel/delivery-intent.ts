@@ -111,9 +111,7 @@ export interface DeliveryInitialReleaseGrant {
 	readonly github_tag?: string;
 	readonly deploy_adapters?: readonly DeployAdapterIntent[];
 }
-
 const REF_BAD_CHARS = /[\x00-\x20\x7f~^:?*[\\]/;
-
 function isValidRefSuffix(suffix: string): boolean {
 	if (!suffix || suffix === "@" || suffix.startsWith("/") || suffix.endsWith("/") || suffix.endsWith("."))
 		return false;
@@ -123,28 +121,23 @@ function isValidRefSuffix(suffix: string): boolean {
 	}
 	return true;
 }
-
 export function isValidBranchPushRef(ref: string): boolean {
 	return ref.startsWith("refs/heads/") && isValidRefSuffix(ref.slice("refs/heads/".length));
 }
-
 /** Parse `git symbolic-ref -q HEAD` stdout without trimming meaningful trailing spaces in ref names. */
 export function parseSymbolicHeadRef(stdout: string): string | undefined {
 	const ref = stdout.replace(/\r?\n$/u, "");
 	return ref || undefined;
 }
-
 /** Extract the local branch name from a symbolic HEAD ref, or undefined when not under `refs/heads/`. */
 export function branchNameFromSymbolicHeadRef(headRef: string | undefined): string | undefined {
 	if (!headRef?.startsWith("refs/heads/")) return undefined;
 	const branch = headRef.slice("refs/heads/".length);
 	return branch || undefined;
 }
-
 export function isValidTagName(name: string): boolean {
 	return isValidRefSuffix(name);
 }
-
 export function isValidRemoteName(remote: string): boolean {
 	return (
 		remote.length > 0 &&
@@ -154,11 +147,9 @@ export function isValidRemoteName(remote: string): boolean {
 		!/[\x00-\x20\x7f]/.test(remote)
 	);
 }
-
 export function isValidPushEndpoint(endpoint: string): boolean {
 	return endpoint.length > 0 && !endpoint.startsWith("-") && !/[\x00-\x1f\x7f]/.test(endpoint);
 }
-
 export function validateExactBranchPushTarget(target: {
 	readonly remote: string;
 	readonly ref: string;
@@ -168,7 +159,6 @@ export function validateExactBranchPushTarget(target: {
 	if (target.endpoint !== undefined && !isValidPushEndpoint(target.endpoint)) return "push_upstream_unavailable";
 	return undefined;
 }
-
 export function validateExactTagPushTarget(target: {
 	readonly remote: string;
 	readonly name: string;
@@ -179,7 +169,6 @@ export function validateExactTagPushTarget(target: {
 	if (target.endpoint !== undefined && !isValidPushEndpoint(target.endpoint)) return "tag_push_upstream_unavailable";
 	return undefined;
 }
-
 const SCHEME_URL_PREFIX_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
 const SCHEME_URL_TOKEN_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s'"`<>]+/g;
 const SCHEME_REL_SENSITIVE_TOKEN_RE =
@@ -187,15 +176,14 @@ const SCHEME_REL_SENSITIVE_TOKEN_RE =
 const SCHEME_USERINFO_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/?#]*@/;
 const SCP_HOST_STOP_RE = /[\s:@/\\'"`<>[\](),;{}]/;
 const SCP_PASS_STOP_RE = /[\s/\\'"`<>]/;
-const SCP_USER_FIRST_STOP_RE = /[\s:@/\\'"`<>([={,;\]})]/;
-const SCP_USER_REST_STOP_RE = /[\s:@/\\'"`<>,;]/;
+const SCP_USER_FIRST_STOP_RE = /[\s:@/\\'"`<>([={,;\]})?#]/;
+const SCP_USER_REST_STOP_RE = /[\s:@/\\'"`<>,;?#]/;
 const SCP_BOUNDARY_CHAR_RE = /[\s'"`<>([={,;?#]/;
 const REGISTRY_FORBIDDEN_CHAR_RE = /[\s\\\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
 const SIMPLE_HOST_PORT_RE = /^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)(?::\d{1,5})?$/;
 const LIST_SEP_CHAR_RE = /[,;)}\]]/;
 const TOKEN_SCHEME_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?<=^|[^\w/:\\])\/\//g;
 const MAX_SANITIZE_DEPTH = 8;
-
 function splitPrimaryAuthority(body: string): { auth: string; tail: string } {
 	for (let k = 0; k < body.length; k++) {
 		const ch = body[k]!;
@@ -205,105 +193,72 @@ function splitPrimaryAuthority(body: string): { auth: string; tail: string } {
 }
 const hasAuthQueryCred = (auth: string, tail: string) =>
 	(tail.startsWith("?") || tail.startsWith("#")) && auth.includes(":") && /^[^\s/\\]*@/.test(tail);
-
 function findScpHostEnd(text: string, atIdx: number): number {
 	let j = atIdx + 1;
 	while (j < text.length && !SCP_HOST_STOP_RE.test(text[j]!)) j++;
 	return j > atIdx + 1 && j < text.length && text[j] === ":" ? j + 1 : -1;
 }
-
-function advanceScpUserColon(
-	text: string,
-	scanFrom: number,
-	limit: number,
-	runStart: number,
-): { scanFrom: number; savedStart: number; savedColon: number } {
-	let i = scanFrom;
-	while (i < limit) {
+function advanceScpUserColon(text: string, runStart: number, limit: number): number {
+	for (let i = runStart; i < limit; ) {
 		const atBoundary =
-			i === runStart ||
-			SCP_BOUNDARY_CHAR_RE.test(text[i - 1]!) ||
-			(i >= 2 && text[i - 2] === ":" && text[i - 1] === ":");
-		if (atBoundary && !SCP_USER_FIRST_STOP_RE.test(text[i]!)) {
-			let p = i + 1;
-			while (p < limit && !SCP_USER_REST_STOP_RE.test(text[p]!)) p++;
-			if (p < limit && text[p] === ":") return { scanFrom: p + 1, savedStart: i, savedColon: p };
-			if (p < limit && (text[p] === "," || text[p] === ";" || text[p] === "@")) {
-				i = p + 1;
-				continue;
-			}
-			if (p === limit) return { scanFrom: i, savedStart: -1, savedColon: -1 };
+			i === runStart || SCP_BOUNDARY_CHAR_RE.test(text[i - 1]!) || (text.startsWith("::", i - 2) && i >= 2);
+		if (!atBoundary || SCP_USER_FIRST_STOP_RE.test(text[i]!)) {
+			i++;
+			continue;
 		}
-		i++;
+		let p = i + 1;
+		while (p < limit && !SCP_USER_REST_STOP_RE.test(text[p]!)) p++;
+		if (p === limit) break;
+		if (text[p] === ":") return p < limit - 1 ? i : -1;
+		i = p + 1;
 	}
-	return { scanFrom: limit, savedStart: -1, savedColon: -1 };
+	return -1;
 }
-
-function scanScpLinear(seg: string, detectOnly: boolean): string | boolean {
-	let at = seg.indexOf("@");
-	if (at < 0) return detectOnly ? false : seg;
-	let out = "",
-		emitted = 0,
-		runStart = 0,
-		runCheckedEnd = 0,
-		lastRunStart = -1,
-		scanFrom = 0,
-		savedStart = -1,
-		savedColon = -1;
-	while (at >= 0) {
-		if (findScpHostEnd(seg, at) > 0) {
-			for (let k = Math.max(runStart, runCheckedEnd); k < at; k++) {
-				if (SCP_PASS_STOP_RE.test(seg[k]!)) runStart = k + 1;
+interface ScpSpan {
+	start: number;
+	end: number;
+	runEnd: number;
+	hasDanglingAt: boolean;
+}
+function collectScpSpans(seg: string): ScpSpan[] {
+	const spans: ScpSpan[] = [];
+	if (!seg.includes("@")) return spans;
+	// Only the last valid host marker in a run can end its credentials.
+	let runStart = 0,
+		lastAt = -1,
+		hasDanglingAt = false;
+	for (let runEnd = 0; runEnd <= seg.length; runEnd++) {
+		if (runEnd < seg.length && !SCP_PASS_STOP_RE.test(seg[runEnd]!)) {
+			if (seg[runEnd] === "@") {
+				hasDanglingAt = findScpHostEnd(seg, runEnd) < 0;
+				if (!hasDanglingAt) lastAt = runEnd;
 			}
-			runCheckedEnd = at;
-			if (runStart !== lastRunStart) {
-				lastRunStart = runStart;
-				scanFrom = runStart;
-				savedStart = -1;
-				savedColon = -1;
-			}
-			if (savedColon < 0) ({ scanFrom, savedStart, savedColon } = advanceScpUserColon(seg, scanFrom, at, runStart));
-			if (savedStart >= 0 && savedColon >= 0 && savedColon < at - 1) {
-				if (detectOnly) return true;
-				let lastAt = at,
-					hasDanglingAt = false,
-					runEnd = seg.length;
-				for (let k = at + 1; k < seg.length; k++) {
-					const ch = seg[k]!;
-					if (SCP_PASS_STOP_RE.test(ch)) {
-						runEnd = k;
-						break;
-					}
-					if (ch === "@") {
-						if (findScpHostEnd(seg, k) > 0) {
-							lastAt = k;
-							hasDanglingAt = false;
-						} else hasDanglingAt = true;
-					}
-				}
-				if (hasDanglingAt) {
-					out += `${seg.slice(emitted, savedStart)}[REDACTED]`;
-					emitted = runEnd;
-				} else {
-					out += seg.slice(emitted, savedStart);
-					emitted = lastAt + 1;
-				}
-				runStart = runCheckedEnd = emitted;
-				lastRunStart = savedStart = savedColon = -1;
-				at = seg.indexOf("@", emitted);
-				continue;
-			}
+			continue;
 		}
-		at = seg.indexOf("@", at + 1);
+		if (lastAt >= runStart) {
+			const start = advanceScpUserColon(seg, runStart, lastAt);
+			if (start >= 0) spans.push({ start, end: hasDanglingAt ? runEnd : lastAt + 1, runEnd, hasDanglingAt });
+		}
+		runStart = runEnd + 1;
+		hasDanglingAt = false;
 	}
-	return detectOnly ? false : emitted === 0 ? seg : `${out}${seg.slice(emitted)}`;
+	return spans;
+}
+function scanScpLinear(seg: string, detectOnly: boolean): string | boolean {
+	const spans = collectScpSpans(seg);
+	if (detectOnly) return spans.length > 0;
+	let out = "",
+		emitted = 0;
+	for (const span of spans) {
+		out += seg.slice(emitted, span.start) + (span.hasDanglingAt ? "[REDACTED]" : "");
+		emitted = span.end;
+	}
+	return out + seg.slice(emitted);
 }
 const hasScpCredential = (text: string): boolean => scanScpLinear(text, true) as boolean;
 const stripScpLinear = (seg: string): string => scanScpLinear(seg, false) as string;
-
 const hasEmbeddedCred = (text: string): boolean =>
 	text.includes("://") || /\/\/[^\s/@]*@/.test(text) || hasScpCredential(text);
-
 function isValidRawHostPort(authority: string): boolean {
 	if (!authority || authority.includes("@") || !SIMPLE_HOST_PORT_RE.test(authority)) return false;
 	const portMatch = /:(\d{1,5})$/.exec(authority);
@@ -313,7 +268,6 @@ function isValidRawHostPort(authority: string): boolean {
 	}
 	return true;
 }
-
 export function sanitizeDeliveryRegistry(registry: string): string {
 	const trimmed = registry.trim();
 	if (!trimmed || REGISTRY_FORBIDDEN_CHAR_RE.test(trimmed)) return "";
@@ -340,7 +294,6 @@ export function sanitizeDeliveryRegistry(registry: string): string {
 		return "";
 	}
 }
-
 function remoteHelperSplit(endpoint: string): number {
 	if (
 		endpoint.startsWith("/") ||
@@ -355,7 +308,6 @@ function remoteHelperSplit(endpoint: string): number {
 	const firstSlash = endpoint.search(/[/\\]/);
 	return firstSlash < 0 || doubleColon < firstSlash ? doubleColon : -1;
 }
-
 export function isLocalGitEndpoint(endpoint: string, platform: NodeJS.Platform = process.platform): boolean {
 	if (/^file:\/\//i.test(endpoint)) return true;
 	if (SCHEME_URL_PREFIX_RE.test(endpoint)) return false;
@@ -369,24 +321,35 @@ export function isLocalGitEndpoint(endpoint: string, platform: NodeJS.Platform =
 	}
 	return true;
 }
-
 function sanitizeEmbeddedTail(rawTail: string, depth = 0): string {
 	if (depth >= MAX_SANITIZE_DEPTH) return "[REDACTED]";
-	const qhIdx = rawTail.search(/[?#]/);
+	const spans = collectScpSpans(rawTail),
+		qhIdx = rawTail.search(/[?#]/);
 	if (qhIdx < 0) return sanitizeUrlListText(rawTail, depth + 1);
-	const sepBefore = rawTail.slice(0, qhIdx).search(/[\s,;)}\]]/);
-	if (sepBefore >= 0) {
-		return `${sanitizeUrlListText(rawTail.slice(0, sepBefore), depth + 1)}${rawTail[sepBefore]}${sanitizeUrlListText(rawTail.slice(sepBefore + 1), depth + 1)}`;
+	let cutIdx = qhIdx;
+	for (const span of spans) if (span.start < qhIdx && span.end > qhIdx) cutIdx = Math.min(cutIdx, span.start);
+	const schemeStarts = new Set<number>();
+	TOKEN_SCHEME_RE.lastIndex = 0;
+	for (let m = TOKEN_SCHEME_RE.exec(rawTail); m && m.index < qhIdx; m = TOKEN_SCHEME_RE.exec(rawTail)) {
+		schemeStarts.add(m.index);
+		const authStart = m.index + m[0].length,
+			slash = rawTail.indexOf("/", authStart);
+		if ((slash < 0 || slash >= qhIdx) && hasAuthQueryCred(rawTail.slice(authStart, qhIdx), rawTail.slice(qhIdx)))
+			cutIdx = Math.min(cutIdx, m.index);
 	}
-	const before = rawTail.slice(0, qhIdx);
-	const after = rawTail.slice(qhIdx);
-	if (hasEmbeddedCred(after)) {
-		const cleanBefore = hasEmbeddedCred(before) ? sanitizeUrlListText(before, depth + 1) : before;
-		return `${cleanBefore}[REDACTED]`;
+	let spanPtr = 0;
+	for (let i = 0; i < cutIdx; i++) {
+		while (spanPtr < spans.length && spans[spanPtr]!.end <= i) spanPtr++;
+		if (spans[spanPtr] && spans[spanPtr]!.start <= i) continue;
+		if (!LIST_SEP_CHAR_RE.test(rawTail[i]!)) continue;
+		if (schemeStarts.has(i + 1) || spans[spanPtr]?.start === i + 1)
+			return `${sanitizeUrlListText(rawTail.slice(0, i), depth + 1)}${rawTail[i]}${sanitizeUrlListText(rawTail.slice(i + 1), depth + 1)}`;
 	}
-	return hasEmbeddedCred(before) ? sanitizeUrlListText(before, depth + 1) : before;
+	const before = rawTail.slice(0, cutIdx),
+		after = rawTail.slice(cutIdx);
+	const cleanBefore = hasEmbeddedCred(before) ? sanitizeUrlListText(before, depth + 1) : before;
+	return cutIdx < qhIdx || hasEmbeddedCred(after) ? `${cleanBefore}[REDACTED]` : cleanBefore;
 }
-
 function sanitizeSchemeUrl(endpoint: string, depth = 0): string {
 	if (depth >= MAX_SANITIZE_DEPTH) return "[REDACTED]";
 	const schemeEnd = endpoint.indexOf("://");
@@ -420,13 +383,12 @@ function sanitizeSchemeUrl(endpoint: string, depth = 0): string {
 		return `${endpoint.slice(0, schemeEnd + 3)}${cleanAuth}${sanitizeEmbeddedTail(rawTail, depth)}`;
 	}
 	const noQueryHash = cleaned.replace(/[?#].*$/, "");
-	if (!parsedOk && !SCHEME_USERINFO_RE.test(noQueryHash)) {
-		if (!isValidRawHostPort(rawAuth)) return "[REDACTED]";
+	if (!parsedOk) {
+		if (!isValidRawHostPort(rawAuth.replace(/^[^/?#]*@/, ""))) return "[REDACTED]";
 	}
 	cleaned = noQueryHash.replace(SCHEME_USERINFO_RE, "$1");
 	return !hadTrailingSlash && cleaned.endsWith("/") ? cleaned.slice(0, -1) : cleaned;
 }
-
 function sanitizeErrorFragment(fragment: string, depth = 0): string {
 	if (depth >= MAX_SANITIZE_DEPTH) return "[REDACTED]";
 	const withSchemes = fragment
@@ -438,7 +400,6 @@ function sanitizeErrorFragment(fragment: string, depth = 0): string {
 		});
 	return stripScpLinear(withSchemes);
 }
-
 function stripTrailingDelimiters(token: string): [string, string] {
 	let end = token.length;
 	let openBrackets = 0;
@@ -460,13 +421,11 @@ function stripTrailingDelimiters(token: string): [string, string] {
 	}
 	return [token.slice(0, end), token.slice(end)];
 }
-
 function sanitizeSchemeUrlToken(token: string, depth = 0): string {
 	if (depth >= MAX_SANITIZE_DEPTH) return "[REDACTED]";
 	const [core, trailing] = stripTrailingDelimiters(token);
 	return `${sanitizeSchemeUrl(core, depth)}${trailing}`;
 }
-
 export function sanitizeDeliveryEndpoint(endpoint: string, depth = 0): string {
 	if (depth >= MAX_SANITIZE_DEPTH) return "[REDACTED]";
 	if (SCHEME_URL_PREFIX_RE.test(endpoint)) return sanitizeSchemeUrl(endpoint, depth + 1);
@@ -501,7 +460,6 @@ export function sanitizeDeliveryEndpoint(endpoint: string, depth = 0): string {
 	const slashIdx = atIdx >= 0 ? cleaned.search(/[/\\]/) : -1;
 	return atIdx >= 0 && (slashIdx < 0 || atIdx < slashIdx) ? "[REDACTED]" : cleaned;
 }
-
 function sanitizeUrlListText(text: string, depth = 0): string {
 	if (depth >= MAX_SANITIZE_DEPTH) return "[REDACTED]";
 	const len = text.length;
@@ -511,91 +469,45 @@ function sanitizeUrlListText(text: string, depth = 0): string {
 	for (let m = TOKEN_SCHEME_RE.exec(text); m !== null; m = TOKEN_SCHEME_RE.exec(text)) {
 		schemes.push({ start: m.index, authStart: m.index + m[0].length });
 	}
-	// Pre-collect valid SCP `@` positions and chunk boundaries once (O(N)).
-	const scpAts: number[] = [];
-	const scpHostEnds: number[] = [];
-	for (let at = text.indexOf("@"); at >= 0; at = text.indexOf("@", at + 1)) {
-		const hostEnd = findScpHostEnd(text, at);
-		if (hostEnd > 0) {
-			scpAts.push(at);
-			scpHostEnds.push(hostEnd);
-		}
-	}
 	const skipOpen = (pos: number) => {
 		let p = pos;
 		while (p < len && (text[p] === "[" || text[p] === "(" || text[p] === "{")) p++;
 		return p;
 	};
-	// Precompute last valid SCP `@` per non-SCP_PASS_STOP_RE chunk (O(N)).
-	const chunkLastScpAt = new Int32Array(len).fill(-1);
-	if (scpAts.length > 0) {
-		for (let aIdx = 0, cStart = 0; cStart < len && aIdx < scpAts.length; ) {
-			while (cStart < len && SCP_PASS_STOP_RE.test(text[cStart]!)) cStart++;
-			let cEnd = cStart;
-			while (cEnd < len && !SCP_PASS_STOP_RE.test(text[cEnd]!)) cEnd++;
-			let lastAt = -1;
-			while (aIdx < scpAts.length && scpAts[aIdx]! < cEnd) {
-				if (scpAts[aIdx]! >= cStart) lastAt = scpAts[aIdx]!;
-				aIdx++;
-			}
-			if (lastAt >= 0) chunkLastScpAt.fill(lastAt, cStart, lastAt);
-			cStart = cEnd + 1;
-		}
+	// Keep separator lookahead constant-time even for long chains of closing brackets.
+	const spans = collectScpSpans(text);
+	const chunkLastScpAt = new Int32Array(len),
+		nextUserStop = new Int32Array(len);
+	for (let i = len - 1, stop = len, lastAt = -1; i >= 0; i--) {
+		const ch = text[i]!;
+		if (SCP_USER_REST_STOP_RE.test(ch)) stop = i;
+		nextUserStop[i] = stop;
+		if (SCP_PASS_STOP_RE.test(ch)) lastAt = -1;
+		else if (lastAt < 0 && ch === "@" && findScpHostEnd(text, i) > 0) lastAt = i;
+		chunkLastScpAt[i] = lastAt;
 	}
-	const startsWithScpAt = (afterSep: number): boolean => {
-		const p0 = skipOpen(afterSep);
-		if (p0 >= len) return false;
-		const lastAt = chunkLastScpAt[p0]!;
-		if (lastAt < 0 || SCP_USER_FIRST_STOP_RE.test(text[p0]!)) return false;
-		let p = p0 + 1;
-		while (p < lastAt && !SCP_USER_REST_STOP_RE.test(text[p]!)) p++;
-		return p < lastAt - 1 && text[p] === ":";
+	const startsWithScpAt = (p0: number): boolean => {
+		if (p0 >= len || SCP_USER_FIRST_STOP_RE.test(text[p0]!)) return false;
+		const p = nextUserStop[p0 + 1] ?? len;
+		return p < chunkLastScpAt[p0]! - 1 && text[p] === ":";
 	};
-	// Monotonic O(N) run state for complete/incomplete SCP checks before separators.
 	let result = "",
 		segStart = 0,
 		tokenStart = 0,
 		schemePtr = 0,
-		runStart = 0,
-		runScanIdx = 0;
-	let scpScanFrom = 0,
-		scpSavedStart = -1,
-		scpSavedColon = -1,
-		scpPtr = 0,
-		lastCompleteEnd = -1,
-		authScanIdx = 0,
-		authHasDelim = false,
+		spanPtr = 0;
+	let authScanIdx = 0,
+		authHasSlash = false,
+		queryHashPos = -1,
+		queryHasCred = false,
 		authHasAt = false;
 	let lastTokenScheme: { start: number; authStart: number } | undefined;
 	const resetScheme = (next?: { start: number; authStart: number }) => {
 		lastTokenScheme = next;
 		authScanIdx = next ? next.authStart : 0;
-		authHasDelim = authHasAt = false;
-	};
-	const advanceRun = (to: number) => {
-		const prevRun = runStart;
-		for (let k = runScanIdx; k < to; k++) {
-			if (SCP_PASS_STOP_RE.test(text[k]!)) runStart = k + 1;
-		}
-		runScanIdx = to;
-		if (runStart !== prevRun) {
-			scpScanFrom = runStart;
-			scpSavedStart = -1;
-			scpSavedColon = -1;
-		}
-		if (scpSavedColon < 0 && runStart < to) {
-			({
-				scanFrom: scpScanFrom,
-				savedStart: scpSavedStart,
-				savedColon: scpSavedColon,
-			} = advanceScpUserColon(text, scpScanFrom, to, runStart));
-		}
-		while (scpPtr < scpAts.length && scpAts[scpPtr]! < runStart) scpPtr++;
-		while (scpPtr < scpAts.length && scpHostEnds[scpPtr]! <= to) {
-			if (scpSavedStart >= 0 && scpSavedColon >= 0 && scpSavedColon < scpAts[scpPtr]! - 1)
-				lastCompleteEnd = scpHostEnds[scpPtr]!;
-			scpPtr++;
-		}
+		authHasSlash = authHasAt = false;
+		queryHashPos = -1;
+		queryHasCred = false;
 	};
 	for (let i = 0; i < len; i++) {
 		const ch = text[i]!;
@@ -606,19 +518,30 @@ function sanitizeUrlListText(text: string, depth = 0): string {
 		}
 		while (schemePtr < schemes.length && schemes[schemePtr]!.start < tokenStart) schemePtr++;
 		if (!LIST_SEP_CHAR_RE.test(ch)) continue;
+		while (spanPtr < spans.length && spans[spanPtr]!.end <= i) spanPtr++;
+		if (spans[spanPtr] && spans[spanPtr]!.start <= i) continue;
 		while (schemePtr < schemes.length && schemes[schemePtr]!.start < i) resetScheme(schemes[schemePtr++]!);
 		const afterOpen = skipOpen(i + 1);
 		const nextIsScheme = schemePtr < schemes.length && schemes[schemePtr]!.start === afterOpen;
-		const nextIsScp = startsWithScpAt(i + 1);
+		const nextIsScp = startsWithScpAt(afterOpen);
 		if (!nextIsScheme && !nextIsScp) continue;
 		let shouldSplit = false;
 		if (lastTokenScheme && lastTokenScheme.start >= tokenStart) {
 			for (; authScanIdx < i; authScanIdx++) {
 				const aCh = text[authScanIdx]!;
-				if (aCh === "/" || aCh === "?" || aCh === "#") authHasDelim = true;
-				else if (aCh === "@") authHasAt = true;
+				if (aCh === "/") authHasSlash = true;
+				else if ((aCh === "?" || aCh === "#") && queryHashPos < 0) {
+					queryHashPos = authScanIdx;
+					let tailEnd = queryHashPos;
+					while (tailEnd < len && !/[\s/\\]/.test(text[tailEnd]!)) tailEnd++;
+					queryHasCred = hasAuthQueryCred(
+						text.slice(lastTokenScheme.authStart, queryHashPos),
+						text.slice(queryHashPos, tailEnd),
+					);
+				} else if (aCh === "@") authHasAt = true;
 			}
-			if (authHasDelim) shouldSplit = true;
+			if (queryHashPos >= 0 && !authHasSlash && queryHasCred) continue;
+			if (authHasSlash || queryHashPos >= 0) shouldSplit = true;
 			else if (nextIsScheme) {
 				if (authHasAt || isValidRawHostPort(text.slice(lastTokenScheme.authStart, i))) shouldSplit = true;
 				else {
@@ -633,22 +556,15 @@ function sanitizeUrlListText(text: string, depth = 0): string {
 				}
 			}
 		} else if (nextIsScheme) shouldSplit = true;
-		else if (nextIsScp) {
-			advanceRun(i);
-			const complete = lastCompleteEnd > runStart && lastCompleteEnd <= i;
-			const incomplete = scpSavedStart >= 0 && scpSavedColon >= 0 && scpSavedColon < i - 1;
-			shouldSplit = complete || !incomplete;
-		}
+		else if (nextIsScp) shouldSplit = true;
 		if (shouldSplit) {
 			result += `${sanitizeErrorFragment(text.slice(segStart, i), depth)}${ch}`;
-			segStart = tokenStart = runStart = runScanIdx = scpScanFrom = i + 1;
-			scpSavedStart = scpSavedColon = lastCompleteEnd = -1;
+			segStart = tokenStart = i + 1;
 			resetScheme();
 		}
 	}
 	return `${result}${sanitizeErrorFragment(text.slice(segStart), depth)}`;
 }
-
 export function sanitizeDeliveryErrorText(text: string, rawEndpoints?: readonly string[]): string {
 	let out = text;
 	if (rawEndpoints?.length) {

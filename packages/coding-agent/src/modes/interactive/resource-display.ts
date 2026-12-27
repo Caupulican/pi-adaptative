@@ -19,12 +19,10 @@ import { parseGitUrl } from "../../utils/git.ts";
 export function formatDisplayPath(p: string): string {
 	const home = os.homedir();
 	let result = p;
-
 	// Replace home directory with ~
 	if (result.startsWith(home)) {
 		result = `~${result.slice(home.length)}`;
 	}
-
 	return result;
 }
 
@@ -51,24 +49,20 @@ export function getShortPath(fullPath: string, sourceInfo?: SourceInfo): string 
 		if (npmRootMatch?.[1] && normalizedFullPath.startsWith(`${npmRootMatch[1]}/`)) {
 			return path.posix.relative(normalizedBaseDir, normalizedFullPath);
 		}
-
 		const relativePath = path.relative(path.resolve(baseDir), path.resolve(fullPath));
 		if (relativePath && relativePath !== "." && isRelativeLabel(relativePath)) {
 			return relativePath.replace(/\\/g, "/");
 		}
 	}
-
 	const source = sourceInfo?.source ?? "";
 	const npmMatch = normalizedFullPath.match(/node_modules\/(@?[^/]+(?:\/[^/]+)?)\/(.*)/);
 	if (npmMatch && source.startsWith("npm:")) {
 		return npmMatch[2];
 	}
-
 	const gitMatch = normalizedFullPath.match(/git\/[^/]+\/[^/]+\/(.*)/);
 	if (gitMatch && source.startsWith("git:")) {
 		return gitMatch[1];
 	}
-
 	return formatDisplayPath(fullPath);
 }
 
@@ -87,12 +81,10 @@ export function getCompactPackageSourceLabel(sourceInfo?: SourceInfo): string {
 	if (source.startsWith("npm:")) {
 		return source.slice("npm:".length) || source;
 	}
-
 	const gitSource = parseGitUrl(source);
 	if (gitSource) {
 		return gitSource.path || source;
 	}
-
 	return source;
 }
 
@@ -100,20 +92,16 @@ export function getCompactExtensionLabel(resourcePath: string, sourceInfo?: Sour
 	if (!isPackageSource(sourceInfo)) {
 		return getCompactPathLabel(resourcePath, sourceInfo);
 	}
-
 	const sourceLabel = getCompactPackageSourceLabel(sourceInfo);
 	if (!sourceLabel) {
 		return getCompactPathLabel(resourcePath, sourceInfo);
 	}
-
 	const shortPath = getShortPath(resourcePath, sourceInfo).replace(/\\/g, "/");
 	const packagePath = shortPath.startsWith("extensions/") ? shortPath.slice("extensions/".length) : shortPath;
 	const parsedPath = path.posix.parse(packagePath);
-
 	if (parsedPath.name === "index") {
 		return !parsedPath.dir || parsedPath.dir === "." ? sourceLabel : `${sourceLabel}:${parsedPath.dir}`;
 	}
-
 	return `${sourceLabel}:${packagePath}`;
 }
 

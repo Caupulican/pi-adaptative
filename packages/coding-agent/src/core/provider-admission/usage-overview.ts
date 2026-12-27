@@ -178,7 +178,6 @@ function authKind(registry: UsageOverviewRegistry, provider: string): AccountAut
 	if (source === "models_json_key" || source === "models_json_command") return "models_json";
 	return "headers";
 }
-
 // Keep resolved command material off the public dashboard model; only its admitted request can consume it.
 const preparedKeys = new WeakMap<AuthenticatedAccount, string | undefined>();
 export async function accountUsageApiKey(
@@ -259,7 +258,6 @@ function passiveWindow(name: string, value: unknown): UsageWindow | undefined {
 		...(resetsAt !== undefined && resetsAt > 0 ? { resetsAt: resetsAt * 1000 } : {}),
 	};
 }
-
 const NUMERIC_BALANCE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 export function formatCodexCredits(credits: {
@@ -388,7 +386,6 @@ export function quotaWindowSlot(text: string): "5h" | "7d" | undefined {
 }
 
 type AntigravityBucket = AntigravityAccountUsage["groups"][number]["buckets"][number];
-
 function antigravityBucketWindow(bucket: AntigravityBucket): string | undefined {
 	const explicit = bucket.window?.trim();
 	if (explicit) return explicit;
@@ -402,7 +399,6 @@ export function antigravityUsageSnapshot(
 	const windows: UsageWindow[] = [];
 	const details: string[] = [];
 	const limits: string[] = [];
-
 	interface FractionBucketEntry {
 		groupName: string;
 		bucket: AntigravityBucket;
@@ -410,9 +406,7 @@ export function antigravityUsageSnapshot(
 		usedPercent: number;
 		cleanLabel: string;
 	}
-
 	const fractionGroups = new Map<string, FractionBucketEntry[]>();
-
 	for (const group of usage.groups) {
 		const name = providerText(group.name, 80);
 		for (const bucket of group.buckets) {
@@ -465,7 +459,6 @@ export function antigravityUsageSnapshot(
 			}
 		}
 	}
-
 	for (const entries of fractionGroups.values()) {
 		if (entries.length === 1) {
 			const { bucket, duration, usedPercent, cleanLabel } = entries[0];
@@ -504,7 +497,6 @@ export function antigravityUsageSnapshot(
 			});
 		}
 	}
-
 	const balance = usage.credits
 		.map(
 			(credit) =>
@@ -599,7 +591,6 @@ const COMMAND_CODE_ORG_INTERVALS: Readonly<Record<string, string>> = {
 	monthly: "/mo",
 	total: "",
 };
-
 function clampPercent(value: number): number {
 	return Math.max(0, Math.min(100, value));
 }
@@ -629,7 +620,6 @@ export function commandCodeUsageSnapshot(
 			});
 		}
 	}
-
 	const credits = usage.billingCredits?.credits;
 	const monthlyRemaining = credits?.monthlyCredits;
 	const subscriptionStatus = usage.subscription?.status?.toLowerCase();
@@ -645,7 +635,6 @@ export function commandCodeUsageSnapshot(
 			? summary.totalCost
 			: undefined;
 	const monthlyResetsAt = usage.subscription?.currentPeriodEnd;
-
 	const details: string[] = [];
 	const knownCap = planCap !== undefined && planCap > 0 ? planCap : undefined;
 	const monthly = {
@@ -679,7 +668,6 @@ export function commandCodeUsageSnapshot(
 			detail: `${usd(billingPeriodSpent)} of ${usd(knownCap)} used`,
 		});
 	}
-
 	for (const [index, orgLimit] of usage.whoami.orgLimits.entries()) {
 		if (orgLimit.limit <= 0 && orgLimit.exceeded !== true) continue;
 		const isModelScope = orgLimit.scope === "model";
@@ -704,11 +692,9 @@ export function commandCodeUsageSnapshot(
 					: `${usd(orgLimit.spent)} spent${intervalSuffix} · limit reached`,
 		});
 	}
-
 	const hasExtraCredits = credits?.purchasedCredits !== undefined || credits?.freeCredits !== undefined;
 	const extraCreditsUsd = (credits?.purchasedCredits ?? 0) + (credits?.freeCredits ?? 0);
 	const balance = hasExtraCredits ? `extra credits ${usd(extraCreditsUsd)} USD` : undefined;
-
 	if (summary) {
 		const prefix = summary.periodBasis === "billing-period" ? "billing period" : "usage summary";
 		if (summary.totalCost !== undefined && summary.totalCount !== undefined) {
@@ -728,7 +714,6 @@ export function commandCodeUsageSnapshot(
 	if (usage.subscription?.status && usage.subscription.status.toLowerCase() !== "active") {
 		details.push(`subscription ${providerText(usage.subscription.status, 24)}`);
 	}
-
 	return {
 		windows,
 		...(usage.plan ? { plan: providerText(usage.plan, 32) } : {}),

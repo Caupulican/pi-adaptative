@@ -8,6 +8,7 @@ import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../../
 import type { RequestPreflightContext } from "../../kernel/loop-config.ts";
 import type { OrchestrationHome } from "../../kernel/session/session-bundle-paths.ts";
 import type { SessionRequestSnapshotInput } from "../../kernel/session/session-manager.ts";
+import { RANKED_THINKING_LEVELS } from "../../kernel/thinking-level.ts";
 import { raceAbort } from "../../kernel/tool-contracts/abortable-queue-wait.ts";
 import { sanitizeToolFailureContext } from "../../kernel/tool-failure-memory.ts";
 import { retainedToolInvocation } from "../../kernel/tool-invocation-receipt.ts";
@@ -161,6 +162,7 @@ export interface WorkerAttemptExecutorOptions {
 	cwd: string;
 	model: Model<Api>;
 	thinkingLevel?: ThinkingLevel;
+	compactionThinkingLevel?: ThinkingLevel;
 	laneCapability: Pick<ModelCapabilityProfile, "class" | "laneMaxOutputTokens" | "systemPromptMaxChars">;
 	soul?: string;
 	workerResourceSystemPrompt: string;
@@ -579,14 +581,12 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 						completion: async (model, context, requestOptions): Promise<AssistantMessage> => {
 							const requestSignal = requestOptions.signal ?? completeSignal;
 							requestSignal.throwIfAborted();
-							if (model.provider !== options.model.provider || model.id !== options.model.id) {
+							if (model.provider !== options.model.provider || model.id !== options.model.id)
 								throw new Error("Worker compaction attempted to select a model outside the lane binding.");
-							}
 							options.toolSurface.gateway?.assertBudgetAvailable("worker_compaction_provider_completion");
 							const availableTokens = remainingAttemptTokens();
-							if (availableTokens !== undefined && availableTokens <= 0) {
+							if (availableTokens !== undefined && availableTokens <= 0)
 								throw new Error("Worker token budget exhausted before compaction provider completion.");
-							}
 							const requestedMaxTokens = requestOptions.maxTokens;
 							const configuredMaxTokens =
 								typeof requestedMaxTokens === "number" &&
@@ -595,9 +595,8 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 									? requestedMaxTokens
 									: options.laneCapability.laneMaxOutputTokens;
 							const maxTokens = Math.min(configuredMaxTokens, availableTokens ?? configuredMaxTokens);
-							if (!Number.isSafeInteger(maxTokens) || maxTokens <= 0) {
+							if (!Number.isSafeInteger(maxTokens) || maxTokens <= 0)
 								throw new Error("Worker compaction provider completion has no valid remaining token budget.");
-							}
 							let preflightFailed = false;
 							let preflightFailure: unknown;
 							const providerTurn = new WorkerProviderTurnProtocol({
@@ -622,12 +621,17 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 									// Structured cached request reuses sent prefix + instruction; otherwise standalone prompt.
 									const structured =
 										requestOptions.cacheRetention !== undefined && requestOptions.cacheRetention !== "none";
+									const target = options.compactionThinkingLevel ?? "low";
+									const cap = RANKED_THINKING_LEVELS.indexOf(target);
+									const level = options.thinkingLevel;
+									const cur = level ? RANKED_THINKING_LEVELS.indexOf(level) : -1;
+									const standaloneThinking = level && cap >= 0 && (cur < 0 || cur > cap) ? target : level;
 									completion = await runIsolatedCompletion({
 										...(structured ? { requestContext: context } : {}),
 										systemPrompt: context.systemPrompt ?? "",
 										messages: context.messages,
 										model: options.model,
-										thinkingLevel: options.thinkingLevel,
+										thinkingLevel: structured ? options.thinkingLevel : standaloneThinking,
 										maxTokens,
 										requestPreflight: (request) => providerTurn.requestPreflight(request),
 										borrowProviderSnapshotSource: true,
@@ -660,11 +664,9 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 										: {}),
 								};
 								addUsage(compactionUsage, completion.usage);
-								if (providerTurn.hasOutstandingAssistantReservation()) {
+								if (providerTurn.hasOutstandingAssistantReservation())
 									providerTurn.accountAssistantMessage(completion);
-								} else {
-									providerTurn.accountUnverifiedResultUsageDelta(completion.usage);
-								}
+								else providerTurn.accountUnverifiedResultUsageDelta(completion.usage);
 								options.toolSurface.gateway?.flushUsage();
 								requestSignal.throwIfAborted();
 								checkpointUsage("Persisted worker compaction provider usage before verification.");

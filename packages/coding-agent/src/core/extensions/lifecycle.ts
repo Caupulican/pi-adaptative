@@ -1,8 +1,60 @@
 import { basename, dirname } from "node:path";
+import { defineMachine } from "../../kernel/machine-spec.ts";
 import type { SourceInfo } from "../../kernel/source-info.ts";
 import { runSettlesWithin } from "../../kernel/timer-port.ts";
 import { canonicalizePath, resolvePath } from "../../utils/paths.ts";
 import type { Extension, ExtensionRuntime, LoadExtensionsResult } from "./types.ts";
+
+const REDISCOVER = { profile_mutate: "pending_rediscovery", reload_begin: "reloading" } as const;
+const STALE = { trust_withdraw: "surface_stale", proj_instr_disable: "surface_stale" } as const;
+const POLICY_SURFACE_TRANSITIONS = {
+	untrusted_synced: { trust_grant: "pending_rediscovery", ...REDISCOVER },
+	trusted_no_project_synced: {
+		trust_withdraw: "surface_stale",
+		proj_instr_enable: "pending_rediscovery",
+		...REDISCOVER,
+	},
+	trusted_project_synced: { ...STALE, ...REDISCOVER },
+	pending_rediscovery: {
+		...STALE,
+		trust_grant: "pending_rediscovery",
+		proj_instr_enable: "pending_rediscovery",
+		rediscovery_complete: "trusted_no_project_synced",
+		rediscovery_complete_project: "trusted_project_synced",
+		...REDISCOVER,
+	},
+	surface_stale: { ...STALE, profile_mutate: "surface_stale", reload_begin: "reloading" },
+	reloading: {
+		reload_commit_untrusted: "untrusted_synced",
+		reload_commit: "trusted_no_project_synced",
+		reload_commit_project: "trusted_project_synced",
+		reload_drift_reconcile: "post_commit_reconciling",
+		reload_rollback_clean: "surface_stale",
+		reload_rollback_pruned: "degraded_pruned",
+	},
+	post_commit_reconciling: {
+		reconcile_clean_untrusted: "untrusted_synced",
+		reconcile_clean: "trusted_no_project_synced",
+		reconcile_clean_project: "trusted_project_synced",
+		reload_rollback_pruned: "degraded_pruned",
+		reload_begin: "reloading",
+	},
+	degraded_pruned: {
+		trust_withdraw: "degraded_pruned",
+		profile_mutate: "degraded_pruned",
+		reload_begin: "reloading",
+	},
+} as const;
+export type PolicySurfaceState = keyof typeof POLICY_SURFACE_TRANSITIONS;
+export type PolicySurfaceEvent = {
+	[S in PolicySurfaceState]: keyof (typeof POLICY_SURFACE_TRANSITIONS)[S];
+}[PolicySurfaceState];
+export const POLICY_SURFACE_MACHINE = defineMachine<PolicySurfaceState, PolicySurfaceEvent>({
+	name: "policy-surface",
+	states: Object.keys(POLICY_SURFACE_TRANSITIONS) as PolicySurfaceState[],
+	initial: "untrusted_synced",
+	transitions: POLICY_SURFACE_TRANSITIONS,
+});
 
 /** Both reload phases reject the same bounded extension-load diagnostic. */
 export function assertNoExtensionReloadErrors(
@@ -16,14 +68,29 @@ export function assertNoExtensionReloadErrors(
 		.join("; ");
 	throw new Error(`Extension reload failed ${phase}: ${summary}`);
 }
-
 const EXTENSION_DISPOSAL_TIMEOUT_MS = 5_000;
 const inactiveExtensions = new WeakSet<object>();
-
 export function isExtensionGenerationInactive(extension: Extension): boolean {
 	return inactiveExtensions.has(extension) || inactiveExtensions.has(extension.disposers);
 }
-
+export function collectDeniedExtensionOwners(
+	extensions: readonly Extension[],
+	getDenial?: (extension: Extension) => string | undefined,
+) {
+	const denied = new Set<object>();
+	let hasError = false,
+		error: unknown;
+	for (const extension of extensions) {
+		try {
+			if (isExtensionGenerationInactive(extension) || getDenial?.(extension) !== undefined)
+				denied.add(extension.disposers);
+		} catch (cause) {
+			denied.add(extension.disposers);
+			if (!hasError) [hasError, error] = [true, cause];
+		}
+	}
+	return { denied, hasError, error };
+}
 /**
  * Unsubscribe a replaced extension generation's event handlers and invoke every disposer within
  * one bounded deadline. This lifecycle owner is intentionally independent from extension module
@@ -69,7 +136,6 @@ export async function disposeExtensionEventSubscriptions(
 		extension.disposers.length = 0;
 	}
 }
-
 /** Remove evicted extension ownership records from the shared runtime after shutdown/disposal. */
 export function purgeEvictedExtensionsFromRuntime(rt: ExtensionRuntime, evicted: readonly Extension[]): void {
 	const prune = <T>(
@@ -99,7 +165,6 @@ export function purgeEvictedExtensionsFromRuntime(rt: ExtensionRuntime, evicted:
 		for (const [ns, owner] of rt.extensionStorageOwners) if (owner === ext) rt.extensionStorageOwners.delete(ns);
 	}
 }
-
 /** Drop `resources_discover`-contributed entries owned by evicted extensions unless also enabled elsewhere. */
 export function stripEvictedExtensionResources(
 	cwd: string,
@@ -151,7 +216,6 @@ export function stripEvictedExtensionResources(
 	}
 	return next;
 }
-
 /** Drop revoked tools from cached maps and active agent state after a policy drift error. */
 export function pruneToolSurfaceAfterPolicyDrift<
 	D extends { sourceInfo?: SourceInfo; owner?: object },

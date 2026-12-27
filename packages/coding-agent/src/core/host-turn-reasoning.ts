@@ -16,12 +16,11 @@ import { getThinkingCapabilities, stepThinkingLevel } from "@caupulican/pi-ai/mo
 import { BACKGROUND_TOOL_COMPLETION_TYPE } from "../kernel/background-tool-handoff-text.ts";
 import type { AgentMessage } from "../kernel/index.ts";
 import { RANKED_THINKING_LEVELS } from "../kernel/thinking-level.ts";
+import { CONTEXT_VISIBILITY_PROJECTION_CUSTOM_TYPE } from "./context/context-prompt-enforcement.ts";
+import { PATH_ALIAS_LEGEND_CUSTOM_TYPE } from "./context/path-alias-table.ts";
 import type { ThinkingLevel } from "./settings/settings-schema.ts";
+import { DISCOVERED_SKILL_RECORD_KIND_PREFIX } from "./util/skill-header-record.ts";
 
-/**
- * The completion messages the host delivers on its own initiative. Both carry a finished result the
- * next request only has to read; neither is a question the operator asked.
- */
 /** Host turns that report delegated work: a leader's question and its goal's end are worker results too. */
 export const HOST_TURN_CUSTOM_TYPES = [
 	BACKGROUND_TOOL_COMPLETION_TYPE,
@@ -83,10 +82,23 @@ function rank(level: ModelThinkingLevel): number {
  * messages, not the wire context: `convertToLlm` turns every custom message into a plain `user`
  * message before transport, so the wire has no `customType` left to recognize.
  */
+const TRAILING_HOST_CUSTOM_TYPES = new Set<string>([
+	PATH_ALIAS_LEGEND_CUSTOM_TYPE,
+	CONTEXT_VISIBILITY_PROJECTION_CUSTOM_TYPE,
+	"pipeline_context",
+]);
 export function hostTurnCustomType(sourceMessages: readonly AgentMessage[]): HostTurnCustomType | undefined {
-	const last = sourceMessages.at(-1);
-	if (last?.role !== "custom") return undefined;
-	return HOST_TURN_CUSTOM_TYPES.find((candidate) => candidate === last.customType);
+	for (let i = sourceMessages.length - 1; i >= 0; i--) {
+		const msg = sourceMessages[i];
+		if (msg?.role !== "custom") return undefined;
+		if (
+			TRAILING_HOST_CUSTOM_TYPES.has(msg.customType) ||
+			msg.customType.startsWith(DISCOVERED_SKILL_RECORD_KIND_PREFIX)
+		)
+			continue;
+		return HOST_TURN_CUSTOM_TYPES.find((candidate) => candidate === msg.customType);
+	}
+	return undefined;
 }
 
 /**

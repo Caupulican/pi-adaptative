@@ -62,7 +62,7 @@ import {
 } from "./repo-tier-shell-decl.ts";
 import {
 	classifyUnresolvedSecurityArgs,
-	GIT_GLOBAL_SKIP_OPTS,
+	detectGitHookBypass,
 	hereDocPrepassIssue,
 	isGitWorktreeDiscard,
 	isUnsafeUnjudgedShellExecution,
@@ -75,7 +75,6 @@ import {
 	applyDirectoryChange,
 	applySetOptions,
 	buildCommandEnvVars,
-	detectGitEnvHookBypass,
 	type ExpandedShellArg,
 	expandCallerPosixWords,
 	expandTildeRaw,
@@ -96,9 +95,15 @@ export type { RepoTier, RepoTierOverride, RepoTierRule, RepoTiersManifest };
 
 const REPO_TIERS = new Set<RepoTier>(["personal", "shared", "client"]);
 export const isRepoTier = (v: unknown): v is RepoTier => typeof v === "string" && REPO_TIERS.has(v as RepoTier);
-let cachedManifest:
-	| { path: string; mtimeMs: number; size: number; manifest: RepoTiersManifest | undefined }
-	| undefined;
+const fileStatSig = (s: { mtimeMs: number; ctimeMs: number; size: number; ino: number }) =>
+	`${s.mtimeMs}\0${s.ctimeMs}\0${s.size}\0${s.ino}`;
+type CachedManifest = {
+	path: string;
+	sig: string;
+	manifest?: RepoTiersManifest;
+	compiled: Array<{ tier: RepoTier; paths: RegExp[]; remotes: RegExp[] }>;
+};
+let cachedManifest: CachedManifest | undefined;
 function expandRepoPatternPath(pattern: string): string {
 	const t = pattern.trim();
 	if (t === "~") return normalizeSlashes(homedir());
@@ -125,9 +130,6 @@ function compilePatternRegex(pattern: string, isPath: boolean): RegExp {
 	}
 	return new RegExp(`${regex}${coversBase ? "(?:/.*)?$" : "$"}`, "i");
 }
-function globMatches(pattern: string, candidate: string, isPath: boolean): boolean {
-	return compilePatternRegex(pattern, isPath).test(isPath ? normalizeSlashes(candidate) : candidate);
-}
 function pathPrefixMatches(basePath: string, candidatePath: string): boolean {
 	const exp = expandRepoPatternPath(basePath).replace(/\/+$/, "").toLowerCase();
 	const norm = normalizeSlashes(candidatePath).replace(/\/+$/, "").toLowerCase();
@@ -138,60 +140,90 @@ function isValidManifest(raw: unknown): raw is RepoTiersManifest {
 	const c = raw as Record<string, unknown>;
 	return c.schemaVersion === 1 && isRepoTier(c.defaultTier) && Array.isArray(c.rules) && Array.isArray(c.overrides);
 }
-/** Load and stat-cache `<agentDir>/repo-tiers.json`; returns undefined when absent or malformed. */
-export function loadRepoTiersManifest(agentDir: string): RepoTiersManifest | undefined {
+function loadCachedManifest(agentDir: string) {
 	const filePath = configFile(agentDir, REPO_TIERS_FILE_NAME);
 	try {
-		const stat = statSync(filePath);
-		const c = cachedManifest;
-		if (c && c.path === filePath && c.mtimeMs === stat.mtimeMs && c.size === stat.size) return c.manifest;
+		const sig = fileStatSig(statSync(filePath));
+		if (cachedManifest?.path === filePath && cachedManifest.sig === sig) return cachedManifest;
 		const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"));
 		const manifest = isValidManifest(parsed) ? parsed : undefined;
-		cachedManifest = { path: filePath, mtimeMs: stat.mtimeMs, size: stat.size, manifest };
-		return manifest;
+		const compiled = (manifest?.rules ?? []).map((r) => ({
+			tier: r.tier,
+			paths: (r.matchPaths ?? []).map((p) => compilePatternRegex(p, true)),
+			remotes: (r.matchRemotes ?? []).map((p) => compilePatternRegex(p, false)),
+		}));
+		cachedManifest = { path: filePath, sig, manifest, compiled };
+		return cachedManifest;
 	} catch {
+		cachedManifest = undefined;
 		return undefined;
 	}
+}
+/** Load and stat-cache `<agentDir>/repo-tiers.json`; returns undefined when absent or malformed. */
+export function loadRepoTiersManifest(agentDir: string): RepoTiersManifest | undefined {
+	return loadCachedManifest(agentDir)?.manifest;
 }
 function parseRemoteUrlsFromGitConfig(configText: string): string[] {
 	const urls: string[] = [];
 	let inRemote = false;
 	for (const rawLine of configText.split(/\r?\n/)) {
 		const line = rawLine.trim();
-		if (!line || line.startsWith("#") || line.startsWith(";")) continue;
-		if (line.startsWith("[")) {
-			inRemote = /^\[remote\s+"[^"]+"\]$/i.test(line);
-			continue;
+		if (!line || /^[#;]/.test(line)) continue;
+		if (line.startsWith("[")) inRemote = /^\[remote\s+"[^"]+"\]$/i.test(line);
+		else if (inRemote) {
+			const match = /^url\s*=\s*(.+)$/i.exec(line);
+			if (match?.[1]) urls.push(match[1].trim());
 		}
-		if (!inRemote) continue;
-		const match = /^url\s*=\s*(.+)$/i.exec(line);
-		if (match?.[1]) urls.push(match[1].trim());
 	}
 	return urls;
 }
+const gitRemoteCache = new Map<string, { sig: string; urls: string[] }>();
 /** Read git remote URLs via pure filesystem walk (supports standard repos and git worktrees). */
 export function readGitRemoteUrls(cwd: string): string[] {
-	const gitDir = findRepositoryGitDirectory(cwd, "readable")?.gitDir;
-	if (!gitDir) return [];
-	const candidates = [gitDir];
-	try {
-		const common = readCommonGitDir(gitDir);
-		if (common && common !== gitDir) candidates.push(common);
-	} catch {}
-	const urls = new Set<string>();
-	for (const dir of candidates) {
-		try {
-			for (const url of parseRemoteUrlsFromGitConfig(readFileSync(nodePath.join(dir, "config"), "utf8")))
-				urls.add(url);
-		} catch {}
+	const resolvedCwd = nodePath.resolve(cwd);
+	const gitDir = findRepositoryGitDirectory(resolvedCwd, "readable")?.gitDir;
+	if (!gitDir) {
+		gitRemoteCache.delete(resolvedCwd);
+		return [];
 	}
-	return [...urls];
-}
-function ruleMatches(rule: RepoTierRule, cwd: string, remotes: readonly string[]): boolean {
-	return (
-		rule.matchPaths?.some((p) => globMatches(p, cwd, true)) === true ||
-		rule.matchRemotes?.some((p) => remotes.some((r) => globMatches(p, r, false))) === true
-	);
+	let common: string | undefined;
+	try {
+		common = readCommonGitDir(gitDir);
+	} catch {}
+	const cfgs: Array<[string, boolean]> = [];
+	let sig = "";
+	for (const dir of common && common !== gitDir ? [gitDir, common] : [gitDir]) {
+		const cfg = nodePath.join(dir, "config");
+		try {
+			sig += `${cfg}\0${fileStatSig(statSync(cfg))}\n`;
+			cfgs.push([cfg, true]);
+		} catch {
+			sig += `${cfg}\0missing\n`;
+			cfgs.push([cfg, false]);
+		}
+	}
+	const hit = gitRemoteCache.get(resolvedCwd);
+	if (hit?.sig === sig) {
+		gitRemoteCache.delete(resolvedCwd);
+		gitRemoteCache.set(resolvedCwd, hit);
+		return [...hit.urls];
+	}
+	const urls = new Set<string>();
+	let cacheable = true;
+	for (const [cfg, ok] of cfgs) {
+		if (!ok) continue;
+		try {
+			for (const url of parseRemoteUrlsFromGitConfig(readFileSync(cfg, "utf8"))) urls.add(url);
+		} catch {
+			cacheable = false;
+		}
+	}
+	const list = [...urls];
+	if (cacheable) {
+		if (gitRemoteCache.size >= 64) gitRemoteCache.delete(gitRemoteCache.keys().next().value!);
+		gitRemoteCache.set(resolvedCwd, { sig, urls: list });
+	} else gitRemoteCache.delete(resolvedCwd);
+	return [...list];
 }
 /** Resolve effective repo trust tier for `cwd`, or `undefined` when unconfigured. */
 export function resolveRepoTier(input: {
@@ -201,9 +233,11 @@ export function resolveRepoTier(input: {
 	remotes?: readonly string[];
 }): RepoTier | undefined {
 	if (input.explicitTier) return input.explicitTier;
-	const manifest = loadRepoTiersManifest(input.agentDir);
-	if (!manifest) return undefined;
+	const loaded = loadCachedManifest(input.agentDir);
+	if (!loaded?.manifest) return undefined;
+	const { manifest, compiled } = loaded;
 	const resolvedCwd = nodePath.resolve(input.cwd);
+	const normCwd = normalizeSlashes(resolvedCwd);
 	const remotes = input.remotes ?? readGitRemoteUrls(resolvedCwd);
 	const order =
 		manifest.precedence.length > 0
@@ -221,7 +255,12 @@ export function resolveRepoTier(input: {
 			continue;
 		}
 		if (slot === "defaultTier") return manifest.defaultTier;
-		for (const rule of manifest.rules) if (rule.tier === slot && ruleMatches(rule, resolvedCwd, remotes)) return slot;
+		for (const rule of compiled)
+			if (
+				rule.tier === slot &&
+				(rule.paths.some((re) => re.test(normCwd)) || rule.remotes.some((re) => remotes.some((r) => re.test(r))))
+			)
+				return slot;
 	}
 	return manifest.defaultTier;
 }
@@ -232,136 +271,11 @@ const DEPLOY_SUBCOMMANDS_RE =
 const EXTRA_GH_RO_RE =
 	/^(?:extension:browse|(?:gpg-key|org|secret|ssh-key):list|project:(?:field-list|item-list|list|view)|release:verify(?:-asset)?|ruleset:(?:check|list|view))$/;
 const GIT_TAG_READ_ONLY_RE = /^-(?:l|v|-(?:list|verify|(?:no-)?(?:contains|merged)|points-at))$/;
-const GIT_NO_VERIFY_LONG_RE = /^--no-v(?:e(?:r(?:i(?:f(?:y)?)?)?)?)?$/i;
-const GIT_HOOKS_PATH_CFG_RE = /^core\.hookspath\s*(?:=|$)/i;
 const GIT_WORKTREE_DISCARD_SUBCMDS = new Set(["reset", "clean", "checkout", "restore", "stash"]);
-const GIT_HOOK_SPECS: Record<string, readonly [boolean, string, string, string, string]> = {
-	commit: [
-		true,
-		"mFCct",
-		"Su",
-		"message file reuse-message reedit-message template author date fixup squash trailer pathspec-from-file cleanup",
-		"all amend allow-empty allow-empty-message branch dry-run edit gpg-sign include interactive long no-edit no-gpg-sign no-post-rewrite no-status no-verify null only patch porcelain quiet reedit reset-author short signoff staged status untracked-files verbose verify",
-	],
-	am: [
-		true,
-		"pC",
-		"S",
-		"directory exclude include whitespace patch-format quoted-cr empty",
-		"3way abort allow-empty committer-date-is-author-date continue gpg-sign ignore-date ignore-space-change interactive keep keep-cr keep-non-patch message-id no-gpg-sign no-scissors no-verify quiet reject resolved scissors show-current-patch signoff skip utf8",
-	],
-	merge: [
-		false,
-		"mFsX",
-		"S",
-		"message file strategy strategy-option into-name cleanup",
-		"abort allow-unrelated-histories autocommit commit continue edit ff ff-only gpg-sign log no-commit no-edit no-ff no-gpg-sign no-log no-overwrite-ignore no-progress no-rerere-autoupdate no-squash no-stat no-summary no-verify overwrite-ignore progress quiet quit rerere-autoupdate signoff squash stat summary verbose verify verify-signatures",
-	],
-	push: [
-		false,
-		"o",
-		"",
-		"repo receive-pack exec push-option",
-		"all atomic delete dry-run follow-tags force force-if-includes force-with-lease ipv4 ipv6 mirror no-atomic no-force-if-includes no-force-with-lease no-recurse-submodules no-signed no-thin no-verify porcelain progress prune quiet set-upstream signed tags thin verbose verify",
-	],
-	rebase: [
-		false,
-		"sXCx",
-		"S",
-		"onto strategy strategy-option exec empty",
-		"abort apply autostash committer-date-is-author-date continue edit-todo force-rebase fork-point gpg-sign ignore-date ignore-whitespace interactive keep-base keep-empty merge no-autostash no-ff no-fork-point no-gpg-sign no-keep-empty no-reapply-cherry-picks no-rerere-autoupdate no-stat no-verify quiet quit reapply-cherry-picks rebase-merges rerere-autoupdate reset-author-date root show-current-patch signoff skip stat update-refs verbose verify",
-	],
-	"cherry-pick": [
-		false,
-		"msX",
-		"S",
-		"mainline strategy strategy-option cleanup",
-		"abort allow-empty allow-empty-message continue edit ff gpg-sign keep-redundant-commits no-commit no-gpg-sign no-rerere-autoupdate no-verify quit rerere-autoupdate signoff skip",
-	],
-};
 const normalizeArgs = (seg: readonly (ExpandedShellArg | string)[]): ExpandedShellArg[] =>
 	seg.map((a) => (typeof a === "string" ? toExpandedArg(a) : a));
 const DELETE_TOOLS = new Set(["rm", "unlink", "shred", "remove-item", "ri", "del", "erase", "rd", "rmdir"]);
-function detectGitHookBypass(
-	args: readonly ExpandedShellArg[],
-	parsed: { subcommand: string; rest: string[] },
-	shellVars: ReadonlyShellVarMap,
-	envCleared = false,
-): string | undefined {
-	const subIdx = args.length - 1 - parsed.rest.length;
-	for (let i = 1; i < subIdx; i++) {
-		const arg = args[i]!.value;
-		const cfg =
-			arg === "-c" || arg === "--config-env"
-				? args[++i]?.value
-				: arg.startsWith("-c") && arg.length > 2
-					? arg.slice(2)
-					: arg.startsWith("--config-env=")
-						? arg.slice(13)
-						: undefined;
-		if (!cfg && GIT_GLOBAL_SKIP_OPTS.has(arg)) {
-			if (args[++i]?.maySplit) return `passes splitting argument to ${arg}`;
-		}
-		if (cfg && GIT_HOOKS_PATH_CFG_RE.test(cfg.trim())) return "overrides core.hooksPath via git config flag";
-	}
-	const envBypass = detectGitEnvHookBypass(shellVars, envCleared);
-	if (envBypass) return envBypass;
-	const spec = Object.hasOwn(GIT_HOOK_SPECS, parsed.subcommand) ? GIT_HOOK_SPECS[parsed.subcommand] : undefined;
-	if (!spec) return undefined;
-	const [shortN, shortReq, shortOpt, longList, boolLongList] = spec;
-	const restArgs = args.slice(subIdx + 1);
-	for (let i = 0; i < restArgs.length; i++) {
-		const argObj = restArgs[i]!;
-		const arg = argObj.value;
-		if (arg === "--" && !argObj.unresolved) break;
-		if (argObj.unresolved) {
-			if (!argObj.maySplit && arg.startsWith("--")) {
-				const eq = arg.indexOf("=");
-				const name = eq > 2 ? arg.slice(2, eq) : "";
-				const valueLongs = longList.split(" ");
-				const matches = name ? [...valueLongs, ...boolLongList.split(" ")].filter((o) => o.startsWith(name)) : [];
-				if (
-					name &&
-					!name.includes("$?") &&
-					(valueLongs.includes(name) || (matches.length === 1 && valueLongs.includes(matches[0]!)))
-				)
-					continue;
-			}
-			return "runs git hook-bearing command with unresolved option argument";
-		}
-		if (GIT_NO_VERIFY_LONG_RE.test(arg)) return `bypasses git hooks via ${arg}`;
-		if (arg.startsWith("--")) {
-			const eq = arg.indexOf("=");
-			const name = eq >= 0 ? arg.slice(2, eq) : arg.slice(2);
-			if (name && eq < 0) {
-				const valueLongs = longList.split(" ");
-				const matches = [...valueLongs, ...boolLongList.split(" ")].filter((o) => o.startsWith(name));
-				if (valueLongs.includes(name) || (matches.length === 1 && valueLongs.includes(matches[0]!))) {
-					if (restArgs[i + 1]?.maySplit) return `passes splitting argument to ${arg}`;
-					i++;
-				}
-			}
-			continue;
-		}
-		if (!arg.startsWith("-") || arg.length < 2) continue;
-		for (let j = 1; j < arg.length; j++) {
-			const ch = arg[j]!;
-			if (shortN && ch === "n") return "bypasses git hooks via -n";
-			if (shortReq.includes(ch)) {
-				if (j === arg.length - 1) {
-					if (restArgs[i + 1]?.maySplit) return `passes splitting argument to -${ch}`;
-					i++;
-				}
-				break;
-			}
-			if (shortOpt.includes(ch)) break;
-		}
-	}
-	return undefined;
-}
-function positionalArgs(argv: readonly string[]): string[] {
-	return argv.filter((token) => !token.startsWith("-"));
-}
+const positionalArgs = (argv: readonly string[]): string[] => argv.filter((token) => !token.startsWith("-"));
 function isSecretPath(candidate: string): boolean {
 	const norm = normalizeSlashes(expandPath(candidate)).toLowerCase();
 	const base = nodePath.posix.basename(norm);
@@ -827,23 +741,9 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 		const preDispatch = redirs?.length ? cloneShellWalkState(ts) : undefined;
 		const withRedirFail = (out: ShellOutcome): ShellOutcome =>
 			preDispatch ? { ok: out.ok, fail: join(preDispatch, out.fail, touched) } : out;
-		const peeled = peelInProcessBuiltinWrappers(expandedSeg);
-		if (peeled.kind === "noop") return sameOf(ts);
-		if (peeled.kind === "unresolved") {
-			poisonShellWalkState(ts, touched);
-			ops.push({
-				class: "settings.authority",
-				operation: expandedSeg.map((a) => a.value).join(" "),
-				reason: `${peeled.reason} (Tier 1)`,
-			});
-			return sameOf(ts);
-		}
-		const args = peeled.args;
-		const cmdName = commandBasename(args[0]!.value);
-		if (cmdName === "eval" || cmdName === "." || cmdName === "source") {
-			poisonShellWalkState(ts, touched);
-			[ts.cwd, ts.physical, ts.allexport] = [UNKNOWN_CWD, "unknown", "unknown"];
-		}
+		const peeled = peelShellBuiltin(expandedSeg, ts, ops, touched);
+		if (!peeled) return sameOf(ts);
+		const { args, cmdName } = peeled;
 		if (
 			/^(?:export|declare|typeset|local|readonly|unset|read|printf|let|mapfile|readarray|getopts)$/u.test(cmdName)
 		) {
@@ -863,22 +763,14 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 			return withRedirFail(sameOf(ts));
 		}
 		if (applySetOptions(args, ts)) return withRedirFail(sameOf(ts));
-		const envOpts = (exportedOnly: boolean) => ({
-			exportedOnly,
-			envCleared: ts.envCleared,
-			namerefs: ts.namerefs,
-			transformed: ts.transformed,
-			integerVars: ts.integerVars,
-			...(preRedirVars ? { readVars: preRedirVars } : {}),
-		});
-		const inProcVars = buildCommandEnvVars(prefix, ts.cwd, ts.vars, scratchDirs, envOpts(false));
+		const inProcVars = shellVars(ts, prefix, scratchDirs, false, preRedirVars);
 		const nextDir = applyDirectoryChange(args, ts.cwd, inProcVars, ts.physical ?? false, ts.envCleared);
 		if (nextDir !== undefined) {
 			const fail = cloneShellWalkState(ts);
 			applyPwdChange(ts, nextDir, touched);
 			return { ok: ts, fail };
 		}
-		const childVars = buildCommandEnvVars(prefix, ts.cwd, ts.vars, scratchDirs, envOpts(true));
+		const childVars = shellVars(ts, prefix, scratchDirs, true, preRedirVars);
 		ops.push(...classifyEffectiveCommand(args, ts.cwd, ctx, childVars, d, ts.envCleared));
 		return sameOf(ts);
 	};
@@ -1006,6 +898,42 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 	walkNodes(parsed, st);
 	return ops;
 }
+function peelShellBuiltin(
+	expanded: readonly ExpandedShellArg[],
+	st: ShellWalkState,
+	ops: EdgeOperation[],
+	touched?: Set<string>,
+): { args: ExpandedShellArg[]; cmdName: string } | undefined {
+	const peeled = peelInProcessBuiltinWrappers(expanded);
+	if (peeled.kind === "noop") return undefined;
+	if (peeled.kind === "unresolved") {
+		poisonShellWalkState(st, touched);
+		const op = expanded.map((a) => a.value).join(" ");
+		ops.push({ class: "settings.authority", operation: op, reason: `${peeled.reason} (Tier 1)` });
+		return undefined;
+	}
+	const cmdName = commandBasename(peeled.args[0]!.value);
+	if (cmdName === "eval" || cmdName === "." || cmdName === "source") {
+		poisonShellWalkState(st, touched);
+		[st.cwd, st.physical, st.allexport] = [UNKNOWN_CWD, "unknown", "unknown"];
+	}
+	return { args: peeled.args, cmdName };
+}
+const shellVars = (
+	s: ShellWalkState,
+	prefix: Parameters<typeof buildCommandEnvVars>[0],
+	scratchDirs: readonly string[],
+	exportedOnly: boolean,
+	readVars?: ReadonlyShellVarMap,
+) =>
+	buildCommandEnvVars(prefix, s.cwd, s.vars, scratchDirs, {
+		exportedOnly,
+		envCleared: s.envCleared,
+		namerefs: s.namerefs,
+		transformed: s.transformed,
+		integerVars: s.integerVars,
+		...(readVars ? { readVars } : {}),
+	});
 function applySimpleLexedSegments(segs: readonly (readonly string[])[], st: ShellWalkState, ctx: WalkCtx, depth = 0) {
 	const ops: EdgeOperation[] = [];
 	const lexState = cloneShellWalkState(st);
@@ -1026,31 +954,11 @@ function applySimpleLexedSegments(segs: readonly (readonly string[])[], st: Shel
 			continue;
 		}
 		runPrefixes(false);
-		const peeled = peelInProcessBuiltinWrappers(expanded);
-		if (peeled.kind === "noop") continue;
-		if (peeled.kind === "unresolved") {
-			ops.push({
-				class: "settings.authority",
-				operation: expanded.map((a) => a.value).join(" "),
-				reason: `${peeled.reason} (Tier 1)`,
-			});
-			continue;
-		}
-		const args = peeled.args;
-		const cmdName = commandBasename(args[0]!.value);
-		if (cmdName === "eval" || cmdName === "." || cmdName === "source") {
-			poisonShellWalkState(lexState);
-			[lexState.cwd, lexState.physical, lexState.allexport] = [UNKNOWN_CWD, "unknown", "unknown"];
-		}
+		const peeled = peelShellBuiltin(expanded, lexState, ops);
+		if (!peeled) continue;
+		const { args } = peeled;
 		if (applySetOptions(args, lexState)) continue;
-		const envOpts = (exportedOnly: boolean) => ({
-			exportedOnly,
-			envCleared: lexState.envCleared,
-			namerefs: lexState.namerefs,
-			transformed: lexState.transformed,
-			integerVars: lexState.integerVars,
-		});
-		const inProcVars = buildCommandEnvVars(prefix, lexState.cwd, lexState.vars, ctx.scratchDirs, envOpts(false));
+		const inProcVars = shellVars(lexState, prefix, ctx.scratchDirs, false);
 		const nextDir = applyDirectoryChange(
 			args,
 			lexState.cwd,
@@ -1063,7 +971,7 @@ function applySimpleLexedSegments(segs: readonly (readonly string[])[], st: Shel
 			applyPwdChange(lexState, nextDir);
 			assignShellWalkState(lexState, mergeShellWalkStates(lexState, fail));
 		} else {
-			const childVars = buildCommandEnvVars(prefix, lexState.cwd, lexState.vars, ctx.scratchDirs, envOpts(true));
+			const childVars = shellVars(lexState, prefix, ctx.scratchDirs, true);
 			ops.push(...classifyEffectiveCommand(args, lexState.cwd, ctx, childVars, depth, lexState.envCleared));
 		}
 	}

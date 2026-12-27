@@ -33,7 +33,6 @@ export interface ExecutionCharterReleasePolicy {
 	github_release: boolean;
 	deploy_targets: readonly string[];
 }
-
 /**
  * External-acquisition authority. Closed-world: a grant absent from the owner's trusted start
  * instruction is `false`, and the gate denies rather than assuming the permission exists.
@@ -68,7 +67,6 @@ export interface CharterAcquisitionGrant {
 	readonly allowNetworkDownloads?: boolean;
 	readonly allowPackageInstalls?: boolean;
 }
-
 /**
  * Resolves effective acquisition policy by combining the compiled start charter with any explicit
  * live owner grant recorded during execution.
@@ -102,7 +100,6 @@ export interface AuthorityBlockRecord {
 	readonly alternatives_attempted: readonly string[];
 	readonly created_at: string;
 }
-
 export type AuthorityDecision =
 	| { readonly outcome: "allow"; readonly grantRef: string }
 	| { readonly outcome: "deny"; readonly reason: string; readonly missingAuthority: string };
@@ -123,7 +120,6 @@ export interface CompileExecutionCharterInput {
 	/** Worktree and package facts read once at admission. Omitted means no repo observation. */
 	admission?: DeliveryAdmission;
 }
-
 const TAG_MOD_SRC = "(?:(?:the|a|an|this|that|new)\\s+)?(?:git\\s+)?";
 const TAG_TOKEN_SEP_SRC = "(?:[ \\t\\r\\n]+|[^\\S \\t\\r\\n]+[ \\t\\r\\n]*)";
 const TAG_TOKEN_SRC = "((?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|`[^`\\r\\n]*`)(?=[.,;)]?(?:\\s|$))|[^ \\t\\r\\n]+)";
@@ -157,14 +153,12 @@ const DEST_TOKEN_RE = /^[a-z0-9][a-z0-9_/-]*(?:[.:][a-z0-9_/-]+)*$/;
 const DEPLOY_TOKEN_RE = /^[a-z0-9_-]+$/;
 const ASCII_WORD_START_RE = /[a-zA-Z0-9_]/;
 const ASCII_WORD_BODY_RE = /[a-zA-Z0-9_-]/;
-
 interface NegToken {
 	readonly start: number;
 	readonly end: number;
 	readonly lower: string;
 	readonly wsOnly: boolean;
 }
-
 function tokenizeNegText(text: string): NegToken[] {
 	const tokens: NegToken[] = [];
 	const len = text.length;
@@ -204,10 +198,7 @@ function tokenizeNegText(text: string): NegToken[] {
 	}
 	return tokens;
 }
-
-const isDestWord = (tok: NegToken) => DEST_TOKEN_RE.test(tok.lower) && !DEST_STOP_WORDS.has(tok.lower);
 const isDeployTarget = (tok: NegToken) => DEPLOY_TOKEN_RE.test(tok.lower) && !DEPLOY_STOP_WORDS.has(tok.lower);
-
 function readSlashDestEnd(tokens: readonly NegToken[], idx: number): number {
 	let end = idx + 1;
 	while (
@@ -220,15 +211,37 @@ function readSlashDestEnd(tokens: readonly NegToken[], idx: number): number {
 		end += 2;
 	return end;
 }
-
+const isAndOrAt = (t: readonly NegToken[], i: number): boolean =>
+	i + 2 < t.length &&
+	t[i]!.lower === "and" &&
+	t[i + 1]!.lower === "/" &&
+	t[i + 2]!.lower === "or" &&
+	t[i + 1]!.start === t[i]!.end &&
+	t[i + 2]!.start === t[i + 1]!.end;
+function readDestEnd(tokens: readonly NegToken[], idx: number): number {
+	if (idx >= tokens.length || !tokens[idx]!.wsOnly || !DEST_TOKEN_RE.test(tokens[idx]!.lower)) return -1;
+	const end = readSlashDestEnd(tokens, idx);
+	return (end === idx + 1 && DEST_STOP_WORDS.has(tokens[idx]!.lower)) || (end === idx + 3 && isAndOrAt(tokens, idx))
+		? -1
+		: end;
+}
+function readOptArticleDestEnd(tokens: readonly NegToken[], idx: number): number {
+	if (
+		idx < tokens.length &&
+		tokens[idx]!.wsOnly &&
+		ARTICLES.has(tokens[idx]!.lower) &&
+		readSlashDestEnd(tokens, idx) === idx + 1
+	) {
+		const next = readDestEnd(tokens, idx + 1);
+		if (next > 0) return next;
+	}
+	return readDestEnd(tokens, idx);
+}
 function readToDest(tokens: readonly NegToken[], i: number): number {
 	if (i >= tokens.length || !tokens[i]!.wsOnly || (tokens[i]!.lower !== "to" && tokens[i]!.lower !== "onto")) return i;
-	const destIdx = matchOptArticleBefore(tokens, i + 1, isDestWord);
-	if (destIdx < 0) return i;
-	const end = readSlashDestEnd(tokens, destIdx);
-	return end < tokens.length && tokens[end]!.wsOnly && isDestWord(tokens[end]!) ? readSlashDestEnd(tokens, end) : end;
+	const end = readOptArticleDestEnd(tokens, i + 1);
+	return end < 0 ? i : Math.max(end, readDestEnd(tokens, end));
 }
-
 function matchOptArticleBefore(tokens: readonly NegToken[], j: number, pred: (tok: NegToken) => boolean): number {
 	if (
 		j + 1 < tokens.length &&
@@ -240,7 +253,6 @@ function matchOptArticleBefore(tokens: readonly NegToken[], j: number, pred: (to
 		return j + 1;
 	return j < tokens.length && tokens[j]!.wsOnly && pred(tokens[j]!) ? j : -1;
 }
-
 function matchNegItem(tokens: readonly NegToken[], i: number): number {
 	const len = tokens.length;
 	if (i >= len) return -1;
@@ -255,14 +267,9 @@ function matchNegItem(tokens: readonly NegToken[], i: number): number {
 	if (first === "push" || first === "pushing") {
 		const toEnd = readToDest(tokens, i + 1);
 		if (toEnd > i + 1) return toEnd;
-		const destIdx = matchOptArticleBefore(tokens, i + 1, isDestWord);
-		if (destIdx < 0) return i + 1;
-		const destEnd = readSlashDestEnd(tokens, destIdx);
-		const toEnd2 = readToDest(tokens, destEnd);
-		if (toEnd2 > destEnd) return toEnd2;
-		return destEnd < len && tokens[destEnd]!.wsOnly && isDestWord(tokens[destEnd]!)
-			? readSlashDestEnd(tokens, destEnd)
-			: destEnd;
+		const destEnd = readOptArticleDestEnd(tokens, i + 1);
+		if (destEnd < 0) return i + 1;
+		return Math.max(destEnd, readToDest(tokens, destEnd), readDestEnd(tokens, destEnd));
 	}
 	if (first === "commit" || first === "committing") {
 		const objIdx = matchOptArticleBefore(tokens, i + 1, (t) => COMMIT_OBJECTS.has(t.lower));
@@ -294,7 +301,6 @@ function matchNegItem(tokens: readonly NegToken[], i: number): number {
 		return bk + 1;
 	return ACTION_VERBS.has(first) ? i + 1 : -1;
 }
-
 function collectNegatedSpans(text: string): { bodyStart: number; end: number; body: string }[] {
 	const tokens = tokenizeNegText(text);
 	const spans: { bodyStart: number; end: number; body: string }[] = [];
@@ -322,7 +328,8 @@ function collectNegatedSpans(text: string): { bodyStart: number; end: number; bo
 			if (c >= len || !tokens[c]!.wsOnly) break;
 			const nextLow = tokens[c]!.lower;
 			if (nextLow === "and" || nextLow === "or" || nextLow === "&" || nextLow === "/") {
-				const nextEnd = c + 1 < len && tokens[c + 1]!.wsOnly ? matchNegItem(tokens, c + 1) : -1;
+				const nextIdx = isAndOrAt(tokens, c) ? c + 3 : c + 1;
+				const nextEnd = nextIdx < len && tokens[nextIdx]!.wsOnly ? matchNegItem(tokens, nextIdx) : -1;
 				if (nextEnd < 0) break;
 				confirmedEnd = tokens[nextEnd - 1]!.end;
 				cursor = nextEnd;
@@ -337,24 +344,13 @@ function collectNegatedSpans(text: string): { bodyStart: number; end: number; bo
 	}
 	return spans;
 }
-
 function denyInSpans(spans: readonly { body: string }[], verbPattern: string): boolean {
 	const re = new RegExp(`\\b${verbPattern}\\b`, "i");
 	return spans.some((s) => re.test(s.body));
 }
-
-function hasUnclosedParen(text: string): boolean {
-	let depth = 0;
-	for (const ch of text) {
-		if (ch === "(") depth++;
-		else if (ch === ")" && depth > 0) depth--;
-	}
-	return depth > 0;
-}
-
 function normalizePromptTagToken(
 	rawToken: string,
-	prefixBeforeMatch: string,
+	hasOpenParen: boolean,
 ): { readonly token: string; readonly quoted: boolean; readonly invalid: boolean; readonly trailingLength: number } {
 	const first = rawToken[0];
 	const last = rawToken[rawToken.length - 1];
@@ -371,7 +367,7 @@ function normalizePromptTagToken(
 	} else if (token.endsWith(".") && !token.endsWith("..")) {
 		token = token.slice(0, -1);
 		trailingLength = 1;
-	} else if (token.endsWith(")") && !token.includes("(") && hasUnclosedParen(prefixBeforeMatch)) {
+	} else if (token.endsWith(")") && !token.includes("(") && hasOpenParen) {
 		token = token.slice(0, -1);
 		trailingLength = 1;
 	}
@@ -384,7 +380,6 @@ function normalizePromptTagToken(
 	if (isQuote(f) || isQuote(l)) return { token, quoted: false, invalid: true, trailingLength };
 	return { token, quoted: false, invalid: token.length === 0 || !isValidTagName(token), trailingLength };
 }
-
 /**
  * Compiles trusted natural language instructions and initial policy into an immutable ExecutionCharter.
  * Strictly ignores untrusted content (worker outputs, repository text, web content) from expanding authority.
@@ -409,11 +404,17 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 	let anyTagInvalid = false;
 	let denyTagCreate = false;
 	let denyTagPush = false;
+	let parenDepth = 0,
+		parenCursor = 0;
 	TAG_DIRECTIVE_RE.lastIndex = 0;
 	for (let match = TAG_DIRECTIVE_RE.exec(rawPrompt); match !== null; match = TAG_DIRECTIVE_RE.exec(rawPrompt)) {
 		const verb = (match[1] ?? match[4] ?? "").toLowerCase();
 		const rawToken = (match[2] ?? match[3] ?? match[5])!;
-		const parsed = normalizePromptTagToken(rawToken, rawPrompt.slice(0, match.index));
+		for (; parenCursor < match.index; parenCursor++) {
+			if (rawPrompt[parenCursor] === "(") parenDepth++;
+			else if (rawPrompt[parenCursor] === ")" && parenDepth > 0) parenDepth--;
+		}
+		const parsed = normalizePromptTagToken(rawToken, parenDepth > 0);
 		if (!parsed.quoted && TAG_STOPWORDS.has(parsed.token.toLowerCase())) continue;
 		const conj = /\s+(and|or|&)\s+/i.exec(verb)?.[1];
 		directives.push({
@@ -626,7 +627,6 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 		notification: input.notification ?? "terminal_only",
 	};
 }
-
 /**
  * Mechanically evaluates an action against the compiled ExecutionCharter (and optional live owner
  * grants recorded mid-session). Returns allow or deny. Never returns an interactive approval prompt.
@@ -860,7 +860,6 @@ export function evaluateCharterAuthority(
 	// Default permit for standard internal autonomous operations
 	return { outcome: "allow", grantRef: `charter:standard:${action.kind}` };
 }
-
 /**
  * Durable ledger for authority block records (ZH-009).
  */

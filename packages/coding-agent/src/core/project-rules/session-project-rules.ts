@@ -9,7 +9,6 @@ import {
 	readFileDescriptorBoundedSync,
 } from "../../kernel/storage/bounded-file.ts";
 import { normalizeSlashes, pathContains } from "../../kernel/utils/paths.ts";
-import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { scanContextFileThreats, stripInvisibleUnicode } from "../security/context-threat-scanner.ts";
 import type { OwnerRulePolicy } from "./durable-owner-rules.ts";
 import { OWNER_RULE_JUDGED_PHASES, ownerRuleToSemanticRule } from "./durable-owner-rules.ts";
@@ -94,16 +93,32 @@ function scanRuleFile(
 		return "unavailable";
 	}
 }
-function loadScopedProjectRuleSources(cwd: string, admission: ProjectRuleAdmission | undefined): TrustedRuleSource[] {
-	if (admission?.projectContextEnabled !== true || admission.projectTrusted !== true) return [];
+const statSig = (s: { mtimeMs: number; ctimeMs: number; size: number; ino: number }) =>
+	`${s.mtimeMs}\0${s.ctimeMs}\0${s.size}\0${s.ino}`;
+type ScopedRuleCache = Map<string, { sig: string; source?: TrustedRuleSource }>;
+const sameSources = (a: readonly TrustedRuleSource[], b: readonly TrustedRuleSource[]) =>
+	a.length === b.length && a.every((s, i) => s.path === b[i]!.path && s.content === b[i]!.content);
+const samePolicies = (a: readonly Pick<OwnerRulePolicy, "id" | "revision">[], b: readonly OwnerRulePolicy[]) =>
+	a.length === b.length && a.every((p, i) => p.id === b[i]!.id && p.revision === b[i]!.revision);
+function loadScopedProjectRuleSources(
+	cwd: string,
+	admission: ProjectRuleAdmission | undefined,
+	cache: ScopedRuleCache,
+): TrustedRuleSource[] {
+	const clear = () => {
+		cache.clear();
+		return [] as TrustedRuleSource[];
+	};
+	if (admission?.projectContextEnabled !== true || admission.projectTrusted !== true) return clear();
 	const out: TrustedRuleSource[] = [];
+	const seen = new Set<string>();
 	const rulesDir = join(cwd, ".pi", "rules");
 	try {
 		const realCwd = realpathSync(cwd);
 		const dirStat = lstatSync(rulesDir);
-		if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return [];
+		if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return clear();
 		const realRulesDir = realpathSync(rulesDir);
-		if (!pathContains(realCwd, realRulesDir)) return [];
+		if (!pathContains(realCwd, realRulesDir)) return clear();
 		const allMd = readdirSync(rulesDir)
 			.filter((n) => n.endsWith(".md"))
 			.sort();
@@ -116,19 +131,35 @@ function loadScopedProjectRuleSources(cwd: string, admission: ProjectRuleAdmissi
 			}
 			const filePath = join(rulesDir, name);
 			if (admission.isPathAllowed?.(filePath) === false) continue;
+			seen.add(filePath);
 			try {
-				const raw = openContainedFileSync(realRulesDir, filePath, "Scoped project rule", (fd) => {
-					const buf = readFileDescriptorBoundedSync(fd, MAX_RULE_FILE_EVIDENCE_BYTES);
-					if (!buf) {
-						harnessLog.debug("project-rules", "skipped oversized scoped project rule", () => ({ filePath }));
-						return undefined;
+				const st = lstatSync(filePath);
+				if (st.isFile() && !st.isSymbolicLink()) {
+					const hit = cache.get(filePath);
+					if (hit?.sig === `${realRulesDir}\0${statSig(st)}`) {
+						if (hit.source) out.push(hit.source);
+						continue;
 					}
-					return buf.toString("utf-8");
+				} else cache.delete(filePath);
+				const read = openContainedFileSync(realRulesDir, filePath, "Scoped project rule", (fd, before) => {
+					const buf = readFileDescriptorBoundedSync(fd, MAX_RULE_FILE_EVIDENCE_BYTES);
+					if (!buf)
+						harnessLog.debug("project-rules", "skipped oversized scoped project rule", () => ({ filePath }));
+					return { before, raw: buf?.toString("utf-8") };
 				});
-				if (raw === undefined) continue;
-				const { cleaned } = stripInvisibleUnicode(raw);
-				if (scanContextFileThreats(cleaned, "strict").length === 0) out.push({ path: filePath, content: cleaned });
+				if (!read) {
+					cache.delete(filePath);
+					continue;
+				}
+				const cleaned = read.raw === undefined ? undefined : stripInvisibleUnicode(read.raw).cleaned;
+				const source =
+					cleaned !== undefined && scanContextFileThreats(cleaned, "strict").length === 0
+						? { path: filePath, content: cleaned }
+						: undefined;
+				cache.set(filePath, { sig: `${realRulesDir}\0${statSig(read.before)}`, source });
+				if (source) out.push(source);
 			} catch (error) {
+				cache.delete(filePath);
 				if (!isEnoent(error))
 					harnessLog.debug("project-rules", "skipped scoped project rule", () => ({
 						filePath,
@@ -136,7 +167,9 @@ function loadScopedProjectRuleSources(cwd: string, admission: ProjectRuleAdmissi
 					}));
 			}
 		}
+		for (const key of cache.keys()) if (!seen.has(key)) cache.delete(key);
 	} catch (error) {
+		cache.clear();
 		if (!isEnoent(error))
 			harnessLog.debug("project-rules", "failed to read scoped rule dir", () => ({
 				dir: rulesDir,
@@ -148,8 +181,11 @@ function loadScopedProjectRuleSources(cwd: string, admission: ProjectRuleAdmissi
 /** Owns the live rule controller and transition hooks, recompiling lazily on source/policy changes. */
 export class SessionProjectRules {
 	private readonly deps: SessionProjectRulesDeps;
+	private readonly scopedCache: ScopedRuleCache = new Map();
 	private controller?: SemanticProjectRuleController;
-	private compiledSignature?: string;
+	private lastTrusted: TrustedRuleSource[] = [];
+	private lastScoped: TrustedRuleSource[] = [];
+	private lastPolicies: Array<{ id: string; revision: number }> = [];
 	private readonly queuedRepairs: RuleRepairWork[] = [];
 	constructor(deps: SessionProjectRulesDeps) {
 		this.deps = deps;
@@ -162,16 +198,20 @@ export class SessionProjectRules {
 	}
 	private getController(): SemanticProjectRuleController {
 		const sources = this.deps.getTrustedRuleSources();
-		const allSources = [
-			...sources,
-			...loadScopedProjectRuleSources(this.deps.cwd, this.deps.getProjectRuleAdmission?.()),
-		];
+		const scoped = loadScopedProjectRuleSources(
+			this.deps.cwd,
+			this.deps.getProjectRuleAdmission?.(),
+			this.scopedCache,
+		);
 		const policies = this.deps.getOwnerRulePolicies();
-		const signature = sha256Json({
-			sources: allSources.map((source) => [source.path, source.content]),
-			policies: policies.map((policy) => [policy.id, policy.revision]),
-		});
-		if (this.controller && this.compiledSignature === signature) return this.controller;
+		if (
+			this.controller &&
+			sameSources(this.lastTrusted, sources) &&
+			sameSources(this.lastScoped, scoped) &&
+			samePolicies(this.lastPolicies, policies)
+		)
+			return this.controller;
+		const allSources = [...sources, ...scoped];
 		const rules = [
 			...allSources.flatMap((source) => compileRulesFromText(source.content, source.path)),
 			...policies.flatMap((policy) =>
@@ -179,7 +219,9 @@ export class SessionProjectRules {
 			),
 		];
 		this.controller = new SemanticProjectRuleController(rules, this.deps);
-		this.compiledSignature = signature;
+		this.lastTrusted = sources.map((s) => ({ path: s.path, content: s.content }));
+		this.lastScoped = scoped.map((s) => ({ path: s.path, content: s.content }));
+		this.lastPolicies = policies.map((p) => ({ id: p.id, revision: p.revision }));
 		return this.controller;
 	}
 	private async evaluate(

@@ -178,18 +178,7 @@ type PiManifest = Partial<Record<ResourceType, string[]>>;
 type ConfiguredSource = { pkg: PackageSource; scope: InstalledSourceScope };
 type SelectedSource = ConfiguredSource & { parsed: ParsedSource };
 type ResourceAccumulator = Record<ResourceType, Map<string, { metadata: PathMetadata; enabled: boolean }>>;
-/**
- * Compute a numeric precedence rank for a resource based on its metadata.
- * Lower rank = higher precedence. Used to sort resolved resources so that
- * name-collision resolution ("first wins") produces the correct outcome.
- *
- * Precedence (highest to lowest):
- *   0  project + settings entry (source: "local", scope: "project")
- *   1  project + auto-discovered (source: "auto", scope: "project")
- *   2  user + settings entry (source: "local", scope: "user")
- *   3  user + auto-discovered (source: "auto", scope: "user")
- *   4  package resource (origin: "package")
- */
+/** Compute a numeric precedence rank for a resource based on its metadata. Lower rank = higher precedence. Used to sort resolved resources so that name-collision resolution ("first wins") produces the correct outcome.  Precedence (highest to lowest): 0  project + settings entry (source: "local", scope: "project") 1  project + auto-discovered (source: "auto", scope: "project") 2  user + settings entry (source: "local", scope: "user") 3  user + auto-discovered (source: "auto", scope: "user") 4  package resource (origin: "package") */
 function resourcePrecedenceRank(m: PathMetadata): number {
 	if (m.origin === "package") return 4;
 	const scopeBase = m.scope === "project" ? 0 : 2;
@@ -314,10 +303,7 @@ function collectAutoExtensionEntries(dir: string): string[] {
 	}
 	return entries;
 }
-/**
- * Collect resource files from a directory based on resource type.
- * Extensions use smart discovery (index.ts in subdirs), others use recursive collection.
- */
+/** Collect resource files from a directory based on resource type. Extensions use smart discovery (index.ts in subdirs), others use recursive collection. */
 function collectResourceFiles(dir: string, resourceType: ResourceType): string[] {
 	if (resourceType === "skills") {
 		return discoverSkillFiles(dir, "pi");
@@ -1004,12 +990,7 @@ export class DefaultPackageManager implements PackageManager {
 		);
 		return results;
 	}
-	/**
-	 * Get a unique identity for a package, ignoring version/ref.
-	 * Used to detect when the same package is in both global and project settings.
-	 * For git packages, uses normalized host/path to ensure SSH and HTTPS URLs
-	 * for the same repository are treated as identical.
-	 */
+	/** Get a unique identity for a package, ignoring version/ref. Used to detect when the same package is in both global and project settings. For git packages, uses normalized host/path to ensure SSH and HTTPS URLs for the same repository are treated as identical. */
 	private getPackageIdentity(parsed: ParsedSource, scope?: SourceScope): string {
 		if (parsed.type === "npm") return `npm:${parsed.name}`;
 		if (parsed.type === "git") return `git:${parsed.host}/${parsed.path}`;
@@ -1589,12 +1570,13 @@ export class DefaultPackageManager implements PackageManager {
 			const entries = Array.from(target.entries()).sort(
 				(a, b) => resourcePrecedenceRank(a[1].metadata) - resourcePrecedenceRank(b[1].metadata),
 			);
-			const seenCanonical = new Set<string>();
+			const seenGlobal = new Set<string>(),
+				seenTrust = new Set<string>(),
+				seenProject = new Set<string>();
+			const rawByScanCanonical = new Map<string, string | null>();
 			for (const [path, entry] of entries) {
-				const canonical = canonicalizePath(resolve(path));
-				if (seenCanonical.has(canonical)) continue;
-				seenCanonical.add(canonical);
 				if (!entry.enabled) continue;
+				const canonical = canonicalizePath(resolve(path));
 				const extDenied = (p: string) =>
 					resourceType === "extensions" && getExtensionAdmissionDenial?.(p, entry.metadata.scope) !== undefined;
 				if (extDenied(path) || (canonical !== path && extDenied(canonical))) continue;
@@ -1608,17 +1590,33 @@ export class DefaultPackageManager implements PackageManager {
 					entry.metadata.scope === "project" ||
 					isProjectInstructionDenied(path, projectBoundary) ||
 					isProjectInstructionDenied(scanPath, projectBoundary);
-				const globalAllowed = !isProjectFile && ok(globalScanOptions, globalExtAuthority);
-				const trustOnlyAllowed = !isProjectFile && projectTrusted && ok(trustOnlyScanOptions, extAuthority);
-				const projectAllowed = allowProjectContent && ok(scanOptions, extAuthority);
-				if (!globalAllowed && !trustOnlyAllowed && !projectAllowed) continue;
-				try {
-					if (statSync(scanPath).size > MAX_RESOURCE_PROFILE_SCAN_BYTES) continue;
-					const raw = readFileSync(scanPath, "utf-8");
-					if (globalAllowed) collectResourceProfileBlocks(raw, globalProfileNames, globalProfiles);
-					if (trustOnlyAllowed) collectResourceProfileBlocks(raw, profileNames, projectTrustProfiles);
-					if (projectAllowed) collectResourceProfileBlocks(raw, profileNames, projectProfiles);
-				} catch {}
+				const scanCanonical = canonicalizePath(resolve(scanPath));
+				const needGlobal =
+					!isProjectFile && !seenGlobal.has(scanCanonical) && ok(globalScanOptions, globalExtAuthority);
+				const needTrust =
+					!isProjectFile &&
+					projectTrusted &&
+					!seenTrust.has(scanCanonical) &&
+					ok(trustOnlyScanOptions, extAuthority);
+				const needProject = allowProjectContent && !seenProject.has(scanCanonical) && ok(scanOptions, extAuthority);
+				if (!needGlobal && !needTrust && !needProject) continue;
+				if (!rawByScanCanonical.has(scanCanonical)) {
+					let raw: string | null = null;
+					try {
+						if (statSync(scanCanonical).size <= MAX_RESOURCE_PROFILE_SCAN_BYTES)
+							raw = readFileSync(scanCanonical, "utf-8");
+					} catch {}
+					rawByScanCanonical.set(scanCanonical, raw);
+				}
+				const raw = rawByScanCanonical.get(scanCanonical);
+				if (raw === null || raw === undefined) continue;
+				const collect = (seen: Set<string>, profiles: typeof globalProfiles, names: typeof profileNames) => {
+					seen.add(scanCanonical);
+					collectResourceProfileBlocks(raw, names, profiles);
+				};
+				if (needGlobal) collect(seenGlobal, globalProfiles, globalProfileNames);
+				if (needTrust) collect(seenTrust, projectTrustProfiles, profileNames);
+				if (needProject) collect(seenProject, projectProfiles, profileNames);
 			}
 		}
 		this.settingsManager.replaceDiscoveredResourceProfileDefinitions(

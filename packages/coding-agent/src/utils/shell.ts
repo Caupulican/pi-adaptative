@@ -48,7 +48,6 @@ function findExecutableOnPath(executable: string): string | null {
 	}
 	return null;
 }
-
 /**
  * The one message for a working directory that does not exist, whichever tier noticed it: the
  * local shell backend before spawning, or the shell engine's `cwd-missing` frame on Windows.
@@ -58,7 +57,6 @@ export function missingWorkingDirectoryMessage(cwd: string, shellName: string): 
 }
 
 const GNU_TOOLS_DIR_MARKERS = ["ls", "find"] as const;
-
 /** `windowsShell.gnuToolsDir`: `"auto"` discovers Git for Windows, `"off"` disables, else a directory. */
 export type GnuToolsDirSetting = "auto" | "off" | (string & {});
 
@@ -124,11 +122,9 @@ function isPowerShellExecutableAvailable(executable: string): boolean {
 		return false;
 	}
 }
-
 function isPowerShell7Executable(executable: string): boolean {
 	return /^pwsh(?:\.exe)?$/iu.test(basename(executable));
 }
-
 /**
  * Ordered PowerShell candidates without launching a disposable interpreter. Persistent sessions
  * validate these candidates with their real long-lived bootstrap, so the normal path pays for one
@@ -144,10 +140,8 @@ export function getPowerShellCandidateConfigs(): ShellConfig[] {
 		seen.add(identity);
 		candidates.push({ shell, args: [...POWERSHELL_ARGS] });
 	};
-
 	const pwshOnPath = findExecutableOnPath(process.platform === "win32" ? "pwsh.exe" : "pwsh");
 	addCandidate(pwshOnPath);
-
 	const knownPaths: string[] = [];
 	const programFiles = process.env.ProgramFiles;
 	if (programFiles) knownPaths.push(`${programFiles}\\PowerShell\\7\\pwsh.exe`);
@@ -163,7 +157,6 @@ function getPowerShellConfig(): ShellConfig {
 	}
 	throw new Error("PowerShell 7 (pwsh) was not found. Install pwsh or set shellPath to a pwsh executable.");
 }
-
 function getBashConfig(): ShellConfig {
 	if (process.platform === "win32") {
 		const knownPaths: string[] = [];
@@ -182,13 +175,11 @@ function getBashConfig(): ShellConfig {
 	const bashOnPath = findExecutableOnPath("bash");
 	return bashOnPath ? { shell: bashOnPath, args: ["-c"] } : { shell: "sh", args: ["-c"] };
 }
-
 // Platform shell resolution spawns probe processes (`where`/`which`, plus a full PowerShell
 // boot on Windows) and is a process-lifetime invariant, so successful resolutions are cached.
 // Failures are not cached: the user can install a shell and retry without restarting.
 const resolvedPlatformShellConfigs = new Map<PlatformShellToolName, ShellConfig>();
 let managedJscpdProvisionAttempted = false;
-
 /** Resolve the requested shell. Runtime callers omit shellName to select PowerShell on Windows and Bash elsewhere. */
 export function getShellConfig(
 	customShellPath?: string,
@@ -245,14 +236,12 @@ export function getShellEnv(
 	const pathEntries = currentPath.split(delimiter).filter(Boolean);
 	const hasBinDir = pathEntries.includes(binDir);
 	const updatedPath = hasBinDir ? currentPath : [binDir, currentPath].filter(Boolean).join(delimiter);
-
 	const normalizedEnvironment = { ...environment };
 	if (targetPlatform === "win32") {
 		for (const duplicateKey of pathKeys) {
 			if (duplicateKey !== pathKey) delete normalizedEnvironment[duplicateKey];
 		}
 	}
-
 	// Always delete inherited session identity variables first to avoid leaking parent identities
 	delete normalizedEnvironment.PI_SESSION_ID;
 	delete normalizedEnvironment.PI_SESSION_FILE;
@@ -260,7 +249,6 @@ export function getShellEnv(
 	delete normalizedEnvironment.PI_MODEL;
 	delete normalizedEnvironment.PI_REASONING_LEVEL;
 	delete normalizedEnvironment.PI_THINKING_LEVEL;
-
 	// Populate from active session context if requested
 	if (sessionContext && sessionContext.exposeSessionEnvironment !== false) {
 		if (sessionContext.sessionId) normalizedEnvironment.PI_SESSION_ID = sessionContext.sessionId;
@@ -272,7 +260,6 @@ export function getShellEnv(
 			normalizedEnvironment.PI_THINKING_LEVEL = sessionContext.thinkingLevel;
 		}
 	}
-
 	return {
 		...normalizedEnvironment,
 		[pathKey]: updatedPath,
@@ -313,7 +300,6 @@ export function killProcessTree(child: OwnedProcessHandle): void {
 }
 
 const MAX_COMPLETION_STATUS_DIGITS = 16;
-
 /**
  * Strip the per-command completion marker (`\n\x1e<token>:<status>\x1e`) from a stderr stream
  * while forwarding real bytes without buffering beyond the bounded marker length.
@@ -398,23 +384,18 @@ export function escapeSingleQuotesPosix(value: string): string {
  * clears scratch variable attributes, and exits non-zero if any required isolation/clear fails.
  */
 const BASH_ENTER_POSIX_COND = `[[ -o posix ]] || { [[ -z "\${POSIXLY_CORRECT+x}" && -z "\${POSIXLY_CORRECT@a}" ]] && POSIXLY_CORRECT=1 && [[ -o posix ]]; }`;
-
 const BASH_NEUTRALIZE_PATH =
 	"if [[ -R PATH ]]; then 'unset' -n -- PATH 2>/dev/null || [[ 0 -eq 0 ]]; fi; if ( PATH=/dev/null ) 2>/dev/null; then PATH=/dev/null; fi";
-
 const BASH_CLEAR_BUILTIN_FUNC =
 	"'unset' -f -- builtin || 'exit' 1; 'unset' -f -- command_not_found_handle 2>/dev/null || [[ 0 -eq 0 ]]";
-
 const BASH_SNAPSHOT_SKIP_PATTERN =
 	"''|[0-9]*|*[!A-Za-z0-9_]*|_|PWD|OLDPWD|SHLVL|POSIXLY_CORRECT|LC_ALL|IFS|PATH|__pi_*|__PI_*";
-
 function buildBashEnsureCLocale(argOffset: number): string {
 	const restore = `'set' -- "\${@:1:${argOffset}}"`;
 	const withSlot = (expr: string) => `'set' -- "\${@:1:${argOffset}}" ${expr}`;
 	const slot = String(argOffset + 1);
 	return `if 'builtin' declare -p -- LC_ALL >/dev/null 2>&1; then ${withSlot(`"$('builtin' declare -p -- LC_ALL 2>/dev/null)"`)} && ${withSlot(`"\${${slot}#declare }"`)} && case "\${${slot}%% *}" in *r*) [[ ! -R LC_ALL && "\${LC_ALL@a}" != *[aA]* ]] && 'builtin' test 1 = 1 >/dev/null 2>&1 && { 'builtin' test "$LC_ALL" = C || 'builtin' test "$LC_ALL" = POSIX; };; *n*) 'unset' -n -- LC_ALL && 'unset' -v -- LC_ALL && LC_ALL=C;; *) 'unset' -v -- LC_ALL && LC_ALL=C;; esac && ${restore}; else LC_ALL=C; fi`;
 }
-
 function buildBashSubshellVarReset(argOffset: number, names: readonly string[]): string {
 	const setSaved = argOffset > 0 ? `'set' -- "\${@:1:${argOffset}}"` : "'set' --";
 	const withNext = (expr: string) => (argOffset > 0 ? `'set' -- "\${@:1:${argOffset}}" ${expr}` : `'set' -- ${expr}`);
@@ -423,7 +404,6 @@ function buildBashSubshellVarReset(argOffset: number, names: readonly string[]):
 		`if 'builtin' declare -p -- ${expr} >/dev/null 2>&1; then ${withNext(`"$('builtin' declare -p -- ${expr} 2>/dev/null)"`)} || 'exit' 1; ${withNext(`"\${${nextSlot}#declare }"`)} || 'exit' 1; case "\${${nextSlot}%% *}" in *n*) 'unset' -n -- ${expr} || 'exit' 1;; esac; 'unset' -v -- ${expr} || 'exit' 1; ${setSaved}; fi`;
 	return `${cleanOne("__pi_u")}; for __pi_u in ${names.join(" ")}; do ${cleanOne('"$__pi_u"')}; done`;
 }
-
 function buildBashSnapshotCollector(argOffset: number): string {
 	function emit(fmtExpr: string, ...args: string[]): string {
 		return `'builtin' printf -v __pi_entry ${fmtExpr} ${args.join(" ")} && __pi_snap+="$__pi_entry"`;
@@ -452,14 +432,12 @@ function buildBashSnapshotCollector(argOffset: number): string {
 		emitSaved("PATH", 7, 8, 9),
 	].join("; ");
 }
-
 function buildBashVarProbeSubshell(name: string): string {
 	if (name === "PATH") {
 		return `( ${BASH_CLEAR_BUILTIN_FUNC.replace(/\|\| 'exit' 1/gu, "|| 'exit' 2")}; if [[ -R PATH ]]; then ('unset' -n -- PATH) 2>/dev/null && 'exit' 11 || 'exit' 2; fi; if ( PATH=/dev/null ) 2>/dev/null; then 'exit' 10; fi; 'exit' 2 ) 2>/dev/null`;
 	}
 	return `( ${BASH_CLEAR_BUILTIN_FUNC.replace(/\|\| 'exit' 1/gu, "|| 'exit' 2")}; ${BASH_NEUTRALIZE_PATH}; 'builtin' declare -p >/dev/null 2>&1 || 'exit' 2; ${buildBashSubshellVarReset(0, ["__pi_d"]).replace(/\|\| 'exit' 1/gu, "|| 'exit' 2")}; if 'builtin' declare -p -- ${name} >/dev/null 2>&1; then __pi_d=$('builtin' declare -p -- ${name} 2>/dev/null) || 'exit' 2; __pi_d=\${__pi_d#declare }; case "\${__pi_d%% *}" in *r*) 'exit' 2;; *n*) 'exit' 11;; *) 'exit' 10;; esac; fi; 'exit' 12 ) 2>/dev/null`;
 }
-
 /**
  * Emit readonly harness functions installed once at Bash session startup (`__pi_wait_jobs`,
  * `__pi_pre_snap`, `__pi_finish`) paired with `'readonly' -f` locks so startup can chain every
@@ -570,15 +548,12 @@ export class ShellExportLedger {
 	private baseline: Map<string, string | null> | undefined;
 	private entries = new Map<string, string | null>();
 	private currentVersion = 0;
-
 	get version(): number {
 		return this.currentVersion;
 	}
-
 	names(): string[] {
 		return [...this.entries.keys()];
 	}
-
 	/** Merge one lane's delta. Returns false without mutating ledger state if either snapshot is invalid. */
 	record(previous: Buffer | string | undefined, listing: Buffer | string): boolean {
 		const next = parseExportListing(listing);
@@ -604,7 +579,6 @@ export class ShellExportLedger {
 		if (changed) this.currentVersion += 1;
 		return true;
 	}
-
 	/** Fail-fast POSIX-builtin delta bringing `laneListing` up to the session set, or null if corrupt. */
 	preludeFor(laneListing: Buffer | string | undefined): string | null | undefined {
 		const lane =

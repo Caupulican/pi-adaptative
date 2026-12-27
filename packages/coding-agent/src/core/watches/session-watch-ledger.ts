@@ -39,7 +39,6 @@ const MAX_WATCH_WAKES = 8;
 const MAX_SET_ASIDE = 32;
 const MAX_ID_CHARS = 256;
 const MAX_REASON_CHARS = 512;
-
 /** Who armed a watch: the session itself, under the authority of the turn that armed it; the host on the session's behalf (`auto`: a push or a dispatched run the turn's own tool call made, under that turn's authority); or one of its worker runtimes. */
 export type SessionWatchArmer =
 	| { readonly kind: "session"; readonly authority: TurnAuthority }
@@ -134,14 +133,12 @@ function parseRequirement(value: unknown): SessionWatchRequirement {
 			: { definitionKey: boundedRoutineText(value.definitionKey, MAX_ID_CHARS, "definition") }),
 	};
 }
-
 /** How System One answered whether an open requirement of the session's goal waits on state outside the session (`goals/goal-outside-wait.ts`): established yes on sufficient evidence, established no, neither, or too little said to tell. */
 export const REQUIREMENT_WAIT_ANSWERS = ["waits_outside", "within_session", "open", "evidence_insufficient"] as const;
 export type RequirementWaitAnswer = (typeof REQUIREMENT_WAIT_ANSWERS)[number];
 
 /** Most requirement judgments a ledger keeps; the newest are kept, and an evicted question is asked again. */
 const MAX_REQUIREMENT_JUDGMENTS = 64;
-
 /** One answer System One gave about a requirement of the session's goal, kept beside the watches it decides by so a restart reads it back instead of asking again. `question` names the goal, the requirement and its words judged (a digest), so changed words are a new question. */
 export interface SessionRequirementJudgment {
 	readonly goalId: string;
@@ -162,7 +159,6 @@ function parseRequirementJudgment(value: unknown): SessionRequirementJudgment {
 		at: instant(value.at),
 	};
 }
-
 /** The session and transcript entry a watch serves. */
 export interface SessionWatchServed {
 	readonly sessionId: string;
@@ -178,17 +174,14 @@ function instant(value: unknown): number {
 	if (!isNonNegativeSafeInteger(value)) throw new TypeError("Watch time is invalid.");
 	return value;
 }
-
 function oneOf<T extends string>(value: unknown, allowed: readonly T[], label: string): T {
 	if (typeof value !== "string" || !allowed.includes(value as T)) throw new TypeError(`Watch ${label} is invalid.`);
 	return value as T;
 }
-
 function watchIdOf(value: unknown): string {
 	if (typeof value !== "string" || !isRoutineId(value)) throw new TypeError("Watch id is invalid.");
 	return value;
 }
-
 function parseArmer(value: unknown): SessionWatchArmer {
 	if (
 		isPlainRecord(value) &&
@@ -204,7 +197,6 @@ function parseArmer(value: unknown): SessionWatchArmer {
 		};
 	throw new TypeError("Watch armer is invalid.");
 }
-
 function parseServed(value: unknown): SessionWatchServed {
 	if (!isPlainRecord(value) || !hasOnlyKeys(value, ["sessionId", "leafId"]))
 		throw new TypeError("Watch entry is invalid.");
@@ -213,14 +205,12 @@ function parseServed(value: unknown): SessionWatchServed {
 		leafId: boundedRoutineText(value.leafId, MAX_ID_CHARS, "served entry"),
 	};
 }
-
 /** A watch's cursor, read as a routine watch's is (`parseRoutineCursor`). */
 function parseCursor(value: unknown): SessionWatchCursor {
 	const cursor = parseRoutineCursor(value);
 	if (cursor.kind !== "watch") throw new TypeError("Watch cursor is invalid.");
 	return cursor;
 }
-
 function parseWake(value: unknown): SessionWatchWake {
 	if (
 		!isPlainRecord(value) ||
@@ -251,7 +241,6 @@ function parseWake(value: unknown): SessionWatchWake {
 		...(failing ? { failing } : {}),
 	};
 }
-
 /** One record, or a TypeError when this build cannot read it. */
 export function parseSessionWatchRecord(value: unknown): SessionWatchRecord {
 	if (
@@ -330,7 +319,6 @@ export function parseSessionWatchRecord(value: unknown): SessionWatchRecord {
 function owesWatchWork(record: SessionWatchRecord): boolean {
 	return record.status === "live" || record.wakes.some((wake) => !wake.delivered);
 }
-
 /** The records kept: every live one and every one owed a wake, then ended ones by the retention rule, newest first. */
 function retained(
 	records: readonly SessionWatchRecord[],
@@ -350,7 +338,6 @@ function retained(
 	const kept = new Set(ended);
 	return records.filter((record) => owesWatchWork(record) || kept.has(record));
 }
-
 /** A watch's wakes with one more, the oldest delivered ones dropped past the bound. At most one undelivered failing wake is ever recorded beside its one firing or end (`SessionWatchService`), so the undelivered ones never pass the bound. */
 export function withWake(record: SessionWatchRecord, wake: SessionWatchWake): readonly SessionWatchWake[] {
 	const wakes = [...record.wakes, wake];
@@ -441,12 +428,10 @@ export class SessionWatchLedger {
 	/** False when a newer build wrote the file: its watches stay its own, and this build's are kept in memory. */
 	private writable = true;
 	private readonly listeners = new Set<() => void>();
-
 	constructor(deps: SessionWatchLedgerDeps) {
 		this.deps = deps;
 		this.load();
 	}
-
 	private load(): void {
 		const path = this.deps.path();
 		if (path === undefined) return;
@@ -505,20 +490,16 @@ export class SessionWatchLedger {
 		});
 		this.setAside = setAside.slice(-MAX_SET_ASIDE);
 	}
-
 	list(): readonly SessionWatchRecord[] {
 		return this.records;
 	}
-
 	get(watchId: string): SessionWatchRecord | undefined {
 		return this.records.find((record) => record.watchId === watchId);
 	}
-
 	/** The requirement judgments the session saved, oldest first. */
 	requirementJudgments(): readonly SessionRequirementJudgment[] {
 		return this.judgments;
 	}
-
 	/** Keeps `judgment` in place of an earlier answer to its question, the newest {@link MAX_REQUIREMENT_JUDGMENTS} kept; a write that fails leaves the ledger as it was and throws. No watch changed, so listeners are not told. */
 	saveRequirementJudgment(judgment: SessionRequirementJudgment): void {
 		const judgments = [...this.judgments.filter((entry) => entry.question !== judgment.question), judgment].slice(
@@ -526,30 +507,25 @@ export class SessionWatchLedger {
 		);
 		this.write(this.records, this.closedAt, judgments, false);
 	}
-
 	subscribe(listener: () => void): () => void {
 		this.listeners.add(listener);
 		return () => this.listeners.delete(listener);
 	}
-
 	/** Takes the next records once they are written; a write that fails leaves the ledger as it was and throws. Listeners are told after the change is taken. */
 	commit(next: readonly SessionWatchRecord[]): void {
 		this.write(retained(next, this.closedAt, this.deps.now()), this.closedAt);
 	}
-
 	/** Applies the owner's stop made at `stopAt` ({@link endWatchesArmedByStop}); writes only when it ended or settled anything. */
 	endArmedByStop(stopAt: number, carried: (deliveryId: string) => boolean): { ended: number; settled: number } {
 		const { records, ended, settled } = endWatchesArmedByStop(this.records, stopAt, this.deps.now(), carried);
 		if (ended + settled > 0 || records.some((record, index) => record !== this.records[index])) this.commit(records);
 		return { ended, settled };
 	}
-
 	/** Records that the session closed now: ended watches are kept for {@link ENDED_SESSION_WATCH_RETENTION_MS} after it. */
 	close(): void {
 		const closedAt = this.deps.now();
 		this.write(retained(this.records, closedAt, closedAt), closedAt);
 	}
-
 	private write(
 		records: readonly SessionWatchRecord[],
 		closedAt: number | undefined,

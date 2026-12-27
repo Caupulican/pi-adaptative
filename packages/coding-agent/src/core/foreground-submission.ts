@@ -46,7 +46,7 @@ type Event =
 
 // A caller can run another correction under the same lease after postflight. A prepared owner
 // input already excludes navigation, whereas a continuation may still have to wait for it.
-const submission = defineMachine<Phase, Event>({
+export const FOREGROUND_SUBMISSION_MACHINE = defineMachine<Phase, Event>({
 	name: "foreground-submission",
 	states: phases,
 	initial: phases[0],
@@ -87,7 +87,7 @@ export class ForegroundSubmission {
 	}
 
 	get running(): boolean {
-		return submission.can(this.phase, "cleanup") || this.phase === "releasing";
+		return FOREGROUND_SUBMISSION_MACHINE.can(this.phase, "cleanup") || this.phase === "releasing";
 	}
 
 	get consuming(): boolean {
@@ -116,7 +116,7 @@ export class ForegroundSubmission {
 	advance(event: "execute", recoverySignal: AbortSignal | undefined): void;
 	advance(event: Exclude<Event, "execute">): void;
 	advance(event: Event, recoverySignal?: AbortSignal): void {
-		const phase = submission.next(this.phase, event);
+		const phase = FOREGROUND_SUBMISSION_MACHINE.next(this.phase, event);
 		if (!phase)
 			throw new AgentBusyError(`Cannot ${event} foreground submission #${this.lease.epoch} during ${this.phase}.`);
 		if (event === "prepare") this.runtime.beginTurnPreparation();

@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sanitizeDeliveryErrorText } from "../../kernel/delivery-intent.ts";
+import { defineMachine } from "../../kernel/machine-spec.ts";
 import { spawnProcess, waitForChildProcessWithTermination } from "../../utils/child-process.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
 import { createRollingOutputBuffer } from "../util/exec.ts";
@@ -10,6 +11,28 @@ import type { DeployProofObservation, PublishProofObservation } from "./delivery
 import type { PreparedPackageArtifact } from "./delivery-coordinator.ts";
 import { formatDeliveryReceiptRegistry, type PackagePublishIntent, readPackageIdentity } from "./delivery-intent.ts";
 import { npmExec } from "./npm-exec.ts";
+
+type DeployBindingPhase = "idle" | "bound" | "deployed" | "observed" | "failed";
+type DeployBindingEvent =
+	| "bind"
+	| "reject_resolve"
+	| "dispatch_ok"
+	| "dispatch_fail"
+	| "observe_ok"
+	| "binding_invalid"
+	| "observe_fail";
+export const DEPLOY_BINDING_MACHINE = defineMachine<DeployBindingPhase, DeployBindingEvent>({
+	name: "deploy-binding",
+	states: ["idle", "bound", "deployed", "observed", "failed"],
+	initial: "idle",
+	transitions: {
+		idle: { bind: "bound", reject_resolve: "failed" },
+		bound: { dispatch_ok: "deployed", dispatch_fail: "failed", binding_invalid: "failed" },
+		deployed: { observe_ok: "observed", binding_invalid: "failed", observe_fail: "failed" },
+		observed: {},
+		failed: {},
+	},
+});
 
 export interface TrustedDeployAdapter {
 	readonly id: string;
@@ -44,14 +67,12 @@ export interface RepoReleaseDelivery {
 	preparePublish?(): Promise<PreparedPackageArtifact>;
 	publish?(): Promise<{ id: string; integrity: string; packageName: string; version: string; registry: string }>;
 	provePublish?(publicationId: string): Promise<PublishProofObservation>;
-	deploy?(target: string): Promise<{ id: string }>;
-	proveDeploy?(target: string): Promise<DeployProofObservation>;
+	deploy?(target: string, adapterId?: string): Promise<{ id: string }>;
+	proveDeploy?(target: string, adapterId?: string): Promise<DeployProofObservation>;
 }
-
 const RELEASE_TIMEOUT_MS = 120_000;
 const RELEASE_OUTPUT_MAX_BYTES = 1_048_576;
 const RELEASE_KILL_GRACE_MS = 5_000;
-
 /** Runs through `spawnProcess` so a Windows `npm.cmd` shim is launched (cross-spawn), never via `process.execPath`. */
 async function run(
 	command: string,
@@ -102,14 +123,12 @@ async function run(
 		throw new Error(`${commandLine} produced more than ${RELEASE_OUTPUT_MAX_BYTES} bytes of output`);
 	return stdout.text().trim();
 }
-
 function artifactIdentity(bytes: Buffer): { shasum: string; integrity: string } {
 	return {
 		shasum: createHash("sha1").update(bytes).digest("hex"),
 		integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}`,
 	};
 }
-
 /**
  * Publish the admission package intent, and deploy only through trusted adapters.
  * A package.json `deploy` script is an ordinary npm script. It is not a deployment adapter.
@@ -133,8 +152,8 @@ export function createRepoReleaseDelivery(
 			: undefined;
 	const publicRegistry = publishIdentity ? formatDeliveryReceiptRegistry(publishIdentity.registry) : undefined;
 	const adapters = options?.adapters;
-	const liveRegistry = adapters && !Array.isArray(adapters) ? adapters : undefined;
-	const staticAdapters = Array.isArray(adapters) ? adapters : [];
+	const liveRegistry = adapters && isAdapterRegistry(adapters) ? adapters : undefined;
+	const staticAdapters = Array.isArray(adapters) ? [...adapters] : [];
 	if (!publishIdentity && !liveRegistry && staticAdapters.length === 0) return undefined;
 	let npmCommand: ReturnType<typeof npmExec> | undefined;
 	let prepared: PreparedPackageArtifact | undefined;
@@ -157,14 +176,21 @@ export function createRepoReleaseDelivery(
 		);
 	}
 
-	function adapterList(): readonly TrustedDeployAdapter[] {
-		if (!adapters) return [];
-		if (isAdapterRegistry(adapters)) return adapters.list();
-		return adapters;
+	const bindings = new Map<
+		string,
+		{ adapter: TrustedDeployAdapter; adapterId: string; explicitAdapterId?: string; phase: DeployBindingPhase }
+	>();
+	function resolveAdapter(target: string, adapterId?: string): TrustedDeployAdapter | undefined {
+		if (adapterId !== undefined)
+			return liveRegistry
+				? liveRegistry.find(adapterId, target)
+				: staticAdapters.find((a) => a.id === adapterId && a.targets.includes(target));
+		const matches = (liveRegistry ? liveRegistry.list() : staticAdapters).filter((a) => a.targets.includes(target));
+		return matches.length === 1 ? matches[0] : undefined;
 	}
-
-	function adapterFor(target: string): TrustedDeployAdapter | undefined {
-		return adapterList().find((adapter) => adapter.targets.includes(target));
+	function clearPreparedDirectory(): void {
+		if (preparedDir) rmSync(preparedDir, { recursive: true, force: true });
+		preparedDir = undefined;
 	}
 
 	function assertPackageIdentity(name: string, version: string): void {
@@ -180,26 +206,31 @@ export function createRepoReleaseDelivery(
 		const npm = getNpmCommand();
 		const directory = mkdtempSync(join(tmpdir(), "pi-publish-"));
 		preparedDir = directory;
-		const packed = await run(
-			npm.command,
-			[...npm.args, "pack", "--ignore-scripts", "--workspaces=false", "--json", "--pack-destination", directory],
-			repoRoot,
-			options?.signal,
-		);
-		const filename = packedTarballName(packed);
-		if (!filename) throw new Error("package_artifact_unavailable");
-		const tarball = join(directory, filename);
-		const bytes = readFileSync(tarball);
-		const identity = artifactIdentity(bytes);
-		prepared = {
-			id: `${publishIdentity.name}@${publishIdentity.version}`,
-			packageName: publishIdentity.name,
-			version: publishIdentity.version,
-			...(publicRegistry ? { registry: publicRegistry } : {}),
-			integrity: identity.integrity,
-			shasum: identity.shasum,
-		};
-		return prepared;
+		try {
+			const packed = await run(
+				npm.command,
+				[...npm.args, "pack", "--ignore-scripts", "--workspaces=false", "--json", "--pack-destination", directory],
+				repoRoot,
+				options?.signal,
+			);
+			const filename = packedTarballName(packed);
+			if (!filename) throw new Error("package_artifact_unavailable");
+			const tarball = join(directory, filename);
+			const bytes = readFileSync(tarball);
+			const identity = artifactIdentity(bytes);
+			prepared = {
+				id: `${publishIdentity.name}@${publishIdentity.version}`,
+				packageName: publishIdentity.name,
+				version: publishIdentity.version,
+				...(publicRegistry ? { registry: publicRegistry } : {}),
+				integrity: identity.integrity,
+				shasum: identity.shasum,
+			};
+			return prepared;
+		} catch (error) {
+			clearPreparedDirectory();
+			throw error;
+		}
 	}
 
 	return {
@@ -207,27 +238,34 @@ export function createRepoReleaseDelivery(
 			? {
 					preparePublish: prepare,
 					async publish() {
-						const artifact = await prepare();
-						assertPackageIdentity(artifact.packageName, artifact.version);
-						if (!preparedDir) throw new Error("package_artifact_unavailable");
-						const packedName = findPackedTarball(preparedDir);
-						if (!packedName) throw new Error("package_artifact_unavailable");
-						const bytes = readFileSync(join(preparedDir, packedName));
-						const identity = artifactIdentity(bytes);
-						if (identity.integrity !== artifact.integrity || identity.shasum !== artifact.shasum) {
-							throw new Error("package_artifact_mismatch");
+						let published = false;
+						try {
+							const artifact = await prepare();
+							assertPackageIdentity(artifact.packageName, artifact.version);
+							if (!preparedDir) throw new Error("package_artifact_unavailable");
+							const packedName = findPackedTarball(preparedDir);
+							if (!packedName) throw new Error("package_artifact_unavailable");
+							const bytes = readFileSync(join(preparedDir, packedName));
+							const identity = artifactIdentity(bytes);
+							if (identity.integrity !== artifact.integrity || identity.shasum !== artifact.shasum) {
+								throw new Error("package_artifact_mismatch");
+							}
+							await runRegistry(
+								["publish", join(preparedDir, packedName), "--ignore-scripts"],
+								publishIdentity.registry,
+							);
+							published = true;
+							return {
+								id: artifact.id,
+								integrity: artifact.integrity,
+								packageName: artifact.packageName,
+								version: artifact.version,
+								registry: publicRegistry ?? "",
+							};
+						} finally {
+							clearPreparedDirectory();
+							if (!published) prepared = undefined;
 						}
-						await runRegistry(
-							["publish", join(preparedDir, packedName), "--ignore-scripts"],
-							publishIdentity.registry,
-						);
-						return {
-							id: artifact.id,
-							integrity: artifact.integrity,
-							packageName: artifact.packageName,
-							version: artifact.version,
-							registry: publicRegistry ?? "",
-						};
 					},
 					async provePublish(publicationId: string) {
 						if (!prepared) throw new Error("publish_proof_unavailable");
@@ -251,40 +289,74 @@ export function createRepoReleaseDelivery(
 			: {}),
 		...(liveRegistry || staticAdapters.length > 0
 			? {
-					async deploy(target: string) {
-						const adapter = adapterFor(target);
+					async deploy(target: string, adapterId?: string) {
+						bindings.delete(target);
+						const adapter = resolveAdapter(target, adapterId);
 						if (!adapter) throw new Error("deploy_adapter_unavailable");
-						const deployed = await adapter.deploy(target, { signal: options?.signal });
-						const id = deployed.id;
-						if (!id) throw new Error("Deploy adapter did not report a deployment id");
-						return { id };
-					},
-					async proveDeploy(target: string) {
-						const adapter = adapterFor(target);
-						if (!adapter) throw new Error("deploy_proof_unavailable");
-						const observed = await adapter.observe(target, { signal: options?.signal });
-						const deploymentId = observed.deploymentId;
-						if (!deploymentId) throw new Error("deploy_proof_unavailable");
-						const deployedRevision = observed.deployedRevision;
-						const artifactDigest = observed.artifactDigest;
-						return {
-							target,
-							deploymentId,
-							...(deployedRevision ? { deployedRevision } : {}),
-							...(artifactDigest ? { artifactDigest } : {}),
+						const bound = {
+							adapter,
+							adapterId: adapter.id,
+							explicitAdapterId: adapterId,
+							phase: DEPLOY_BINDING_MACHINE.next("idle", "bind")!,
 						};
+						bindings.set(target, bound);
+						try {
+							const deployed = await adapter.deploy(target, { signal: options?.signal });
+							const id = deployed?.id;
+							if (!id) throw new Error("Deploy adapter did not report a deployment id");
+							if (bindings.get(target) !== bound) {
+								bound.phase = DEPLOY_BINDING_MACHINE.next(bound.phase, "binding_invalid") ?? "failed";
+								throw new Error("deploy_binding_invalid");
+							}
+							bound.phase = DEPLOY_BINDING_MACHINE.next(bound.phase, "dispatch_ok")!;
+							return { id };
+						} catch (error) {
+							if (bound.phase === "bound")
+								bound.phase = DEPLOY_BINDING_MACHINE.next(bound.phase, "dispatch_fail")!;
+							if (bindings.get(target) === bound) bindings.delete(target);
+							throw error;
+						}
+					},
+					async proveDeploy(target: string, adapterId?: string) {
+						const bound = bindings.get(target);
+						bindings.delete(target);
+						if (!bound) throw new Error("deploy_proof_unavailable");
+						if (
+							bound.phase !== "deployed" ||
+							(adapterId !== undefined && adapterId !== bound.adapterId) ||
+							resolveAdapter(target, bound.adapterId) !== bound.adapter ||
+							(bound.explicitAdapterId === undefined && resolveAdapter(target) !== bound.adapter)
+						) {
+							bound.phase = DEPLOY_BINDING_MACHINE.next(bound.phase, "binding_invalid") ?? "failed";
+							throw new Error("deploy_binding_invalid");
+						}
+						try {
+							const observed = await bound.adapter.observe(target, { signal: options?.signal });
+							const deploymentId = observed.deploymentId,
+								deployedRevision = observed.deployedRevision,
+								artifactDigest = observed.artifactDigest;
+							if (!deploymentId) throw new Error("deploy_proof_unavailable");
+							bound.phase = DEPLOY_BINDING_MACHINE.next(bound.phase, "observe_ok")!;
+							return {
+								target,
+								deploymentId,
+								...(deployedRevision !== undefined ? { deployedRevision } : {}),
+								...(artifactDigest !== undefined ? { artifactDigest } : {}),
+							};
+						} catch (error) {
+							bound.phase = DEPLOY_BINDING_MACHINE.next(bound.phase, "observe_fail")!;
+							throw error;
+						}
 					},
 				}
 			: {}),
 	};
 }
-
 function isAdapterRegistry(
 	value: readonly TrustedDeployAdapter[] | TrustedDeployAdapterRegistry,
 ): value is TrustedDeployAdapterRegistry {
 	return !Array.isArray(value);
 }
-
 function packedTarballName(packed: string): string | undefined {
 	const start = packed.indexOf("[");
 	const json = start >= 0 ? packed.slice(start) : packed;
@@ -305,7 +377,6 @@ function packedTarballName(packed: string): string | undefined {
 		.find((entry) => entry.endsWith(".tgz"));
 	return line?.split(/[\\/]/u).pop();
 }
-
 function findPackedTarball(directory: string): string | undefined {
 	return readdirSync(directory).find((name) => name.endsWith(".tgz"));
 }

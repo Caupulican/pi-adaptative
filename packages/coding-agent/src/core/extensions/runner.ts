@@ -25,7 +25,7 @@ import {
 	extensionSetupSessionManager,
 	isExtensionOwnerActive,
 } from "./factory-runtime.ts";
-import { isExtensionGenerationInactive } from "./lifecycle.ts";
+import { collectDeniedExtensionOwners, isExtensionGenerationInactive } from "./lifecycle.ts";
 import { resolveExtensionShortcuts } from "./shortcut-resolution.ts";
 import { DEFAULT_STALE_EXTENSION_CONTEXT_MESSAGE } from "./stale-context.ts";
 import { createToolOnlyExtensionContext } from "./tool-only-api.ts";
@@ -91,11 +91,7 @@ interface SessionBeforeTreeCombinedResult {
 	/** Sum of charges returned by every handler, including summaries replaced by later handlers. */
 	reportedUsage?: Usage;
 }
-
-/**
- * Events handled by the generic emit() method.
- * Events with dedicated emitXxx() methods are excluded for stronger type safety.
- */
+/** Events handled by the generic emit() method. Events with dedicated emitXxx() methods are excluded for stronger type safety. */
 type RunnerEmitEvent = Exclude<
 	ExtensionEvent,
 	| ToolCallEvent
@@ -126,14 +122,12 @@ type RunnerEmitResult<TEvent extends RunnerEmitEvent> = TEvent extends { type: "
 			: TEvent extends { type: "session_before_tree" }
 				? SessionBeforeTreeCombinedResult
 				: undefined;
-
 export type ExtensionErrorListener = (error: ExtensionError) => void;
 
 export interface ExtensionContextPlan {
 	messages: AgentMessage[];
 	transientMessages: AgentMessage[];
 }
-
 export function createExtensionHandlerError(extensionPath: string, event: string, error: unknown): ExtensionError {
 	try {
 		return {
@@ -147,16 +141,13 @@ export function createExtensionHandlerError(extensionPath: string, event: string
 		return { extensionPath, event, error: safeErrorMessage(error, "Extension handler failed.") };
 	}
 }
-
 export type NewSessionHandler = ExtensionCommandContext["newSession"];
 export type ForkHandler = ExtensionCommandContext["fork"];
 export type NavigateTreeHandler = ExtensionCommandContext["navigateTree"];
 export type SwitchSessionHandler = ExtensionCommandContext["switchSession"];
 export type ReloadHandler = ExtensionContextActions["reload"];
 export type ShutdownHandler = ExtensionContextActions["shutdown"];
-
 const withSessionOwners = new WeakMap<object, string>();
-
 /** Extension path that registered a wrapped `withSession` callback via `createCommandContext`. */
 export function getWithSessionExtensionPath(fn: unknown): string | undefined {
 	return typeof fn === "function" ? withSessionOwners.get(fn) : undefined;
@@ -169,11 +160,7 @@ const unboundCommands: Omit<ExtensionCommandContextActions, "reload"> = {
 	navigateTree: unboundSessionAction,
 	switchSession: unboundSessionAction,
 };
-
-/**
- * Helper function to emit session_shutdown event to extensions.
- * Returns true if the event was emitted, false if there were no handlers.
- */
+/** Helper function to emit session_shutdown event to extensions. Returns true if the event was emitted, false if there were no handlers. */
 export async function emitSessionShutdownEvent(
 	extensionRunner: ExtensionRunner,
 	event: SessionShutdownEvent,
@@ -274,7 +261,6 @@ export class ExtensionRunner {
 		this.getLazyExtensionDenial = getLazyExtensionDenial;
 		this.isToolAllowed = isToolAllowed;
 	}
-
 	/** Provider names and owner generation receipts owned by this extension generation. */
 	getRegisteredProviders(): Array<{ name: string; generation: number }> {
 		return Array.from(this.runtime.providerRegistrations.entries(), ([name, reg]) => ({
@@ -282,7 +268,6 @@ export class ExtensionRunner {
 			generation: reg.generation ?? this.modelRegistry.getProviderGeneration(name),
 		}));
 	}
-
 	/** Provider names owned by this extension generation, used for atomic reload replacement. */
 	getRegisteredProviderNames(): string[] {
 		return this.getRegisteredProviders().map((entry) => entry.name);
@@ -359,7 +344,6 @@ export class ExtensionRunner {
 			}
 		}
 	}
-
 	/** Host-side wake-up for work that needs the owner and started before a UI was bound. */
 	onUIContextBound(listener: () => void): () => void {
 		this.uiContextBoundListeners.add(listener);
@@ -394,11 +378,14 @@ export class ExtensionRunner {
 	private isExtensionAdmitted(ext: Extension): boolean {
 		return !isExtensionGenerationInactive(ext) && this.getLazyExtensionDenial?.(ext) === undefined;
 	}
+	inspectDeniedExtensionOwners() {
+		return collectDeniedExtensionOwners(this.extensions, this.getLazyExtensionDenial);
+	}
 	hasDeniedExtensions(): boolean {
-		return this.extensions.some((ext) => !this.isExtensionAdmitted(ext));
+		return this.inspectDeniedExtensionOwners().denied.size > 0;
 	}
 	getDeniedExtensionOwners(): Set<object> {
-		return new Set(this.extensions.filter((ext) => !this.isExtensionAdmitted(ext)).map((ext) => ext.disposers));
+		return this.inspectDeniedExtensionOwners().denied;
 	}
 	private guardExtensionTool(ext: Extension, tool: RegisteredTool): RegisteredTool {
 		const def = tool.definition;
@@ -433,7 +420,6 @@ export class ExtensionRunner {
 			},
 		};
 	}
-
 	/** Get all registered tools from all extensions (first registration per name wins). */
 	getAllRegisteredTools(): RegisteredTool[] {
 		const toolsByName = new Map<string, RegisteredTool>();
@@ -447,7 +433,6 @@ export class ExtensionRunner {
 		}
 		return Array.from(toolsByName.values());
 	}
-
 	/** Get a tool definition by name. Returns undefined if not found. */
 	getToolDefinition(toolName: string): RegisteredTool["definition"] | undefined {
 		if (this.isToolAllowed && !this.isToolAllowed(toolName)) return undefined;
@@ -483,12 +468,10 @@ export class ExtensionRunner {
 	getShortcutDiagnostics(): ResourceDiagnostic[] {
 		return this.shortcutDiagnostics;
 	}
-
 	/** Retire only this runner while preserving a shared runtime used by its live replacement. */
 	retire(message = DEFAULT_STALE_EXTENSION_CONTEXT_MESSAGE): void {
 		this.staleMessage ??= message;
 	}
-
 	/** Invalidate this runner and every ExtensionAPI bound to its runtime generation. */
 	invalidate(message = DEFAULT_STALE_EXTENSION_CONTEXT_MESSAGE): void {
 		this.retire(message);
@@ -497,7 +480,6 @@ export class ExtensionRunner {
 	private assertActive(): void {
 		if (this.staleMessage) throw new Error(this.staleMessage);
 	}
-
 	/** A live rebuild retires the runner while preserving the shared extension API generation. */
 	assertRuntimeActive(): void {
 		this.runtime.assertActive();
@@ -591,22 +573,11 @@ export class ExtensionRunner {
 	getCommand(name: string): ResolvedCommand | undefined {
 		return this.resolveRegisteredCommands().find((command) => command.invocationName === name);
 	}
-
-	/**
-	 * Request a graceful shutdown. Called by extension tools and event handlers.
-	 * The actual shutdown behavior is provided by the mode via bindExtensions().
-	 */
+	/** Request a graceful shutdown. Called by extension tools and event handlers. The actual shutdown behavior is provided by the mode via bindExtensions(). */
 	shutdown(): void {
 		this.contextActions.shutdown();
 	}
-
-	/**
-	 * Bracket a ctx.ui.* prompt call with ui_prompt_start/ui_prompt_end (P1f). A prompt whose own
-	 * handling triggers another prompt (e.g. a custom() factory that itself calls confirm()) nests:
-	 * only the outermost call emits, so extensions see one span per user-visible prompt sequence.
-	 * Handlers are fire-and-forget (emit() is never awaited here) so a slow handler can never delay
-	 * the prompt itself.
-	 */
+	/** Bracket a ctx.ui.* prompt call with ui_prompt_start/ui_prompt_end (P1f). A prompt whose own handling triggers another prompt (e.g. a custom() factory that itself calls confirm()) nests: only the outermost call emits, so extensions see one span per user-visible prompt sequence. Handlers are fire-and-forget (emit() is never awaited here) so a slow handler can never delay the prompt itself. */
 	private async withUiPromptSpan<T>(
 		kind: UiPromptKind,
 		title: string | undefined,
@@ -626,12 +597,7 @@ export class ExtensionRunner {
 			}
 		}
 	}
-
-	/**
-	 * Wrap the select/confirm/input/editor/custom prompt methods with ui_prompt_start/end spans.
-	 * Uses property descriptors (not a spread) so `base`'s own getters (e.g. `theme`) stay lazy
-	 * instead of being read once and frozen in, matching createCommandContext()'s same discipline.
-	 */
+	/** Wrap the select/confirm/input/editor/custom prompt methods with ui_prompt_start/end spans. Uses property descriptors (not a spread) so `base`'s own getters (e.g. `theme`) stay lazy instead of being read once and frozen in, matching createCommandContext()'s same discipline. */
 	private wrapUiContextForPromptEvents(base: ExtensionUIContext): ExtensionUIContext {
 		const wrapped = Object.defineProperties({}, Object.getOwnPropertyDescriptors(base)) as ExtensionUIContext;
 		wrapped.select = (title, options, opts) =>
@@ -691,11 +657,7 @@ export class ExtensionRunner {
 			},
 		});
 	}
-
-	/**
-	 * Create an ExtensionContext for use in event handlers and tool execution.
-	 * Context values are resolved at call time, so changes via bindCore/bindUI are reflected.
-	 */
+	/** Create an ExtensionContext for use in event handlers and tool execution. Context values are resolved at call time, so changes via bindCore/bindUI are reflected. */
 	createContext(executionContext?: ExecutionContext, extensionPath?: string): ExtensionContext {
 		const runner = this;
 		let modelRegistryView: ModelRegistryContract | undefined;
@@ -771,14 +733,7 @@ export class ExtensionRunner {
 			},
 		};
 	}
-
-	/**
-	 * The context a registered tool's `execute` receives. A tool provided by an extension that a worker
-	 * launch profile loaded tool-only gets the restricted context (`createToolOnlyExtensionContext`): the
-	 * grant admitted that one tool, not the session behind it. Every other tool gets the full context. The
-	 * owner is found by the extension's own source identity; if a tool-only owner's restricted context cannot
-	 * be built the call fails with an actionable error, never with the full context.
-	 */
+	/** The context a registered tool's `execute` receives. A tool provided by an extension that a worker launch profile loaded tool-only gets the restricted context (`createToolOnlyExtensionContext`): the grant admitted that one tool, not the session behind it. Every other tool gets the full context. The owner is found by the extension's own source identity; if a tool-only owner's restricted context cannot be built the call fails with an actionable error, never with the full context. */
 	createToolContext(registeredTool: RegisteredTool, executionContext?: ExecutionContext): ExtensionContext {
 		const sourceInfo = registeredTool.sourceInfo;
 		const owner = this.extensions.find(
@@ -933,7 +888,6 @@ export class ExtensionRunner {
 			return { result, reportedUsage: treeSummaryUsage } as RunnerEmitResult<TEvent>;
 		return result as RunnerEmitResult<TEvent>;
 	}
-
 	/** Granular load/unload affects only the selected extension. */
 	emitToExtension(extension: Extension, event: RunnerEmitEvent): Promise<void> {
 		if (!this.ownsExtension(extension)) return Promise.resolve();
@@ -1152,7 +1106,6 @@ export class ExtensionRunner {
 		);
 		return paths;
 	}
-
 	/** Emit input event. Transforms chain, "handled" short-circuits. */
 	async emitInput(
 		text: string,

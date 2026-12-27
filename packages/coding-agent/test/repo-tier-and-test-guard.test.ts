@@ -34,7 +34,7 @@ import { findRepositoryGitPaths } from "../src/kernel/path-scope.ts";
 
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
-import { classifyPosixShellInvocation } from "../src/kernel/tool-contracts/posix-shell-options.ts";
+import { classifyPosixShellInvocation, tokenPosixExpansion } from "../src/kernel/tool-contracts/posix-shell-options.ts";
 import { MAX_TOOL_FAILURE_DIAGNOSTIC_CHARS } from "../src/kernel/tool-failure-memory.ts";
 import type { TurnOriginRecord } from "../src/kernel/turn-origin-stamp.ts";
 
@@ -3005,6 +3005,12 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			"/proc/self/fd/0",
 			"/proc/self/fd/../fd/0",
 			"/proc/thread-self/fd/0",
+			"/proc/thread-self/../../fd/0",
+			"/proc/thread-self/../../../self/fd/0",
+			"/proc/thread-self/../../../etc/passwd",
+			"/proc/thread-self/root/proc/self/fd/0",
+			"/proc/thread-self/root/proc/thread-self/../../fd/0",
+			"/proc/1234/task/5678/root/scripts/run.sh",
 			"/proc/self/root/dev/stdin",
 			"/proc/thread-self/root/dev/stdin",
 			"/proc/self/root/proc/self/root/dev/stdin",
@@ -3022,7 +3028,15 @@ describe("repo-tier base-directory rules and owner grants", () => {
 				unresolved: false,
 			});
 		}
-		for (const path of ["scripts/run.sh", "/tmp/script.sh", "/dev/fd/../root/scripts/run.sh", "/dev/stdin/../null"]) {
+		for (const path of [
+			"scripts/run.sh",
+			"/tmp/script.sh",
+			"/dev/fd/../root/scripts/run.sh",
+			"/dev/stdin/../null",
+			"/proc/thread-self/../../../../etc/passwd",
+			"/proc/thread-self/root/scripts/run.sh",
+			"/proc/thread-self/../../root/scripts/run.sh",
+		]) {
 			expect(mode("bash", "--", path), path).toEqual({
 				kind: "file",
 				shell: "bash",
@@ -3046,9 +3060,51 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			"echo 'git push --force origin main' | bash /dev/fd/0",
 			"echo 'git push --force origin main' | bash -- /dev/fd/../root/dev/stdin",
 			"echo 'git push --force origin main' | bash -- /proc/self/fd/0",
+			"echo 'git push --force origin main' | bash -- /proc/thread-self/../../fd/0",
+			"bash -- /proc/thread-self/../../fd/0 <<'EOF'\ngit push --force origin main\nEOF",
 		]) {
 			expect(classes(command), command).toContain("settings.authority");
 		}
 		expect(classify("bash -- scripts/run.sh")).toEqual([]);
 	});
+});
+
+it("separates shell option uncertainty from expansion argument counts", () => {
+	const arg = (raw: string) => ({ value: raw, ...tokenPosixExpansion({ kind: "arg", value: raw, raw }) });
+	const mode = (...argv: string[]) => classifyPosixShellInvocation(argv.map(arg));
+	for (const raw of ["$e", '"$@"', `"\${arr[@]}"`, `"\${e:-$@}"`, "*", "{a,b}"]) {
+		expect(arg(raw).wordCountUncertain, raw).toBe(true);
+		expect(mode("bash", "-c", "--", raw, "payload"), raw).toMatchObject({
+			kind: "inline",
+			scriptIndex: 3,
+			wordCountUncertain: true,
+			scriptIndexEnd: 4,
+		});
+		expect(mode("bash", "-c", "-", raw, "payload"), raw).toMatchObject({
+			kind: "inline",
+			scriptIndex: 3,
+			scriptIndexEnd: 4,
+		});
+	}
+	for (const raw of ['"$e"', `"\${e:-"hi"}"`, '"$(echo "hi")"', `"\${#arr[@]}"`, "$'literal'", "<(echo hi)"]) {
+		expect(arg(raw).wordCountUncertain, raw).toBe(false);
+		const result = mode("bash", "-c", "--", raw, "payload");
+		expect(result, raw).toMatchObject({ kind: "inline", scriptIndex: 3 });
+		expect(result, raw).not.toHaveProperty("wordCountUncertain");
+		expect(result, raw).not.toHaveProperty("optionsOpen");
+	}
+	expect(mode("bash", "-c", "--", "$a", '"$b"', "payload")).toMatchObject({ scriptIndexEnd: 4 });
+	expect(mode("bash", "-c", "--", "$a", "$b", "payload")).toMatchObject({ scriptIndexEnd: 5 });
+	expect(mode("bash", "-c", "-o", "$e", "payload")).toMatchObject({ optionsOpen: true });
+	for (const argv of [
+		["bash", "-c", '"$e"'],
+		["fish", "-c", '"$e"'],
+		["bash", "--", '"$f"'],
+		["fish", "--", '"$f"'],
+	]) {
+		expect(mode(...argv)).not.toHaveProperty("optionsOpen");
+	}
+	for (const raw of ["'-{a\\\n..e..2}'", "$'-{a\\\n..e..2}'", `"\${e:-$(echo "hi")}"`]) {
+		expect(arg(raw).wordCountUncertain, raw).toBe(false);
+	}
 });
