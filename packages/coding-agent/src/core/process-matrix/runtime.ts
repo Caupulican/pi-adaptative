@@ -97,7 +97,6 @@ export const localProcessMatrixStore = Object.freeze({
 	writeEntryIfUnchanged,
 	writeEntryIfUnchangedSync,
 });
-
 /** An authenticated controller record supplies effective supervision, separately from launch provenance. */
 export interface ProcessParentOwnership {
 	parentPid: number;
@@ -159,7 +158,6 @@ export type ResumeWorkerLaunchOutcome =
 			completion: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
 	  }
 	| { started: false; reason: string };
-
 /** `idle`: every task active at the call boundary settled. `timed_out`: the bound elapsed first; nothing was cancelled. */
 export type ProcessMatrixIdleResult = "idle" | "timed_out";
 
@@ -182,7 +180,6 @@ export interface ProcessMatrixRuntimeHandle {
 export const PROCESS_MATRIX_IDLE_WAIT_DEFAULT_MS = 30_000;
 
 const NOOP_HANDLE: ProcessMatrixRuntimeHandle = { stop: () => {}, waitForIdle: async () => "idle" };
-
 async function settleWithin(
 	work: () => Promise<void>,
 	options: ProcessMatrixIdleOptions = {},
@@ -200,11 +197,9 @@ export const PROCESS_MATRIX_RESUMABLE_RETENTION_MS = 30 * 24 * 60 * 60_000;
 function resolveProcessMatrixStore(config: ProcessMatrixRuntimeConfig): ProcessMatrixStorePort {
 	return config.store ?? localProcessMatrixStore;
 }
-
 function nowIso(now: () => number): string {
 	return new Date(now()).toISOString();
 }
-
 /**
  * How every recorded owner (an entry, or a worker's parent) is judged: `judgeOwner` on this host, with
  * `config.observeProcess` as its pid probe (this process is alive by construction). The host is read per judgement,
@@ -214,7 +209,6 @@ function ownerJudge(config: ProcessMatrixRuntimeConfig): OwnerJudge {
 	const observe = (pid: number): ProcessObservation => (pid === process.pid ? "alive" : config.observeProcess(pid));
 	return (owner) => judgeOwner(owner, { observe });
 }
-
 /**
  * `entry` re-pointed at another OS process on this host (a resumed replacement): this host's identity with the new pid
  * and no start time. The recorded start time described the previous process, and this process's own describes neither;
@@ -225,7 +219,6 @@ function rebindEntryProcess(entry: ProcessMatrixEntry, pid: number): ProcessMatr
 	const { pid: _self, startTime: _own, ...host } = ownProcessOwner();
 	return { ...rest, ...host, pid };
 }
-
 /** Session custom-entry type for a wall-clock discontinuity. Read by the latency census. */
 export const CLOCK_JUMP_CUSTOM_TYPE = "clock_jump";
 
@@ -239,13 +232,11 @@ export interface ClockJumpRecord {
 	gapMs: number;
 	intervalMs: number;
 }
-
 /**
  * How many heartbeat intervals a tick gap must exceed before it is a jump. A loaded event loop
  * delays a timer by a fraction of its interval; a suspended host skips whole intervals at once.
  */
 const CLOCK_JUMP_INTERVAL_MULTIPLE = 5;
-
 /** The record for a tick that arrived far later than its own cadence, or undefined for a normal tick. */
 function detectClockJump(previousTickMs: number, tickMs: number, intervalMs: number): ClockJumpRecord | undefined {
 	const gapMs = tickMs - previousTickMs;
@@ -257,7 +248,6 @@ function detectClockJump(previousTickMs: number, tickMs: number, intervalMs: num
 		intervalMs,
 	};
 }
-
 function emitRuntimeNotice(config: ProcessMatrixRuntimeConfig, text: string): void {
 	const failed = (error: unknown) =>
 		config.onDiagnostic?.(`process-matrix: failed to notify session: ${causeHeadline(error)}`);
@@ -267,7 +257,6 @@ function emitRuntimeNotice(config: ProcessMatrixRuntimeConfig, text: string): vo
 		failed(error);
 	}
 }
-
 /**
  * Start the per-session process-matrix runtime. No-op when disabled (byte-identical to not
  * calling this at all). Never throws: a broken store must surface as a diagnostic, not a startup
@@ -280,7 +269,6 @@ export async function startProcessMatrixRuntime(
 	const timers = config.timers ?? SYSTEM_TIMER_PORT;
 	const now = (): number => timers.now();
 	const parentPid = getParentPid();
-
 	// macOS/Windows read the machine id by spawning a process: start it now, never wait for it.
 	void warmHostIdentity();
 	try {
@@ -294,11 +282,9 @@ export async function startProcessMatrixRuntime(
 		return NOOP_HANDLE;
 	}
 }
-
 // ---------------------------------------------------------------------------
 // Master branch
 // ---------------------------------------------------------------------------
-
 async function registerEntry(
 	config: ProcessMatrixRuntimeConfig,
 	store: ProcessMatrixStorePort,
@@ -321,7 +307,6 @@ async function registerEntry(
 	}
 	return entry;
 }
-
 async function startMasterBranch(
 	config: ProcessMatrixRuntimeConfig,
 	now: () => number,
@@ -330,7 +315,6 @@ async function startMasterBranch(
 	let entry = await registerEntry(config, store, now);
 	// Workers learn this master died from the kernel closing their connection, not from a timer.
 	const presence = await startPresenceBeacon(config.agent.resumeContext.sessionId, config.onDiagnostic);
-
 	let stopped = false;
 	let ownsEntry = true;
 	let heartbeatTask: Promise<void> | undefined;
@@ -376,7 +360,6 @@ async function startMasterBranch(
 				heartbeatTask = undefined;
 			});
 	});
-
 	// Best-effort close on process exit. A SIGKILLed master leaving "running" is fine -- reconcile's
 	// own dead-pid detection covers it; this only makes the common clean-exit case tidy.
 	const closeOnExit = (): void => {
@@ -389,7 +372,6 @@ async function startMasterBranch(
 		}
 	};
 	process.once("exit", closeOnExit);
-
 	const maintenance = reconcileAndRunOrphanScan(config, now, lifetime.signal).catch((error: unknown) => {
 		config.onDiagnostic?.(`process-matrix: maintenance failed: ${causeHeadline(error)}`);
 		return [] as ProcessMatrixEntry[];
@@ -400,7 +382,6 @@ async function startMasterBranch(
 		.catch((error: unknown) => {
 			config.onDiagnostic?.(`process-matrix: owner decision failed: ${causeHeadline(error)}`);
 		});
-
 	return {
 		waitForIdle(options) {
 			return settleWithin(async () => {
@@ -441,7 +422,6 @@ async function startMasterBranch(
 		},
 	};
 }
-
 /** Returns the live foreign orphans still awaiting an owner decision. */
 async function reconcileAndRunOrphanScan(
 	config: ProcessMatrixRuntimeConfig,
@@ -501,7 +481,6 @@ async function reconcileAndRunOrphanScan(
 	if (signal.aborted) return [];
 	return runOrphanScan(config, currentEntries, signal);
 }
-
 async function deliverTerminalNotifications(
 	config: ProcessMatrixRuntimeConfig,
 	entries: ProcessMatrixEntry[],
@@ -520,12 +499,10 @@ async function deliverTerminalNotifications(
 		await notifyResumedWorkerTerminal(config, entry, signal, now);
 	}
 }
-
 function formatTerminalNotification(entry: ProcessMatrixEntry): string {
 	const terminal = entry.terminal;
 	return `process-matrix: resumed agent ${entry.agent.agentId} reached a terminal process state (code ${terminal?.code ?? "none"}, signal ${terminal?.signal ?? "none"}). Inspect its persisted result before continuing.`;
 }
-
 async function runOrphanScan(
 	config: ProcessMatrixRuntimeConfig,
 	entries: ProcessMatrixEntry[],
@@ -534,7 +511,6 @@ async function runOrphanScan(
 	const judge = ownerJudge(config);
 	const orphans = detectOrphanedWorkers(entries, { judge, ownSessionId: config.agent.resumeContext.sessionId });
 	const awaitingOwner: ProcessMatrixEntry[] = [];
-
 	for (const orphan of orphans) {
 		if (signal.aborted) return awaitingOwner;
 		const recoveryBoundary = getAutomaticRecoveryBoundary(config, orphan);
@@ -558,7 +534,6 @@ async function runOrphanScan(
 	}
 	return awaitingOwner;
 }
-
 function getAutomaticRecoveryBoundary(
 	config: ProcessMatrixRuntimeConfig,
 	orphan: ProcessMatrixEntry,
@@ -573,7 +548,6 @@ function getAutomaticRecoveryBoundary(
 	if (config.allowAutomaticRecovery === false) return "current goal state does not permit automatic recovery";
 	return undefined;
 }
-
 function reportUnrecoveredOrphan(config: ProcessMatrixRuntimeConfig, orphan: ProcessMatrixEntry, reason: string): void {
 	harnessLog.warn("process", "a live orphaned worker needs an owner decision", {
 		entryId: orphan.entryId,
@@ -584,7 +558,6 @@ function reportUnrecoveredOrphan(config: ProcessMatrixRuntimeConfig, orphan: Pro
 		`process-matrix: found unrecovered orphan ${orphan.entryId} (pid ${orphan.pid}; ${reason}; report-only; pending owner decision; nothing written, nothing killed)`,
 	);
 }
-
 /** A launched worker can self-register with a new start timestamp, but its logical binding must match. */
 function sameWorkerBinding(shown: ProcessMatrixEntry, current: ProcessMatrixEntry): boolean {
 	return (
@@ -597,10 +570,8 @@ function sameWorkerBinding(shown: ProcessMatrixEntry, current: ProcessMatrixEntr
 		current.taskRef === shown.taskRef
 	);
 }
-
 /** Bound on dialogs per scan; the rest stay reported. */
 const MAX_OWNER_CLEANUP_PROMPTS = 5;
-
 /**
  * Put each live foreign orphan to the owner. Silence is never approval: only `approved` writes, and
  * the write is the existing worker-side `user_cleanup` directive -- the worker winds itself down.
@@ -646,7 +617,6 @@ async function askOwnerAboutOrphans(
 		);
 	}
 }
-
 async function requestWorkerCleanup(
 	config: ProcessMatrixRuntimeConfig,
 	shown: ProcessMatrixEntry,
@@ -701,7 +671,6 @@ async function requestWorkerCleanup(
 		config.onDiagnostic?.(`process-matrix: failed to request cleanup for ${shown.entryId}: ${causeHeadline(error)}`);
 	}
 }
-
 async function recoverOrphan(
 	config: ProcessMatrixRuntimeConfig,
 	orphan: ProcessMatrixEntry,
@@ -782,7 +751,6 @@ async function recoverOrphan(
 		},
 	);
 }
-
 async function persistResumedWorkerTerminal(
 	config: ProcessMatrixRuntimeConfig,
 	claimed: ProcessMatrixEntry,
@@ -815,7 +783,6 @@ async function persistResumedWorkerTerminal(
 		);
 	}
 }
-
 async function notifyResumedWorkerTerminal(
 	config: ProcessMatrixRuntimeConfig,
 	terminal: ProcessMatrixEntry,
@@ -845,11 +812,9 @@ async function notifyResumedWorkerTerminal(
 		);
 	}
 }
-
 // ---------------------------------------------------------------------------
 // Worker branch
 // ---------------------------------------------------------------------------
-
 async function startWorkerBranch(
 	config: ProcessMatrixRuntimeConfig,
 	initialParentPid: number,
@@ -866,14 +831,12 @@ async function startWorkerBranch(
 			`Process-matrix agent lane '${contextLaneKey ?? "none"}' does not match active lane '${laneKey ?? "none"}'.`,
 		);
 	}
-
 	let entry = await registerEntry(config, store, now, {
 		parentPid: initialParentPid,
 		parentSessionId,
 		taskRef,
 		taskSummary,
 	});
-
 	let currentParentPid = initialParentPid;
 	let currentParentSessionId = parentSessionId;
 	let stopped = false;
@@ -927,7 +890,6 @@ async function startWorkerBranch(
 		}
 	};
 	process.once("exit", closeOnExit);
-
 	/**
 	 * This runtime owns an entry only while the record is still its own pid AND its own generation.
 	 * A recycled pid or a restarted runtime in the same process both produce a different `startedAt`,
@@ -938,7 +900,6 @@ async function startWorkerBranch(
 		candidate.entryId === entry.entryId &&
 		candidate.pid === process.pid &&
 		candidate.startedAt === generationStartedAt;
-
 	const stopWatching = (): void => {
 		stopped = true;
 		stopOwnershipObserver();
@@ -946,7 +907,6 @@ async function startWorkerBranch(
 		timer?.stop();
 		timer = undefined;
 	};
-
 	const relinquishOwnership = (): void => {
 		superseded = true;
 		if (stopped) return;
@@ -954,7 +914,6 @@ async function startWorkerBranch(
 		process.off("exit", closeOnExit);
 		config.onDiagnostic?.("process-matrix: worker entry ownership moved to a newer process generation");
 	};
-
 	// A fresh record can authorize a directive or process exit even when this tick writes nothing.
 	const readOwned = async (): Promise<ProcessMatrixEntry | undefined> => {
 		const fresh = await store.readEntry(config.agentDir, entry.entryId);
@@ -962,7 +921,6 @@ async function startWorkerBranch(
 		relinquishOwnership();
 		return undefined;
 	};
-
 	const closeWorker = async (): Promise<void> => {
 		if (stopped) return;
 		stopWatching();
@@ -987,15 +945,12 @@ async function startWorkerBranch(
 			process.off("exit", closeOnExit);
 		}
 	};
-
 	const stop = (): Promise<void> => (stopTask ??= closeWorker());
-
 	const exitWorker = async (): Promise<void> => {
 		if (stopped) return;
 		await stop();
 		if (!superseded) await config.requestExit();
 	};
-
 	/**
 	 * A tick already writing at shutdown can win the disk race. closeWorker retries against
 	 * that write; the post-await check prevents the old tick taking another transition.
@@ -1026,7 +981,6 @@ async function startWorkerBranch(
 		}
 		return false;
 	};
-
 	const completeCooperativeCleanup = async (fresh: ProcessMatrixEntry): Promise<void> => {
 		if (stopped) return;
 		if (
@@ -1042,7 +996,6 @@ async function startWorkerBranch(
 		emitRuntimeNotice(config, "process-matrix: the parent session requested a cooperative cleanup. Winding down.");
 		await exitWorker();
 	};
-
 	const runWatchTick = (tick: () => Promise<void>): Promise<void> => {
 		if (watchTask) return watchTask;
 		// Publish the in-flight tick before any synchronous observer can enqueue a second writer.
@@ -1056,7 +1009,6 @@ async function startWorkerBranch(
 			});
 		return watchTask;
 	};
-
 	const scheduleCheck = (kind: keyof typeof pending): void => {
 		if (stopped) return;
 		pending[kind] = true;
@@ -1069,12 +1021,10 @@ async function startWorkerBranch(
 			}
 		}).catch(reportOwnershipError);
 	};
-
 	const waitForIdle = (options?: ProcessMatrixIdleOptions): Promise<ProcessMatrixIdleResult> =>
 		settleWithin(async () => {
 			while (watchTask) await watchTask;
 		}, options);
-
 	const startHealthyWatch = (): void => {
 		if (stopped) return;
 		preserveResumableOnExit = false;
@@ -1082,7 +1032,6 @@ async function startWorkerBranch(
 		timer = repeatEvery(timers, config.settings.watcherPollMs, () => runWatchTick(watchTick));
 		attachPresence();
 	};
-
 	/**
 	 * Event source for parent death: the parent session's presence connection closing. It only wakes
 	 * the verdict -- the master entry and pid still decide -- and a watch that never connected leaves
@@ -1101,7 +1050,6 @@ async function startWorkerBranch(
 		presenceWatch = watch;
 		presenceSessionId = sessionId;
 	};
-
 	/** A dying master closes its descriptors before it is reaped, so for a moment its pid still answers. */
 	const PRESENCE_CONFIRM_DELAYS_MS = [0, 50, 100, 200, 400, 800] as const;
 	const confirmParentLoss = async (): Promise<void> => {
@@ -1118,7 +1066,6 @@ async function startWorkerBranch(
 			}
 		}
 	};
-
 	const parentLiveness = async (pid: number, sessionId: string | undefined): Promise<ParentLiveness> => {
 		const observation = sessionId ? config.observeProcess(pid) : "unknown";
 		const parentEntry =
@@ -1136,7 +1083,6 @@ async function startWorkerBranch(
 			observerSuspended: nowMs < heartbeatForgivenUntil,
 		});
 	};
-
 	/** Record a tick's wall-clock gap; a suspension forgives a stale parent heartbeat for one heartbeat bound. */
 	const noteTickGap = (): void => {
 		const tickMs = now();
@@ -1144,7 +1090,6 @@ async function startWorkerBranch(
 		previousWatchTickMs = tickMs;
 		if (jump) heartbeatForgivenUntil = tickMs + heartbeatAgeBoundMs;
 	};
-
 	const resumeSupervision = async (
 		owned: ProcessMatrixEntry,
 		parent: Pick<ProcessParentOwnership, "parentPid" | "parentSessionId">,
@@ -1158,7 +1103,6 @@ async function startWorkerBranch(
 		else attachPresence();
 		return true;
 	};
-
 	const refreshParentOwnership = async (): Promise<void> => {
 		if (stopped || !config.parentOwnership) return;
 		try {
@@ -1189,7 +1133,6 @@ async function startWorkerBranch(
 			reportOwnershipError(error);
 		}
 	};
-
 	const enterWindDown = async (cause: ParentLossCode): Promise<void> => {
 		if (stopped) return;
 		const windDownAt = nowIso(now);
@@ -1213,13 +1156,11 @@ async function startWorkerBranch(
 		);
 		startGraceWatch();
 	};
-
 	const startGraceWatch = (): void => {
 		if (stopped) return;
 		const graceDeadline = now() + config.settings.adoptionGraceMs;
 		timer = repeatEvery(timers, config.settings.watcherPollMs, () => runWatchTick(() => watchTick(graceDeadline)));
 	};
-
 	const watchTick = async (graceDeadline?: number): Promise<void> => {
 		if (stopped) return;
 		noteTickGap();
@@ -1275,7 +1216,6 @@ async function startWorkerBranch(
 		}
 		if (now() >= graceDeadline) await exitWorker();
 	};
-
 	try {
 		unsubscribeOwnership = config.parentOwnership?.subscribe(() => scheduleCheck("ownership"), reportOwnershipError);
 	} catch (error) {
@@ -1283,6 +1223,5 @@ async function startWorkerBranch(
 	}
 	await runWatchTick(refreshParentOwnership);
 	startHealthyWatch();
-
 	return { stop, waitForIdle };
 }

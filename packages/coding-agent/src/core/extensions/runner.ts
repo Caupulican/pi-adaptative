@@ -247,6 +247,7 @@ export class ExtensionRunner {
 	private shortcutDiagnostics: ResourceDiagnostic[] = [];
 	private commandDiagnostics: ResourceDiagnostic[] = [];
 	private staleMessage: string | undefined;
+	private readonly getLazyExtensionDenial?: (extension: Extension) => string | undefined;
 	private setProviderModelScopeAction?: (provider: string, modelIds: Iterable<string> | undefined) => void;
 	/** Depth of nested ctx.ui.* prompt calls (P1f); only the outermost emits start/end. */
 	private uiPromptDepth = 0;
@@ -256,6 +257,7 @@ export class ExtensionRunner {
 		cwd: string,
 		sessionManager: SessionManager,
 		modelRegistry: ModelRegistry,
+		getLazyExtensionDenial?: (extension: Extension) => string | undefined,
 	) {
 		this.extensions = extensions;
 		this.runtime = runtime;
@@ -263,6 +265,7 @@ export class ExtensionRunner {
 		this.cwd = cwd;
 		this.sessionManager = sessionManager;
 		this.modelRegistry = modelRegistry;
+		this.getLazyExtensionDenial = getLazyExtensionDenial;
 	}
 
 	/** Provider names and owner generation receipts owned by this extension generation. */
@@ -378,13 +381,32 @@ export class ExtensionRunner {
 		return this.extensions.map((e) => e.path);
 	}
 
+	private guardLazyTool(ext: Extension, tool: RegisteredTool): RegisteredTool {
+		const getDenial = this.getLazyExtensionDenial;
+		if (!ext.lazy || !getDenial) return tool;
+		const def = tool.definition;
+		return {
+			sourceInfo: tool.sourceInfo,
+			definition: {
+				...def,
+				execute: async (toolCallId, params, signal, onUpdate, ctx) => {
+					if (ext.lazy && !ext.lazy.loaded) {
+						const denial = getDenial(ext);
+						if (denial !== undefined) throw new Error(denial);
+					}
+					return def.execute(toolCallId, params, signal, onUpdate, ctx);
+				},
+			},
+		};
+	}
+
 	/** Get all registered tools from all extensions (first registration per name wins). */
 	getAllRegisteredTools(): RegisteredTool[] {
 		const toolsByName = new Map<string, RegisteredTool>();
 		for (const ext of this.extensions) {
 			for (const tool of ext.tools.values()) {
 				if (!toolsByName.has(tool.definition.name)) {
-					toolsByName.set(tool.definition.name, tool);
+					toolsByName.set(tool.definition.name, this.guardLazyTool(ext, tool));
 				}
 			}
 		}
@@ -396,7 +418,7 @@ export class ExtensionRunner {
 		for (const ext of this.extensions) {
 			const tool = ext.tools.get(toolName);
 			if (tool) {
-				return tool.definition;
+				return this.guardLazyTool(ext, tool).definition;
 			}
 		}
 		return undefined;

@@ -267,6 +267,7 @@ function createLazyExtension(
 	transformCacheAgentDir: string | undefined,
 	lazyTools: LazyToolManifest[],
 	toolOnly: readonly string[] | undefined,
+	assertAdmitted?: () => void,
 ): Extension {
 	const extension = createExtension(extensionPath, resolvedPath);
 	// Marked before the factory has run: a granted lazy tool's very first call already gets the restricted context.
@@ -279,6 +280,7 @@ function createLazyExtension(
 		if (extension.lazy?.loading) return extension.lazy.loading;
 
 		const loading = (async () => {
+			assertAdmitted?.();
 			const factory = await loadExtensionModule(resolvedPath, transformCacheAgentDir);
 			if (!factory) {
 				throw new Error(`Extension does not export a valid factory function: ${extensionPath}`);
@@ -362,12 +364,19 @@ export async function loadExtensions(
 					transformCacheAgentDir,
 					lazyTools,
 					toolOnly,
+					normalized.assertAdmitted,
 				),
 			);
 			await yieldToEventLoop();
 			continue;
 		}
 
+		try {
+			normalized.assertAdmitted?.();
+		} catch (err) {
+			errors.push({ path: extPath, error: err instanceof Error ? err.message : String(err) });
+			continue;
+		}
 		const { extension, error } = await loadExtension(extPath, resolvedCwd, resolvedEventBus, runtime, {
 			...(options.alreadyResolved ? { alreadyResolved: true } : {}),
 			...(options.agentDir ? { agentDir: resolvedAgentDir } : {}),
@@ -430,6 +439,8 @@ export interface ExtensionLoadSpec {
 	lazyTools?: LazyToolManifest[];
 	/** Tool names a worker launch profile granted from this file; the extension then loads tool-only. */
 	toolOnly?: readonly string[];
+	/** Re-checked immediately before eager import or lazy factory load. */
+	assertAdmitted?: () => void;
 }
 
 function getManifestLazyTools(manifest: PiManifest | null): LazyToolManifest[] | undefined {

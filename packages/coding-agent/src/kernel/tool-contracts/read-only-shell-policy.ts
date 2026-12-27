@@ -1949,7 +1949,11 @@ function gitViolation(args: readonly string[], cwds: WorkingDirectories, context
 	for (const cwd of gitCwds.list) {
 		const refusal = deniedPathViolation(repositoryRoot(cwd) ?? cwd, true, lane);
 		if (refusal) return refusal;
-		for (const gitDir of findRepositoryGitPaths(cwd)?.gitDirs ?? []) {
+		const gitPaths = findRepositoryGitPaths(cwd);
+		if (gitPaths && gitPaths.gitDirs.length === 0) {
+			return `the repository's git metadata at ${gitPaths.root} is invalid or unreadable`;
+		}
+		for (const gitDir of gitPaths?.gitDirs ?? []) {
 			const gitRefusal = deniedPathViolation(gitDir, true, lane);
 			if (gitRefusal) return gitRefusal;
 		}

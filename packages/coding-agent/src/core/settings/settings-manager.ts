@@ -165,6 +165,7 @@ import type {
 	ResolvedWorktreeSyncSettings,
 	ResourceProfileFilterSettings,
 	ResourceProfileKind,
+	ResourceProfileLookupOptions,
 	ResourceProfileSettings,
 	RoutineAwayAutostart,
 	RoutinesSettings,
@@ -341,14 +342,14 @@ export class SettingsManager {
 	private buildProfileRegistry(
 		{ external, names } = this.profileSelection(this.configuredProfileNames()),
 		cwd = this.storage.getProfileResolutionBaseDir?.() ?? process.cwd(),
-		includeDiscovered = true,
+		discoveredDefinitions: Record<string, ResourceProfileSettings> = this.discoveredResourceProfileDefinitions,
 	) {
 		return new ProfileRegistry({
 			globalSettings: this.globalSettings,
 			projectSettings: this.projectSettings,
 			directoryProfileSettings: this.directoryProfileSettings,
 			inlineResourceProfileDefinitions: this.inlineResourceProfileDefinitions,
-			discoveredResourceProfileDefinitions: includeDiscovered ? this.discoveredResourceProfileDefinitions : {},
+			discoveredResourceProfileDefinitions: discoveredDefinitions,
 			profilesDir: this.storage.getProfilesDir?.(),
 			external,
 			names,
@@ -360,7 +361,7 @@ export class SettingsManager {
 		cwd = this.storage.getProfileResolutionBaseDir?.() ?? process.cwd(),
 	) {
 		this.profileDiagnosticKeys.clear();
-		const registry = this.buildProfileRegistry(selection, cwd, true);
+		const registry = this.buildProfileRegistry(selection, cwd);
 		for (const diagnostic of registry.listDiagnostics()) {
 			const path = diagnostic.path ? ` (${diagnostic.path})` : "";
 			this.reportProfileDiagnostic("global", `Profile diagnostic${path}: ${diagnostic.message}`);
@@ -370,14 +371,20 @@ export class SettingsManager {
 		}
 		return registry;
 	}
-	resolveActiveResourceProfiles(cwd?: string, options?: { includeDiscovered?: boolean }) {
+	resolveActiveResourceProfiles(cwd?: string, options?: ResourceProfileLookupOptions) {
 		const names = this.configuredProfileNames();
 		if (names?.length === 0) return [];
 		const selection = this.profileSelection(names);
 		if (!selection.names.length) return [];
+		const temporaryDiscovered =
+			options?.discoveredDefinitions !== undefined
+				? options.discoveredDefinitions
+				: options?.includeDiscovered === false
+					? {}
+					: undefined;
 		const registry =
-			options?.includeDiscovered === false
-				? this.buildProfileRegistry(selection, cwd, false)
+			temporaryDiscovered !== undefined
+				? this.buildProfileRegistry(selection, cwd, temporaryDiscovered)
 				: this.refreshProfileRegistry(selection, cwd);
 		return registry.active.map((entry) => entry.profile);
 	}
@@ -511,7 +518,7 @@ export class SettingsManager {
 	/** Aggregate ONLY the active profiles' contribution to a resource kind's filter — the user's own legacy `disabledResources` list is not merged in. Includes the strict-UAC deny-all (an authority-bearing kind no active profile mentions is denied outright); that denial is profile-driven too. Shared by `getResourceProfileFilter` (which merges the legacy disable list on top) and `isResourceDeniedByActiveProfile` (which must attribute a denial to the profile ALONE — a user-only disable must never be reported as "withheld by the active resource profile"). */
 	private computeProfileOnlyResourceFilter(
 		kind: ResourceProfileKind,
-		options?: { includeDiscovered?: boolean },
+		options?: ResourceProfileLookupOptions,
 	): Required<ResourceProfileFilterSettings> {
 		const profiles = this.resolveActiveResourceProfiles(undefined, options);
 		const filter = mergeResourceProfileFilters(profiles.map((profile) => profile?.resources[kind]));
@@ -533,7 +540,7 @@ export class SettingsManager {
 	}
 	getResourceProfileFilter(
 		kind: ResourceProfileKind,
-		options?: { includeDiscovered?: boolean },
+		options?: ResourceProfileLookupOptions,
 	): Required<ResourceProfileFilterSettings> {
 		return mergeResourceProfileFilters([
 			this.legacyResourceFilter(kind),
@@ -545,7 +552,7 @@ export class SettingsManager {
 		kind: ResourceProfileKind,
 		resourcePath: string,
 		baseDir = "",
-		options?: { includeDiscovered?: boolean },
+		options?: ResourceProfileLookupOptions,
 	): boolean {
 		const userDisabled = this.legacyResourceFilter(kind).block;
 		if (matchesResourceProfilePattern(resourcePath, userDisabled ?? [], baseDir)) return true;
@@ -576,7 +583,7 @@ export class SettingsManager {
 		kind: ResourceProfileKind,
 		resourcePath: string,
 		baseDir = "",
-		options?: { includeDiscovered?: boolean },
+		options?: ResourceProfileLookupOptions,
 	): boolean {
 		return resourceProfileAllowsPath(this.getResourceProfileFilter(kind, options), resourcePath, baseDir);
 	}

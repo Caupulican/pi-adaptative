@@ -137,7 +137,7 @@ export class ProfileFilterController {
 			}
 		}
 		for (const path of explicitLivePaths) {
-			const scope = this.deps.getResourceLoader().getLoadedExtension(path)?.sourceInfo.scope;
+			const scope = this.deps.getResourceLoader().getLoadedExtension(path)?.sourceInfo.scope ?? "temporary";
 			if (isAdmitted(path, scope) && this.isExtensionPathAllowed(path, "explicit", cwd)) {
 				targetPlans.set(path, { authority: "explicit", baseDir: cwd });
 			}

@@ -43,7 +43,7 @@ export interface DeliveryReleaseExecutor {
 }
 
 export interface DeliveryExecutionInput {
-	/** Live verification constraint, independent of frozen delivery authority; checked per effect. */
+	/** Synchronous, side-effect-free live authority check, independent of frozen delivery authority; checked per effect. */
 	readonly beforeEffect?: () => void;
 	readonly charter?: ExecutionCharter;
 	readonly git?: DeliveryGitExecutor;
@@ -100,7 +100,7 @@ async function commitCandidate(
 			approvedParent: approved.parent,
 			approvedTreeOid: approved.tree,
 			message: intent ? intent.message : undefined,
-			beforeWrite: input.beforeEffect,
+			...(input.beforeEffect ? { assertAuthority: input.beforeEffect } : {}),
 			signal,
 		});
 		if (!result?.sha) return { state: "failed", error: "Missing sha" };
@@ -134,7 +134,9 @@ async function pushCandidate(
 	};
 	try {
 		assertDeliveryCurrent(input);
-		const pushed = await git.push(target, signal, input.beforeEffect);
+		const pushed = input.beforeEffect
+			? await git.push(target, signal, undefined, input.beforeEffect)
+			: await git.push(target, signal);
 		if (!pushed?.ref) return { state: "failed", error: "Missing ref" };
 		if (
 			pushed.ref !== frozen.ref ||
@@ -203,7 +205,9 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 			return { ...sideEffects, tag: { state: "failed", error: "tag_proof_unavailable" } };
 		try {
 			assertDeliveryCurrent(input);
-			const tagged = await input.git.tag(tag.name, input.signal, targetSha, input.beforeEffect);
+			const tagged = input.beforeEffect
+				? await input.git.tag(tag.name, input.signal, targetSha, undefined, input.beforeEffect)
+				: await input.git.tag(tag.name, input.signal, targetSha);
 			if (tagged?.tag !== tag.name) throw new Error("tag_name_mismatch");
 			if (!tagged.objectSha) throw new Error("tag_object_missing");
 			sideEffects.tag = proveTagReceipt({
@@ -228,18 +232,17 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 				assertDeliveryCurrent(input);
 				const expectedObjectSha = sideEffects.tag.detail.objectSha;
 				if (!expectedObjectSha) throw new Error("tag_object_missing");
-				const pushed = await input.git.pushTag(
-					{
-						remote: tag.remote,
-						name: tag.name,
-						expectedSha: targetSha,
-						expectedObjectSha,
-						...(tag.endpoint !== undefined ? { endpoint: tag.endpoint } : {}),
-						...(tag.localDestination !== undefined ? { localDestination: tag.localDestination } : {}),
-					},
-					input.signal,
-					input.beforeEffect,
-				);
+				const pushTagRequest = {
+					remote: tag.remote,
+					name: tag.name,
+					expectedSha: targetSha,
+					expectedObjectSha,
+					...(tag.endpoint !== undefined ? { endpoint: tag.endpoint } : {}),
+					...(tag.localDestination !== undefined ? { localDestination: tag.localDestination } : {}),
+				};
+				const pushed = input.beforeEffect
+					? await input.git.pushTag(pushTagRequest, input.signal, undefined, input.beforeEffect)
+					: await input.git.pushTag(pushTagRequest, input.signal);
 				if (pushed?.tag !== tag.name || pushed.observedSha !== targetSha || pushed.remote !== tag.remote)
 					throw new Error("tag_push_sha_mismatch");
 				if (tag.endpoint !== undefined && !endpointMatchesPinned(pushed.endpoint, tag.endpoint))

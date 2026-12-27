@@ -23,6 +23,7 @@ import {
 	type SessionProjectRulesWiringDeps,
 } from "../src/core/agent-session-composition.ts";
 import { compileExecutionCharter } from "../src/core/autonomy/execution-charter.ts";
+import { readScopeViolation } from "../src/core/autonomy/read-scope-admission.ts";
 import {
 	deliveryCandidateIdentityLost,
 	executeDelivery,
@@ -94,7 +95,7 @@ import { createSessionWorkEvidenceJournal, readGoalWorkDiff } from "../src/core/
 import { addedSuppressions } from "../src/core/system-one/suppression-scan.ts";
 import { captureWorkBaseline } from "../src/core/system-one/work-diff.ts";
 import { withoutInheritedGitLocation } from "../src/core/util/exec.ts";
-import { readCommonGitDir } from "../src/kernel/path-scope.ts";
+import { findRepositoryGitPaths, readCommonGitDir } from "../src/kernel/path-scope.ts";
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { canonicalizePath } from "../src/utils/paths.ts";
@@ -3889,6 +3890,30 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 		expect(splitRuleFrontmatter(doc).invalidScope).toBeUndefined();
 		expect(compileRulesFromText(doc, ".pi/rules/yaml-flow-active.md").map((r) => r.text)).toEqual(["Active rule"]);
 	}
+
+	// Codex R22 #11: YAML nested block indicators scan through embedded fences to paths:.
+	for (const header of [
+		'---\nnotes:\n- - ["start\n ~~~\n ~~~\n end"]\npaths: src/**\n- Never use inline import\n',
+		'---\nnotes:\n- - - "start\n  ~~~\n  end"\npaths: src/**\n- Never use inline import\n',
+		"---\nnotes:\n- - |\n   ~~~\n   ~~~\npaths: src/**\n- Never use inline import\n",
+		'---\nnotes:\n- - |\n    ok\n  - ["start\n~~~\nend"]\npaths: src/**\n- Never use inline import\n',
+		'---\nnotes:\n- - # comment\n  - "start\n  ~~~\n  end"\npaths: src/**\n- Never use inline import\n',
+		'---\n- ? "key\n  ~~~"\n  : "val\n  ~~~"\npaths: src/**\n- Never use inline import\n',
+		'---\n? - ["start\n  ~~~\n  end"]\n: ok\npaths: src/**\n- Never use inline import\n',
+		'---\n? notes\n: - ["start\n  ~~~\n  end"]\npaths: src/**\n- Never use inline import\n',
+	]) {
+		expect(splitRuleFrontmatter(header).invalidScope).toBe(true);
+		expect(compileRulesFromText(header, ".pi/rules/yaml-nested-block.md")).toEqual([]);
+	}
+	for (const doc of [
+		'---\nnotes:\n- - ["a", "b"]\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n',
+		'---\nnotes:\n- - "done"\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n',
+	]) {
+		expect(splitRuleFrontmatter(doc).invalidScope).toBeUndefined();
+		expect(compileRulesFromText(doc, ".pi/rules/yaml-nested-block-active.md").map((r) => r.text)).toEqual([
+			"Active rule",
+		]);
+	}
 });
 
 it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution", () => {
@@ -4149,6 +4174,72 @@ it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution"
 			"src/Dockerfile",
 		]),
 	).toEqual(new Set(["other/my disabled Dockerfile"]));
+
+	// Codex R22 Later: account clause predicate boundaries.
+	expect(
+		resolveClaimedPaths("./other/my disabled Dockerfile has lint disabled", ["other/my disabled Dockerfile"]),
+	).toEqual(new Set(["other/my disabled Dockerfile"]));
+	expect(
+		resolveClaimedPaths("./other/my disabled Dockerfile has lint disabled", [
+			"other/my disabled Dockerfile",
+			"src/Dockerfile",
+		]),
+	).toEqual(new Set(["other/my disabled Dockerfile"]));
+	expect(
+		resolveClaimedPaths("./other/my disabled Dockerfile has lint disabled", ["other/my", "src/Dockerfile"]),
+	).toEqual(new Set());
+	expect(
+		resolveClaimedPaths("./other/my disabled Dockerfile has lint disabled", [
+			"other/my disabled Dockerfile has lint",
+		]),
+	).toEqual(new Set(["other/my disabled Dockerfile has lint"]));
+	for (const clause of [
+		"./other/my disabled Dockerfile is explicitly ignored",
+		"./other/my disabled Dockerfile was intentionally disabled",
+		"./other/my disabled Dockerfile keeps lint disabled",
+		"./other/my disabled Dockerfile had lint disabled",
+	]) {
+		expect(resolveClaimedPaths(clause, ["other/my disabled Dockerfile", "src/Dockerfile"])).toEqual(
+			new Set(["other/my disabled Dockerfile"]),
+		);
+	}
+	expect(
+		resolveClaimedPaths("./other/my disabled Dockerfile has widget.ts disabled", [
+			"other/my disabled Dockerfile",
+			"src/widget.ts",
+		]),
+	).toEqual(new Set(["other/my disabled Dockerfile", "src/widget.ts"]));
+	expect(
+		resolveClaimedPaths("./other/my disabled Dockerfile has widget.ts disabled", [
+			"other/my",
+			"src/Dockerfile",
+			"src/widget.ts",
+		]),
+	).toEqual(new Set(["src/widget.ts"]));
+	expect(
+		resolveClaimedPaths("./other/my Dockerfile has lint disabled", ["other/my Dockerfile", "src/Dockerfile"]),
+	).toEqual(new Set(["other/my Dockerfile"]));
+	expect(resolveClaimedPaths("./other/my has lint disabled", ["other/my"])).toEqual(new Set(["other/my"]));
+	const r22PredicateAccounted = checkSpacedSuppressions(
+		["other/my disabled Dockerfile", "src/Dockerfile"],
+		"./other/my disabled Dockerfile has lint disabled",
+	);
+	expect(
+		r22PredicateAccounted.failures.some(
+			(f) => f.id === "account_suppression_unaccounted:other/my disabled Dockerfile",
+		),
+	).toBe(false);
+	expect(r22PredicateAccounted.failures.some((f) => f.id === "account_suppression_unaccounted:src/Dockerfile")).toBe(
+		true,
+	);
+	const r22PredicateUnaccounted = checkSpacedSuppressions(
+		["other/my", "src/Dockerfile"],
+		"./other/my disabled Dockerfile has lint disabled",
+	);
+	expect(r22PredicateUnaccounted.failures.some((f) => f.id === "account_suppression_unaccounted:other/my")).toBe(true);
+	expect(r22PredicateUnaccounted.failures.some((f) => f.id === "account_suppression_unaccounted:src/Dockerfile")).toBe(
+		true,
+	);
 });
 
 const FAKE_PGP_BEGIN = ["-----BEGIN PGP", " SIGNATURE-----"].join("");
@@ -5184,22 +5275,28 @@ it("closes R20 #1 and R22 #2 branch/pushurl drift and final beforeWrite abort (5
 				}
 			}
 
-			// R22 #2: beforeWrite throwing on call #3 (after final async verifyPushTarget/verifyTagEndpoint) aborts before git push.
-			let pushCalls = 0;
+			// R22 #2: beforeWrite runs only twice before final checks; assertAuthority throwing on call #3 aborts before git push.
+			let pushBeforeWriteCalls = 0;
+			let pushAuthorityCalls = 0;
 			await expect(
 				repoDelivery.push(
 					{ remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint: bareA },
 					undefined,
 					() => {
-						pushCalls += 1;
-						if (pushCalls === 3) throw new Error("held_before_push");
+						pushBeforeWriteCalls += 1;
+					},
+					() => {
+						pushAuthorityCalls += 1;
+						if (pushAuthorityCalls === 3) throw new Error("held_before_push");
 					},
 				),
 			).rejects.toThrow("held_before_push");
-			expect(pushCalls).toBe(3);
+			expect(pushBeforeWriteCalls).toBe(2);
+			expect(pushAuthorityCalls).toBe(3);
 			expect(runGit(bareA, "rev-parse", "refs/heads/main").trim()).toBe(baseSha);
 
-			let tagCalls = 0;
+			let tagBeforeWriteCalls = 0;
+			let tagAuthorityCalls = 0;
 			await expect(
 				repoDelivery.pushTag(
 					{
@@ -5211,13 +5308,280 @@ it("closes R20 #1 and R22 #2 branch/pushurl drift and final beforeWrite abort (5
 					},
 					undefined,
 					() => {
-						tagCalls += 1;
-						if (tagCalls === 3) throw new Error("held_before_tag_push");
+						tagBeforeWriteCalls += 1;
+					},
+					() => {
+						tagAuthorityCalls += 1;
+						if (tagAuthorityCalls === 3) throw new Error("held_before_tag_push");
 					},
 				),
 			).rejects.toThrow("held_before_tag_push");
-			expect(tagCalls).toBe(3);
+			expect(tagBeforeWriteCalls).toBe(2);
+			expect(tagAuthorityCalls).toBe(3);
 			expect(() => runGit(bareA, "rev-parse", "--verify", "refs/tags/v-r20-drift")).toThrow();
+
+			// R22 #2: final beforeWrite mutating state and returning normally is still caught before dispatch.
+			for (const [mutate, restore] of [
+				[
+					() => runGit(repo, "config", "--local", "--replace-all", "remote.origin.pushurl", bareB),
+					() => unsetConfig("remote.origin.pushurl"),
+				],
+				[
+					() => runGit(repo, "config", "--local", "branch.main.merge", "refs/tags/release"),
+					() => runGit(repo, "config", "--local", "branch.main.merge", "refs/heads/main"),
+				],
+			] as const) {
+				try {
+					let calls = 0;
+					await expect(
+						repoDelivery.push(
+							{ remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint: bareA },
+							undefined,
+							() => {
+								calls += 1;
+								if (calls === 2) mutate();
+							},
+						),
+					).rejects.toThrow("push_upstream_drift");
+					expect(calls).toBe(2);
+					expect(runGit(bareA, "rev-parse", "refs/heads/main").trim()).toBe(baseSha);
+					expect(() => runGit(bareB, "rev-parse", "--verify", "refs/heads/main")).toThrow();
+				} finally {
+					restore();
+				}
+			}
+
+			// pushTag: force-repoint refs/tags/v-r20-drift on call #2 and return normally -> rejected before push.
+			try {
+				let calls = 0;
+				await expect(
+					repoDelivery.pushTag(
+						{
+							remote: "origin",
+							name: "v-r20-drift",
+							expectedSha: nextSha,
+							expectedObjectSha: driftTagObj,
+							endpoint: bareA,
+						},
+						undefined,
+						() => {
+							calls += 1;
+							if (calls === 2) runGit(repo, "tag", "-f", "-m", "repointed", "v-r20-drift", baseSha);
+						},
+					),
+				).rejects.toBeInstanceOf(CandidateChangedBeforeDispatch);
+				expect(calls).toBe(2);
+				expect(() => runGit(bareA, "rev-parse", "--verify", "refs/tags/v-r20-drift")).toThrow();
+				expect(() => runGit(bareB, "rev-parse", "--verify", "refs/tags/v-r20-drift")).toThrow();
+			} finally {
+				runGit(repo, "tag", "-f", "-m", "r20 tag", "v-r20-drift", nextSha);
+			}
+			// pushTag: mutate remote.origin.pushurl on call #2 and return normally -> rejected with tag_push_upstream_drift.
+			try {
+				let calls = 0;
+				await expect(
+					repoDelivery.pushTag(
+						{
+							remote: "origin",
+							name: "v-r20-drift",
+							expectedSha: nextSha,
+							expectedObjectSha: driftTagObj,
+							endpoint: bareA,
+						},
+						undefined,
+						() => {
+							calls += 1;
+							if (calls === 2)
+								runGit(repo, "config", "--local", "--replace-all", "remote.origin.pushurl", bareB);
+						},
+					),
+				).rejects.toThrow("tag_push_upstream_drift");
+				expect(calls).toBe(2);
+				expect(() => runGit(bareA, "rev-parse", "--verify", "refs/tags/v-r20-drift")).toThrow();
+				expect(() => runGit(bareB, "rev-parse", "--verify", "refs/tags/v-r20-drift")).toThrow();
+			} finally {
+				unsetConfig("remote.origin.pushurl");
+			}
+
+			// tag: final beforeWrite dirties worktree and returns normally -> rejected; assertAuthority (5th param) aborts before update-ref.
+			const tagDirtyFile = join(repo, "file.txt");
+			const originalFileContent = readFileSync(tagDirtyFile, "utf-8");
+			try {
+				let calls = 0;
+				await expect(
+					repoDelivery.tag("v-r22-dirty", undefined, nextSha, () => {
+						calls += 1;
+						if (calls === 2) writeFileSync(tagDirtyFile, "dirty-by-callback\n", "utf-8");
+					}),
+				).rejects.toBeInstanceOf(CandidateChangedBeforeDispatch);
+				expect(calls).toBe(2);
+				expect(() => runGit(repo, "rev-parse", "--verify", "refs/tags/v-r22-dirty")).toThrow();
+			} finally {
+				writeFileSync(tagDirtyFile, originalFileContent, "utf-8");
+			}
+			let createTagBeforeWriteCalls = 0;
+			let createTagAuthorityCalls = 0;
+			await expect(
+				repoDelivery.tag(
+					"v-r22-auth",
+					undefined,
+					nextSha,
+					() => {
+						createTagBeforeWriteCalls += 1;
+					},
+					() => {
+						createTagAuthorityCalls += 1;
+						if (createTagAuthorityCalls === 3) throw new Error("held_before_tag_update_ref");
+					},
+				),
+			).rejects.toThrow("held_before_tag_update_ref");
+			expect(createTagBeforeWriteCalls).toBe(2);
+			expect(createTagAuthorityCalls).toBe(3);
+			expect(() => runGit(repo, "rev-parse", "--verify", "refs/tags/v-r22-auth")).toThrow();
+
+			// commit: callback mutations and real pre-commit hooks.
+			const makeCommitRepo = (name: string) => {
+				const commitRepo = join(dir, name);
+				mkdirSync(commitRepo, { recursive: true });
+				runGit(commitRepo, "init");
+				configureRepoLocalGit(commitRepo);
+				runGit(commitRepo, "checkout", "-B", "main");
+				writeFileSync(join(commitRepo, "owned.txt"), "initial\n", "utf-8");
+				runGit(commitRepo, "add", "owned.txt");
+				runGit(commitRepo, "commit", "-m", "initial");
+				const initialHead = runGit(commitRepo, "rev-parse", "HEAD").trim();
+				const adapter = createRepoGitDelivery(commitRepo);
+				writeFileSync(join(commitRepo, "owned.txt"), "certified\n", "utf-8");
+				return { commitRepo, initialHead, adapter };
+			};
+
+			// commit: beforeWrite mutates owned.txt on its final (only) call and returns normally -> rejected, HEAD unchanged.
+			{
+				const { commitRepo, initialHead, adapter } = makeCommitRepo("commit-before-write");
+				const approved = await adapter.certifyOwnedCandidate(["owned.txt"]);
+				let beforeWriteCalls = 0;
+				await expect(
+					adapter.commit({
+						paths: ["owned.txt"],
+						approvedParent: approved.parent,
+						approvedTreeOid: approved.tree,
+						beforeWrite: () => {
+							beforeWriteCalls += 1;
+							writeFileSync(join(commitRepo, "owned.txt"), "tampered\n", "utf-8");
+						},
+					}),
+				).rejects.toBeInstanceOf(CandidateChangedBeforeDispatch);
+				expect(beforeWriteCalls).toBe(1);
+				expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(initialHead);
+			}
+
+			// commit: assertAuthority mutates owned.txt right before dispatch (call #2) -> certified tree still committed.
+			{
+				const { commitRepo, initialHead, adapter } = makeCommitRepo("commit-auth-tamper");
+				const approved = await adapter.certifyOwnedCandidate(["owned.txt"]);
+				let authCalls = 0;
+				const committed = await adapter.commit({
+					paths: ["owned.txt"],
+					approvedParent: approved.parent,
+					approvedTreeOid: approved.tree,
+					assertAuthority: () => {
+						authCalls += 1;
+						if (authCalls === 2) writeFileSync(join(commitRepo, "owned.txt"), "tampered\n", "utf-8");
+					},
+				});
+				expect(committed?.sha).toBeTruthy();
+				expect(committed?.sha).not.toBe(initialHead);
+				expect(runGit(commitRepo, "show", "HEAD:owned.txt")).toBe("certified\n");
+				expect(readFileSync(join(commitRepo, "owned.txt"), "utf-8")).toBe("tampered\n");
+				expect(runGit(commitRepo, "diff", "--cached", "--name-only").trim()).toBe("");
+				expect(runGit(commitRepo, "diff", "--name-only").trim()).toBe("owned.txt");
+			}
+
+			// commit: assertAuthority moves HEAD to another commit (call #3) -> atomic CAS update-ref rejects and leaves moved HEAD intact.
+			{
+				const { commitRepo, adapter } = makeCommitRepo("commit-auth-move-head");
+				const approved = await adapter.certifyOwnedCandidate(["owned.txt"]);
+				runGit(commitRepo, "branch", "side", approved.parent);
+				const otherSha = runGit(
+					commitRepo,
+					"commit-tree",
+					`${approved.parent}^{tree}`,
+					"-p",
+					approved.parent,
+					"-m",
+					"side",
+				).trim();
+				let authCalls = 0;
+				await expect(
+					adapter.commit({
+						paths: ["owned.txt"],
+						approvedParent: approved.parent,
+						approvedTreeOid: approved.tree,
+						assertAuthority: () => {
+							authCalls += 1;
+							if (authCalls === 3) runGit(commitRepo, "update-ref", "HEAD", otherSha);
+						},
+					}),
+				).rejects.toThrow("commit_parent_mismatch");
+				expect(authCalls).toBe(3);
+				expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(otherSha);
+			}
+
+			// commit: real pre-commit hook tests (POSIX-only shell hooks).
+			if (process.platform !== "win32") {
+				const { commitRepo, initialHead, adapter } = makeCommitRepo("commit-hooks");
+				const hooksDir = join(commitRepo, ".git", "hooks");
+				const hookPath = join(hooksDir, "pre-commit");
+				const approved = await adapter.certifyOwnedCandidate(["owned.txt"]);
+				try {
+					writeFileSync(hookPath, "#!/bin/sh\nexit 1\n", "utf-8");
+					chmodSync(hookPath, 0o755);
+					await expect(
+						adapter.commit({
+							paths: ["owned.txt"],
+							approvedParent: approved.parent,
+							approvedTreeOid: approved.tree,
+						}),
+					).rejects.toThrow();
+					expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(initialHead);
+
+					writeFileSync(join(commitRepo, "hook-added.txt"), "injected\n", "utf-8");
+					writeFileSync(hookPath, "#!/bin/sh\ngit add hook-added.txt\n", "utf-8");
+					chmodSync(hookPath, 0o755);
+					// delivery-proof.ts writeBoundCommit throws Error("candidate_tree_mismatch") (not CandidateChangedBeforeDispatch) before update-ref.
+					await expect(
+						adapter.commit({
+							paths: ["owned.txt"],
+							approvedParent: approved.parent,
+							approvedTreeOid: approved.tree,
+						}),
+					).rejects.toThrow("candidate_tree_mismatch");
+					expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(initialHead);
+					rmSync(join(commitRepo, "hook-added.txt"), { force: true });
+
+					const { writeNodeFakeGpg } = createNodeFakeGpgHelper(dir, commitRepo, runGit);
+					const fakeGpg = writeNodeFakeGpg("r22-commit-gpg", "");
+					writeFileSync(hookPath, "#!/bin/sh\nexit 0\n", "utf-8");
+					chmodSync(hookPath, 0o755);
+					runGit(commitRepo, "config", "commit.gpgSign", "true");
+					runGit(commitRepo, "config", "gpg.program", fakeGpg);
+					const signed = await adapter.commit({
+						paths: ["owned.txt"],
+						approvedParent: approved.parent,
+						approvedTreeOid: approved.tree,
+					});
+					expect(signed?.sha).toBeTruthy();
+					expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(signed?.sha);
+					expect(runGit(commitRepo, "show", "HEAD:owned.txt")).toBe("certified\n");
+				} finally {
+					rmSync(hookPath, { force: true });
+					for (const key of ["commit.gpgSign", "gpg.program"]) {
+						try {
+							runGit(commitRepo, "config", "--unset", key);
+						} catch {}
+					}
+				}
+			}
 		});
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -5461,6 +5825,107 @@ it("closes R21 #1 and R22 #3/#11 bare-repo inode swaps, symlink dot-dot resoluti
 							},
 						}),
 					).rejects.toThrow("push_upstream_drift");
+
+					// Codex R22 #3: mutable/getter targetLocal, malformed targetLocal, non-local endpoint with targetLocal, and async proveDelivery mutation.
+					swapLink(bareA);
+					const bareBLocal = resolveLocalGitDestinationSync(repo, bareB)!;
+					expect(pinnedLocal).toBeDefined();
+					expect(bareBLocal).toBeDefined();
+					const mutableLocal = { ...pinnedLocal! };
+					await expect(
+						linkDelivery.push(
+							{
+								remote: "origin",
+								ref: "refs/heads/main",
+								expectedSha: nextSha,
+								endpoint: link,
+								localDestination: mutableLocal,
+							},
+							undefined,
+							() => {
+								swapLink(bareB);
+								Object.assign(mutableLocal, bareBLocal);
+							},
+						),
+					).rejects.toThrow("push_upstream_drift");
+					expect(() => runGit(bareB, "rev-parse", "--verify", "refs/heads/main")).toThrow();
+					swapLink(bareA);
+
+					const mutableTagLocal = { ...pinnedLocal! };
+					await expect(
+						linkDelivery.pushTag(
+							{
+								remote: "origin",
+								name: "v-r20-drift",
+								expectedSha: nextSha,
+								expectedObjectSha: driftTagObj,
+								endpoint: link,
+								localDestination: mutableTagLocal,
+							},
+							undefined,
+							() => {
+								swapLink(bareB);
+								Object.assign(mutableTagLocal, bareBLocal);
+							},
+						),
+					).rejects.toThrow("tag_push_upstream_drift");
+					expect(() => runGit(bareB, "rev-parse", "--verify", "refs/tags/v-r20-drift")).toThrow();
+					swapLink(bareA);
+
+					// Getter-backed targetLocal returning bareA then bareB must be rejected when link swaps to bareB.
+					let getterReads = 0;
+					const getterPushTarget = {
+						remote: "origin",
+						ref: "refs/heads/main",
+						expectedSha: nextSha,
+						endpoint: link,
+						get localDestination() {
+							getterReads += 1;
+							return getterReads === 1 ? pinnedLocal : bareBLocal;
+						},
+					};
+					swapLink(bareB);
+					await expect(linkDelivery.push(getterPushTarget)).rejects.toThrow("push_upstream_drift");
+					expect(getterReads).toBe(1);
+					expect(() => runGit(bareB, "rev-parse", "--verify", "refs/heads/main")).toThrow();
+					swapLink(bareA);
+
+					// proveDelivery with query.push.localDestination mutated asynchronously right after call start.
+					const asyncMutableLocal = { ...pinnedLocal! };
+					swapLink(bareB);
+					const provePromise = linkDelivery.proveDelivery({
+						candidateUntrackedPaths: [],
+						push: {
+							remote: "origin",
+							ref: "refs/heads/main",
+							expectedSha: nextSha,
+							endpoint: link,
+							localDestination: asyncMutableLocal,
+						},
+					});
+					Object.assign(asyncMutableLocal, bareBLocal);
+					await expect(provePromise).rejects.toThrow("push_upstream_drift");
+					swapLink(bareA);
+
+					// Malformed targetLocal and non-local https:// endpoint with targetLocal fail closed immediately.
+					await expect(
+						linkDelivery.push({
+							remote: "origin",
+							ref: "refs/heads/main",
+							expectedSha: nextSha,
+							endpoint: link,
+							localDestination: { canonicalPath: bareA } as typeof pinnedLocal,
+						}),
+					).rejects.toThrow("push_upstream_drift");
+					await expect(
+						linkDelivery.push({
+							remote: "origin",
+							ref: "refs/heads/main",
+							expectedSha: nextSha,
+							endpoint: "https://example.invalid/repo.git",
+							localDestination: pinnedLocal,
+						}),
+					).rejects.toThrow("push_upstream_drift");
 				} finally {
 					runGit(repo, "config", "--local", "--replace-all", "remote.origin.url", bareA);
 					try {
@@ -5574,9 +6039,47 @@ it("closes R21 #1 and R22 #3/#11 bare-repo inode swaps, symlink dot-dot resoluti
 				execFileSync("mkfifo", [join(fifoCommonGitDir, "commondir")]);
 				expect(resolveLocalGitDestinationSync(repo, fifoCommonRepo)).toBeUndefined();
 				expect(readCommonGitDir(fifoCommonGitDir)).toBeUndefined();
+				const fifoStart = Date.now();
+				expect(resolvePhysicalDeliveryRoot(fifoCommonRepo).valid).toBe(false);
 				await expect(createRepoGitDelivery(fifoCommonRepo).tag("v-fifo", undefined, nextSha)).rejects.toThrow(
 					"delivery_repository_unverified",
 				);
+				expect(observeDeliveryAdmission(fifoCommonRepo)).toMatchObject({
+					upstream: null,
+					baselineDirty: true,
+					detached: true,
+				});
+				expect(Date.now() - fifoStart).toBeLessThan(2_000);
+
+				// Post-admission FIFO swap on a valid linked worktree fails closed in < 2_000 ms.
+				const fifoMain = join(dir, "fifo-wt-main");
+				const fifoWt = join(dir, "fifo-wt-linked");
+				mkdirSync(fifoMain, { recursive: true });
+				runGit(fifoMain, "init");
+				configureRepoLocalGit(fifoMain);
+				writeFileSync(join(fifoMain, "wt.txt"), "base\n", "utf-8");
+				runGit(fifoMain, "add", "wt.txt");
+				runGit(fifoMain, "commit", "-m", "base");
+				runGit(fifoMain, "worktree", "add", fifoWt, "-b", "fifo-wt-branch");
+				const fifoWtHead = runGit(fifoWt, "rev-parse", "HEAD").trim();
+				const fifoWtDelivery = createRepoGitDelivery(fifoWt);
+				const fifoWtGitDir = readFileSync(join(fifoWt, ".git"), "utf-8")
+					.trim()
+					.replace(/^gitdir:\s*/, "");
+				const fifoWtCommon = join(fifoWtGitDir, "commondir");
+				const savedFifoWtCommon = readFileSync(fifoWtCommon, "utf-8");
+				try {
+					unlinkSync(fifoWtCommon);
+					execFileSync("mkfifo", [fifoWtCommon]);
+					const swapStart = Date.now();
+					await expect(fifoWtDelivery.tag("v-fifo-swap", undefined, fifoWtHead)).rejects.toThrow(
+						"delivery_repository_unverified",
+					);
+					expect(Date.now() - swapStart).toBeLessThan(2_000);
+				} finally {
+					rmSync(fifoWtCommon, { force: true });
+					writeFileSync(fifoWtCommon, savedFifoWtCommon, "utf-8");
+				}
 
 				const fifoDotGitRepo = join(dir, "fifo-dotgit-repo");
 				mkdirSync(fifoDotGitRepo, { recursive: true });
@@ -5585,6 +6088,67 @@ it("closes R21 #1 and R22 #3/#11 bare-repo inode swaps, symlink dot-dot resoluti
 				await expect(createRepoGitDelivery(fifoDotGitRepo).tag("v-fifo", undefined, nextSha)).rejects.toThrow(
 					"delivery_repository_unverified",
 				);
+
+				// Codex R22 #4 (POSIX): gitdir: sublink/../outside-admin with lexical decoy + commondir: sublink/../outside-common.
+				const scopeBase = join(dir, "scope-dotdot");
+				const scopeWork = join(scopeBase, "work");
+				const scopeOutside = join(scopeBase, "outside");
+				const scopeOutsideChild = join(scopeOutside, "child");
+				const scopeOutsideAdmin = join(scopeOutside, "outside-admin");
+				const scopeOutsideCommon = join(scopeOutside, "outside-common");
+				const scopeDecoyAdmin = join(scopeWork, "outside-admin");
+				mkdirSync(scopeWork, { recursive: true });
+				mkdirSync(scopeOutsideChild, { recursive: true });
+				mkdirSync(scopeOutsideAdmin, { recursive: true });
+				mkdirSync(scopeOutsideCommon, { recursive: true });
+				mkdirSync(scopeDecoyAdmin, { recursive: true });
+				runGit(scopeOutsideCommon, "init", "--bare");
+				configureRepoLocalGit(scopeOutsideCommon);
+				writeFileSync(join(scopeOutsideAdmin, "HEAD"), "ref: refs/heads/main\n", "utf-8");
+				symlinkSync(scopeOutsideChild, join(scopeOutsideAdmin, "sublink"), "dir");
+				writeFileSync(join(scopeOutsideAdmin, "commondir"), "sublink/../outside-common\n", "utf-8");
+				symlinkSync(scopeOutsideChild, join(scopeWork, "sublink"), "dir");
+				writeFileSync(join(scopeWork, ".git"), "gitdir: sublink/../outside-admin\n", "utf-8");
+
+				const canonicalWork = realpathSync.native(scopeWork);
+				const canonicalOutsideAdmin = realpathSync.native(scopeOutsideAdmin);
+				const canonicalOutsideCommon = realpathSync.native(scopeOutsideCommon);
+				expect(resolvePhysicalDeliveryRoot(scopeWork)).toEqual({
+					root: canonicalWork,
+					valid: true,
+					gitDir: canonicalOutsideAdmin,
+				});
+				const scopeGitPaths = findRepositoryGitPaths(scopeWork);
+				expect(scopeGitPaths?.gitDirs).toContain(canonicalOutsideAdmin);
+				expect(scopeGitPaths?.gitDirs).toContain(canonicalOutsideCommon);
+				expect(scopeGitPaths?.gitDirs).not.toContain(realpathSync.native(scopeDecoyAdmin));
+				expect(
+					readScopeViolation(
+						"repo_read",
+						{ path: scopeWork },
+						undefined,
+						["repo.read"],
+						{ cwd: scopeWork, readRoots: [scopeWork], deniedPaths: [] },
+						"session",
+					),
+				).toContain("outside this session's read scope");
+
+				// Broken/FIFO/oversized/dangling git metadata must be refused by readScopeViolation.
+				const danglingRepo = join(dir, "dangling-git-repo");
+				mkdirSync(danglingRepo, { recursive: true });
+				writeFileSync(join(danglingRepo, ".git"), "gitdir: missing-admin\n", "utf-8");
+				for (const badRepo of [fifoCommonRepo, fifoDotGitRepo, danglingRepo]) {
+					expect(
+						readScopeViolation(
+							"repo_read",
+							{ path: badRepo },
+							undefined,
+							["repo.read"],
+							{ cwd: badRepo, readRoots: [badRepo], deniedPaths: [] },
+							"session",
+						),
+					).toContain("invalid or unreadable");
+				}
 			}
 
 			// R22 #11 (cross-platform): oversized (>8192 bytes) commondir and .git markers fail closed immediately.
@@ -5606,6 +6170,18 @@ it("closes R21 #1 and R22 #3/#11 bare-repo inode swaps, symlink dot-dot resoluti
 			await expect(createRepoGitDelivery(bigDotGitRepo).tag("v-big", undefined, nextSha)).rejects.toThrow(
 				"delivery_repository_unverified",
 			);
+			for (const badOversized of [bigCommonRepo, bigDotGitRepo]) {
+				expect(
+					readScopeViolation(
+						"repo_read",
+						{ path: badOversized },
+						undefined,
+						["repo.read"],
+						{ cwd: badOversized, readRoots: [badOversized], deniedPaths: [] },
+						"session",
+					),
+				).toContain("invalid or unreadable");
+			}
 		});
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

@@ -1,7 +1,7 @@
 import { basename, dirname, extname } from "node:path";
 import { pathContains } from "../kernel/utils/paths.ts";
 import { canonicalizePath } from "../utils/paths.ts";
-import type { ResourceProfileKind } from "./settings/settings-schema.ts";
+import type { ResourceProfileKind, ResourceProfileLookupOptions } from "./settings/settings-schema.ts";
 import { getBundledExtensionsDir } from "./storage/runtime-config.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
@@ -12,13 +12,13 @@ export interface ExtensionImportAuthoritySettingsSource {
 		kind: ResourceProfileKind,
 		resourcePath: string,
 		baseDir?: string,
-		options?: { includeDiscovered?: boolean },
+		options?: ResourceProfileLookupOptions,
 	): boolean;
 	isResourceExplicitlyDisabled(
 		kind: ResourceProfileKind,
 		resourcePath: string,
 		baseDir?: string,
-		options?: { includeDiscovered?: boolean },
+		options?: ResourceProfileLookupOptions,
 	): boolean;
 }
 
@@ -77,7 +77,7 @@ export function isExtensionPathAllowedForImport(
 	extensionPath: string,
 	authority: ExtensionImportAuthority,
 	baseDir = "",
-	options?: { includeDiscovered?: boolean },
+	options?: ResourceProfileLookupOptions,
 ): boolean {
 	if (authority === "default-on") {
 		return !settingsManager.isResourceExplicitlyDisabled("extensions", extensionPath, baseDir, options);

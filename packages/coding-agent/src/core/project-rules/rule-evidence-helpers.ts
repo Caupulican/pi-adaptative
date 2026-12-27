@@ -727,37 +727,44 @@ function yamlHeaderValueKind(
 	lines: readonly string[],
 	idx: number,
 	limit: number,
-): YamlTailKind | `k${'"' | "'"}` | undefined {
+): { kind: YamlTailKind | `k${'"' | "'"}`; indent: number } | undefined {
 	const line = lines[idx]!;
 	let i = skipYamlWs(line, 0);
 	if (i >= line.length || line[i] === "#") return undefined;
-	const isSeq = (line[i] === "-" || line[i] === "?") && isYamlEnd(line[i + 1]);
-	if (isSeq) {
-		const tail = line.slice(i + 1);
-		if (YAML_BLOCK_SCALAR_TAIL_RE.test(tail) || YAML_PENDING_TAIL_RE.test(tail)) return yamlTailKind(tail);
-		i = skipYamlWs(line, i + 1);
+	let indent = i,
+		tailStart = -1;
+	while ((line[i] === "-" || line[i] === "?" || line[i] === ":") && isYamlEnd(line[i + 1])) {
+		[indent, tailStart, i] = [i, i + 1, skipYamlWs(line, i + 1)];
 	}
+	const isSeq = tailStart !== -1;
+	if (isSeq) {
+		const tail = line.slice(tailStart);
+		if (YAML_BLOCK_SCALAR_TAIL_RE.test(tail) || YAML_PENDING_TAIL_RE.test(tail))
+			return { kind: yamlTailKind(tail), indent };
+	}
+	const nodeStart = i;
 	i = skipYamlProps(line, i);
 	if (i >= line.length || line[i] === "#") return undefined;
 	const ch = line[i];
-	if (isYamlColon(line, i)) return yamlTailKind(line.slice(i + 1));
+	const at = (k: YamlTailKind | `k${'"' | "'"}` | undefined) => (k ? { kind: k, indent: nodeStart } : undefined);
+	if (isYamlColon(line, i)) return at(yamlTailKind(line.slice(i + 1)));
 	if (ch === "[" || ch === "{") {
 		const flow = scanYamlFlow(line, i, 0, true);
-		if (flow.depth > 0) return flow;
+		if (flow.depth > 0) return at(flow);
 		if (flow.close !== undefined) {
 			const after = skipYamlWs(line, flow.close);
-			if (isYamlColon(line, after)) return yamlTailKind(line.slice(after + 1));
+			if (isYamlColon(line, after)) return at(yamlTailKind(line.slice(after + 1)));
 		}
-		return isSeq ? "value" : undefined;
+		return isSeq ? at("value") : undefined;
 	}
 	if (ch === '"' || ch === "'") {
 		const c = scanYamlQuoted(line, i + 1, ch);
-		if (c === -1) return closesYamlQuotedKey(lines, idx + 1, limit, ch) ? `k${ch}` : isSeq ? ch : undefined;
+		if (c === -1) return at(closesYamlQuotedKey(lines, idx + 1, limit, ch) ? `k${ch}` : isSeq ? ch : undefined);
 		const after = skipYamlWs(line, c);
-		return isYamlColon(line, after) ? yamlTailKind(line.slice(after + 1)) : isSeq ? "value" : undefined;
+		return at(isYamlColon(line, after) ? yamlTailKind(line.slice(after + 1)) : isSeq ? "value" : undefined);
 	}
 	for (; i < line.length; i++) {
-		if (isYamlColon(line, i)) return yamlTailKind(line.slice(i + 1));
+		if (isYamlColon(line, i)) return at(yamlTailKind(line.slice(i + 1)));
 		if (line[i] === "#" && (line[i - 1] === " " || line[i - 1] === "\t")) break;
 	}
 	return undefined;
@@ -839,7 +846,7 @@ function unterminatedHeaderSlice(body: string): { slice: string; exhausted: bool
 				bounded = true;
 				break;
 			}
-			applyKind(kind, line, leadingSpaces);
+			applyKind(kind?.kind, line, kind?.indent ?? leadingSpaces);
 		}
 		sawBlank = isBlank;
 		kept.push(line);

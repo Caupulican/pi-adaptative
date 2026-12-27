@@ -76,19 +76,16 @@ export const FLEET_RECHECK_INITIAL_MS = 30_000;
 export const FLEET_RECHECK_MAX_MS = 5 * 60_000;
 /** Idempotent admit decisions kept per session. */
 const ADMIT_DECISION_LIMIT = 1024;
-
 /** A plan takes the named bot's profile into a separate local lane. Chat and leader appointments stay outside the plan. */
 function localStart(dispatch: FleetDispatch, placement: Placement): boolean {
 	return placement.kind === "local_worker" || (placement.kind === "bot" && dispatch.plan !== undefined);
 }
-
 const NO_LOCAL_STARTS: FleetRefusal = {
 	kind: "refused",
 	reason: "placement",
 	blocker: "placement_unreachable",
 	detail: "no worker controller is bound to start local work",
 };
-
 /** What the fleet reads from, and asks of, the worker controller that runs this session's local lanes. */
 export interface FleetLocalPort {
 	/** Local workers holding a running slot (running minus those yielded while they wait). */
@@ -110,7 +107,6 @@ export interface FleetLocalPort {
 	/** The model the attempt runs on: its running model, else its contract's binding; undefined when unknown. */
 	attemptModel?(attemptId: string): Model<Api> | undefined;
 }
-
 /** The machine's local claims live under `agentDir`; the session's queue metadata under its `orchestrationHome`. */
 export interface SessionFleetSchedulerDeps extends SessionStorageRoots {
 	readonly sessionId: string;
@@ -127,7 +123,6 @@ export interface SessionFleetSchedulerDeps extends SessionStorageRoots {
 	/** The spend-rate brake engaged (with the owner's plain words) or lifted. */
 	onSpendBrake?(state: SpendBrakeState): void;
 }
-
 /** One local dispatch's room question: the model whose account it runs on, whether it writes, and its goal. */
 export interface LocalRoomInput {
 	readonly laneId?: string;
@@ -138,13 +133,11 @@ export interface LocalRoomInput {
 	/** The planner's token estimate, which prices the metered cost term when stated. */
 	readonly estimatedTokens?: number;
 }
-
 interface FactsPass {
 	machine?: MachineFacts;
 	readonly allowance: Map<string, AllowanceReading>;
 	readonly decisions: Map<string, FleetRoomDecision>;
 }
-
 interface Recheck {
 	alarm?: WallAlarm;
 	delayMs: number;
@@ -197,7 +190,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 	private lastReleaseAt: number | undefined;
 	private meanReleaseIntervalMs: number | undefined;
 	private disposed = false;
-
 	constructor(deps: SessionFleetSchedulerDeps) {
 		this.deps = deps;
 		this.store = openFleetQueueStore(deps.orchestrationHome, deps.sessionId);
@@ -238,7 +230,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 			this.wake(waitKey);
 		});
 	}
-
 	/** Binds the worker controller that runs local lanes; the returned function unbinds it. */
 	bindLocal(port: FleetLocalPort): () => void {
 		this.local = port;
@@ -246,7 +237,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 			if (this.local === port) this.local = undefined;
 		};
 	}
-
 	/** Binds the worker controller's start phases, through which a local dispatch is prepared and materialized. */
 	bindStartPhases(port: FleetLocalStartPort): () => void {
 		this.startPort = port;
@@ -257,7 +247,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 			this.startPort = undefined;
 		};
 	}
-
 	/**
 	 * The local dispatch queue. Its order is the fleet's fair order, its membership feeds the room snapshot and restart
 	 * metadata, and a node leaving it leaves its wait set. A recovered node takes back its first enqueue time.
@@ -275,7 +264,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 		this.queue = queue as FleetQueue<unknown>;
 		return queue;
 	}
-
 	/**
 	 * Node `id` joins the queue: when a previous process of this session left it queued, it is claimed here, once. The
 	 * first claim releases half of each account window until its first success, as after a resume, and the node's recorded
@@ -293,7 +281,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 			this.armAlarm(entry.lastReason, entry.retryAt);
 		return entry.enqueuedAt;
 	}
-
 	/**
 	 * Drops the restored entries no recovered node can claim any more, those whose lane's attempt ended (finished,
 	 * cancelled, or never recovered): swept, while any remain, when a lane starts, a run ends or a scope is cancelled.
@@ -305,20 +292,16 @@ export class SessionFleetScheduler implements FleetScheduler {
 		if (this.restored.size === 0 || !local) return;
 		for (const id of this.restored.keys()) if (!local.isLaneLive(id)) this.restored.delete(id);
 	}
-
 	/** Running local workers that hold write paths. */
 	private runningWriters(): number {
 		return this.local?.runningLanes().reduce((count, lane) => count + Number(lane.writes), 0) ?? 0;
 	}
-
 	private budgetObjective(input: LocalRoomInput): string | undefined {
 		return (
 			input.objectiveId || (input.laneId !== undefined ? this.queue?.entry(input.laneId)?.objectiveId : undefined)
 		);
 	}
-
 	// ---- local admission ----
-
 	/**
 	 * Room for one more local dispatch: the stop, the running and writer ceilings, the allowance of the dispatch's
 	 * account and the machine terms, in that order. A waiting lane is indexed under the binding term's resource and an
@@ -349,7 +332,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 		if (input.laneId !== undefined) this.recordLocalDecision(input.laneId, decision, running);
 		return decision;
 	}
-
 	/** Simulate sequential admissions in one facts pass without consuming live slots. */
 	localBatchStarts(inputs: readonly LocalRoomInput[]): number {
 		const running = this.local?.runningCount() ?? 0;
@@ -374,18 +356,15 @@ export class SessionFleetScheduler implements FleetScheduler {
 		}
 		return starts;
 	}
-
 	/** Free ready-window slots for one more queued node; ordinary work leaves the last slot to a verifier. */
 	readyWindowFree(queued: number, priority: boolean): number {
 		return Math.max(0, this.readyWindow() - queued - (priority ? 0 : 1));
 	}
-
 	/** The fleet's ready window: the running ceiling plus a buffer, so a slot that frees always has a queued successor. */
 	readyWindow(): number {
 		const running = this.deps.settings().ceiling.running;
 		return Math.min(MAX_LIVE_WORKER_AGENTS_PER_SESSION, running + Math.max(8, Math.floor(running / 4)));
 	}
-
 	/**
 	 * A local lane starts now (every start, queued or direct, reports here once its attempt is prepared): it occupies its
 	 * account's window and reserves its metered estimate against the goal's and the day's budgets until it is released.
@@ -404,7 +383,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 		}));
 		this.changed();
 	}
-
 	/** A local attempt's run ended: its slot is free again (the controller drains on the same terminal). */
 	noteReleased(attemptId: string): void {
 		this.yields.delete(attemptId);
@@ -427,22 +405,17 @@ export class SessionFleetScheduler implements FleetScheduler {
 		this.pruneRestored();
 		this.changed();
 	}
-
 	// ---- capacity yields (a running worker that waits on another gives its slot back meanwhile) ----
-
 	yieldedCount(attemptId: string): number | undefined {
 		return this.yields.get(attemptId);
 	}
-
 	setYielded(attemptId: string, count: number): void {
 		this.yields.set(attemptId, count);
 		this.changed();
 	}
-
 	forgetYield(attemptId: string): void {
 		if (this.yields.delete(attemptId)) this.changed();
 	}
-
 	/** Yielded slots still held by a live attempt; attempts no longer holding a slot are forgotten and returned. */
 	heldYields(holdsSlot: (attemptId: string) => boolean): { held: number; pruned: string[] } {
 		let held = 0;
@@ -454,9 +427,7 @@ export class SessionFleetScheduler implements FleetScheduler {
 		for (const attemptId of pruned) this.yields.delete(attemptId);
 		return { held, pruned };
 	}
-
 	// ---- FleetScheduler ----
-
 	async prepare(dispatch: FleetDispatch, placement: Placement, signal?: AbortSignal): Promise<PrepareDecision> {
 		if (this.decisions.has(dispatch.idempotencyKey)) return { kind: "prepared" };
 		if (placement.kind === "remote_machine") return this.prepareRemote(dispatch, placement.machineId, signal);
@@ -512,7 +483,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 		else port.release(dispatch.idempotencyKey);
 		return { kind: "prepared" };
 	}
-
 	admit(dispatch: FleetDispatch, placement: Placement): AdmitDecision {
 		const cached = this.decisions.get(dispatch.idempotencyKey);
 		if (cached) return cached;
@@ -535,7 +505,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 		}
 		return decision;
 	}
-
 	/**
 	 * Cancels a scope: its prepared dispatches are released (returning their allocations), and its queued and running lanes
 	 * are cancelled through the controller's durable cancel. A plan scope names its lanes from the plan's own projection.
@@ -585,7 +554,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 		this.pruneRestored();
 		return handed;
 	}
-
 	stop(): void {
 		if (this.stopped) return;
 		this.stopped = true;
@@ -594,7 +562,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 		this.pass = undefined;
 		this.changed();
 	}
-
 	/**
 	 * The owner's resume: lifts the spend-rate brake and releases half of each account window until its first success
 	 * (thundering herd), and clears a stop when the fleet itself was stopped. Called when the owner lifts the machine-wide
@@ -613,11 +580,9 @@ export class SessionFleetScheduler implements FleetScheduler {
 		this.wake("fleet:stop");
 		this.wake("budget:brake");
 	}
-
 	isStopped(): boolean {
 		return this.stopped;
 	}
-
 	room(query: RoomQuery): RoomSnapshot {
 		const terms = this.localTerms({ writes: query.weight === "write" || query.weight === "heavy" });
 		const decision = decideRoom(terms);
@@ -642,7 +607,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 			revision: this.revision,
 		};
 	}
-
 	subscribeRoom(query: RoomQuery, onChange: (snapshot: RoomSnapshot) => void): () => void {
 		const snapshot = this.room(query);
 		const subscriber = { query, onChange, last: snapshot.runnableNow, windowOpen: snapshot.readyWindowFree > 0 };
@@ -651,18 +615,15 @@ export class SessionFleetScheduler implements FleetScheduler {
 			this.roomSubscribers.delete(subscriber);
 		};
 	}
-
 	openShare(spec: ShareSpec): void {
 		this.queue?.openShare(spec);
 		harnessLog.debug("fleet", "a fleet share is opened", { subtreeId: spec.subtreeId, weight: spec.weight });
 	}
-
 	closeShare(subtreeId: string, reasonCode: string): void {
 		const members = this.queue?.closeShare(subtreeId) ?? [];
 		harnessLog.debug("fleet", "a fleet share is closed", { subtreeId, queued: members.length, reasonCode });
 		if (members.length > 0) this.local?.cancelLanes(members, reasonCode);
 	}
-
 	registerCapacitySource(source: PlacementCapacitySource): () => void {
 		this.sources.get(source.key)?.unsubscribe();
 		const unsubscribe = source.subscribe(() => {
@@ -682,7 +643,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 			this.notifyCandidates();
 		};
 	}
-
 	/**
 	 * Registers the session's remote-machine backend; the returned function unregisters it when it is still the one registered.
 	 * Either change can change the placement candidates, so the listeners hear it.
@@ -696,12 +656,10 @@ export class SessionFleetScheduler implements FleetScheduler {
 			this.notifyCandidates();
 		};
 	}
-
 	/** Whether a remote-machine backend is registered: a must-pinned step waits on it, and runs here without one. */
 	hasRemoteBackend(): boolean {
 		return this.remote !== undefined;
 	}
-
 	/** Linked machines a read-only plan step may go to now: online, not held, taking jobs, and a free slot; the roomiest first. */
 	placementCandidates(): readonly { readonly machineId: string; readonly slots: number }[] {
 		const remote = this.remote;
@@ -716,7 +674,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 		}
 		return candidates.sort((a, b) => b.slots - a.slots || (a.machineId < b.machineId ? -1 : 1));
 	}
-
 	/**
 	 * The machine a placed job for `idempotencyKey` already exists on, while it is still linked: a replay returns to that
 	 * machine. An unlinked machine is not offered; remote jobs are read-only, so a replay placed elsewhere is harmless.
@@ -725,7 +682,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 		const machineId = this.remote?.boundMachine(idempotencyKey);
 		return machineId !== undefined && this.remote?.status(machineId).linked ? machineId : undefined;
 	}
-
 	/** Fires when any placement capacity source changes; a listener's failure never stops the others from hearing it. */
 	subscribeCandidates(onChange: () => void): () => void {
 		this.candidateListeners.add(onChange);
@@ -733,7 +689,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 			this.candidateListeners.delete(onChange);
 		};
 	}
-
 	/** Writes the restart metadata and releases every alarm, subscription and registry entry. */
 	dispose(): void {
 		if (this.disposed) return;
@@ -760,9 +715,7 @@ export class SessionFleetScheduler implements FleetScheduler {
 		this.local = undefined;
 		this.remote = undefined;
 	}
-
 	// ---- internals ----
-
 	/** Records the version a node was asked to prepare; the map is bounded, and the oldest node drops first. */
 	private rememberPlanVersion(nodeKey: string, version: number): void {
 		this.planVersions.delete(nodeKey);
@@ -772,12 +725,10 @@ export class SessionFleetScheduler implements FleetScheduler {
 			if (oldest !== undefined) this.planVersions.delete(oldest);
 		}
 	}
-
 	/** A plan that closed has no node left to supersede: its versions are forgotten. */
 	private forgetPlanVersions(planId: string): void {
 		for (const key of [...this.planVersions.keys()]) if (key.startsWith(`${planId}\0`)) this.planVersions.delete(key);
 	}
-
 	private decideAdmit(dispatch: FleetDispatch, placement: Placement): AdmitDecision {
 		if (localStart(dispatch, placement)) return this.admitLocal(dispatch);
 		if (placement.kind === "remote_machine") {
@@ -827,7 +778,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 			detail: `no execution backend is registered for ${placement.kind} placements`,
 		};
 	}
-
 	/**
 	 * A prepared local dispatch, materialized: the horizon exits first (`local-admit.ts`), on the account and cost terms
 	 * of the model its preparation chose, then the controller's own synchronous start decides run or queued.
@@ -877,14 +827,12 @@ export class SessionFleetScheduler implements FleetScheduler {
 			},
 		});
 	}
-
 	/** Releases one prepared dispatch (its allocation returns); a key not prepared is ignored. */
 	releasePrepared(key: string): void {
 		this.prepared.delete(key);
 		this.startPort?.release(key);
 		this.remote?.release(key);
 	}
-
 	/**
 	 * A remote-machine dispatch's asynchronous half: the backend builds the job offer, which waits for `admit` to commit it.
 	 * Without a registered backend nothing is offered and the refusal routes the step elsewhere.
@@ -907,7 +855,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 		this.prepared.set(dispatch.idempotencyKey, dispatch);
 		return { kind: "prepared" };
 	}
-
 	/**
 	 * Re-offers the placement candidates at `at`. A remote placement refused for a moment (a machine's room, or its runtime being
 	 * replaced) is placed again then, because the candidate set need not change when that moment passes. One wake is pending.
@@ -924,7 +871,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 		);
 		this.candidateWake = { at, stop: () => this.deps.timers.clearTimeout(handle) };
 	}
-
 	/** Tells every placement listener the candidates may have changed; each listener's failure is its own. */
 	private notifyCandidates(): void {
 		if (this.disposed) return;
@@ -936,7 +882,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 			}
 		}
 	}
-
 	/** Room per account: the allowance readings and the adaptive windows, the smaller binding where both know one. */
 	private perAccount(): RoomSnapshot["perAccount"] {
 		const accounts = new Map<string, { accountKey: string; room: number; retryAt?: number }>();
@@ -954,7 +899,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 		}
 		return [...accounts.values()];
 	}
-
 	private localTerms(
 		input: LocalRoomInput,
 		running = this.local?.runningCount() ?? 0,
@@ -974,7 +918,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 		terms.push(...machineRoomTerms(pass.machine, this.baseline, running, settings.reserve.memoryPercent));
 		return terms;
 	}
-
 	private readAllowance(model: Model<Api>): AllowanceReading {
 		const pass = this.factsPass();
 		const modelKey = modelIdentityKey(model.provider, model.id);
@@ -993,7 +936,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 		}
 		return reading;
 	}
-
 	/** External facts and decisions shared by one synchronous selection pass; the next microtask reads afresh. */
 	private factsPass(): FactsPass {
 		if (this.pass) return this.pass;
@@ -1010,7 +952,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 		});
 		return pass;
 	}
-
 	private recordLocalDecision(laneId: string, decision: FleetRoomDecision, running: number): void {
 		if (decision.ok) {
 			this.waits.release(laneId);
@@ -1037,7 +978,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 		else if ((term.reason === "account_window" || term.waitKey.startsWith("machine:")) && running === 0)
 			this.armRecheck(term.waitKey);
 	}
-
 	/**
 	 * Wakes the waiters on `key` at `at`. A reopening account's wake is jittered per process and account, so the workers
 	 * of many sessions and machines never return to one account in the same instant (thundering herd).
@@ -1054,7 +994,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 		});
 		this.alarms.set(key, { at, stop: () => alarm.stop() });
 	}
-
 	private armRecheck(key: string): void {
 		const recheck = this.rechecks.get(key) ?? { delayMs: 0 };
 		if (recheck.alarm) return;
@@ -1068,7 +1007,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 		recheck.alarm = { stop: () => this.deps.timers.clearTimeout(handle) };
 		this.rechecks.set(key, recheck);
 	}
-
 	/** Re-runs selection for the woken resources that have waiters, once per microtask however many events arrive. */
 	private wake(key: string): void {
 		if (this.disposed) return;
@@ -1090,13 +1028,11 @@ export class SessionFleetScheduler implements FleetScheduler {
 			for (const woken of keys) if (!this.waits.waiting(woken)) this.settleEpisode(woken);
 		});
 	}
-
 	private settleEpisode(key: string): void {
 		this.ceilingEpisodes.delete(key);
 		const recheck = this.rechecks.get(key);
 		if (recheck && !recheck.alarm) this.rechecks.delete(key);
 	}
-
 	/** Bumps the room revision, schedules the restart metadata write and the room subscribers' check. */
 	private changed(): void {
 		if (this.disposed) return;
@@ -1127,7 +1063,6 @@ export class SessionFleetScheduler implements FleetScheduler {
 			}
 		});
 	}
-
 	private metadata() {
 		const entries: FleetQueueMetadataEntry[] = [];
 		for (const entry of this.queue?.ordered() ?? []) {

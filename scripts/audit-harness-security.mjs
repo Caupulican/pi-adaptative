@@ -45,10 +45,6 @@ const OUTPUT_CMD_HEAD_RE = /\s*(?:echo|printf)\b/y;
 const CASE_KEYWORD_RE = /\bcase\b/;
 const SHELL_RECEIVER_RE = /^(?:sh|bash|zsh|dash|pwsh|powershell)(?:\.exe)?$/i;
 const SHELL_RECEIVER_WRAPPER_RE = /^(?:env|command|exec)$/;
-const STANDALONE_REDIR_RE = /^(?:\d*|&)(?:<<<?|<<-?|>>?\|?|<>&?|<)$/;
-const ATTACHED_REDIR_RE = /^(?:\d*|&)(?:<<<?|<<-?|>>?\|?|<>&?|<).+/;
-const PRODUCER_REDIR_RE = /(?:(&>>?)|(?:(?:^|[\s;|&()])(\d+))?(>>?\|?))\s*(&\d+-?|&-|&[^\s;|&()]*|[^\s;|&()]*)/g;
-const RECV_REDIR_OP_RE = /^(\d*)(<<<?|<<-?|<>|<&|<|>>?\|?|>&?)$/;
 const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const PRODUCER_CURL_RE = /\b(?:curl|wget)\b/i;
 const PRODUCER_BASE64_RE = /\bbase64\b/i;
@@ -517,61 +513,111 @@ function matchUnquotedRedirOp(src, i, limit) {
 	return 0;
 }
 
-function readShellToken(command, start, { allowLeadingNewline = false, limit = command.length } = {}) {
+function readShellToken(command, start, { allowLeadingNewline = false, limit = command.length, stopAtHash = true } = {}) {
 	let i = skipHorizontalSpace(command, start, limit, allowLeadingNewline);
-	if (i >= limit || /[;|\n\r)#]/.test(command[i]) || (command[i] === "&" && command[i + 1] !== ">")) {
+	if (
+		i >= limit ||
+		/[;|\n\r)]/.test(command[i]) ||
+		(stopAtHash && command[i] === "#") ||
+		(command[i] === "&" && command[i + 1] !== ">")
+	) {
 		return null;
 	}
 	let raw = "";
 	let unquoted = "";
 	let quote = null;
-	let isRedir = false;
+	let redir = null;
+	const appendChar = (r, u = r) => {
+		raw += r;
+		unquoted += u;
+		if (redir !== null) {
+			redir.operandRaw += r;
+			redir.operand += u;
+		}
+	};
 	while (i < limit) {
 		const ch = command[i];
 		if (quote === "'") {
 			if (ch === "'") quote = null;
-			else unquoted += ch;
-			raw += ch;
+			appendChar(ch, ch === "'" ? "" : ch);
 			i++;
 			continue;
 		}
-		if (ch === "\\" && i + 1 < limit) {
-			raw += ch + command[i + 1];
-			unquoted += command[i + 1];
-			i += 2;
-			continue;
+		if (ch === "\\") {
+			const cont = skipLineContinuation(command, i, limit);
+			if (cont !== i) {
+				i = cont;
+				continue;
+			}
+			if (i + 1 < limit) {
+				appendChar(ch + command[i + 1], command[i + 1]);
+				i += 2;
+				continue;
+			}
 		}
 		if (quote === '"') {
 			if (ch === '"') quote = null;
-			else unquoted += ch;
-			raw += ch;
+			appendChar(ch, ch === '"' ? "" : ch);
 			i++;
 			continue;
 		}
 		if (ch === "'" || ch === '"') {
 			quote = ch;
-			raw += ch;
+			appendChar(ch, "");
 			i++;
 			continue;
 		}
 		const redirLen = matchUnquotedRedirOp(command, i, limit);
 		if (redirLen > 0) {
-			if (!isRedir) {
-				if (raw === "" || /^\d+$/.test(raw)) isRedir = true;
-				else break;
-			}
+			if (redir !== null) break;
 			const op = command.slice(i, i + redirLen);
-			raw += op;
-			unquoted += op;
-			i += redirLen;
-			continue;
+			if (raw === "" || (op[0] !== "&" && /^\d+$/.test(raw))) {
+				redir = { fd: raw, op, operandRaw: "", operand: "" };
+				raw += op;
+				unquoted += op;
+				i += redirLen;
+				continue;
+			}
+			break;
 		}
 		if (/[ \t\r\n;|&)]/.test(ch)) break;
-		raw += ch;
-		unquoted += ch;
+		appendChar(ch, ch);
 		i++;
 	}
-	return { raw, unquoted, end: i };
+	return { raw, unquoted, end: i, redir };
+}
+
+function resolveRedirToken(command, tok, limit = command.length, { stopAtHash = true } = {}) {
+	if (!tok.redir) return null;
+	if (tok.redir.operandRaw !== "") {
+		return {
+			fd: tok.redir.fd,
+			op: tok.redir.op,
+			operand: tok.redir.operand,
+			operandRaw: tok.redir.operandRaw,
+			end: tok.end,
+			missingTarget: false,
+		};
+	}
+	const target = readShellToken(command, tok.end, { limit, stopAtHash });
+	if (!target || target.end <= tok.end || target.redir) {
+		return {
+			fd: tok.redir.fd,
+			op: tok.redir.op,
+			operand: "",
+			operandRaw: "",
+			end: tok.end,
+			missingTarget: true,
+		};
+	}
+	return {
+		fd: tok.redir.fd,
+		op: tok.redir.op,
+		operand: target.unquoted,
+		operandRaw: target.raw,
+		end: target.end,
+		missingTarget: false,
+	};
 }
 
 function producerStdoutHitsPipe(unquotedSeg, isPipeStderr) {
@@ -580,48 +626,55 @@ function producerStdoutHitsPipe(unquotedSeg, isPipeStderr) {
 		["1", "pipe"],
 		["2", "stderr"],
 	]);
-	PRODUCER_REDIR_RE.lastIndex = 0;
-	for (let m = PRODUCER_REDIR_RE.exec(unquotedSeg); m !== null; m = PRODUCER_REDIR_RE.exec(unquotedSeg)) {
-		const [, bothRedir, fd, , target] = m;
-		if (bothRedir) {
-			const dest = !target || /[$`]/.test(target) || target.startsWith("&") ? "unknown" : "file";
+	let pos = 0;
+	while (pos < unquotedSeg.length) {
+		const tok = readShellToken(unquotedSeg, pos, { allowLeadingNewline: true, stopAtHash: false });
+		if (!tok || tok.end <= pos) break;
+		pos = tok.end;
+		if (!tok.redir) continue;
+		const redir = resolveRedirToken(unquotedSeg, tok, unquotedSeg.length, { stopAtHash: false });
+		if (!redir) continue;
+		pos = redir.end;
+		if (redir.op === "&>" || redir.op === "&>>") {
+			const dest =
+				redir.missingTarget || !redir.operandRaw || /[$`]/.test(redir.operandRaw) || redir.operand.startsWith("&")
+					? "unknown"
+					: "file";
 			fds.set("1", dest);
 			fds.set("2", dest);
 			continue;
 		}
-		const src = fd || "1";
-		if (!target || /[$`]/.test(target)) {
-			fds.set(src, "unknown");
-		} else if (target === "&-") {
-			fds.set(src, "closed");
-		} else if (target.startsWith("&")) {
-			const dup = /^&(\d+)(-?)$/.exec(target);
-			if (dup) {
-				fds.set(src, fds.get(dup[1]) ?? "unknown");
-				if (dup[2] === "-") fds.set(dup[1], "closed");
+		if (!redir.op.startsWith(">")) continue;
+		const src = redir.fd || "1";
+		if (redir.op === ">&") {
+			if (redir.operand === "-") {
+				fds.set(src, "closed");
 			} else {
-				fds.set(src, "unknown");
+				const dup = /^(\d+)(-?)$/.exec(redir.operand);
+				if (dup) {
+					fds.set(src, fds.get(dup[1]) ?? "unknown");
+					if (dup[2] === "-") fds.set(dup[1], "closed");
+				} else {
+					fds.set(src, "unknown");
+				}
 			}
-		} else {
-			fds.set(src, "file");
+			continue;
 		}
+		fds.set(src, redir.missingTarget || !redir.operandRaw || /[$`]/.test(redir.operandRaw) ? "unknown" : "file");
 	}
 	if (isPipeStderr) fds.set("2", fds.get("1") ?? "unknown");
 	const stdout = fds.get("1");
 	return stdout === "pipe" || stdout === "unknown";
 }
 
-function applyReceiverRedir(fds, op, target) {
-	const m = RECV_REDIR_OP_RE.exec(op);
-	if (!m) return;
-	const [, rawFd, kind] = m;
-	if (!kind.startsWith("<")) return;
-	const src = rawFd || "0";
-	if (kind === "<&") {
-		if (target === "-") {
+function applyReceiverRedir(fds, fd, op, operand, operandRaw = operand) {
+	if (!op.startsWith("<")) return;
+	const src = fd || "0";
+	if (op === "<&") {
+		if (operand === "-") {
 			fds.set(src, "closed");
 		} else {
-			const dup = /^(\d+)(-?)$/.exec(target);
+			const dup = /^(\d+)(-?)$/.exec(operand);
 			if (dup) {
 				fds.set(src, fds.get(dup[1]) ?? (dup[1] === "0" ? "pipe" : "external"));
 				if (dup[2] === "-") fds.set(dup[1], "closed");
@@ -631,12 +684,7 @@ function applyReceiverRedir(fds, op, target) {
 		}
 		return;
 	}
-	fds.set(src, !target || /[$`]/.test(target) ? "unknown" : "file");
-}
-
-function splitAttachedRedir(raw) {
-	const m = /^(\d*(?:<<<?|<<-?|<>|<&|<|>>?\|?|>&?))(.*)$/.exec(raw);
-	return m ? { op: m[1], target: m[2] } : null;
+	fds.set(src, !operandRaw || /[$`]/.test(operandRaw) ? "unknown" : "file");
 }
 
 function findNewlineBounded(command, from, limit) {
@@ -691,13 +739,9 @@ function readReceiverToken(command, start, limit = command.length) {
 
 function skipLeadingRedir(command, pos, limit = command.length) {
 	const tok = readShellToken(command, pos, { limit });
-	if (!tok || tok.end <= pos) return null;
-	if (STANDALONE_REDIR_RE.test(tok.raw)) {
-		const target = readShellToken(command, tok.end, { limit });
-		return target && target.end > tok.end ? target.end : tok.end;
-	}
-	if (ATTACHED_REDIR_RE.test(tok.raw)) return tok.end;
-	return null;
+	if (!tok || tok.end <= pos || !tok.redir) return null;
+	const resolved = resolveRedirToken(command, tok, limit);
+	return resolved ? resolved.end : tok.end;
 }
 
 function consumeReceiverWrapperStep(tok, activeWrapper, wrapperOptionsDone, readNextArg) {
@@ -770,7 +814,6 @@ const PRODUCER_BASE64_CMD_RE = /^base64(?:\.exe)?$/i;
 const BASE64_DECODE_WORD_RE = /^(?:-[A-Za-z]*d[A-Za-z]*|--decode)$/i;
 const OUTPUT_CMD_NAME_RE = /^(?:echo|printf)$/i;
 const PRODUCER_WS_RE = /[ \t\r\n\f\v\u00a0]/;
-const PRODUCER_REDIR_OP_RE = /^(?:\d*|&)(?:<<<?|<<-?|>>?\|?|<>&?|<|>&?)/;
 
 function tokenizeProducerSegment(rawSeg, segStart, insideDouble = false, budget = null) {
 	const words = [];
@@ -802,9 +845,9 @@ function tokenizeProducerSegment(rawSeg, segStart, insideDouble = false, budget 
 			i++;
 			continue;
 		}
-		const redirStart = PRODUCER_REDIR_OP_RE.exec(rawSeg.slice(i));
-		if (redirStart && (ch === "<" || ch === ">" || (ch === "&" && rawSeg[i + 1] === ">"))) {
-			i += redirStart[0].length;
+		const redirStart = matchUnquotedRedirOp(rawSeg, i, len);
+		if (redirStart > 0) {
+			i += redirStart;
 			nextIsRedir = true;
 			continue;
 		}
@@ -825,9 +868,9 @@ function tokenizeProducerSegment(rawSeg, segStart, insideDouble = false, budget 
 			if (PRODUCER_WS_RE.test(c) || c === "(" || c === ")") break;
 			if (c === "<" || c === ">" || (c === "&" && rawSeg[i + 1] === ">")) {
 				if (c !== "&" && !hasQuote && (text === "" || text === "&" || /^\d+$/.test(text))) {
-					const op = PRODUCER_REDIR_OP_RE.exec(rawSeg.slice(i));
-					if (op) {
-						i += op[0].length;
+					const opLen = matchUnquotedRedirOp(rawSeg, i, len);
+					if (opLen > 0) {
+						i += opLen;
 						nextIsRedir = true;
 						wordEndedByRedir = true;
 						consumedAsFdPrefix = true;
@@ -914,9 +957,9 @@ function tokenizeProducerSegment(rawSeg, segStart, insideDouble = false, budget 
 			});
 			nextIsRedir = false;
 			if (wordEndedByRedir) {
-				const op = PRODUCER_REDIR_OP_RE.exec(rawSeg.slice(i));
-				if (op) {
-					i += op[0].length;
+				const opLen = matchUnquotedRedirOp(rawSeg, i, len);
+				if (opLen > 0) {
+					i += opLen;
 					nextIsRedir = true;
 				}
 			}
@@ -1737,20 +1780,15 @@ function isPipedToShellAt(command, pipeIdx, isPipeStderr, unquotedSeg) {
 		const tok = readShellToken(command, state.pos);
 		if (!tok || tok.end <= state.pos) break;
 		state.pos = tok.end;
-		if (STANDALONE_REDIR_RE.test(tok.raw)) {
-			const target = readShellToken(command, state.pos);
-			if (!target || target.end <= state.pos) {
+		if (tok.redir) {
+			const resolved = resolveRedirToken(command, tok);
+			if (resolved.missingTarget) {
 				if (matchedShell) recvFds.set("0", "unknown");
 				else return false;
 				break;
 			}
-			state.pos = target.end;
-			applyReceiverRedir(recvFds, tok.raw, target.raw);
-			continue;
-		}
-		if (ATTACHED_REDIR_RE.test(tok.raw)) {
-			const parts = splitAttachedRedir(tok.raw);
-			if (parts) applyReceiverRedir(recvFds, parts.op, parts.target);
+			state.pos = resolved.end;
+			applyReceiverRedir(recvFds, resolved.fd, resolved.op, resolved.operand, resolved.operandRaw);
 			continue;
 		}
 		if (matchedShell) continue;

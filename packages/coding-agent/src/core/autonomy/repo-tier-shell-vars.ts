@@ -39,7 +39,7 @@ export type ShellVarExport = boolean | "unknown";
 export type ShellVarBinding =
 	| { readonly kind: "set"; readonly value: string; readonly exported: ShellVarExport }
 	| { readonly kind: "unset"; readonly exported: ShellVarExport }
-	| { readonly kind: "unknown"; readonly exported: ShellVarExport };
+	| { readonly kind: "unknown"; readonly exported: ShellVarExport; readonly numeric?: true };
 export type ShellVarMap = Map<string, ShellVarBinding>;
 export type ReadonlyShellVarMap = ReadonlyMap<string, ShellVarBinding>;
 export interface ExpandedPosixWord {
@@ -89,10 +89,8 @@ export const setBinding = (value: string, exported: ShellVarExport = "unknown"):
 	exported,
 });
 export const unsetBinding = (exported: ShellVarExport = false): ShellVarBinding => ({ kind: "unset", exported });
-export const unknownBinding = (exported: ShellVarExport = "unknown"): ShellVarBinding => ({
-	kind: "unknown",
-	exported,
-});
+export const unknownBinding = (exported: ShellVarExport = "unknown", numeric = false): ShellVarBinding =>
+	numeric ? { kind: "unknown", exported, numeric: true } : { kind: "unknown", exported };
 
 export function resolveNamerefTarget(
 	namerefs: ReadonlyMap<string, string | "unknown"> | undefined,
@@ -132,6 +130,10 @@ export function lookupShellVarBinding(
 
 export function mergeShellVarMaps(a: ReadonlyShellVarMap, b: ReadonlyShellVarMap, touched?: Set<string>): ShellVarMap {
 	const out: ShellVarMap = new Map();
+	const isNum = (x: ShellVarBinding | undefined) =>
+		x?.kind === "unset" ||
+		(x?.kind === "set" && /^-?\d+$/.test(x.value)) ||
+		(x?.kind === "unknown" && x.numeric === true);
 	for (const k of new Set([...a.keys(), ...b.keys()])) {
 		if (k === "*") {
 			out.set("*", unknownBinding("unknown"));
@@ -139,12 +141,13 @@ export function mergeShellVarMaps(a: ReadonlyShellVarMap, b: ReadonlyShellVarMap
 			continue;
 		}
 		const [av, bv] = [a.get(k), b.get(k)];
+		if (av?.exported !== bv?.exported) touched?.add(k);
 		const exp: ShellVarExport =
 			av !== undefined && bv !== undefined && av.exported === bv.exported ? av.exported : "unknown";
 		if (av?.kind === "set" && bv?.kind === "set" && av.value === bv.value) out.set(k, setBinding(av.value, exp));
 		else if (av?.kind === "unset" && bv?.kind === "unset") out.set(k, unsetBinding(exp));
 		else {
-			out.set(k, unknownBinding(exp));
+			out.set(k, unknownBinding(exp, isNum(av) && isNum(bv)));
 			touched?.add(k);
 		}
 	}
@@ -625,6 +628,8 @@ export function applyShellAssignment(
 	const ref = resolveNamerefTarget(state.namerefs, name);
 	if (ref.poisonAll) {
 		poisonVarMap(state.vars, touched);
+		state.vars.set(name, unknownBinding(explicitExport ?? "unknown"));
+		touched?.add(name);
 		return;
 	}
 	if (ref.isRef) {

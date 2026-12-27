@@ -5,7 +5,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,7 +32,12 @@ import {
 	validateExactBranchPushTarget,
 	validateExactTagPushTarget,
 } from "../../kernel/delivery-intent.ts";
-import { readBoundedRegularTextSync } from "../../kernel/storage/bounded-file.ts";
+import {
+	anchorPathWithoutCollapsingDotDot,
+	resolveAnchoredRealpathSync,
+	resolvePhysicalGitDirAtRootSync,
+	resolvePhysicalGitMetadataSync,
+} from "../../kernel/path-scope.ts";
 import { spawnProcessSync } from "../../utils/child-process.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
 import { withoutInheritedGitLocation } from "../util/exec.ts";
@@ -53,7 +58,13 @@ export type {
 	LocalGitDestinationIdentity,
 	PackagePublishIntent,
 };
-export { isLocalGitEndpoint, sanitizeDeliveryEndpoint, sanitizeDeliveryErrorText };
+export {
+	anchorPathWithoutCollapsingDotDot,
+	isLocalGitEndpoint,
+	resolveAnchoredRealpathSync,
+	sanitizeDeliveryEndpoint,
+	sanitizeDeliveryErrorText,
+};
 
 export interface ResolvedPushTarget {
 	readonly endpoint: string;
@@ -68,6 +79,36 @@ export function formatDeliveryReceiptEndpoint(endpoint: string): string {
 // Compare an outward reported receipt endpoint against a raw pinned target only; never authorize or substitute request targets.
 export function endpointMatchesPinned(reported: string | undefined, pinned: string): boolean {
 	return reported !== undefined && (reported === pinned || reported === formatDeliveryReceiptEndpoint(pinned));
+}
+
+export function cloneLocalDestinationIdentity(value: unknown): LocalGitDestinationIdentity | undefined {
+	if (!isRecordObject(value)) return undefined;
+	const canonicalPath = value.canonicalPath;
+	const pathId = value.pathId;
+	const gitDir = value.gitDir;
+	const gitDirId = value.gitDirId;
+	const commonDir = value.commonDir;
+	const commonDirId = value.commonDirId;
+	const objectsId = value.objectsId;
+	if (
+		typeof canonicalPath !== "string" ||
+		!canonicalPath ||
+		typeof pathId !== "string" ||
+		!pathId ||
+		typeof gitDir !== "string" ||
+		!gitDir ||
+		typeof gitDirId !== "string" ||
+		!gitDirId ||
+		typeof commonDir !== "string" ||
+		!commonDir ||
+		typeof commonDirId !== "string" ||
+		!commonDirId ||
+		typeof objectsId !== "string" ||
+		!objectsId
+	) {
+		return undefined;
+	}
+	return Object.freeze({ canonicalPath, pathId, gitDir, gitDirId, commonDir, commonDirId, objectsId });
 }
 
 export function localDestinationsMatch(
@@ -91,39 +132,6 @@ function statFsId(path: string): { id: string; isDir: boolean; isFile: boolean }
 	try {
 		const st = statSync(path, { bigint: true });
 		return { id: `${st.dev}:${st.ino}`, isDir: st.isDirectory(), isFile: st.isFile() };
-	} catch {
-		return undefined;
-	}
-}
-
-export function anchorPathWithoutCollapsingDotDot(
-	baseDir: string,
-	rawPath: string,
-	platform: NodeJS.Platform = process.platform,
-): string | undefined {
-	if (!rawPath || /[\0\r\n]/.test(rawPath)) return undefined;
-	if (platform === "win32") {
-		if (/^[a-zA-Z]:(?![\\/])/.test(rawPath)) return undefined;
-		if (/^[a-zA-Z]:[\\/]/.test(rawPath) || rawPath.startsWith("\\\\") || rawPath.startsWith("//")) return rawPath;
-		if (rawPath.startsWith("\\") || rawPath.startsWith("/")) {
-			const drive = /^([a-zA-Z]:)/.exec(baseDir)?.[1];
-			return drive ? `${drive}${rawPath}` : undefined;
-		}
-		if (!baseDir || /[\0\r\n]/.test(baseDir)) return undefined;
-		const trimmedBase = baseDir.endsWith("\\") || baseDir.endsWith("/") ? baseDir : `${baseDir}\\`;
-		return `${trimmedBase}${rawPath}`;
-	}
-	if (rawPath.startsWith("/")) return rawPath;
-	if (!baseDir || /[\0\r\n]/.test(baseDir)) return undefined;
-	const trimmedBase = baseDir.endsWith("/") ? baseDir : `${baseDir}/`;
-	return `${trimmedBase}${rawPath}`;
-}
-
-export function resolveAnchoredRealpathSync(baseDir: string, rawPath: string): string | undefined {
-	const anchored = anchorPathWithoutCollapsingDotDot(baseDir, rawPath);
-	if (!anchored) return undefined;
-	try {
-		return realpathSync.native(anchored);
 	} catch {
 		return undefined;
 	}
@@ -197,47 +205,18 @@ export function resolveLocalGitDestinationSync(
 		const pathInfo = statFsId(canonicalPath);
 		if (!pathInfo?.isDir) return undefined;
 
-		const dotGit = join(canonicalPath, ".git");
-		const dotGitEntry = lstatSync(dotGit, { throwIfNoEntry: false });
-		let gitDir: string;
-		if (dotGitEntry !== undefined) {
-			const dotGitInfo = statFsId(dotGit);
-			if (dotGitInfo?.isDir) {
-				gitDir = realpathSync.native(dotGit);
-			} else if (dotGitInfo?.isFile) {
-				const content = readBoundedRegularTextSync(dotGit, 8192);
-				const match = content !== undefined ? /^gitdir:\s*(.+?)\s*$/m.exec(content) : null;
-				if (!match?.[1]) return undefined;
-				const resolvedGitDir = resolveAnchoredRealpathSync(canonicalPath, match[1]);
-				if (!resolvedGitDir) return undefined;
-				gitDir = resolvedGitDir;
-			} else {
-				return undefined;
-			}
-		} else {
-			gitDir = canonicalPath;
-		}
+		const resolvedGit = resolvePhysicalGitDirAtRootSync(canonicalPath, true);
+		if (!resolvedGit) return undefined;
+		const { gitDir, commonDir } = resolvedGit;
 		const gitDirInfo = statFsId(gitDir);
 		if (!gitDirInfo?.isDir) return undefined;
-
-		const commonDirFile = join(gitDir, "commondir");
-		let commonDir: string;
-		if (lstatSync(commonDirFile, { throwIfNoEntry: false }) !== undefined) {
-			const rawCommon = readBoundedRegularTextSync(commonDirFile, 8192)?.trim();
-			if (!rawCommon) return undefined;
-			const resolvedCommonDir = resolveAnchoredRealpathSync(gitDir, rawCommon);
-			if (!resolvedCommonDir) return undefined;
-			commonDir = resolvedCommonDir;
-		} else {
-			commonDir = gitDir;
-		}
 		const commonDirInfo = statFsId(commonDir);
 		if (!commonDirInfo?.isDir) return undefined;
 		if (!statFsId(join(gitDir, "HEAD"))?.isFile) return undefined;
 		const objectsInfo = statFsId(join(commonDir, "objects"));
 		if (!objectsInfo?.isDir) return undefined;
 
-		return {
+		return Object.freeze({
 			canonicalPath,
 			pathId: pathInfo.id,
 			gitDir,
@@ -245,7 +224,7 @@ export function resolveLocalGitDestinationSync(
 			commonDir,
 			commonDirId: commonDirInfo.id,
 			objectsId: objectsInfo.id,
-		};
+		});
 	} catch {
 		return undefined;
 	}
@@ -398,6 +377,7 @@ export function captureRemotePushEndpointsSync(repoRoot: string): Map<string, st
 export function observeDeliveryAdmission(repoRoot: string, npmCommand?: readonly string[]): DeliveryAdmission {
 	const failed: DeliveryAdmission = { upstream: null, baselineDirty: true, detached: true };
 	try {
+		if (resolvePhysicalGitMetadataSync(repoRoot).status !== "valid") return failed;
 		const branch = gitText(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
 		const porcelain = gitText(repoRoot, ["status", "--porcelain", "--untracked-files=all"]);
 		const detached = branch === "HEAD";
@@ -478,8 +458,10 @@ export function compileDeliveryIntent(input: {
 		}
 		if (admission?.upstream?.endpoint !== undefined && remote === admission.upstream.remote) {
 			const endpoint = admission.upstream.endpoint;
-			if (admission.upstream.localDestination) {
-				return { endpoint, localDestination: admission.upstream.localDestination };
+			if (admission.upstream.localDestination !== undefined) {
+				const localDestination = cloneLocalDestinationIdentity(admission.upstream.localDestination);
+				if (!localDestination) return undefined;
+				return { endpoint, localDestination };
 			}
 			if (isLocalGitEndpoint(endpoint) && admission.repoRoot) {
 				const localDestination = resolveLocalGitDestinationSync(admission.repoRoot, endpoint);

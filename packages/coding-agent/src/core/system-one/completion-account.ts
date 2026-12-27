@@ -378,13 +378,17 @@ const UNQUOTED_PATH_TOKEN = /^[^\s"'`<>()[\]{},;:]+/;
 const HORIZONTAL_WS = /^[^\S\r\n\u2028\u2029]+/;
 const TRAILING_SENTENCE_PUNCT = /[.,;:!?]+$/;
 const HAS_FILE_EXTENSION = /\.[A-Za-z][A-Za-z0-9]{0,9}$/;
-const SUPPRESSION_VERBS = new Set(
-	(
-		"is are was were has have does do did suppresses suppress suppressed silences silence silenced " +
-		"ignores ignore ignored disables disable disabled bypasses bypass bypassed exempts exempt exempted " +
-		"skips skipped uses use adds add keeps keep mentions mention"
-	).split(" "),
+const CLAUSE_PREDICATE_VERBS = new Set(
+	"is are was were has have had does do did suppresses silences ignores disables bypasses exempts skips uses adds keeps kept mentions".split(
+		" ",
+	),
 );
+const SUPPRESSION_VERBS = new Set([
+	...CLAUSE_PREDICATE_VERBS,
+	..."suppress suppressed silence silenced ignore ignored disable disabled bypass bypassed exempt exempted skipped use add keep mention".split(
+		" ",
+	),
+]);
 const RELATIVE_STOP_WORDS = new Set([
 	...SUPPRESSION_VERBS,
 	...(
@@ -533,7 +537,12 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 							end = pendingEnd;
 							if (awaitingVerbAfterExt) break;
 						}
-						if (!awaitingVerbAfterExt && count < 6 && nextTrimmed.length === nextRaw.length) {
+						if (
+							!CLAUSE_PREDICATE_VERBS.has(nextLower) &&
+							!awaitingVerbAfterExt &&
+							count < 6 &&
+							nextTrimmed.length === nextRaw.length
+						) {
 							sawVerb = true;
 							sawNonVerbAfterVerb = false;
 							cursor = nextStart + nextRaw.length;

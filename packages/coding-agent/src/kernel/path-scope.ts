@@ -199,23 +199,186 @@ export function checkPathScope(scope: PathScope, targetPath: string): PathScopeD
 	};
 }
 
+/**
+ * Anchor a relative path to `baseDir` without collapsing `..` before symlink resolution.
+ * Preserves the exact sequence of components so `realpathSync.native` walks symlinks honestly.
+ */
+export function anchorPathWithoutCollapsingDotDot(
+	baseDir: string,
+	rawPath: string,
+	platform: NodeJS.Platform = process.platform,
+): string | undefined {
+	if (!rawPath || /[\0\r\n]/.test(rawPath)) return undefined;
+	if (platform === "win32") {
+		if (/^[a-zA-Z]:(?![\\/])/.test(rawPath)) return undefined;
+		if (/^[a-zA-Z]:[\\/]/.test(rawPath) || rawPath.startsWith("\\\\") || rawPath.startsWith("//")) return rawPath;
+		if (rawPath.startsWith("\\") || rawPath.startsWith("/")) {
+			const drive = /^([a-zA-Z]:)/.exec(baseDir)?.[1];
+			return drive ? `${drive}${rawPath}` : undefined;
+		}
+		if (!baseDir || /[\0\r\n]/.test(baseDir)) return undefined;
+		const trimmedBase = baseDir.endsWith("\\") || baseDir.endsWith("/") ? baseDir : `${baseDir}\\`;
+		return `${trimmedBase}${rawPath}`;
+	}
+	if (rawPath.startsWith("/")) return rawPath;
+	if (!baseDir || /[\0\r\n]/.test(baseDir)) return undefined;
+	const trimmedBase = baseDir.endsWith("/") ? baseDir : `${baseDir}/`;
+	return `${trimmedBase}${rawPath}`;
+}
+
+export function resolveAnchoredRealpathSync(baseDir: string, rawPath: string): string | undefined {
+	const anchored = anchorPathWithoutCollapsingDotDot(baseDir, rawPath);
+	if (!anchored) return undefined;
+	try {
+		return fs.realpathSync.native(anchored);
+	} catch {
+		return undefined;
+	}
+}
+
+function probeEntryLstat(target: string): { present: false } | { present: true; stat?: fs.Stats } {
+	try {
+		const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+		return stat === undefined ? { present: false } : { present: true, stat };
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException)?.code;
+		return code === "ENOENT" || code === "ENOTDIR" ? { present: false } : { present: true };
+	}
+}
+
+function isRealDirectorySync(dir: string): boolean {
+	try {
+		return fs.statSync(dir).isDirectory();
+	} catch {
+		return false;
+	}
+}
+
+function resolveGitPointerDirSync(baseDir: string, rawPointer: string, preserveBase: boolean): string | undefined {
+	const physical = resolveAnchoredRealpathSync(baseDir, rawPointer);
+	if (!physical || !isRealDirectorySync(physical)) return undefined;
+	if (!preserveBase) return physical;
+	const lexical = path.resolve(baseDir, rawPointer);
+	try {
+		if (fs.realpathSync.native(lexical) === physical) return lexical;
+	} catch {}
+	return physical;
+}
+
+function readGitMarkerDirSync(root: string, marker: string, preserveBase: boolean): string | undefined {
+	try {
+		const stat = fs.statSync(marker);
+		if (stat.isDirectory()) return preserveBase ? marker : fs.realpathSync.native(marker);
+		if (stat.isFile()) {
+			const content = readBoundedRegularTextSync(marker, 8192)?.replace(/(?:\r?\n)+$/u, "");
+			if (!content || /[\r\n\0]/.test(content)) return undefined;
+			const pointer = /^gitdir:\s*(.+?)\s*$/iu.exec(content)?.[1];
+			return pointer ? resolveGitPointerDirSync(root, pointer, preserveBase) : undefined;
+		}
+	} catch {
+		return undefined;
+	}
+	return undefined;
+}
+
+type CommonDirEntry =
+	| { readonly status: "absent" }
+	| { readonly status: "invalid" }
+	| { readonly status: "valid"; readonly commonDir: string; readonly pointerFile: string };
+
+function readCommonDirEntrySync(gitDir: string, preserveBase: boolean): CommonDirEntry {
+	const pointerFile = path.join(gitDir, "commondir");
+	const entry = probeEntryLstat(pointerFile);
+	if (!entry.present) return { status: "absent" };
+	if (!entry.stat) return { status: "invalid" };
+	const rawCommon = readBoundedRegularTextSync(pointerFile, 8192)?.replace(/(?:\r?\n)+$/u, "");
+	if (!rawCommon || /[\r\n\0]/.test(rawCommon)) return { status: "invalid" };
+	const trimmed = rawCommon.trim();
+	if (!trimmed) return { status: "invalid" };
+	const commonDir = resolveGitPointerDirSync(gitDir, trimmed, preserveBase);
+	return commonDir ? { status: "valid", commonDir, pointerFile } : { status: "invalid" };
+}
+
+export function resolvePhysicalGitDirAtRootSync(
+	dir: string,
+	allowBare = false,
+): { readonly gitDir: string; readonly commonDir: string; readonly commonDirPointerFile?: string } | undefined {
+	let physicalRoot: string;
+	try {
+		physicalRoot = fs.realpathSync.native(dir);
+	} catch {
+		return undefined;
+	}
+	if (!isRealDirectorySync(physicalRoot)) return undefined;
+	const marker = path.join(physicalRoot, ".git");
+	const entry = probeEntryLstat(marker);
+	let gitDir: string | undefined;
+	if (entry.present) {
+		if (!entry.stat) return undefined;
+		gitDir = readGitMarkerDirSync(physicalRoot, marker, false);
+	} else if (allowBare) {
+		gitDir = physicalRoot;
+	} else {
+		return undefined;
+	}
+	if (!gitDir || !isRealDirectorySync(gitDir)) return undefined;
+	const common = readCommonDirEntrySync(gitDir, false);
+	if (common.status === "invalid") return undefined;
+	const commonDir = common.status === "valid" ? common.commonDir : gitDir;
+	return {
+		gitDir,
+		commonDir,
+		...(common.status === "valid" ? { commonDirPointerFile: common.pointerFile } : {}),
+	};
+}
+
+export type PhysicalGitMetadataResult =
+	| { readonly status: "absent" }
+	| { readonly status: "invalid"; readonly root: string }
+	| {
+			readonly status: "valid";
+			readonly root: string;
+			readonly gitDir: string;
+			readonly commonDir: string;
+			readonly commonDirPointerFile?: string;
+	  };
+
+export function resolvePhysicalGitMetadataSync(cwd: string): PhysicalGitMetadataResult {
+	let root: string;
+	try {
+		root = fs.realpathSync.native(path.resolve(cwd));
+	} catch {
+		return { status: "invalid", root: path.resolve(cwd) };
+	}
+	while (true) {
+		const marker = path.join(root, ".git");
+		const entry = probeEntryLstat(marker);
+		if (entry.present) {
+			const resolved = entry.stat ? resolvePhysicalGitDirAtRootSync(root, false) : undefined;
+			if (!resolved) return { status: "invalid", root };
+			return {
+				status: "valid",
+				root,
+				gitDir: resolved.gitDir,
+				commonDir: resolved.commonDir,
+				...(resolved.commonDirPointerFile ? { commonDirPointerFile: resolved.commonDirPointerFile } : {}),
+			};
+		}
+		const parent = path.dirname(root);
+		if (parent === root) return { status: "absent" };
+		root = parent;
+	}
+}
+
 /** Scope checks stop at the nearest marker. Remote policy historically skips unreadable markers. */
 export function findRepositoryGitDirectory(cwd: string, policy: "boundary" | "readable") {
 	let root = path.resolve(cwd);
 	while (true) {
 		const marker = path.join(root, ".git");
-		if (fs.existsSync(marker)) {
-			try {
-				const stat = fs.statSync(marker);
-				if (stat.isDirectory()) return { root, gitDir: marker };
-				if (stat.isFile()) {
-					const content = readBoundedRegularTextSync(marker, 8192);
-					const pointer = content?.match(/^gitdir:\s*(.+?)\s*$/im)?.[1]?.trim();
-					if (pointer) return { root, gitDir: path.resolve(root, pointer) };
-				}
-			} catch {
-				// The caller's discovery policy decides whether to continue above this marker.
-			}
+		const entry = probeEntryLstat(marker);
+		if (entry.present) {
+			const gitDir = entry.stat ? readGitMarkerDirSync(root, marker, true) : undefined;
+			if (gitDir) return { root, gitDir };
 			if (policy === "boundary") return { root, gitDir: undefined };
 		}
 		const parent = path.dirname(root);
@@ -224,12 +387,10 @@ export function findRepositoryGitDirectory(cwd: string, policy: "boundary" | "re
 	}
 }
 
-/** Only linked worktrees have a separate common directory. Resolve its pointer relative to the worktree admin dir. */
+/** Read a gitdir's `commondir` pointer relative to `gitDir`; returns undefined when absent or invalid. */
 export function readCommonGitDir(gitDir: string): string | undefined {
-	const file = path.join(gitDir, "commondir");
-	if (!fs.existsSync(file)) return undefined;
-	const pointer = readBoundedRegularTextSync(file, 8192)?.trim();
-	return pointer ? path.resolve(gitDir, pointer) : undefined;
+	const common = readCommonDirEntrySync(gitDir, true);
+	return common.status === "valid" ? common.commonDir : undefined;
 }
 
 export function findRepositoryGitPaths(
@@ -239,12 +400,10 @@ export function findRepositoryGitPaths(
 	if (!found) return undefined;
 	const { root, gitDir } = found;
 	if (!gitDir) return { root, gitDirs: [] };
-	try {
-		const commonDir = gitDir === path.join(root, ".git") ? gitDir : (readCommonGitDir(gitDir) ?? gitDir);
-		return { root, gitDirs: commonDir === gitDir ? [gitDir] : [gitDir, commonDir], commonDir };
-	} catch {
-		return { root, gitDirs: [] };
-	}
+	const common = readCommonDirEntrySync(gitDir, true);
+	if (common.status === "invalid") return { root, gitDirs: [] };
+	const commonDir = common.status === "valid" ? common.commonDir : gitDir;
+	return { root, gitDirs: commonDir === gitDir ? [gitDir] : [gitDir, commonDir], commonDir };
 }
 
 export function resolveReviewPath(relBase: string, rawPath: string): string {

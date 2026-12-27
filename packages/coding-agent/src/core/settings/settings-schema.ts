@@ -543,6 +543,10 @@ export interface ResourceProfileFilterSettings {
 	block?: string[];
 }
 export type ResourceProfileSettings = Partial<Record<ResourceProfileKind, ResourceProfileFilterSettings>>;
+export interface ResourceProfileLookupOptions {
+	includeDiscovered?: boolean;
+	discoveredDefinitions?: Record<string, ResourceProfileSettings>;
+}
 export type DisabledResourcesSettings = Partial<Record<ResourceProfileKind, string[]>>;
 export interface ToolRepairSettings {
 	teach?: boolean;

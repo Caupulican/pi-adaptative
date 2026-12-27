@@ -47,7 +47,6 @@ export interface ChannelTurnOriginInput {
 	readonly ref?: string;
 	readonly text?: string;
 }
-
 /** Structural shape returned by {@link recordedMessageOrigin} (matches `SendUserMessageOrigin`). */
 export interface RecordedMessageOrigin {
 	channel: string;
@@ -56,14 +55,12 @@ export interface RecordedMessageOrigin {
 	text: string;
 	ref?: string;
 }
-
 /** Structural shape of an owner-channel origin accepted by {@link ownerChannelTurnOrigin}. */
 export interface OwnerChannelOriginRef {
 	readonly channel: string;
 	readonly ref: string;
 	readonly routineRef?: string;
 }
-
 /** Host-owned custom types, prefixes, and tool names supplied lazily by `core/turn-origin.ts`. */
 export interface TurnOriginHostClassification {
 	readonly hostEventCustomType: string;
@@ -78,16 +75,13 @@ export interface TurnOriginHostClassification {
 	readonly reservedCustomTypePrefixes: readonly string[];
 	readonly reservedToolNames: ReadonlySet<string>;
 }
-
 let hostClassificationProvider: (() => TurnOriginHostClassification) | undefined;
 let cachedHostClassification: TurnOriginHostClassification | undefined;
-
 /** Register the lazy host classification provider used for custom-message origins and reserved names. */
 export function registerTurnOriginHostClassification(provider: () => TurnOriginHostClassification): void {
 	hostClassificationProvider = provider;
 	cachedHostClassification = undefined;
 }
-
 function requireHostClassification(): TurnOriginHostClassification {
 	if (!hostClassificationProvider) {
 		throw new Error(
@@ -97,7 +91,6 @@ function requireHostClassification(): TurnOriginHostClassification {
 	cachedHostClassification ??= hostClassificationProvider();
 	return cachedHostClassification;
 }
-
 /** The origin of a third party's words an extension delivers: a peer agent on the chat mesh, or another channel. A channel that cannot name a record (one restored from a record written before the boundary checked it) is unreadable, and an unreadable origin is third-party like any other. An origin the host minted for words it delivers itself (`recordedMessageOrigin`) names the record it was minted with. */
 export function channelTurnOrigin(origin: ChannelTurnOriginInput): TurnOriginRecord {
 	const minted = MINTED_ORIGINS.get(origin);
@@ -116,10 +109,8 @@ export function channelTurnOrigin(origin: ChannelTurnOriginInput): TurnOriginRec
 		}) ?? UNREADABLE_TURN_ORIGIN
 	);
 }
-
 /** The records the host minted, by the origin object it handed to the session; a copy of one is a channel's third party. */
 const MINTED_ORIGINS = new WeakMap<object, TurnOriginRecord>();
-
 /** The message origin the host gives a session with words whose origin it records itself (an agent's mail, a routine's prompt to a bot): the session stamps the turn with `record`, which must name the channel the words arrive on, and shows the owner `record.shown`. Only the host holds the object it returns, and nothing else can mint one; a copy of it (a queued input restored after a restart) reads as the channel's third party, so a lost mint never gains authority. */
 export function recordedMessageOrigin(record: TurnOriginRecord): RecordedMessageOrigin {
 	const parsed = parseTurnOriginRecord(record);
@@ -134,7 +125,6 @@ export function recordedMessageOrigin(record: TurnOriginRecord): RecordedMessage
 	MINTED_ORIGINS.set(minted, parsed);
 	return minted;
 }
-
 /** The kinds of input from outside a session's own work, words or a wake: each opens a bot's spend window (`bot-spend-window.ts`), and a mail a session sends counts its chain from the last of them it was given. */
 const OUTSIDE_INPUT_KINDS: ReadonlySet<TurnOriginKind> = new Set<TurnOriginKind>([
 	"owner-typed",
@@ -150,7 +140,6 @@ const OUTSIDE_INPUT_KINDS: ReadonlySet<TurnOriginKind> = new Set<TurnOriginKind>
 export function isOutsideInputKind(kind: TurnOriginKind): boolean {
 	return OUTSIDE_INPUT_KINDS.has(kind);
 }
-
 /** The channel an agent's mail arrives on. */
 export const AGENT_MAIL_CHANNEL = "bot-mail";
 
@@ -163,7 +152,6 @@ export interface AgentMailOrigin {
 	/** A third party's words reached the turn that wrote it: the mail is that third party's too. */
 	readonly thirdParty: boolean;
 }
-
 /** The record a mail's turn is stamped with: `agent-mail` (the owner's automation, never the owner's words), or, for mail a third party's words reached, an `inbound-channel` record that keeps its sender and its place in the chain. */
 export function agentMailTurnOrigin(mail: AgentMailOrigin): TurnOriginRecord {
 	const record = parseTurnOriginRecord({
@@ -179,12 +167,10 @@ export function agentMailTurnOrigin(mail: AgentMailOrigin): TurnOriginRecord {
 	if (!record) throw new TypeError("A mail's turn origin is invalid.");
 	return record;
 }
-
 /** Whether an input's origin carries a third party's words: every origin but one the host minted for its own mail. */
 export function isThirdPartyWords(origin: ChannelTurnOriginInput | undefined): boolean {
 	return origin !== undefined && channelTurnOrigin(origin).thirdParty === true;
 }
-
 /** The origin of the owner's words delivered from a verified owner channel. Only the channels core mints it (through `OwnerChannelDelivery`); an extension's message shape cannot express it. A record that does not parse is unreadable, and an unreadable origin is third-party, so a mistake here never gains authority. */
 export function ownerChannelTurnOrigin(origin: OwnerChannelOriginRef): TurnOriginRecord {
 	return (
@@ -198,7 +184,6 @@ export function ownerChannelTurnOrigin(origin: OwnerChannelOriginRef): TurnOrigi
 		}) ?? UNREADABLE_TURN_ORIGIN
 	);
 }
-
 /** Keep direct and queued messages subject to the same stamp conflict checks. */
 export function stampChannelInput(
 	message: AgentMessage,
@@ -208,7 +193,6 @@ export function stampChannelInput(
 	if (origin) stampTurnOrigin(message, channelTurnOrigin(origin));
 	if (owner) stampTurnOrigin(message, ownerChannelTurnOrigin(owner));
 }
-
 /** Why `origin` is not a `SendUserMessageOrigin` the session can carry, or undefined when it is one. Checked where an extension hands a message in (`PromptSubmissionController.prompt`), so the message is refused there and never queued. */
 export function sendUserMessageOriginError(origin: unknown): string | undefined {
 	if (!isRecordObject(origin)) return "origin must be an object";
@@ -224,7 +208,6 @@ export function sendUserMessageOriginError(origin: unknown): string | undefined 
 		return `origin.ref must be a non-empty string of at most ${MAX_TURN_ORIGIN_REF_CHARS} characters`;
 	return undefined;
 }
-
 /** The origin a custom message names, read from its own details: a delivered parent input keeps them under the ledger's wrapper (`{ parentInput, originalDetails }`, `parentInputMessage`), on the live message and its entry alike, so the wrapper is opened first. */
 function customTurnOrigin(customType: string, wrapped: unknown): TurnOriginRecord {
 	const host = requireHostClassification();
@@ -251,7 +234,6 @@ function customTurnOrigin(customType: string, wrapped: unknown): TurnOriginRecor
 		? { v: 1, k: "worker-result", thirdParty: true }
 		: { v: 1, k: "worker-result" };
 }
-
 /** The origin a user message's identities name, the one rule for a live message and a persisted entry alike: its origin stamp, else its worker-control identity, else the owner input it delivers. A user message with none of them (a hidden internal turn, or an entry written before inputs carried an identity) names nobody: `undefined`, never the owner's typed words. */
 function userTurnOrigin(
 	stamped: TurnOriginRecord | undefined,
@@ -267,14 +249,12 @@ function userTurnOrigin(
 	if (isHostInputId(inputId)) return { v: 1, k: "harness" };
 	return { v: 1, k: isOwnerSpokenInputId(inputId) ? "owner-typed" : "extension-message" };
 }
-
 /** The origin of a message that can open or steer a turn; `undefined` for an answer, a tool result or a summary. */
 export function turnOriginOf(message: AgentMessage): TurnOriginRecord | undefined {
 	if (message.role === "custom") return customTurnOrigin(message.customType, message.details);
 	if (message.role !== "user") return undefined;
 	return userTurnOrigin(turnOriginStampOf(message), workerControlOf(message), ownerInputIdOf(message));
 }
-
 /** The origin of a persisted entry, read from the fields it was written with (the same rule as `turnOriginOf`, which reads the stamps a rebuilt context restores from those fields). A record that does not parse is third-party. */
 export function entryTurnOrigin(entry: SessionEntry): TurnOriginRecord | undefined {
 	if (entry.type === "custom_message") return customTurnOrigin(entry.customType, entry.details);
@@ -287,13 +267,11 @@ export function entryTurnOrigin(entry: SessionEntry): TurnOriginRecord | undefin
 		entry.ownerInputId,
 	);
 }
-
 /** The two kernel planner transient kinds writable through the extension API before provenance was recorded. */
 export const KERNEL_PLANNER_CUSTOM_TYPES: ReadonlySet<string> = new Set([
 	TOOL_FAILURE_LEDGER_TRANSIENT_KIND,
 	VERIFICATION_OBLIGATION_TRANSIENT_KIND,
 ]);
-
 /** Before the planner recorded its provenance, its two kernel type names were also writable through the extension API. */
 export function isHostContextEntry(entry: SessionEntry): boolean {
 	return (
@@ -307,13 +285,11 @@ export function isHostContextEntry(entry: SessionEntry): boolean {
 				classifyTransientRecord(entry.content, entry.details).transient))
 	);
 }
-
 /** Refuses an extension's record under a host-reserved custom type with a plain error that names the type. Nothing is written when it throws. The extension API's write paths call it (`sendMessage`, `appendEntry`, a handler's replacement message), and so does the session manager an extension's `newSession` setup receives (`extensionSetupSessionManager`). */
 export function assertExtensionCustomType(customType: string): void {
 	if (isHostReservedCustomType(customType))
 		throw new Error(`Custom type "${customType}" is reserved by the host; an extension cannot send or record it.`);
 }
-
 /** Whether the host reserves a custom type: one of the listed types, or one of a family the host names by prefix (each loaded skill's record is its own type, `active_skill_context:<name>`). */
 export function isHostReservedCustomType(customType: string): boolean {
 	const host = requireHostClassification();
@@ -322,20 +298,17 @@ export function isHostReservedCustomType(customType: string): boolean {
 		host.reservedCustomTypePrefixes.some((prefix) => customType.startsWith(prefix))
 	);
 }
-
 /** The refusal of an extension's tool under a host proof tool's name (the goal tools), or undefined when the name is free. The proof sheet a tool result carries is read by its tool name, so the name is the host's; the same refusal covers a registered tool and a manifest's lazy tool, since each takes the registry slot of the name it carries. */
 export function extensionToolNameError(name: string): string | undefined {
 	return requireHostClassification().reservedToolNames.has(name)
 		? `Tool name "${name}" is reserved by the host; an extension cannot register a tool under it.`
 		: undefined;
 }
-
 /** Refuses an extension's tool under a host-reserved name with the plain error of {@link extensionToolNameError}. */
 export function assertExtensionToolName(name: string): void {
 	const error = extensionToolNameError(name);
 	if (error !== undefined) throw new Error(error);
 }
-
 /** Whether a handler's replacement returns a custom message unchanged: the same custom type, content, display and details. A host message returned that way is still the host's; any other change to a reserved message is refused. */
 export function isUnchangedCustomMessage(original: AgentMessage, replacement: AgentMessage): boolean {
 	return (
@@ -347,7 +320,6 @@ export function isUnchangedCustomMessage(original: AgentMessage, replacement: Ag
 		isDeepStrictEqual(original.details, replacement.details)
 	);
 }
-
 /** Where the stamped part of a branch begins: the index of its first entry that carries an owner input id, an origin stamp or a worker-control stamp, or the branch length when none does. An entry before it was written before inputs carried identities. */
 export function stampedHistoryStart(branch: readonly SessionEntry[]): number {
 	const index = branch.findIndex(
@@ -357,7 +329,6 @@ export function stampedHistoryStart(branch: readonly SessionEntry[]): number {
 	);
 	return index < 0 ? branch.length : index;
 }
-
 /** The owner's own words at `index` of a branch whose stamped part starts at `stampedStart` (see {@link stampedHistoryStart}): a user message whose origin is owner-typed or owner-channel. A user message that carries no identity at all counts as the owner's typed words only in the legacy prefix, before the stamped part, where the owner typed it before inputs carried an identity; after that point it is no one's words. Every other entry yields undefined. Shared by every reader of owner evidence on a branch. */
 export function ownerOriginKind(
 	entry: SessionEntry,
@@ -369,7 +340,6 @@ export function ownerOriginKind(
 	if (origin === undefined) return index < stampedStart ? "owner-typed" : undefined;
 	return isOwnerTurnOrigin(origin) ? origin.k : undefined;
 }
-
 /** Keep the original branch positions and stamp boundary even when looking up a single quote. */
 export function* ownerMessagesNewestFirst(branch: readonly SessionEntry[], entryId?: string) {
 	const stampedStart = stampedHistoryStart(branch);
@@ -381,7 +351,6 @@ export function* ownerMessagesNewestFirst(branch: readonly SessionEntry[], entry
 			yield { index, id: entry.id, content: entry.message.content };
 	}
 }
-
 /** The extension's message once its custom type is checked (see {@link assertExtensionCustomType}). */
 export function checkedExtensionMessage<T extends { readonly customType: string }>(message: T): T {
 	assertExtensionCustomType(message.customType);
@@ -391,7 +360,6 @@ export function checkedExtensionMessage<T extends { readonly customType: string 
 export function isThirdPartyOrigin(origin: TurnOriginRecord | undefined): boolean {
 	return origin?.thirdParty === true;
 }
-
 /** The owner's words from a verified owner channel (a phone), which are not a third party's and not typed at the terminal. */
 export function isRemoteOwnerOrigin(origin: TurnOriginRecord | undefined): boolean {
 	return origin?.k === "owner-channel";
@@ -400,25 +368,20 @@ export function isRemoteOwnerOrigin(origin: TurnOriginRecord | undefined): boole
 export function matchesOwnerBatch(origin: TurnOriginRecord | undefined, channel: string, ref: string): boolean {
 	return origin !== undefined && isRemoteOwnerOrigin(origin) && origin.channel === channel && origin.ref === ref;
 }
-
 /** The authority a decisive origin gives a run (`RunTurnOrigin`); no decisive origin is the owner's. */
 export function turnAuthorityOf(origin: TurnOriginRecord | undefined): TurnAuthority {
 	if (isThirdPartyOrigin(origin)) return "third-party";
 	return isRemoteOwnerOrigin(origin) ? "remote-owner" : "owner";
 }
-
 const TURN_AUTHORITY_RANK: Readonly<Record<TurnAuthority, number>> = { "third-party": 0, "remote-owner": 1, owner: 2 };
-
 /** Whether a turn of authority `caller` reaches what a turn of authority `armed` made: its own standing or below. An owner's turn reaches everything; one an owner channel opened reaches its own and a third party's; a third party's only its own. */
 export function turnAuthorityCovers(caller: TurnAuthority, armed: TurnAuthority): boolean {
 	return TURN_AUTHORITY_RANK[armed] <= TURN_AUTHORITY_RANK[caller];
 }
-
 /** The owner's typed words, the owner's words from a verified owner channel, and a third party's words decide a run's authority; the owner's automation does not. */
 export function isDecisiveOrigin(origin: TurnOriginRecord): boolean {
 	return origin.thirdParty === true || origin.k === "owner-typed" || origin.k === "owner-channel";
 }
-
 /** An addressed input can replace a delivery even when it does not decide the run's authority. */
 export function isAddressedInput(
 	role: AgentMessage["role"] | undefined,
@@ -426,11 +389,9 @@ export function isAddressedInput(
 ): boolean {
 	return role === "user" || (origin !== undefined && isDecisiveOrigin(origin));
 }
-
 /** The session reader needed to recognize deliveries already given on its current branch. */
 type TurnRefBranch = Pick<SessionManager, "getLeafEntry" | "getEntryCount" | "getEntry">;
 const branchRefs = new WeakMap<TurnRefBranch, { leaf: SessionEntry | undefined; refs: Set<string> }>();
-
 /** Index the current branch once. On appends only the suffix is visited. A switch or reload replaces the set. */
 export function branchHoldsTurnRef(manager: TurnRefBranch, ref: string): boolean {
 	const leaf = manager.getLeafEntry();
@@ -452,17 +413,14 @@ export function branchHoldsTurnRef(manager: TurnRefBranch, ref: string): boolean
 	branchRefs.set(manager, { leaf, refs });
 	return refs.has(ref);
 }
-
 function decisiveEntryOrigin(entry: SessionEntry | undefined): TurnOriginRecord | undefined {
 	const origin = entry && entryTurnOrigin(entry);
 	return origin && isDecisiveOrigin(origin) ? origin : undefined;
 }
-
 const decisiveHeads = new WeakMap<
 	TurnRefBranch,
 	{ leaf: SessionEntry | undefined; origin: TurnOriginRecord | undefined }
 >();
-
 /** The authority a new turn inherits. Ordinary appends need only the suffix; a switch follows its own ancestry. */
 export function latestBranchOrigin(manager: TurnRefBranch): TurnOriginRecord | undefined {
 	const leaf = manager.getLeafEntry();
@@ -480,7 +438,6 @@ export function latestBranchOrigin(manager: TurnRefBranch): TurnOriginRecord | u
 	decisiveHeads.set(manager, { leaf, origin });
 	return origin;
 }
-
 /** The latest entry of `branch` (root to leaf) whose origin decides a run's authority, with that origin. */
 export function latestDecisiveEntry(
 	branch: readonly SessionEntry[],
@@ -493,7 +450,6 @@ export function latestDecisiveEntry(
 	}
 	return undefined;
 }
-
 /** The run in progress as an owner's approval reads it: its decisive origin, and whether a message the run itself took in set it (`decidedInRun`), rather than the branch it extends (a continuation, a wake, a routine delivery inherits it). */
 export interface LiveRunOrigin {
 	readonly origin: TurnOriginRecord;
@@ -501,7 +457,6 @@ export interface LiveRunOrigin {
 	/** Whether `origin` was explicitly passed to `begin()` (e.g. a restored wake), not read as an ambient branch fallback. */
 	readonly explicitlyInherited?: boolean;
 }
-
 /** The authority of the foreground run in progress. The owner's typed words, the owner's words from a verified owner channel and a third party's words decide it, the latest of them on the session branch wins: a peer's message makes the run third-party, the owner's words after it give it back (typed words as the owner, a phone message as the remote owner). The owner's own automation (routines, CI, workers, goal continuations, notices, extensions) never decides: a run it opens or continues answers whoever the branch last answered, so a goal continuation or a wake after a peer's run stays third-party until the owner types. Outside a run, and on a branch nobody decisive wrote, the authority is the owner's. */
 interface RunTurnOriginState {
 	latest: TurnOriginRecord | undefined;
@@ -509,7 +464,6 @@ interface RunTurnOriginState {
 	decidedInRun: boolean;
 	explicitlyInherited: boolean;
 }
-
 function applyNoteToState(state: RunTurnOriginState, message: AgentMessage): void {
 	const origin = turnOriginOf(message);
 	if (isAddressedInput(message.role, origin)) state.addressedRef = origin?.ref;
@@ -533,7 +487,6 @@ export class RunTurnOrigin {
 	private openedWith: readonly AgentMessage[] = [];
 	private beginSnapshot: Readonly<RunTurnOriginState> | undefined;
 	private noteHistory: AgentMessage[] = [];
-
 	/** A run starts from the session branch it extends (every entry mode alike: a prompt, a committed turn, a continuation), read back to its latest decisive entry. Entries keep their identities through compaction, so a summarized history still names who it last answered. The messages that open the run are then noted in order. */
 	begin(opening: readonly AgentMessage[], inherited: TurnOriginRecord | undefined, explicitlyInherited = false): void {
 		this.active = true;
@@ -551,20 +504,17 @@ export class RunTurnOrigin {
 		for (const message of opening) this.note(message);
 		this.openedWith = [...opening];
 	}
-
 	private assignState(state: Readonly<RunTurnOriginState>): void {
 		this.latest = state.latest;
 		this.addressedRef = state.addressedRef;
 		this.decidedInRun = state.decidedInRun;
 		this.explicitlyInherited = state.explicitlyInherited;
 	}
-
 	private replayNotes(notes: readonly AgentMessage[]): RunTurnOriginState {
 		const state: RunTurnOriginState = { ...this.beginSnapshot! };
 		for (const entry of notes) applyNoteToState(state, entry);
 		return state;
 	}
-
 	/** A message the running agent took into its context (a steer, a follow-up, a delivered next-turn message) or wrote (its end): the run's opening messages have all ended once any message of the run has. */
 	note(message: AgentMessage): void {
 		this.openedWith = [];
@@ -579,7 +529,6 @@ export class RunTurnOrigin {
 		applyNoteToState(state, message);
 		this.assignState(state);
 	}
-
 	/** Retracts a previously noted message (e.g. a refused owner-channel message withdrawn during `message_end`) and replays surviving notes from the initial `begin` state so earlier live origins are preserved cleanly. When `requireSurvivingLive` is given, peels any trailing revoked `owner-channel` notes and refuses retraction without mutating state if no live decisive run origin remains. */
 	retract(message: AgentMessage, requireSurvivingLive?: (origin: TurnOriginRecord) => boolean): boolean {
 		if (!this.active || !this.beginSnapshot) return false;
@@ -610,7 +559,6 @@ export class RunTurnOrigin {
 		this.assignState(state);
 		return true;
 	}
-
 	end(): void {
 		this.active = false;
 		this.addressedRef = undefined;
@@ -621,12 +569,10 @@ export class RunTurnOrigin {
 		this.beginSnapshot = undefined;
 		this.noteHistory = [];
 	}
-
 	/** The messages the first run of the submission in progress opens with, from its `begin` until the first message of the run ends: at that run's start, the input it answers before the transcript holds it (a prompt's messages, or a committed input, already the transcript's tail). None for a continuation, which runs from the transcript's tail, and none for any later run of the submission. */
 	opening(): readonly AgentMessage[] {
 		return this.openedWith;
 	}
-
 	/** The run in progress with its decisive origin and whether the run decided it; undefined when there is none. */
 	live(): LiveRunOrigin | undefined {
 		return this.latest === undefined
@@ -637,12 +583,10 @@ export class RunTurnOrigin {
 					...(this.explicitlyInherited ? { explicitlyInherited: true } : {}),
 				};
 	}
-
 	/** True while a run is in progress (between `begin` and `end`). */
 	isActive(): boolean {
 		return this.active;
 	}
-
 	/** True when an active run has already noted a message whose origin matches `predicate`. */
 	hasActiveNoteMatching(predicate: (origin: TurnOriginRecord) => boolean): boolean {
 		if (!this.active) return false;
@@ -651,7 +595,6 @@ export class RunTurnOrigin {
 			return origin !== undefined && predicate(origin);
 		});
 	}
-
 	/** True when filtering out dead owner-channel notes leaves a live decisive origin governing the active run. */
 	hasSurvivingLiveOwner(isOwnerChannelLive: (origin: TurnOriginRecord) => boolean): boolean {
 		if (!this.active || !this.beginSnapshot) return false;
@@ -666,28 +609,23 @@ export class RunTurnOrigin {
 			(state.latest.k !== "owner-channel" || isOwnerChannelLive(state.latest))
 		);
 	}
-
 	/** A bot-task stop matches this delivery across tool calls and loses it when another user's input takes over. */
 	deliveryRef(): string | undefined {
 		return this.addressedRef;
 	}
-
 	/** The decisive origin of the run in progress, if any. */
 	origin(): TurnOriginRecord | undefined {
 		return this.latest;
 	}
-
 	authority(): TurnAuthority {
 		return turnAuthorityOf(this.latest);
 	}
 }
-
 /** Paired optional repeatable authorization predicate and governing turn origin for resumed/postflight runs. */
 export interface RunAuthorizationScope {
 	readonly isAuthorized?: () => boolean;
 	readonly origin?: TurnOriginRecord;
 }
-
 /** Whether the foreground run's current governing origin or nondecisive caller scope authorizes dispatch/retry. */
 export function isForegroundOriginAuthorized(
 	live: LiveRunOrigin | undefined,
@@ -701,9 +639,7 @@ export function isForegroundOriginAuthorized(
 	}
 	return callerAuthorized?.() !== false;
 }
-
 const GREETING_TEXT_RE = /^(?:hi|hello|hey|oi|olá|ola|bom dia|boa tarde|boa noite)[!.\s]*$/iu;
-
 /** Whether `text` is a standalone greeting carrying conversation context without a task request. */
 export function isGreetingText(text: string): boolean {
 	return GREETING_TEXT_RE.test(text.trim());

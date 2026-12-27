@@ -1797,6 +1797,8 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			"bash -o allexport -c 'X=/home/me/data; sh -c '\\''rm -f \"${X:-/tmp/safe}\"'\\'''",
 			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
 			"SHELLOPTS=allexport bash -c 'X=/home/me/data; sh -c '\\''rm -f \"${X:-/tmp/safe}\"'\\'''",
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			"SHELLOPTS=allexport bash +a -c 'X=/home/me/data; sh -c '\\''rm -f \"${X:-/tmp/safe}\"'\\'''",
 		]) {
 			expect(classes(command), command).toContain("destructive.fs");
 		}
@@ -1805,7 +1807,7 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
 			"bash -ac 'X=/tmp/safe; sh -c '\\''rm -f \"${X:-/home/me/data}\"'\\'''",
 			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
-			"SHELLOPTS=allexport bash +a -c 'X=/home/me/data; sh -c '\\''rm -f \"${X:-/tmp/safe}\"'\\'''",
+			"SHELLOPTS=allexport bash +a -c 'unset X; X=/home/me/data; sh -c '\\''rm -f \"${X:-/tmp/safe}\"'\\'''",
 			"ENV=prod sh -c 'echo hi'",
 		]) {
 			expect(classify(command), command).toEqual([]);
@@ -1829,6 +1831,130 @@ describe("repo-tier base-directory rules and owner grants", () => {
 		} finally {
 			rmSync(linkHost, { recursive: true, force: true });
 			rmSync(extHost, { recursive: true, force: true });
+		}
+	});
+
+	it("Round 23: enforces source-order expansion mutations, mapfile/arith indirection, BASH_ENV, PWD, and for ((...))", () => {
+		const repoCwd = process.cwd();
+		const classify = (command: string, effectiveCwd = repoCwd) =>
+			classifyTier1BoundaryOperations({
+				toolName: "bash",
+				args: { command },
+				cwd: effectiveCwd,
+				scopeCwd: repoCwd,
+				repoTier: "personal",
+			});
+		const classes = (command: string, effectiveCwd = repoCwd) =>
+			classify(command, effectiveCwd).map((op) => op.class);
+
+		// #7: Same-word source-order expansions, backticks, process subs, for, case, redirect, arith
+		for (const command of [
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'unset F; echo "${F:=--force}$(git push $F origin main)"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'unset F; echo "${F:=--force}`git push $F origin main`"',
+			"cat <(git push --force origin main)",
+			"tee >(git push --force origin main)",
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'unset F; for x in "${F:=--force}" "$(git push $F origin main)"; do :; done',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'unset F; case "${F:=--force}" in "$(git push $F origin main)") : ;; esac',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'unset F; echo hi > "${F:=--force}$(git push $F origin main)"',
+		]) {
+			expect(classes(command), command).toContain("git.publish");
+		}
+		for (const command of [
+			`F=/tmp/safe; echo "\${F:=$(echo '}')}"; rm -f "$F"`,
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'unset F; echo "${F:=/home/me/data}$(rm -f "$F")"',
+		]) {
+			expect(classes(command), command).toContain("destructive.fs");
+		}
+		expect(
+			classes(
+				'GIT_CONFIG_COUNT=0; echo "$((GIT_CONFIG_COUNT = 1))$(GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x)"',
+			),
+		).toContain("settings.authority");
+		// #7 benign ordering
+		for (const command of [
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'F=/tmp/safe; echo "$(rm -f "$F")" "${F:=/home/me/data}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'F=/tmp/safe; echo "$(echo "${F:=/home/me/data}")" "$F"',
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+
+		// #8: mapfile/readarray -C, let, $(( expr )), indirect arith, declare -i
+		for (const command of [
+			"mapfile -C 'rm -f' arr <<< x",
+			"X=/tmp/safe; mapfile -c 1 -C 'rm -f \"$X\"; X=/home/me/data' arr <<< x",
+		]) {
+			expect(classes(command), command).toContain("destructive.fs");
+		}
+		for (const command of [
+			"readarray -C 'git push --force' arr <<< x",
+			"a='b'; b='x[$(git push --force origin main)]'; let 'c = a'",
+			"a='b'; b='x[$(git push --force origin main)]'; echo $(( a + 1 ))",
+			"a='b'; b='x[$(git push --force origin main)]'; declare -i z=a",
+			"mapfile -c 1 -C 'git push $X origin main; X=--force' arr <<< x",
+		]) {
+			expect(classes(command), command).toContain("git.publish");
+		}
+		for (const command of [
+			'mapfile -C "$CB" arr <<< x',
+			'mapfile -C"$CB" arr <<< x',
+			"IFS=:; mapfile -C $CB arr <<< x",
+			"mapfile -c $N arr <<< x",
+			"declare -i z='GIT_CONFIG_COUNT=1'; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
+			"for ((i=0; i<1; i++)); do GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x; done",
+			"eval true; GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\" git commit -m x",
+		]) {
+			expect(classes(command), command).toContain("settings.authority");
+		}
+		// #8 benign
+		for (const command of [
+			"mapfile -C echo arr <<< x",
+			"mapfile -C '' arr <<< x",
+			"a=1; b=a; echo $(( b ))",
+			"i=0; echo $(( i++ )) $(( i++ ))",
+			"a=b; b=a; echo $(( a ))",
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+
+		// #9: BASH_ENV across bash invocations, env -i -C PWD, cd/OLDPWD, spoofed PWD
+		for (const command of [
+			"BASH_ENV=/tmp/hook.sh bash /dev/null",
+			"BASH_ENV=/tmp/hook.sh bash -s",
+			"BASH_ENV=/tmp/hook.sh caffeinate bash /dev/null",
+		]) {
+			expect(classes(command), command).toContain("settings.authority");
+		}
+		const extHost = mkdtempSync(join(homedir(), ".pi-tier1-r23-ext-"));
+		const extPosix = extHost.replace(/\\/g, "/");
+		const repoPosix = repoCwd.replace(/\\/g, "/");
+		try {
+			for (const command of [
+				`env -i -C ${extPosix} bash -c 'rm -f "$PWD/foo"'`,
+				`env -i -C ${repoPosix} bash -c 'cd "$PWD" && cd .. && rm -f foo'`,
+				`cd ${extPosix}; cd ${repoPosix}; rm -f "$OLDPWD/foo"`,
+				`PWD=/tmp/safe bash -c 'rm -f "$PWD/foo"'`,
+			]) {
+				expect(classes(command), command).toContain("destructive.fs");
+			}
+		} finally {
+			rmSync(extHost, { recursive: true, force: true });
+		}
+		// #9 benign
+		for (const command of [
+			"BASH_ENV='' bash -c 'echo hi'",
+			"env -i bash -c 'echo hi'",
+			"BASH_ENV=/tmp/hook.sh sh -c 'echo hi'",
+			"unset PWD; echo hi",
+		]) {
+			expect(classify(command), command).toEqual([]);
 		}
 	});
 });

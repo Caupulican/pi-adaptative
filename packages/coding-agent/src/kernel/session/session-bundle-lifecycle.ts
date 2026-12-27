@@ -71,7 +71,6 @@ export interface SessionBundleDeletionReservation {
 	/** The tombstone's phase when this reservation took it: `reserved` unless it resumed an earlier expiry. */
 	readonly phase: SessionBundleDeletionPhase;
 }
-
 interface DeletionOperation {
 	token: string;
 	/** The remover process, judged by {@link judgeOwner} before anyone else may recover the operation. */
@@ -80,17 +79,14 @@ interface DeletionOperation {
 	/** Only this operation created the absent marker, or took over one that stayed `reserved`; a resumed one never is. */
 	fresh: boolean;
 }
-
 /** Schema 3 records the remover as a {@link ProcessOwner}; schema 2 (`host` + `pid`) is still read. */
 const MARKER_SCHEMA_VERSION = 3;
-
 interface DeletionMarker {
 	schemaVersion: typeof MARKER_SCHEMA_VERSION;
 	parentSessionId: string;
 	policy: SessionBundleDeletionPolicy;
 	operation?: DeletionOperation;
 }
-
 const MAX_MARKER_BYTES = 16 * 1024;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const PROCESS_INSTANCE_ID = randomUUID();
@@ -102,7 +98,6 @@ export function hasCurrentSessionBundleAdmission(home: OrchestrationHome, parent
 	const scope = currentSynchronousFileLockScope(file);
 	return scope !== undefined && admittedBundles.get(scope.lockfilePath) === scope;
 }
-
 /**
  * What a hold serves: `session`, an open session of the parent (the foreground, or an SDK session); `away-host`, the
  * bot daemon running the parent's routine runs while it is closed. An away host keeps the bundle alive but is no session:
@@ -117,7 +112,6 @@ export type SessionLeaseRole = "session" | "away-host" | "channel-host" | "bot-h
 export function isExclusiveHostRole(role: SessionLeaseRole): boolean {
 	return role === "channel-host" || role === "bot-host";
 }
-
 /** A holder named in a refusal: its process id, what it serves and, for a holder on another machine, that machine. */
 export interface SessionLeaseHolderRef {
 	readonly pid: number;
@@ -130,7 +124,6 @@ export interface SessionLeaseHolderRef {
 	 */
 	readonly elsewhere: { readonly hostname: string | undefined; readonly thisComputer: boolean } | undefined;
 }
-
 /** The refusal's name for a holder judged `standing`. */
 export function sessionLeaseHolderRef(
 	holder: { readonly owner: ProcessOwner; readonly role: SessionLeaseRole },
@@ -149,7 +142,6 @@ export function sessionLeaseHolderRef(
 				: undefined,
 	};
 }
-
 /**
  * Where a holder runs, in the kernel's English: "pid N", "pid N on <machine>" for one on another machine, or "pid N in
  * another system on this computer".
@@ -159,7 +151,6 @@ function holderProcess(holder: SessionLeaseHolderRef): string {
 	if (holder.elsewhere.thisComputer) return `pid ${holder.pid} in another system on this computer`;
 	return `pid ${holder.pid} on ${holder.elsewhere.hostname ?? "another machine"}`;
 }
-
 /** A session's lease registry (`file`) that does not read as one: no lease is taken or released there until it is inspected. */
 export class SessionLeaseRegistryError extends Error {
 	readonly file: string;
@@ -169,7 +160,6 @@ export class SessionLeaseRegistryError extends Error {
 		this.file = file;
 	}
 }
-
 /** A channel or bot host (`refused`) was refused: the session is open (or held by a process that cannot be judged dead). */
 export class SessionHeldError extends Error {
 	readonly holders: readonly SessionLeaseHolderRef[];
@@ -184,7 +174,6 @@ export class SessionHeldError extends Error {
 		this.refused = refused;
 	}
 }
-
 /**
  * A lease was refused because the session no longer belongs in the home it was opened in: its orchestration state moved
  * (a bot session's, out of the owner's home into its bot's) after the opener chose the home and before it took the
@@ -204,7 +193,6 @@ export class SessionHomeChangedError extends Error {
 		this.current = current;
 	}
 }
-
 /**
  * An AgentSession open was refused: the bot daemon hosts the session as the owner's phone session (`channel-host`), or
  * a bot's host runs it as the bot's own (`bot-host`). The owner reads it in their language (`hostedSessionRefusal`).
@@ -231,7 +219,6 @@ export interface BundleHolder {
 	processInstanceId: string;
 	role: SessionLeaseRole;
 }
-
 /**
  * Schema 2 records each holder as a {@link ProcessOwner}; schema 1 (`host` + `pid`) is still read. Schema 3 adds a
  * `role` key to an away-host, channel-host or bot-host holder; the registry is written as schema 3 only while it holds
@@ -242,7 +229,6 @@ export interface BundleHolder {
 const HOLDERS_SCHEMA_VERSION = 2;
 const ROLE_HOLDERS_SCHEMA_VERSION = 3;
 const OWNER_KEYS: readonly string[] = ["pid", "startTime", "hostname", "machineId"];
-
 /**
  * A persisted owner identity, or undefined when it is malformed. The same checks gate both the current shape and
  * the legacy `host` + `pid` pair it is upgraded from, so an older file is judged exactly like a fresh one.
@@ -262,13 +248,11 @@ function parseProcessOwner(value: unknown): ProcessOwner | undefined {
 		...(machineId !== undefined ? { machineId } : {}),
 	};
 }
-
 /** The owner a record names: `owner` in the current shape, `host` + `pid` in the legacy one. */
 function parseRecordedOwner(record: Record<string, unknown>, legacy: boolean): ProcessOwner | undefined {
 	if (!legacy) return parseProcessOwner(record.owner);
 	return typeof record.host === "string" ? parseProcessOwner({ pid: record.pid, hostname: record.host }) : undefined;
 }
-
 interface BundleLeaseState {
 	readonly home: OrchestrationHome;
 	readonly parentSessionId: string;
@@ -276,16 +260,13 @@ interface BundleLeaseState {
 	claimed: boolean;
 	status: "held" | "releasing" | "released";
 }
-
 /** A persisted session's lifetime hold, acquired before constructing any session-bound owners. */
 export interface SessionBundleLease {
 	release(): void;
 }
-
 const MAX_BUNDLE_HOLDERS = 64;
 const MAX_HOLDER_BYTES = 64 * 1024;
 const bundleLeases = new WeakMap<SessionBundleLease, BundleLeaseState>();
-
 /**
  * A lease registry as recorded: the session it names and its holders, or undefined when the file is absent. One that
  * does not read throws ({@link SessionLeaseRegistryError}).
@@ -339,14 +320,12 @@ export function readLeaseRegistry(file: string): { parentSessionId: string; hold
 	}
 	return { parentSessionId: value.parentSessionId, holders };
 }
-
 function readHolders(file: string, parentSessionId: string): BundleHolder[] {
 	const registry = readLeaseRegistry(file);
 	if (registry && registry.parentSessionId !== parentSessionId)
 		throw new SessionLeaseRegistryError(file, "Session bundle lifetime leases require inspection.");
 	return registry?.holders ?? [];
 }
-
 /** Writes the registry's holders whole (atomically), or removes it when none is left. */
 export function writeHolders(file: string, parentSessionId: string, holders: BundleHolder[]): void {
 	if (holders.length === 0) {
@@ -362,7 +341,6 @@ export function writeHolders(file: string, parentSessionId: string, holders: Bun
 	if (Buffer.byteLength(text) > MAX_HOLDER_BYTES) throw new Error("Session bundle lifetime leases are too large.");
 	writeFileAtomicSync(file, text);
 }
-
 /** Prunes only holders PROVEN gone; an `alive`, `foreign` or `unknown` holder keeps serving the session. */
 function liveHolders(file: string, parentSessionId: string): BundleHolder[] {
 	const holders = readHolders(file, parentSessionId);
@@ -370,7 +348,6 @@ function liveHolders(file: string, parentSessionId: string): BundleHolder[] {
 	if (live.length !== holders.length) writeHolders(file, parentSessionId, live);
 	return live;
 }
-
 /**
  * The holders among `holders` (none proven dead) a channel or bot host is refused for, as its admission counts them: a
  * session or another channel or bot host, whether alive, on another machine or unjudgeable; an away host never is.
@@ -378,7 +355,6 @@ function liveHolders(file: string, parentSessionId: string): BundleHolder[] {
 export function botHostBlockers<T extends { readonly role: SessionLeaseRole }>(holders: readonly T[]): T[] {
 	return holders.filter((holder) => holder.role === "session" || isExclusiveHostRole(holder.role));
 }
-
 /**
  * The admission of one holder over the holders not proven dead (alive, foreign or unknown all hold): a channel or bot
  * host is refused while a session or another such host holds the session ({@link botHostBlockers}), a session asking
@@ -404,7 +380,6 @@ function admitHolder(
 	if (host) throw new SessionHostedError(sessionLeaseHolderRef(host, judgeOwner(host.owner)));
 	return [...holders, holder];
 }
-
 /** One process currently holding a lifetime lease on a persisted session, as {@link readSessionLeaseHolders} sees it. */
 export interface SessionLeaseHolder {
 	/** The hold's identity; {@link sessionBundleLeaseToken} names the hold a caller acquired itself. */
@@ -418,7 +393,6 @@ export interface SessionLeaseHolder {
 	/** The holder is this very process. */
 	readonly self: boolean;
 }
-
 /**
  * Who is serving a persisted session right now, answerable from any process: every recorded lifetime lease holder,
  * each judged by {@link judgeOwner}. Read-only: it neither locks the registry nor prunes dead holders (the file is
@@ -436,7 +410,6 @@ export function readSessionLeaseHolders(home: OrchestrationHome, parentSessionId
 		self: holder.processInstanceId === PROCESS_INSTANCE_ID,
 	}));
 }
-
 /** Whether `home` holds the session: its bundle, its deletion tombstone or its lifetime leases are there. */
 export function orchestrationHomeHoldsSession(home: OrchestrationHome, parentSessionId: string): boolean {
 	const tombstone = orchestrationSessionDeletionFile(home, parentSessionId);
@@ -446,7 +419,6 @@ export function orchestrationHomeHoldsSession(home: OrchestrationHome, parentSes
 		existsSync(`${tombstone}.leases.json`)
 	);
 }
-
 /**
  * The channel or bot host holding the session that is not proven dead, if any; read-only like
  * {@link readSessionLeaseHolders}.
@@ -456,7 +428,6 @@ export function sessionExclusiveHost(home: OrchestrationHome, parentSessionId: s
 		(holder) => isExclusiveHostRole(holder.role) && holder.standing !== "dead",
 	);
 }
-
 /**
  * Refuse, before anything is opened or written, to open a session a channel or bot host holds: the check the AgentSession
  * acquire makes ({@link acquireSessionBundleLease} `opening`), read-only. An unreadable registry throws.
@@ -465,7 +436,6 @@ export function refuseHostedSession(home: OrchestrationHome, parentSessionId: st
 	const host = sessionExclusiveHost(home, parentSessionId);
 	if (host) throw new SessionHostedError(sessionLeaseHolderRef(host, host.standing));
 }
-
 function releaseBundleLease(state: BundleLeaseState): void {
 	if (state.status === "released") return;
 	const tombstone = orchestrationSessionDeletionFile(state.home, state.parentSessionId);
@@ -484,7 +454,6 @@ function releaseBundleLease(state: BundleLeaseState): void {
 		state.status = "released";
 	});
 }
-
 /**
  * Where a session belongs now, asked under its tombstone lock: the opener's own derivation of its home, run again. A
  * lease is taken only in the home it still names, so no session holds leases in two homes.
@@ -539,7 +508,6 @@ export function acquireSessionBundleLease(
 	bundleLeases.set(lease, state);
 	return lease;
 }
-
 /**
  * The holder token of a hold {@link acquireSessionBundleLease} returned, as {@link readSessionLeaseHolders} lists it.
  * A process can hold the same session more than once, so `self` cannot tell its holds apart; the token does.
@@ -549,7 +517,6 @@ export function sessionBundleLeaseToken(lease: SessionBundleLease): string {
 	if (!state) throw new Error("Not a session bundle lifetime lease acquired by this process.");
 	return state.holder.token;
 }
-
 /** Direct construction must transfer a real, unclaimed hold for this exact persisted session. */
 export function claimSessionBundleLease(
 	lease: SessionBundleLease | undefined,
@@ -569,7 +536,6 @@ export function claimSessionBundleLease(
 	state.claimed = true;
 	return Object.freeze({ release: () => releaseBundleLease(state) });
 }
-
 /** Retains the operation's disposition when only bridge cleanup failed. */
 export class SessionBundleLeaseReleaseError extends AggregateError {
 	readonly operationFailure: { error: unknown } | undefined;
@@ -578,7 +544,6 @@ export class SessionBundleLeaseReleaseError extends AggregateError {
 		this.operationFailure = operationFailure;
 	}
 }
-
 /**
  * Bridge retirement and activation, retaining both sessions through rollback and unwinding partial acquisition. The
  * hold of the session being opened (`opening`) refuses it while a channel or bot host holds it (`SessionHostedError`)
@@ -631,7 +596,6 @@ export async function withSessionBundleLeases<T>(
 	if (operationFailure) throw operationFailure.error;
 	return result as T;
 }
-
 function readMarker(file: string, parentSessionId: string): DeletionMarker | undefined {
 	const text = readOptionalBoundedTextFileSync(file, MAX_MARKER_BYTES, "Session bundle deletion marker");
 	if (text === undefined) return undefined;
@@ -673,13 +637,11 @@ function readMarker(file: string, parentSessionId: string): DeletionMarker | und
 		},
 	};
 }
-
 function writeMarker(file: string, marker: DeletionMarker): void {
 	const text = `${JSON.stringify(marker)}\n`;
 	if (Buffer.byteLength(text) > MAX_MARKER_BYTES) throw new Error("Session bundle deletion marker is too large.");
 	writeFileAtomicSync(file, text);
 }
-
 /**
  * Writes the session's tombstone in `home` under its lock, keeping the in-flight index (`session-retention-index.ts`):
  * a retention is indexed before its marker is written, a permanent one leaves the index and its removal record. An
@@ -697,7 +659,6 @@ function writeTombstone(home: OrchestrationHome, tombstone: string, marker: Dele
 		forgetRetentionInFlight(home, marker.parentSessionId);
 	}
 }
-
 /** Removes the session's tombstone in `home` under its lock, then its removal record, wholeness proof and index entry. */
 function removeTombstone(home: OrchestrationHome, tombstone: string, parentSessionId: string): void {
 	unlinkSync(tombstone);
@@ -705,7 +666,6 @@ function removeTombstone(home: OrchestrationHome, tombstone: string, parentSessi
 	forgetBundleWhole(home, parentSessionId);
 	forgetRetentionInFlight(home, parentSessionId);
 }
-
 function tombstonePhase(
 	home: OrchestrationHome,
 	parentSessionId: string,
@@ -715,7 +675,6 @@ function tombstonePhase(
 	const operation = marker.operation;
 	return operation?.fresh && bundleWholeToken(home, parentSessionId) === operation.token ? "reserved" : "unrecorded";
 }
-
 /** This process may take over an operation it finished itself, or one whose remover is PROVEN gone. */
 function canRecoverOperation(operation: DeletionOperation): boolean {
 	if (operation.owner.pid === process.pid && operation.processInstanceId === PROCESS_INSTANCE_ID) {
@@ -723,7 +682,6 @@ function canRecoverOperation(operation: DeletionOperation): boolean {
 	}
 	return judgeOwner(operation.owner) === "dead";
 }
-
 /**
  * The deletion policy the session's tombstone in `home` records, read without the lock (the marker is replaced whole):
  * `permanent` from the moment the session's deletion is reserved, kept after its removal settles; `retention` while
@@ -735,7 +693,6 @@ export function sessionBundleDeletionPolicy(
 ): SessionBundleDeletionPolicy | undefined {
 	return readMarker(orchestrationSessionDeletionFile(home, parentSessionId), parentSessionId)?.policy;
 }
-
 /**
  * A retention tombstone an expiry resumes past the age gates: one an earlier expiry settled without finishing (it
  * already passed age admission, and its own partial writes do not restart that age), one an earlier build left, or one
@@ -748,7 +705,6 @@ function isPendingRetention(
 ): boolean {
 	return marker?.policy === "retention" && phase !== "reserved";
 }
-
 /**
  * The phase of the session's tombstone in `home` when it is a retention an expiry resumes ({@link isPendingRetention});
  * undefined otherwise. Read unlocked: the reservation confirms it under the lock.
@@ -762,7 +718,6 @@ export function pendingSessionBundleRetention(
 	const phase = tombstonePhase(home, parentSessionId, marker);
 	return isPendingRetention(phase, marker) ? phase : undefined;
 }
-
 /**
  * Whether a retention tombstone may go while its bundle stands: nothing of the bundle was touched (`reserved`) and no
  * live remover holds it.
@@ -774,7 +729,6 @@ function isReleasableRetention(home: OrchestrationHome, marker: DeletionMarker):
 		(!marker.operation || canRecoverOperation(marker.operation))
 	);
 }
-
 /**
  * Whether a tombstone is a retention no live remover holds whose removal may have begun: one whose removal began
  * (`removing`) or one that does not record how far it went (`unrecorded`).
@@ -786,7 +740,6 @@ function isInterruptedRetention(home: OrchestrationHome, marker: DeletionMarker,
 		(!marker.operation || canRecoverOperation(marker.operation))
 	);
 }
-
 /**
  * What the session's retention tombstone in `home` asks of an expiry, judged under its lock: `none` (no retention: an
  * index entry left by a settled or upgraded tombstone is pruned), `released` (a `reserved` one no live remover holds
@@ -816,7 +769,6 @@ export function inspectSessionBundleRetention(
 		return { kind: "pending", phase } as const;
 	});
 }
-
 /**
  * The sessions whose retention tombstones `home`'s in-flight index names (`session-retention-index.ts`), each to be
  * confirmed with {@link inspectSessionBundleRetention}, and how many tombstones or entries could not be read. The first
@@ -843,7 +795,6 @@ export async function sessionBundleRetentionsInFlight(
 	const index = readRetentionIndex(home);
 	return { sessionIds: index.sessionIds, unreadable: index.unreadable + unindexed };
 }
-
 /**
  * Indexes the tombstone `file` when it may be a retention (its policy is confirmed under the lock where the entry is
  * read: an entry whose tombstone settled meanwhile is stale and pruned there; one whose policy does not read is indexed,
@@ -867,7 +818,6 @@ function indexTombstone(home: OrchestrationHome, file: string): boolean {
 		return false;
 	}
 }
-
 /**
  * The session a tombstone file names for the index: null for a permanent tombstone or one gone since it was listed,
  * undefined when its content names none.
@@ -884,11 +834,8 @@ export type SessionBundleLockOptions = Pick<
 	AtomicFileLockOptions,
 	"retries" | "sleepSync" | "minRetryDelayMs" | "maxRetryDelayMs" | "retryFactor" | "stale"
 >;
-
 type BundleAdmissionResult<T> = { admitted: false } | { admitted: true; value: T };
-
 const BUNDLE_DELETION_RESERVED = "Worker session bundle deletion has been reserved.";
-
 /** Lock order is bundle admission, then transcript. No filesystem lock spans asynchronous removal. */
 export function withSessionBundleAdmission<T>(
 	home: OrchestrationHome,
@@ -900,7 +847,6 @@ export function withSessionBundleAdmission<T>(
 	if (!result.admitted) throw new Error(BUNDLE_DELETION_RESERVED);
 	return result.value;
 }
-
 /** Optional storage maintenance never revives or writes through a deletion reservation. */
 export function withSessionBundleMaintenance<T>(
 	home: OrchestrationHome,
@@ -910,7 +856,6 @@ export function withSessionBundleMaintenance<T>(
 ): BundleAdmissionResult<T> {
 	return admitSessionBundle(home, parentSessionId, operation, options, "maintenance");
 }
-
 /**
  * How a session's bundle is admitted over its tombstone: `maintenance` never past one; `write` past a retention that
  * never began removing (`reserved`) or whose bundle is gone (the release recorded in the recreated bundle, for the
@@ -921,7 +866,6 @@ export function withSessionBundleMaintenance<T>(
  * bundle before the tombstone goes, for the owner to be told once.
  */
 type BundleAdmissionMode = "maintenance" | "write" | "open";
-
 function admitSessionBundle<T>(
 	home: OrchestrationHome,
 	parentSessionId: string,
@@ -998,7 +942,6 @@ function admitSessionBundle<T>(
 		},
 	);
 }
-
 /** Serialize inspection and existing claim settlement without admitting creation into a deleted bundle. */
 export function withSessionBundleInspection<T>(
 	home: OrchestrationHome,
@@ -1010,7 +953,6 @@ export function withSessionBundleInspection<T>(
 		borrowedScope: currentSynchronousFileLockScope(tombstone),
 	});
 }
-
 /** Inspect a possibly absent bundle file without recreating its parent or bypassing concurrent writers. */
 export function withSessionBundleFileInspection<T>(
 	home: OrchestrationHome,
@@ -1037,7 +979,6 @@ export function withSessionBundleFileInspection<T>(
 		}
 	});
 }
-
 /** Reserve before any removal. Refused admission must not publish new destructive intent. */
 export function reserveSessionBundleDeletion(
 	home: OrchestrationHome,
@@ -1081,7 +1022,6 @@ export function reserveSessionBundleDeletion(
 		}
 	});
 }
-
 /** Inspect artifact eligibility only while this exact permanent remover still owns the bundle. */
 export function withPermanentSessionBundleDeletion<T>(
 	home: OrchestrationHome,
@@ -1090,7 +1030,6 @@ export function withPermanentSessionBundleDeletion<T>(
 ): T {
 	return withReservedSessionBundleDeletion(home, reservation, "permanent", operation);
 }
-
 /** Expiry may settle existing obligations only for this exact active retention reservation. */
 export function withSessionBundleRetention<T>(
 	home: OrchestrationHome,
@@ -1102,7 +1041,6 @@ export function withSessionBundleRetention<T>(
 		throw new Error("Session bundle retention belongs to another session.");
 	return withReservedSessionBundleDeletion(home, reservation, "retention", operation);
 }
-
 function withReservedSessionBundleDeletion<T>(
 	home: OrchestrationHome,
 	reservation: SessionBundleDeletionReservation,
@@ -1121,7 +1059,6 @@ function withReservedSessionBundleDeletion<T>(
 		return operation();
 	});
 }
-
 /**
  * Records, under the tombstone's lock, that this retention's remover begins removing the bundle (the tombstone's
  * `.removing` sibling): called just before the first removal, so a tombstone still `reserved` proves the bundle whole.
@@ -1135,7 +1072,6 @@ export function markSessionBundleRemoving(
 		forgetBundleWhole(home, reservation.parentSessionId);
 	});
 }
-
 /**
  * Settle only after physical removal ends. A failed/partial removal keeps the admission barrier. `released`: a
  * retention refused by something only the open session settles, which leaves its bundle openable whatever its phase

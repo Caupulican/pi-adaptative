@@ -47,31 +47,26 @@ export interface TeamChatAckSnapshot {
 	readonly messageIds: readonly string[];
 	readonly incarnationId?: string;
 }
-
 /** When the bot last had news for the owner: its last answer or its last notice. */
 export function botLastNewsAt(bot: Pick<PersistentBotRecord, "lastMessageAt" | "lastNotice">): number {
 	return Math.max(bot.lastMessageAt ?? 0, bot.lastNotice?.at ?? 0);
 }
-
 /** Whether the bot's latest reply has not been seen by the owner. */
 export function botReplyUnread(bot: PersistentBotRecord): boolean {
 	if (!bot.lastSummary) return false;
 	if (bot.lastReplyId !== undefined) return bot.lastReadReplyId !== bot.lastReplyId;
 	return (bot.lastMessageAt ?? 0) > (bot.lastReadAt ?? 0);
 }
-
 /** Whether the bot's latest notice has not been seen by the owner. */
 export function botNoticeUnread(bot: PersistentBotRecord): boolean {
 	if (!bot.lastNotice) return false;
 	if (bot.lastNotice.id !== undefined) return bot.lastReadNoticeId !== bot.lastNotice.id;
 	return bot.lastNotice.at > (bot.lastReadAt ?? 0);
 }
-
 /** Whether the owner has not read the bot's last answer or its last notice. */
 export function botUnread(bot: PersistentBotRecord): boolean {
 	return botReplyUnread(bot) || botNoticeUnread(bot);
 }
-
 /** Highest inbox sequence observed across the team record and retained team messages. */
 export function maxTeamInboxSeq(
 	team: Pick<PersistentTeamRecord, "inboxSeq">,
@@ -85,12 +80,10 @@ export function maxTeamInboxSeq(
 	}
 	return maxSeq;
 }
-
 /** Owner views also show messages recorded before group generations were stamped. */
 export function visibleTeamMessage(msg: PersistentTeamMessage, incarnation: string): boolean {
 	return !msg.teamIncarnationId || msg.teamIncarnationId === incarnation;
 }
-
 /** Whether a team message is unread in the team's active incarnation. */
 export function isTeamMessageUnread(
 	team: PersistentTeamRecord,
@@ -101,7 +94,6 @@ export function isTeamMessageUnread(
 	if (msg.sender.kind === "operator" || ackedIds.has(msg.messageId)) return false;
 	return msg.inboxSeq !== undefined ? msg.inboxSeq > (team.lastReadSeq ?? 0) : msg.timestamp > (team.lastReadAt ?? 0);
 }
-
 /** Extracts authoritative reply and notice identities from a rendered bot chat snapshot (no text guessing). */
 export function extractBotChatAckSnapshot(messages: readonly AgentMessage[]): BotChatAckSnapshot {
 	const replyIds: string[] = [];
@@ -123,7 +115,6 @@ export function extractBotChatAckSnapshot(messages: readonly AgentMessage[]): Bo
 	}
 	return { replyIds, noticeIds };
 }
-
 /** Extracts exact rendered message identities and incarnation from a team chat snapshot. */
 export function extractTeamChatAckSnapshot(
 	messages: readonly AgentMessage[],
@@ -139,7 +130,6 @@ export function extractTeamChatAckSnapshot(
 	}
 	return { messageIds, ...(incarnationId === undefined ? {} : { incarnationId }) };
 }
-
 /**
  * Applies a bot chat snapshot acknowledgement strictly by authoritative reply and notice IDs. Records lacking explicit
  * IDs remain unread until explicit mark-all-read so older same-text rows never clear a newer reply or notice.
@@ -151,7 +141,6 @@ export function applyBotInboxSnapshotAck(
 	let nextLastReadReplyId = bot.lastReadReplyId;
 	let nextLastReadNoticeId = bot.lastReadNoticeId;
 	let changed = false;
-
 	if (botReplyUnread(bot) && bot.lastReplyId !== undefined && snapshot.replyIds.includes(bot.lastReplyId)) {
 		nextLastReadReplyId = bot.lastReplyId;
 		changed = true;
@@ -168,7 +157,6 @@ export function applyBotInboxSnapshotAck(
 		...(nextLastReadNoticeId === undefined ? {} : { lastReadNoticeId: nextLastReadNoticeId }),
 	};
 }
-
 /** Records individually acknowledged team message IDs for the active incarnation without moving `lastReadSeq`. */
 export function applyTeamInboxSnapshotAck(
 	team: PersistentTeamRecord,
@@ -194,7 +182,6 @@ export function applyTeamInboxSnapshotAck(
 		acknowledgedMessageIds: next.size > 0 ? [...next] : undefined,
 	};
 }
-
 /** Explicit mark-all-read transition for a bot record. */
 export function markBotInboxRead(bot: PersistentBotRecord, readAt = Date.now()): PersistentBotRecord {
 	return {
@@ -211,12 +198,10 @@ export const SYNTHETIC_BOT_REPLY_ID_PREFIX = "summary:";
 export function syntheticBotReplyId(kind: "terminal" | "routine", key: string): string {
 	return `${SYNTHETIC_BOT_REPLY_ID_PREFIX}${kind}:${key}`;
 }
-
 /** Whether `replyId` names a synthetic summary row that `BotChatTranscript` may materialize alongside history. */
 export function isSyntheticBotReplyId(replyId: string | undefined): boolean {
 	return typeof replyId === "string" && replyId.startsWith(SYNTHETIC_BOT_REPLY_ID_PREFIX);
 }
-
 /** Computes preserved and updated inbox watermarks for `PersistentBotTeamStore.writeBot`. */
 export function buildWrittenBotInboxState(
 	existing: PersistentBotRecord | undefined,
@@ -334,7 +319,6 @@ export function applyBotTurnOutcome(
 		updatedAt: iso,
 	};
 }
-
 /**
  * Whether a team turn outcome is already present in the team log:
  * matches exact current-format `teamMessageId`, retained pre-key `team-msg-*` rows from the same bot/incarnation,
@@ -375,7 +359,6 @@ export function hasRecordedTeamOutcome(
 		messages.every((m) => m.timestamp > input.existingReportTimestamp!)
 	);
 }
-
 /** Updates team timestamps monotonically when recording a message so late recoveries never move watermarks backward. */
 export function applyTeamMessageMetadata(
 	team: PersistentTeamRecord,
@@ -395,7 +378,6 @@ export function applyTeamMessageMetadata(
 		updatedAt,
 	};
 }
-
 /** One member owns one delivery result on a group message, including a later retry result. */
 export function withTeamMessageDelivery(
 	message: PersistentTeamMessage,
@@ -423,14 +405,12 @@ export function withTeamMessageDelivery(
 	else deliveries[index] = next;
 	return { ...message, deliveries };
 }
-
 /** A notice already seen, or older than the current notice, cannot reopen the inbox. */
 export function acceptsBotNotice(bot: PersistentBotRecord, notice: BotNoticeMark): boolean {
 	if (notice.id !== undefined && (notice.id === bot.lastNotice?.id || notice.id === bot.lastReadNoticeId))
 		return false;
 	return bot.lastNotice === undefined || notice.at >= bot.lastNotice.at;
 }
-
 /** Existing group message identity also fixes its author, text and intended recipients. */
 export function assertSameTeamMessage(existing: PersistentTeamMessage, incoming: PersistentTeamMessage): void {
 	if (
@@ -439,7 +419,6 @@ export function assertSameTeamMessage(existing: PersistentTeamMessage, incoming:
 	)
 		throw new Error("Group message identity conflicts with its recorded content.");
 }
-
 /**
  * Resolves the store update for a remote reply preview, migrating pre-ID read acknowledgements
  * when an already-read summary gains a deterministic hash ID on startup.
@@ -477,7 +456,6 @@ export function resolveRemotePreviewWriteInput(
 		...(transferReadAck ? { lastReadReplyId: message.replyId } : {}),
 	};
 }
-
 /** Explicit mark-all-read transition for a team record, synchronizing monotonic sequence watermarks. */
 export function markTeamInboxRead(
 	team: PersistentTeamRecord,
@@ -492,7 +470,6 @@ export function markTeamInboxRead(
 		acknowledgedMessageIds: undefined,
 	};
 }
-
 /** Resolves a snapshot-bounded or mark-all-read inbox update for a bot record. */
 export function resolveBotInboxAck(
 	bot: PersistentBotRecord,
@@ -502,7 +479,6 @@ export function resolveBotInboxAck(
 	if (snapshot) return applyBotInboxSnapshotAck(bot, snapshot);
 	return botUnread(bot) ? markBotInboxRead(bot, readAt) : undefined;
 }
-
 /** Resolves a snapshot-bounded or mark-all-read inbox update for a team record. */
 export function resolveTeamInboxAck(
 	team: PersistentTeamRecord,
@@ -526,7 +502,6 @@ export interface PersistentBotInboxEntry {
 	readonly timestamp: number;
 	readonly unread: boolean;
 }
-
 /**
  * A daemon of an earlier build still renewing the old `bot-daemon-lease.json`. `inline-script`: a `<runtime> -e
  * <script>` daemon (tokenless heartbeat with its own pid); `token-daemon`: a first-generation `pi --bot-daemon`.
@@ -538,7 +513,6 @@ export interface LegacyBotDaemonClaim {
 	readonly pid?: number;
 	readonly lastHeartbeatAt?: number;
 }
-
 /** The bots owed work no process hosts and whether the daemon takes them up (`awayOn`), or why they did not count. */
 export type DaemonBotsOwed = { readonly awayOn: boolean } & ({ readonly count: number } | { readonly unread: string });
 
@@ -572,13 +546,11 @@ export interface PersistentBotDaemonStatus {
 	readonly lastEnd?: BotDaemonEnd;
 	readonly legacy?: LegacyBotDaemonClaim;
 }
-
 /** One report of the detached daemon, kept in its lease record: the handoff a session reads back. */
 export interface BotDaemonReport {
 	readonly at: number;
 	readonly message: string;
 }
-
 /**
  * The terminal record a released lease keeps: `released` by a session (`/bot daemon stop`), `signal` when the
  * daemon process was asked to stop, `failed` when an error ended it (`detail` says which).
@@ -588,7 +560,6 @@ export interface BotDaemonEnd {
 	readonly at: number;
 	readonly detail?: string;
 }
-
 /** How long after its last renewal a daemon lease stops being held; a session re-ensures the daemon at that instant. */
 export const DAEMON_STALE_MS = 60_000;
 /** Slack after a lease's last renewal is due, so a daemon renewing right at the limit is not mistaken for a dead one. */
@@ -596,7 +567,6 @@ const DAEMON_RECHECK_MARGIN_MS = 2_000;
 /** Backoff of the re-ensure after a daemon that could not be brought up. */
 const DAEMON_RECHECK_BASE_BACKOFF_MS = 15_000;
 const DAEMON_RECHECK_MAX_BACKOFF_MS = 600_000;
-
 /**
  * The instant a session re-ensures the daemon: when its lease stops being held, or, after `failures` consecutive
  * failures to bring it up (or with no lease known), after a doubling backoff.
@@ -702,7 +672,6 @@ export function collectBotInboxEntries(
 	entries.sort((a, b) => b.timestamp - a.timestamp);
 	return entries.slice(0, Math.max(1, limit));
 }
-
 /**
  * The detached bot daemon's lease, in `bot-daemon-token-lease.json`. Its identity is the random token the starting
  * session wrote under the lease lock before spawning the daemon and handed to it in argv. Only the daemon renews it,
@@ -732,15 +701,12 @@ interface DaemonLeaseRecord {
 	readonly lastTickAt?: number;
 	readonly reports?: readonly BotDaemonReport[];
 }
-
 const DAEMON_LEASE_TOKEN_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** A build stamp is a package version: short and printable; anything else in a lease reads as no stamp. */
 const DAEMON_BUILD_REGEX = /^[0-9A-Za-z.+-]{1,64}$/;
-
 function parseDaemonBuild(value: unknown): string | undefined {
 	return typeof value === "string" && DAEMON_BUILD_REGEX.test(value) ? value : undefined;
 }
-
 /** This process's build, stamped into each lease it claims or renews; undefined when no package metadata named it. */
 export const OWN_DAEMON_BUILD: string | undefined = VERSION_SOURCE_AVAILABLE ? parseDaemonBuild(VERSION) : undefined;
 
@@ -755,7 +721,6 @@ export function isOlderDaemonBuild(leaseBuild: string | undefined, own: string |
 	const order = comparePackageVersions(leaseBuild, own);
 	return order !== undefined && order < 0;
 }
-
 /**
  * The daemon's build, and the session's when they differ. The caller passes the words: the English ones for the launch
  * report, which is also written to the starter's diagnostics, and the interface's for a status line drawn on screen.
@@ -768,7 +733,6 @@ export function describeDaemonBuild(
 	const running = words.daemonBuildRunning(build);
 	return build === sessionBuild ? running : words.daemonBuildSession(running, sessionBuild);
 }
-
 /** The line `/bot daemon status` and `/status` show for the bots owed work no session hosts, in the words passed. */
 export function describeDaemonBotsOwed(
 	owed: DaemonBotsOwed,
@@ -776,13 +740,11 @@ export function describeDaemonBotsOwed(
 ): string {
 	return "count" in owed ? words.daemonBotsOwed(owed.count, owed.awayOn) : words.daemonBotsOwedUnread(owed.unread);
 }
-
 /** The daemon a newer build's claim took the lease from: it exits on observing the new lease. */
 export interface ReplacedBotDaemon {
 	readonly build?: string;
 	readonly pid?: number;
 }
-
 /**
  * The daemon a newer build's claim took the lease from: it exits on observing the new lease. The caller passes the
  * words: the English ones for the launch report and the lease record, the interface's for a line drawn on screen.
@@ -794,7 +756,6 @@ export function describeDaemonReplacement(
 ): string {
 	return words.daemonReplacement(replaced.build, replaced.pid, own);
 }
-
 /** Whether `value` is a daemon lease token (`crypto.randomUUID()` spelling). */
 export function isDaemonLeaseToken(value: string): boolean {
 	return DAEMON_LEASE_TOKEN_REGEX.test(value);
@@ -803,20 +764,16 @@ export function isDaemonLeaseToken(value: string): boolean {
 export function daemonLeasePath(storeFilePath: string): string {
 	return join(dirname(storeFilePath), "bot-daemon-token-lease.json");
 }
-
 /** The lease file of earlier builds: an inline-script daemon's heartbeat, or a first-generation token lease. */
 function legacyDaemonLeasePath(storeFilePath: string): string {
 	return join(dirname(storeFilePath), "bot-daemon-lease.json");
 }
-
 function finiteNumber(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
-
 function isFresh(renewedAt: number | undefined, nowMs: number): boolean {
 	return renewedAt !== undefined && Number.isFinite(renewedAt) && nowMs - renewedAt <= DAEMON_STALE_MS;
 }
-
 /** The JSON record in a lease file; undefined for no file or unreadable content (a legacy writer is not atomic). */
 function readLeaseJson(path: string): Record<string, unknown> | undefined {
 	const raw = readTextIfPresent(path);
@@ -829,7 +786,6 @@ function readLeaseJson(path: string): Record<string, unknown> | undefined {
 	}
 	return isRecordObject(parsed) ? parsed : undefined;
 }
-
 function parseProcessOwner(value: unknown): ProcessOwner | undefined {
 	if (!isRecordObject(value) || !isPositiveSafePid(value.pid)) return undefined;
 	const { startTime, hostname, machineId } = value;
@@ -840,7 +796,6 @@ function parseProcessOwner(value: unknown): ProcessOwner | undefined {
 		...(typeof machineId === "string" ? { machineId } : {}),
 	};
 }
-
 function parseDaemonReports(value: unknown): BotDaemonReport[] {
 	if (!Array.isArray(value)) return [];
 	const reports: BotDaemonReport[] = [];
@@ -851,7 +806,6 @@ function parseDaemonReports(value: unknown): BotDaemonReport[] {
 	}
 	return reports;
 }
-
 function parseDaemonEnd(value: unknown): BotDaemonEnd | undefined {
 	if (!isRecordObject(value)) return undefined;
 	const at = finiteNumber(value.at);
@@ -859,12 +813,10 @@ function parseDaemonEnd(value: unknown): BotDaemonEnd | undefined {
 	if (at === undefined || (reason !== "released" && reason !== "signal" && reason !== "failed")) return undefined;
 	return { reason, at, ...(typeof detail === "string" ? { detail: detail.slice(0, MAX_DAEMON_REPORT_CHARS) } : {}) };
 }
-
 /** The current lease, or undefined when there is none: no file, a released lease, or a record without a token. */
 function readDaemonLease(leasePath: string): DaemonLeaseRecord | undefined {
 	return daemonLeaseOf(readLeaseJson(leasePath));
 }
-
 function daemonLeaseOf(parsed: Record<string, unknown> | undefined): DaemonLeaseRecord | undefined {
 	if (
 		!parsed ||
@@ -890,7 +842,6 @@ function daemonLeaseOf(parsed: Record<string, unknown> | undefined): DaemonLease
 		...(reports.length > 0 ? { reports } : {}),
 	};
 }
-
 /**
  * A lease is held while its daemon renewed it (or, before the first renewal, the starter claimed it) within the stale
  * window and that daemon is not proven gone. Only the token holder renews, so a reused pid cannot keep a lease held,
@@ -900,15 +851,12 @@ function isDaemonLeaseHeld(lease: DaemonLeaseRecord, nowMs: number): boolean {
 	if (!isFresh(lease.lastHeartbeatAt ?? Date.parse(lease.startedAt), nowMs)) return false;
 	return lease.owner === undefined || judgeOwner(lease.owner) !== "dead";
 }
-
 function withLeaseLock<T>(leasePath: string, action: () => T): T {
 	return withFileLockSync(leasePath, action, LOW_LATENCY_FILE_LOCK_OPTIONS);
 }
-
 function writeDaemonLease(leasePath: string, lease: DaemonLeaseRecord): void {
 	writeFileAtomicSync(leasePath, JSON.stringify(lease, null, 2));
 }
-
 /** A released lease: when, how its daemon ended (when known) and the reports it left, so a later session reads them. */
 function writeReleasedLease(
 	leasePath: string,
@@ -925,7 +873,6 @@ function writeReleasedLease(
 		}),
 	);
 }
-
 /** An earlier build's daemon still renewing the old lease file: renewed in the stale window, pid not proven gone. */
 function legacyDaemonClaimOf(
 	parsed: Record<string, unknown> | undefined,
@@ -944,7 +891,6 @@ function legacyDaemonClaimOf(
 		...(lastHeartbeatAt !== undefined ? { lastHeartbeatAt } : {}),
 	};
 }
-
 /**
  * The daemon lease's state and the store's away-capable routine counts. A clock routine is due once its run may be claimed: at its
  * slot, or from its `readyBy` window's opening, which the unfinished `occurrences` of the routine hold shut as for the
@@ -999,14 +945,12 @@ export function readDaemonLeaseStatus(
 		...(legacy ? { legacy } : {}),
 	};
 }
-
 /** Reads only the daemon lease for a single routine or a page of routines, independent of occurrence history. */
 export function routineDaemonState(storeFilePath: string, nowMs: number): "running" | "starting" | "stopped" {
 	const lease = readDaemonLease(daemonLeasePath(storeFilePath));
 	if (!lease || !isDaemonLeaseHeld(lease, nowMs)) return "stopped";
 	return lease.lastHeartbeatAt === undefined ? "starting" : "running";
 }
-
 /** How the last daemon ended, while its released lease is still the current record (no later claim). */
 export function readDaemonEnd(storeFilePath: string): BotDaemonEnd | undefined {
 	const parsed = readLeaseJson(daemonLeasePath(storeFilePath));
@@ -1016,7 +960,6 @@ export function readDaemonEnd(storeFilePath: string): BotDaemonEnd | undefined {
 export type DaemonLeaseClaim =
 	| { readonly claimed: false }
 	| { readonly claimed: true; readonly replaced?: ReplacedBotDaemon };
-
 /**
  * Takes the lease for a daemon of `build` about to be started with `token`; not claimed while another holder of the
  * same or a newer build keeps it. A held lease of an older build is taken over under the same lock (`replaced`), so no
@@ -1051,7 +994,6 @@ export function claimDaemonLeaseFile(
 		return { claimed: true, ...(replaced ? { replaced } : {}) };
 	});
 }
-
 /** Records the pid of the process the starter spawned for `token` (display only) while the lease is still `token`'s. */
 export function recordDaemonLaunchPidFile(storeFilePath: string, token: string, launcherPid: number): void {
 	const leasePath = daemonLeasePath(storeFilePath);
@@ -1060,7 +1002,6 @@ export function recordDaemonLaunchPidFile(storeFilePath: string, token: string, 
 		if (current?.token === token) writeDaemonLease(leasePath, { ...current, launcherPid });
 	});
 }
-
 /**
  * The daemon's renewal, stamping its own process identity and `build`: true while the lease is still `token`'s, false
  * once released or claimed by another start.
@@ -1087,7 +1028,6 @@ export function renewDaemonLeaseFile(
 		return true;
 	});
 }
-
 /** Appends reports to `token`'s lease record, the oldest dropped past the bound; nothing once the lease is not `token`'s. */
 export function recordDaemonReportsFile(
 	storeFilePath: string,
@@ -1105,7 +1045,6 @@ export function recordDaemonReportsFile(
 		writeDaemonLease(leasePath, { ...current, reports: kept });
 	});
 }
-
 /** Whether the lease currently names `token`; read without the lock, which atomic replacement makes consistent. */
 export function daemonLeaseBelongsTo(storeFilePath: string, token: string): boolean {
 	return readDaemonLease(daemonLeasePath(storeFilePath))?.token === token;
@@ -1114,7 +1053,6 @@ export function daemonLeaseBelongsTo(storeFilePath: string, token: string): bool
 export type DaemonLeaseRelease =
 	| { readonly released: false }
 	| { readonly released: true; readonly held: boolean; readonly pid?: number };
-
 /**
  * Releases the lease (only when it is `token`'s, if one is given). `held` says whether a live holder had it, which
  * is the daemon that now exits on observing the release; a lease that was not held was stale and is simply cleared.
@@ -1141,7 +1079,6 @@ export function releaseDaemonLeaseFile(
 		return { released: true, held: isDaemonLeaseHeld(current, nowMs), ...(pid !== undefined ? { pid } : {}) };
 	});
 }
-
 /**
  * Releases a first-generation `pi --bot-daemon` lease in the old lease file, under the lock that build renews it
  * with; that daemon exits once it observes the release. An inline-script heartbeat (no token) is left alone: the

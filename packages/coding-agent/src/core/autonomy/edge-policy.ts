@@ -47,7 +47,6 @@ export function edgeClassDescriptions(): Readonly<Record<EdgeClass, string>> {
 export function isEdgeClass(value: unknown): value is EdgeClass {
 	return typeof value === "string" && (EDGE_CLASSES as readonly string[]).includes(value);
 }
-
 /**
  * A risk that only exists in some live states, resolved by the session layer before the operation
  * counts. `unowned_worktree_changes`: the worktree holds changes at paths this session never wrote,
@@ -91,7 +90,6 @@ export interface ClassifyEdgeInput {
 	/** Paths a run carrying a third party's words may not write; read only by `classifyOutwardEdgeOperations`. */
 	protectedWrites?: ProtectedWritePaths;
 }
-
 /** Harness files a third-party run writes only with a grant, and the session store it never writes. */
 export interface ProtectedWritePaths {
 	/** `getHarnessWriteProtectedPaths`: harness settings, state, extensions, and the files that run or configure git. */
@@ -99,7 +97,6 @@ export interface ProtectedWritePaths {
 	/** The session store: no grant opens it. */
 	readonly sessions: readonly string[];
 }
-
 const GIT_GLOBAL_VALUE_OPTIONS = new Set(
 	"-C -c --config-env --git-dir --work-tree --namespace --exec-path --attr-source".split(" "),
 );
@@ -115,11 +112,9 @@ const FIND_NARROWING = new Set([
 	"-wholename",
 	"-iwholename",
 ]);
-
 function lower(token: string | undefined): string {
 	return (token ?? "").toLowerCase();
 }
-
 /** Owner rules recognize script launchers and both path separators on every host. */
 export function commandBasename(token: string): string {
 	return nodePath.win32
@@ -127,21 +122,17 @@ export function commandBasename(token: string): string {
 		.replace(/\.(?:exe|cmd|bat|ps1)$/i, "")
 		.toLowerCase();
 }
-
 function commandTool(token: string | undefined): string {
 	const raw = lower(token);
 	const base = nodePath.basename(raw).replace(/\.exe$/i, "");
 	return base || raw;
 }
-
 function isOption(token: string): boolean {
 	return token.startsWith("-") && token !== "-";
 }
-
 function positional(argv: readonly string[]): string[] {
 	return argv.filter((token) => !isOption(token));
 }
-
 /**
  * Every argument vector a shell line runs, read by the read-only walk's structure (`shellExecutions`): `sudo -u root
  * git push` lists the `sudo` invocation and the `git push` it runs, and `bash -c '...'`, subshells and command
@@ -150,21 +141,17 @@ function positional(argv: readonly string[]): string[] {
 export function shellInvocations(command: string, dialect: ShellCommandDialect = "posix"): string[][] {
 	return shellExecutions(command, dialect).invocations;
 }
-
 /** The dialect a shell tool's command is written in. */
 function toolDialect(name: string): ShellCommandDialect {
 	return name === "powershell" ? "powershell" : "posix";
 }
-
 const WINDOWS_ABSOLUTE_RE = /^(?:[A-Za-z]:[\\/]|\\\\)/;
-
 /** Resolve a target in the dialect it is written in, so a Windows path on a POSIX host is still absolute. */
 function resolveTarget(target: string, cwd: string): { resolved: string; api: nodePath.PlatformPath } {
 	const expanded = expandPath(target);
 	if (WINDOWS_ABSOLUTE_RE.test(expanded)) return { resolved: nodePath.win32.resolve(expanded), api: nodePath.win32 };
 	return { resolved: nodePath.resolve(cwd, expanded), api: nodePath };
 }
-
 /**
  * Extreme destruction: the repository, a directory that contains it, its `.git` directory,
  * the home directory, or a filesystem root.
@@ -179,14 +166,12 @@ function destroysRepository(target: string, cwd: string, scopeCwd: string): bool
 	if (pathContains(resolved, scope, api)) return true;
 	return api.basename(resolved) === ".git";
 }
-
 /** `find <root> -delete` removes the tree. A name or path predicate removes matches only. */
 function findDeletesTree(rest: readonly string[]): boolean {
 	const deletes =
 		rest.includes("-delete") || rest.some((token, index) => token === "-exec" && lower(rest[index + 1]) === "rm");
 	return deletes && !rest.some((token) => FIND_NARROWING.has(token));
 }
-
 function classifyDeletion(
 	argv: readonly string[],
 	joined: string,
@@ -231,7 +216,6 @@ function classifyDeletion(
 	}
 	return undefined;
 }
-
 /** `git -C dir -c k=v <subcommand> …` → the subcommand and the arguments after it. */
 export function gitInvocation(argv: readonly string[]): { subcommand: string; rest: string[] } | undefined {
 	let index = 1;
@@ -242,7 +226,6 @@ export function gitInvocation(argv: readonly string[]): { subcommand: string; re
 	}
 	return undefined;
 }
-
 /**
  * A git command that throws away working-tree state.
  *
@@ -293,7 +276,6 @@ function classifyWorktreeDiscard(argv: readonly string[], joined: string): EdgeO
 			return undefined;
 	}
 }
-
 function classifyInvokedArgv(argv: readonly string[], cwd: string, scopeCwd: string): EdgeOperation[] {
 	if (argv.length === 0) return [];
 	const joined = argv.join(" ");
@@ -311,7 +293,6 @@ function classifyInvokedArgv(argv: readonly string[], cwd: string, scopeCwd: str
 	if (deletion) operations.push(deletion);
 	return operations;
 }
-
 /** Classify all edge operations in a tool call; empty array means ordinary work. */
 export function classifyAllEdgeOperations(
 	input: ClassifyEdgeInput,
@@ -320,7 +301,6 @@ export function classifyAllEdgeOperations(
 	const operations = classifyEveryEdgeOperation(input);
 	return options.includeConditional ? operations : operations.filter((operation) => operation.condition === undefined);
 }
-
 /** Extract raw invoked argument vectors from a bash/powershell/shell/run_process tool call. */
 export function extractToolShellArgvs(name: string, args: Record<string, unknown>): readonly (readonly string[])[] {
 	if (name === "run_process" || name === "run-process") {
@@ -335,7 +315,6 @@ export function extractToolShellArgvs(name: string, args: Record<string, unknown
 	const command = typeof args.command === "string" ? args.command : "";
 	return command.trim() ? shellInvocations(command, toolDialect(name)) : [];
 }
-
 function classifyEveryEdgeOperation(input: ClassifyEdgeInput): EdgeOperation[] {
 	const args = input.args && typeof input.args === "object" ? (input.args as Record<string, unknown>) : {};
 	const name = input.toolName.toLowerCase();
@@ -347,7 +326,6 @@ export type YoloBoundaryDecision = { kind: "block" | "confirm"; reason: string }
 
 // ---------------------------------------------------------------------------------------------
 // Outward actions of a run that carries a third party's words
-
 /** Publishers, the subcommands that publish, and their options that take a value (`npm --registry URL publish`). */
 function publisher(verb: string, ...values: string[]) {
 	return { verb, values: new Set(values) };
@@ -394,7 +372,6 @@ const PACKAGE_PUBLISHERS: ReadonlyMap<string, { verb: string; values: ReadonlySe
 	["poetry", publisher("publish", "-C", "--directory", "-P", "--project", "-r", "--repository")],
 	["vsce", publisher("publish", "-p", "--pat", "-i", "--packagePath")],
 ]);
-
 /** gh commands that only read; every other gh invocation acts on the forge (`forge.write`) or publishes a release. */
 export const GH_READ_ONLY: ReadonlyMap<string, ReadonlySet<string> | "every"> = new Map([
 	["alias", new Set(["list"])],
@@ -418,7 +395,6 @@ export const GH_READ_ONLY: ReadonlyMap<string, ReadonlySet<string> | "every"> = 
 	["workflow", new Set(["list", "view"])],
 ]);
 const GH_API_WRITE_OPTIONS = new Set(["-f", "-F", "--field", "--raw-field", "--input"]);
-
 /** The operands of an invocation: words that are not options or the values `values` options take. */
 function operands(argv: readonly string[], values: ReadonlySet<string>): string[] {
 	const words: string[] = [];
@@ -433,14 +409,11 @@ function operands(argv: readonly string[], values: ReadonlySet<string>): string[
 	}
 	return words.map(lower);
 }
-
 const GH_VALUES = new Set(["-R", "--repo", "-X", "--method", "-H", "--header", "-q", "--jq", "-t", "--template"]);
-
 /** A repository selector can precede the command or its verb. */
 export function githubOperands(argv: readonly string[]): string[] {
 	return operands(argv, GH_VALUES);
 }
-
 function classifyGhOutward(argv: readonly string[], joined: string): EdgeOperation | undefined {
 	const [group = "", verb = ""] = githubOperands(argv);
 	if (group === "api") {
@@ -459,7 +432,6 @@ function classifyGhOutward(argv: readonly string[], joined: string): EdgeOperati
 		? { class: "git.publish", operation: joined, reason: "publishes or changes a release" }
 		: { class: "forge.write", operation: joined, reason: "acts on GitHub beyond reading" };
 }
-
 /** Tier rules inspect all positional arguments. Outward checks inspect the first three command operands. */
 export function isPackagePublication(tool: string, argv: readonly string[], tierOperands?: readonly string[]): boolean {
 	const publisher = PACKAGE_PUBLISHERS.get(tool);
@@ -470,7 +442,6 @@ export function isPackagePublication(tool: string, argv: readonly string[], tier
 	// Includes `yarn workspace web publish` and `docker image push`.
 	return operands(argv, publisher.values).slice(0, 3).includes(publisher.verb);
 }
-
 function classifyOutwardArgv(argv: readonly string[]): EdgeOperation | undefined {
 	const joined = argv.join(" ");
 	const tool = commandTool(argv[0]);
@@ -486,7 +457,6 @@ function classifyOutwardArgv(argv: readonly string[]): EdgeOperation | undefined
 		? { class: "package.publish", operation: joined, reason: "publishes a package or image" }
 		: undefined;
 }
-
 /** Files an invocation writes by its arguments: `tee` files, a `cp`/`mv`/`install`/`ln` destination, `sed -i` files, `dd of=`. */
 function argvWriteTargets(argv: readonly string[]): string[] {
 	const tool = commandTool(argv[0]);
@@ -522,7 +492,6 @@ function argvWriteTargets(argv: readonly string[]): string[] {
 	if (tool === "dd") return rest.filter((word) => word.startsWith("of=")).map((word) => word.slice(3));
 	return [];
 }
-
 /** A write into a protected path: the session store is never granted; the other harness paths are settings authority. */
 function protectedWriteOperation(
 	target: string,
@@ -548,7 +517,6 @@ function protectedWriteOperation(
 			}
 		: undefined;
 }
-
 /**
  * What a run carrying a third party's words may not do on its own: push, publish, act on GitHub beyond reading, hand
  * its work to another agent, write harness files or the session store, run code the gate cannot read (the python tool,
@@ -614,7 +582,6 @@ export function classifyOutwardEdgeOperations(input: ClassifyEdgeInput): EdgeOpe
 	}
 	return operations;
 }
-
 /**
  * Why a tool call is the owner's own decision, which a run carrying a third party's words never makes: any action of
  * `knowledge`, `memory` (the owner's private records) and `channel_reply` (the owner's channel replies); an action
@@ -637,7 +604,6 @@ export function ownerOnlyToolCallReason(toolName: string, args: unknown): string
 	if (readOnly ? readOnly.has(action) : action === undefined) return undefined;
 	return `${toolName} ${action ?? "without an action"} changes state beyond reading`;
 }
-
 /**
  * The closed table of what only the owner's own terminal turn does, which a run opened from an owner channel (the
  * owner's listed identity on a chat platform) never does: each entry names whether an action of that tool is typed-only.
@@ -682,12 +648,10 @@ const REMOTE_OWNER_TYPED_ONLY: ReadonlyMap<string, TypedOnlyRule> = new Map<stri
 				: undefined,
 	],
 ]);
-
 /** The owner's private records, which a run opened from an owner channel reads and writes (owner decision). */
 const REMOTE_OWNER_RECORD_TOOLS: ReadonlySet<string> = new Set(["memory", "knowledge"]);
 /** Harness action tools that the read-only and delegation tables do not list. */
 const REMOTE_OWNER_OTHER_ACTION_TOOLS: ReadonlySet<string> = new Set(["peer", "tool_task"]);
-
 function isKnownActionTool(toolName: string): boolean {
 	return (
 		THIRD_PARTY_READ_ONLY_ACTIONS.has(toolName) ||
@@ -698,12 +662,10 @@ function isKnownActionTool(toolName: string): boolean {
 		REMOTE_OWNER_OTHER_ACTION_TOOLS.has(toolName)
 	);
 }
-
 function toolAction(args: unknown): string | undefined {
 	const record = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
 	return typeof record.action === "string" ? record.action : undefined;
 }
-
 /**
  * Why a tool call on a run opened from an owner channel is refused outright, never held: the typed-only table, and an
  * action of a tool the gate does not know (an extension tool, a tool added later), which is no more than a run carrying a
@@ -717,12 +679,10 @@ export function remoteOwnerTypedOnlyReason(toolName: string, args: unknown): str
 		return `${toolName} ${action} is an action of a tool the owner-channel gate does not know`;
 	return undefined;
 }
-
 /** The first classified operation a run opened from an owner channel may never be approved for: settings authority. */
 export function remoteOwnerTypedOnlyOperation(operations: readonly EdgeOperation[]): EdgeOperation | undefined {
 	return operations.find((operation) => operation.class === "settings.authority" || operation.ungrantable === true);
 }
-
 /**
  * An action of a harness action tool that a run opened from an owner channel holds for the owner's approval: every
  * action outside the read-only table, the owner's private records, the run's own bounded wait and the delegation launches
@@ -742,7 +702,6 @@ export function remoteOwnerUnclassifiedAction(toolName: string, args: unknown): 
 		reason: "changes state the edge does not classify",
 	};
 }
-
 const POSIX_SYSTEM_DIRECTORIES: ReadonlySet<string> = new Set([
 	"/",
 	"/home",
@@ -760,7 +719,6 @@ export interface YoloBoundaryInput extends ClassifyEdgeInput {
 	/** Exact shell-command globs the operator has forbidden, even in YOLO. */
 	denyCommands?: readonly string[];
 }
-
 function commandMatchesDeny(command: string, pattern: string): boolean {
 	const escaped = pattern
 		.replace(/[.+^${}()|[\]\\]/g, "\\$&")
@@ -768,7 +726,6 @@ function commandMatchesDeny(command: string, pattern: string): boolean {
 		.replace(/\?/g, ".");
 	return new RegExp(`^${escaped}$`, "s").test(command.trim());
 }
-
 /** The small execution floor evaluated before YOLO grants or standing edge grants. */
 export function classifyYoloBoundary(input: YoloBoundaryInput): YoloBoundaryDecision | undefined {
 	const decision = executionFloor(input);
@@ -781,7 +738,6 @@ export function classifyYoloBoundary(input: YoloBoundaryInput): YoloBoundaryDeci
 	}
 	return decision;
 }
-
 function executionFloor(input: YoloBoundaryInput): YoloBoundaryDecision | undefined {
 	const args = input.args && typeof input.args === "object" ? (input.args as Record<string, unknown>) : {};
 	const name = input.toolName.toLowerCase();
@@ -849,7 +805,6 @@ function executionFloor(input: YoloBoundaryInput): YoloBoundaryDecision | undefi
 	if (repositoryDeletion) return { kind: "confirm", reason: "deletes the repository" };
 	return undefined;
 }
-
 function classifyGh(argv: readonly string[], joined: string): EdgeOperation | undefined {
 	const group = lower(argv[1]);
 	const verb = lower(argv[2]);
@@ -858,7 +813,6 @@ function classifyGh(argv: readonly string[], joined: string): EdgeOperation | un
 	}
 	return undefined;
 }
-
 // ---------------------------------------------------------------------------------------------
 // Grants
 
@@ -922,7 +876,6 @@ export interface ToolkitScriptScopeInput {
 	scriptName: string;
 	argv: readonly string[];
 }
-
 /** Derives a deterministic scope key from execution cwd, script path, runner, script name, and exact argv. */
 export function deriveToolkitScriptScopeKey(input: ToolkitScriptScopeInput): string {
 	const resolvedCwd = nodePath.resolve(input.cwd);
@@ -948,7 +901,6 @@ export interface BuildToolkitScriptOperationOptions {
 	script: ToolkitScriptIdentity;
 	args: readonly string[];
 }
-
 /** Canonical constructor for toolkit.script edge operations, ensuring identical identity across runtime, goal, and workers. */
 export function buildToolkitScriptOperation(options: BuildToolkitScriptOperationOptions): EdgeOperation {
 	const scopeKey = deriveToolkitScriptScopeKey({
@@ -965,7 +917,6 @@ export function buildToolkitScriptOperation(options: BuildToolkitScriptOperation
 		scopeKey,
 	};
 }
-
 /** Resolves a requested toolkit script and argv against registered scripts into a canonical scope key. */
 export function resolveToolkitScriptScope(
 	scriptName: string,
@@ -995,7 +946,6 @@ export function resolveToolkitScriptScope(
 	});
 	return { scopeKey: op.scopeKey! };
 }
-
 /** Check whether an edge operation is covered by active grants (broad class grant or exact scopeKey). */
 export function isEdgeOperationGranted(operation: EdgeOperation, grants: readonly EdgeGrantView[]): boolean {
 	if (operation.ungrantable) return false;
@@ -1005,7 +955,6 @@ export function isEdgeOperationGranted(operation: EdgeOperation, grants: readonl
 		return operation.scopeKey !== undefined && grant.scopeKey === operation.scopeKey;
 	});
 }
-
 /** The branch entries the store reads: every session entry qualifies; only custom ones carry grants. */
 export type EdgeGrantSourceEntry = { type: string; customType?: string; data?: unknown } | SessionEntry;
 
@@ -1013,7 +962,6 @@ export type ParsedEdgeScope =
 	| { valid: true; narrow: false; scopeKey: undefined }
 	| { valid: true; narrow: true; scopeKey: string }
 	| { valid: false };
-
 /**
  * Validate and parse a narrow or broad edge scope key. Undefined is valid broad. Non-empty string is valid narrow
  * (trimmed). Empty string, whitespace-only, and non-string values are invalid.
@@ -1030,14 +978,12 @@ export function parseEdgeScope(value: unknown): ParsedEdgeScope {
 	}
 	return { valid: false };
 }
-
 function parseRecordScope(record: Record<string, unknown>): ParsedEdgeScope {
 	if (!("scopeKey" in record)) {
 		return { valid: true, narrow: false, scopeKey: undefined };
 	}
 	return parseEdgeScope(record.scopeKey);
 }
-
 function grantRecord(data: unknown): EdgeGrantRecord | undefined {
 	if (!data || typeof data !== "object") return undefined;
 	const record = data as Record<string, unknown>;
@@ -1058,7 +1004,6 @@ function grantRecord(data: unknown): EdgeGrantRecord | undefined {
 		grantedAt: typeof record.grantedAt === "string" ? record.grantedAt : "",
 	};
 }
-
 function revokeRecord(data: unknown): EdgeRevokeRecord | undefined {
 	if (!data || typeof data !== "object") return undefined;
 	const record = data as Record<string, unknown>;
@@ -1072,7 +1017,6 @@ function revokeRecord(data: unknown): EdgeRevokeRecord | undefined {
 		revokedAt: typeof record.revokedAt === "string" ? record.revokedAt : "",
 	};
 }
-
 /**
  * Replay the branch's grant and revoke records over the machine's standing grants. A revoke removes
  * a session or instruction grant; a settings grant is the machine's and stays until the setting
@@ -1141,7 +1085,6 @@ export const EDGE_CONFIRMATION_REQUIRED = "edge_confirmation_required";
 export function describedOperation(operation: EdgeOperation): string {
 	return `${operation.operation} (${operation.class}: ${operation.reason})`;
 }
-
 /** One line of at most `bound` characters: the action is shortened, never the head or the tail. */
 export function boundedActionLine(head: string, action: string, tail: string, bound: number): string {
 	const room = Math.max(16, bound - head.length - tail.length);
@@ -1151,18 +1094,15 @@ export function boundedActionLine(head: string, action: string, tail: string, bo
 export function operationClasses(operations: readonly Pick<EdgeOperation, "class">[]): EdgeClass[] {
 	return [...new Set(operations.map((operation) => operation.class))];
 }
-
 /** The classes of `operations` a grant can cover (a write into the session store never is). */
 export function grantableEdgeClasses(operations: readonly EdgeOperation[]): EdgeClass[] {
 	return operationClasses(operations.filter((operation) => !operation.ungrantable));
 }
-
 /** How the owner lets a run carrying a third party's words do `operations`: their own turn, or a standing grant. */
 export function thirdPartyReleaseLine(operations: readonly EdgeOperation[]): string {
 	const grantable = grantableEdgeClasses(operations);
 	return `Issue a fresh call only when the owner explicitly requests the action in their own turn${grantable.length > 0 ? `, or once standing permission covers it via ${grantable.map((edgeClass) => `/edge allow ${edgeClass}`).join(", ")} or edge.thirdPartyAllow` : ""}.`;
 }
-
 /**
  * A worker's calls in a run that carries a third party's words, outside the owner's standing grants: refused, never
  * prepared (a worker keeps no drafts), and reported to the parent, which tells the owner. The reason is the failure
@@ -1185,12 +1125,10 @@ export function thirdPartyEdgeRefusal(operations: readonly EdgeOperation[]): { r
 		correction: `${thirdPartyReleaseLine(operations)} Report the action in your result so the parent can tell the owner, and continue with the rest.`,
 	};
 }
-
 /** Keep the complete call in the retained head of middle-truncated diagnostics. */
 export function edgeGrantGuidance(edgeClass: EdgeClass): string {
 	return `If approved, use goal({ action: "grant_edge", edgeClass: "${edgeClass}", quote: "<complete owner message>" }). Otherwise ask the owner, who can type /edge allow ${edgeClass}.`;
 }
-
 /** The reason a blocked call carries: what stopped it and each way to grant it, pointers first. */
 export function edgeBlockReason(operation: EdgeOperation): string {
 	return `${edgeGrantGuidance(operation.class)} Edge [${EDGE_CONFIRMATION_REQUIRED}]. Not run: ${operation.operation} — ${operation.class} (${operation.reason}) Continue with authorized work and report the blocked action. Do not retry unchanged.`;

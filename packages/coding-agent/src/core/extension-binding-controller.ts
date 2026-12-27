@@ -199,6 +199,8 @@ function extensionUsageReport(opts: ExtensionUsageReport | undefined): Extension
 	return { label, sourceSessionId, reportId };
 }
 
+const ABORT_ON_DISPOSAL = "Runtime mutation aborted: session disposal began.";
+
 export class ExtensionBindingController {
 	private readonly deps: ExtensionBindingControllerDeps;
 	private extensionAbortHandler?: () => void;
@@ -258,6 +260,8 @@ export class ExtensionBindingController {
 				ownedMemory: ReadonlySet<MemoryProvider>,
 				ownedContextMemory: ReadonlySet<ContextMemoryProvider>,
 			) => void;
+			abortIfRetiring?: boolean;
+			onDisposalStart?: () => void;
 		},
 	): Promise<void> {
 		const ownedMem = options?.ownedMemoryProviders ?? new Set(runtime.memoryProvidersByExtension.get(ext.path));
@@ -270,6 +274,8 @@ export class ExtensionBindingController {
 			await writer.runCandidateCallback(runner, () =>
 				runner.emitToExtension(ext, { type: "session_shutdown", reason: "unload" }),
 			);
+			if (options?.abortIfRetiring && this.sessionRetiring) throw new Error(ABORT_ON_DISPOSAL);
+			options?.onDisposalStart?.();
 			writer.runCandidateConstruction(runner, () =>
 				this.unregisterExtensionProviders(runtime, ext.path, ext.disposers, options?.tx),
 			);
@@ -323,10 +329,13 @@ export class ExtensionBindingController {
 		let offErrors: (() => void) | undefined;
 		let committed = false;
 		let retiringDisplaced = false;
+		let disposedDisplaced = false;
 		const prevExtensions = [...loader.getExtensions().extensions];
 		this.setReloadProviderTransaction(tx);
 		try {
+			if (this.sessionRetiring) throw new Error(ABORT_ON_DISPOSAL);
 			loaded = await hooks.importExtension();
+			if (this.sessionRetiring) throw new Error(ABORT_ON_DISPOSAL);
 			offErrors = hooks.buildCandidate(loaded.extension, onError);
 			newRunner = this.deps.getExtensionRunner();
 			const candidateRunner = newRunner;
@@ -336,22 +345,65 @@ export class ExtensionBindingController {
 			offErrors?.();
 			offErrors = undefined;
 			if (errors.length > 0) throw new Error(`Extension load failed: ${errors.slice(0, 6).join("; ")}`);
+			if (this.sessionRetiring) throw new Error(ABORT_ON_DISPOSAL);
 			for (const oldExt of loaded.displaced) {
+				if (this.sessionRetiring) throw new Error(ABORT_ON_DISPOSAL);
 				retiringDisplaced = true;
 				await this.retireLoadedExtension(previousRunner, runtime, oldExt, writer, {
 					tx,
 					ownedMemoryProviders: savedMem.get(oldExt.path),
 					ownedContextMemoryProviders: savedCtxMem.get(oldExt.path),
 					pruneMemory: hooks.pruneMemory,
+					abortIfRetiring: true,
+					onDisposalStart: () => {
+						disposedDisplaced = true;
+					},
 				});
 			}
 			this.setReloadProviderTransaction(undefined);
-			if (this.sessionRetiring) throw new Error("Runtime mutation aborted: session disposal began.");
+			if (this.sessionRetiring) throw new Error(ABORT_ON_DISPOSAL);
 			registry.commitProviderTransaction(tx);
 			committed = true;
 		} catch (error) {
 			offErrors?.();
 			this.setReloadProviderTransaction(undefined);
+			if (disposedDisplaced && this.sessionRetiring) {
+				try {
+					if (!committed) registry.rollbackProviderTransaction(tx);
+					const activeRunner = newRunner ?? this.deps.getExtensionRunner();
+					if (activeRunner && activeRunner !== previousRunner) activeRunner.retire();
+					previousRunner.retire();
+					if (loaded) {
+						const newMem = new Set<MemoryProvider>();
+						for (const p of runtime.memoryProvidersByExtension.get(loaded.extension.path) ?? []) {
+							if (!savedMem.get(loaded.extension.path)?.has(p)) newMem.add(p);
+						}
+						const newCtxMem = new Set<ContextMemoryProvider>();
+						for (const p of runtime.contextMemoryProvidersByExtension.get(loaded.extension.path) ?? []) {
+							if (!savedCtxMem.get(loaded.extension.path)?.has(p)) newCtxMem.add(p);
+						}
+						this.setRetiringProviderRunner(activeRunner ?? previousRunner);
+						try {
+							await writer.runCandidateCallback(activeRunner ?? previousRunner, () =>
+								disposeExtensionEventSubscriptions([loaded!.extension, ...loaded!.displaced]),
+							);
+						} finally {
+							this.setRetiringProviderRunner(undefined);
+						}
+						hooks.pruneMemory(newMem, newCtxMem);
+						const deleteNew = <T>(map: Map<string, Set<T>>, owned: ReadonlySet<T>, extPath: string) => {
+							const set = map.get(extPath);
+							if (!set) return;
+							for (const p of owned) set.delete(p);
+							if (set.size === 0) map.delete(extPath);
+						};
+						deleteNew(runtime.memoryProvidersByExtension, newMem, loaded.extension.path);
+						deleteNew(runtime.contextMemoryProvidersByExtension, newCtxMem, loaded.extension.path);
+						loader.removeLoadedExtension(loaded.extension.path);
+					}
+				} catch {}
+				throw error;
+			}
 			let rollbackFailed = false;
 			try {
 				if (!committed) registry.rollbackProviderTransaction(tx);

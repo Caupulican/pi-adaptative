@@ -73,33 +73,27 @@ export type {
 	SessionSemanticPlaneController,
 	SessionUnsettledLadderController,
 };
-
 /** Thin public coordinator facade over the concrete session wiring and lifecycle chain. */
 export class AgentSession extends AgentSessionDelegationFacade {
 	get credentialExposureBoundary(): SessionRuntimeBuilder["credentialExposureBoundary"] {
 		return this._runtimeBuilder.credentialExposureBoundary;
 	}
-
 	/** Owner control-plane access for the native /secrets TUI. Never exposed as an agent tool. */
 	get credentialManager(): SessionRuntimeBuilder["credentialManager"] {
 		return this._runtimeBuilder.credentialManager;
 	}
-
 	canReuseAccountIdentity(): boolean {
 		return this._modelAccess.canReuseAccountIdentity();
 	}
-
 	/** Reconcile both session-owned model views after an interactive credential change. */
 	async refreshModelsAfterAuthChange(provider: string): Promise<void> {
 		this._modelRegistry.refresh();
 		await this._accountModels.refreshAfterAuthChange(provider);
 	}
-
 	/** Account-advertised speed tiers and default tier with bundled capabilities before discovery. */
 	getFastModeCatalog(model: Model<Api>) {
 		return this._accountModels.speedCatalog(model);
 	}
-
 	daybreak(action: DaybreakAction) {
 		if (!this._caps.liveOwnerTurns) return Promise.resolve(undefined);
 		return sessionDaybreak(

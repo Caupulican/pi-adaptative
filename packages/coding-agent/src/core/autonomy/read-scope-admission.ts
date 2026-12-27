@@ -39,7 +39,11 @@ export function readScopeViolation(
 		// git reads the whole repository it runs in, including a linked worktree's shared common directory.
 		if (toolName !== "repo_read") continue;
 		for (const spelled of toolPathSpellings(target, scope.cwd) ?? []) {
-			for (const gitDir of findRepositoryGitPaths(spelled)?.gitDirs ?? []) {
+			const gitPaths = findRepositoryGitPaths(spelled);
+			if (gitPaths && gitPaths.gitDirs.length === 0) {
+				return `the repository's git metadata at ${gitPaths.root} is invalid or unreadable`;
+			}
+			for (const gitDir of gitPaths?.gitDirs ?? []) {
 				const gitRefusal = readScopeRefusal(scope, gitDir);
 				if (gitRefusal) return `the repository's git directory ${gitDir} is outside this ${holder}'s read scope`;
 			}

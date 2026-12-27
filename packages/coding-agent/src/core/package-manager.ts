@@ -47,6 +47,7 @@ import type {
 	PackageSource,
 	ResourceProfileFilterSettings,
 	ResourceProfileKind,
+	ResourceProfileLookupOptions,
 	ResourceProfileSettings,
 	Settings,
 } from "./settings/settings-schema.ts";
@@ -69,13 +70,13 @@ export interface PackageManagerSettingsSource {
 		kind: ResourceProfileKind,
 		resourcePath: string,
 		baseDir?: string,
-		options?: { includeDiscovered?: boolean },
+		options?: ResourceProfileLookupOptions,
 	): boolean;
 	isResourceExplicitlyDisabled(
 		kind: ResourceProfileKind,
 		resourcePath: string,
 		baseDir?: string,
-		options?: { includeDiscovered?: boolean },
+		options?: ResourceProfileLookupOptions,
 	): boolean;
 	replaceDiscoveredResourceProfileDefinitions(profiles: Record<string, ResourceProfileSettings>): void;
 	setPackages(packages: PackageSource[]): void;
@@ -1474,6 +1475,9 @@ export class DefaultPackageManager implements PackageManager {
 					agentDirs: [this.agentDir],
 				};
 		const discoveredProfiles: Record<string, ResourceProfileSettings> = {};
+		const scanOptions: ResourceProfileLookupOptions = {
+			discoveredDefinitions: additionalDiscoveredProfiles ?? {},
+		};
 		for (const resourceType of RESOURCE_TYPES) {
 			if (resourceType === "themes") continue;
 			const target = accumulator[resourceType];
@@ -1486,12 +1490,8 @@ export class DefaultPackageManager implements PackageManager {
 					(entry.metadata.scope === "project" ? join(this.cwd, CONFIG_DIR_NAME) : this.agentDir);
 				const allowed =
 					resourceType === "extensions"
-						? isExtensionPathAllowedForImport(this.settingsManager, path, "profile", baseDir, {
-								includeDiscovered: false,
-							})
-						: this.settingsManager.isResourceAllowedByProfile(resourceType, path, baseDir, {
-								includeDiscovered: false,
-							});
+						? isExtensionPathAllowedForImport(this.settingsManager, path, "profile", baseDir, scanOptions)
+						: this.settingsManager.isResourceAllowedByProfile(resourceType, path, baseDir, scanOptions);
 				if (!entry.enabled || !allowed) {
 					continue;
 				}

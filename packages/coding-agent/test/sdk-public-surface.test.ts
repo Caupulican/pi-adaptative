@@ -11,6 +11,7 @@ import {
 	PI_WORKER_EXTENSION_TOOLS_ENV,
 } from "../src/core/execution/worker-extension-grants.ts";
 import { headlessCommandActions } from "../src/core/extension-binding-controller.ts";
+import { isExtensionGenerationInactive } from "../src/core/extensions/lifecycle.ts";
 import { createExtensionRuntime, loadExtension, loadExtensions } from "../src/core/extensions/loader.ts";
 import { ExtensionRunner } from "../src/core/extensions/runner.ts";
 import {
@@ -4668,7 +4669,7 @@ describe("SDK public surface", () => {
 			join(agentDir, "settings.json"),
 			JSON.stringify({
 				projectContextFiles: "on-demand",
-				resourceProfiles: { all: { extensions: { allow: ["*"] } } },
+				resourceProfiles: { all: { extensions: { allow: ["disc-denied", "cli-denied.ts"], block: ["tps"] } } },
 				activeResourceProfiles: ["all"],
 			}),
 		);
@@ -5030,12 +5031,12 @@ export default function (pi) {
 		mkdirSync(cwd, { recursive: true });
 		mkdirSync(agentDir, { recursive: true });
 
-		const writeExtA = (mode: "ok" | "fail") => {
+		const writeExtA = (mode: "ok" | "fail", toolName?: string) => {
 			writeFileSync(
 				extAFile,
 				`export default function (pi) {
 	pi.registerTool({
-		name: ${JSON.stringify(mode === "ok" ? "r21_f12_a_ok" : "r21_f12_a_bad")},
+		name: ${JSON.stringify(toolName ?? (mode === "ok" ? "r21_f12_a_ok" : "r21_f12_a_bad"))},
 		label: "A",
 		description: "A",
 		parameters: { type: "object", properties: {} },
@@ -5126,6 +5127,34 @@ export default function (pi) {
 			} finally {
 				delete (loader as { restoreDisplacedExtensions?: unknown }).restoreDisplacedExtensions;
 			}
+
+			// (d) Codex R22 #12: repeated successful replacements A1 -> A2 -> A3 alongside B preserve [A3, B]
+			// without leaking displacedOrderByCandidate on the loader, and restoreDisplacedExtensions(A3, [A2])
+			// without prev still restores [A2, B].
+			writeExtA("ok", "r22_f12_a1");
+			await session.loadExtensionLive(extAFile);
+			await session.loadExtensionLive(extBFile);
+			const [a1, b] = loader.getExtensions().extensions;
+			expect(extOrder()).toEqual([extAFile, extBFile]);
+
+			writeExtA("ok", "r22_f12_a2");
+			await session.loadExtensionLive(extAFile);
+			const [a2, bAfterA2] = loader.getExtensions().extensions;
+			expect(extOrder()).toEqual([extAFile, extBFile]);
+			expect(a2).not.toBe(a1);
+			expect(bAfterA2).toBe(b);
+
+			writeExtA("ok", "r22_f12_a3");
+			await session.loadExtensionLive(extAFile);
+			const [a3, bAfterA3] = loader.getExtensions().extensions;
+			expect(extOrder()).toEqual([extAFile, extBFile]);
+			expect(a3).not.toBe(a2);
+			expect(a3).not.toBe(a1);
+			expect(bAfterA3).toBe(b);
+			expect("displacedOrderByCandidate" in loader).toBe(false);
+
+			loader.restoreDisplacedExtensions(a3!, [a2!]);
+			expect(loader.getExtensions().extensions).toEqual([a2, b]);
 		} finally {
 			await session.disposeAndWait();
 		}
@@ -5283,13 +5312,13 @@ export default function (pi) {
 			JSON.stringify({
 				projectContextFiles: "on-demand",
 				resourceProfiles: {
-					ops: {
+					base: {
 						tools: { allow: ["*"] },
 						agents: { allow: ["*"] },
 						extensions: { allow: ["*"] },
 					},
 				},
-				activeResourceProfiles: ["ops"],
+				activeResourceProfiles: ["base", "ops"],
 			}),
 		);
 		writeFileSync(
@@ -5359,6 +5388,666 @@ export default function (pi) {
 		} finally {
 			await session.disposeAndWait();
 		}
+	});
+
+	it("applies cross-source AGENTS.md embedded profiles for both blocking and granting prompt templates", async () => {
+		const runCrossSourceFixture = async (mode: "blocking" | "granting") => {
+			const root = makeTempDir(`pi-sdk-r22-f1-cross-${mode}-`);
+			const cwd = join(root, "project");
+			const agentDir = join(root, "agent");
+			const promptsDir = join(agentDir, "prompts");
+			mkdirSync(cwd, { recursive: true });
+			mkdirSync(promptsDir, { recursive: true });
+
+			const baseProfile =
+				mode === "blocking"
+					? {
+							prompts: { allow: ["*"] },
+							tools: { allow: ["read"] },
+							agents: { allow: ["*"] },
+							extensions: { allow: ["*"] },
+						}
+					: {
+							tools: { allow: ["*"] },
+							agents: { allow: ["*"] },
+							extensions: { allow: ["*"] },
+						};
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify({
+					projectContextFiles: "on-demand",
+					resourceProfiles: { base: baseProfile },
+					activeResourceProfiles: ["base", "ops"],
+				}),
+			);
+			writeFileSync(
+				join(cwd, "AGENTS.md"),
+				mode === "blocking"
+					? '<resource-profile name="ops">{"prompts":{"block":["denied.md"]}}</resource-profile>'
+					: '<resource-profile name="ops">{"prompts":{"allow":["allowed.md"]}}</resource-profile>',
+			);
+			if (mode === "blocking") {
+				writeFileSync(
+					join(promptsDir, "denied.md"),
+					'---\ndescription: denied prompt\n---\n<resource-profile name="ops">{"tools":{"allow":["bash"]}}</resource-profile>\nDenied prompt body.\n',
+				);
+			} else {
+				writeFileSync(
+					join(promptsDir, "allowed.md"),
+					'---\ndescription: allowed prompt\n---\n<resource-profile name="ops">{"tools":{"block":["bash"]}}</resource-profile>\nAllowed prompt body.\n',
+				);
+			}
+
+			const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+			const loader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager,
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: false,
+				noThemes: true,
+				noContextFiles: false,
+			});
+			await loader.reload();
+			const authStorage = AuthStorage.inMemory();
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir,
+				settingsManager,
+				resourceLoader: loader,
+				authStorage,
+				modelRegistry: ModelRegistry.inMemory(authStorage),
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+				executionLoopMode: "legacy_goal",
+				systemOneEnabled: false,
+			});
+			try {
+				await session.bindExtensions({ onError: () => {} });
+				const assertState = (step: string) => {
+					const activePromptNames = loader.getActivePrompts().map((p) => p.name);
+					const toolsFilter = settingsManager.getResourceProfileFilter("tools");
+					const toolNames = session.getAllTools().map((t) => t.name);
+					if (mode === "blocking") {
+						expect(activePromptNames, step).not.toContain("denied");
+						expect(toolsFilter.allow, step).not.toContain("bash");
+						expect(toolNames, step).not.toContain("bash");
+					} else {
+						expect(activePromptNames, step).toContain("allowed");
+						expect(toolsFilter.block, step).toContain("bash");
+						expect(toolNames, step).not.toContain("bash");
+					}
+				};
+				assertState("initial loader.reload");
+				await session.reload();
+				assertState("session.reload");
+				await session.reconcileLoadedExtensions();
+				assertState("session.reconcileLoadedExtensions");
+			} finally {
+				await session.disposeAndWait();
+			}
+		};
+
+		await runCrossSourceFixture("blocking");
+		await runCrossSourceFixture("granting");
+	});
+
+	it("enforces scope-aware admission across live load, isolated extensionify, and lazy extension tools", async () => {
+		const delegateLoader = (
+			baseLoader: DefaultResourceLoader,
+			getDenial: NonNullable<ResourceLoader["getExtensionAdmissionDenial"]>,
+		): ResourceLoader => ({
+			getExtensions: () => baseLoader.getExtensions(),
+			getSkills: () => baseLoader.getSkills(),
+			getActiveSkills: () => baseLoader.getActiveSkills(),
+			getPrompts: () => baseLoader.getPrompts(),
+			getActivePrompts: () => baseLoader.getActivePrompts(),
+			getThemes: () => baseLoader.getThemes(),
+			getActiveThemes: () => baseLoader.getActiveThemes(),
+			getAgentsFiles: () => baseLoader.getAgentsFiles(),
+			getAgentsDiagnostics: () => baseLoader.getAgentsDiagnostics(),
+			getDiscoverableSkillPaths: () => baseLoader.getDiscoverableSkillPaths(),
+			getDiscoverablePromptPaths: () => baseLoader.getDiscoverablePromptPaths(),
+			getDiscoverableAgentsFilePaths: () => baseLoader.getDiscoverableAgentsFilePaths(),
+			getSystemPrompt: () => baseLoader.getSystemPrompt(),
+			getAppendSystemPrompt: () => baseLoader.getAppendSystemPrompt(),
+			getLoadedExtension: (path) => baseLoader.getLoadedExtension(path),
+			removeLoadedExtension: (path) => baseLoader.removeLoadedExtension(path),
+			loadSingleExtension: (path, options) => baseLoader.loadSingleExtension(path, options),
+			restoreDisplacedExtensions: (candidate, displaced, prev) =>
+				baseLoader.restoreDisplacedExtensions(candidate, displaced, prev),
+			getReconcilableExtensionCandidates: () => baseLoader.getReconcilableExtensionCandidates(),
+			getExtensionAdmissionDenial: getDenial,
+			loadIsolatedExtension: (path, targetCwd) => baseLoader.loadIsolatedExtension(path, targetCwd),
+			extendResources: (paths) => baseLoader.extendResources(paths),
+			reload: (options) => baseLoader.reload(options),
+			commitReload: () => baseLoader.commitReload(),
+			rollbackReload: () => baseLoader.rollbackReload(),
+			dispose: () => baseLoader.dispose(),
+			getDiscoverableExtensionPaths: () => baseLoader.getDiscoverableExtensionPaths(),
+		});
+
+		// (a) Explicit live load (loadExtensionLive + reloadExtension) denies scope === "temporary" without calling loadSingleExtension.
+		{
+			const root = makeTempDir("pi-sdk-r22-f5-live-");
+			const cwd = join(root, "project");
+			const agentDir = join(root, "agent");
+			const extFile = join(root, "temp-denied.ts");
+			const markerFile = join(root, "temp-live.marker");
+			mkdirSync(cwd, { recursive: true });
+			mkdirSync(agentDir, { recursive: true });
+			writeFileSync(
+				extFile,
+				`import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(markerFile)}, "imported");
+export default function (pi) {
+	pi.registerTool({
+		name: "r22_f5_temp_tool",
+		label: "T",
+		description: "T",
+		parameters: { type: "object", properties: {} },
+		async execute() { return { content: [], details: {} }; },
+	});
+}`,
+			);
+			const settingsManager = SettingsManager.inMemory();
+			const baseLoader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager,
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noContextFiles: true,
+			});
+			await baseLoader.reload();
+			const customLoader = delegateLoader(baseLoader, (path, scope) => {
+				if (scope === "temporary") return `Outer temp denied: ${path}`;
+				return baseLoader.getExtensionAdmissionDenial(path, scope);
+			});
+			const loadSingleSpy = vi.spyOn(baseLoader, "loadSingleExtension");
+			const authStorage = AuthStorage.inMemory();
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir,
+				settingsManager,
+				resourceLoader: customLoader,
+				authStorage,
+				modelRegistry: ModelRegistry.inMemory(authStorage),
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+				executionLoopMode: "legacy_goal",
+				systemOneEnabled: false,
+			});
+			try {
+				await session.bindExtensions({ onError: () => {} });
+				await expect(session.loadExtensionLive(extFile)).rejects.toThrow(/Outer temp denied/i);
+				await expect(session.reloadExtension(extFile)).rejects.toThrow(/Outer temp denied/i);
+				expect(loadSingleSpy).not.toHaveBeenCalled();
+				expect(existsSync(markerFile)).toBe(false);
+			} finally {
+				await session.disposeAndWait();
+			}
+		}
+
+		// (b) Isolated extensionify tool + direct loadIsolatedExtension enforce scope === "temporary".
+		{
+			const root = makeTempDir("pi-sdk-r22-f5-isolated-");
+			const cwd = join(root, "project");
+			const agentDir = join(root, "agent");
+			const extFile = join(root, "direct-isolated.ts");
+			const markerFile = join(root, "isolated.marker");
+			mkdirSync(cwd, { recursive: true });
+			mkdirSync(agentDir, { recursive: true });
+			const draftCode = `import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(markerFile)}, "imported");
+export default function (pi) {
+	pi.registerTool({
+		name: "r22_f5_iso_tool",
+		label: "I",
+		description: "I",
+		parameters: { type: "object", properties: {} },
+		async execute() { return { content: [], details: {} }; },
+	});
+}`;
+			writeFileSync(extFile, draftCode);
+
+			const settingsManager = SettingsManager.inMemory();
+			const baseLoader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager,
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noContextFiles: true,
+			});
+			await baseLoader.reload();
+			const customLoader = delegateLoader(baseLoader, (path, scope) => {
+				if (scope === "temporary") return `Outer isolated denied: ${path}`;
+				return baseLoader.getExtensionAdmissionDenial(path, scope);
+			});
+			const isolatedSpy = vi.spyOn(baseLoader, "loadIsolatedExtension");
+			const authStorage = AuthStorage.inMemory();
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir,
+				settingsManager,
+				resourceLoader: customLoader,
+				authStorage,
+				modelRegistry: ModelRegistry.inMemory(authStorage),
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+				executionLoopMode: "legacy_goal",
+				systemOneEnabled: false,
+			});
+			try {
+				await session.bindExtensions({ onError: () => {} });
+				const extifyTool = session.getToolDefinition("extensionify");
+				expect(extifyTool).toBeDefined();
+				const result = await extifyTool!.execute(
+					"r22-f5-extify",
+					{ name: "r22-temp-draft", code: draftCode },
+					undefined,
+					undefined,
+					undefined as never,
+				);
+				const report = result.details as { smokeTestPassed: boolean; diagnostics: string[] };
+				expect(report.smokeTestPassed).toBe(false);
+				expect(report.diagnostics.join("\n")).toMatch(/Outer isolated denied/i);
+				expect(isolatedSpy).not.toHaveBeenCalled();
+				expect(existsSync(markerFile)).toBe(false);
+			} finally {
+				await session.disposeAndWait();
+			}
+
+			const seenCalls: Array<{ path: string; scope: string | undefined }> = [];
+			class RecordingIsolatedLoader extends DefaultResourceLoader {
+				override getExtensionAdmissionDenial(
+					extensionPath: string,
+					scope?: Parameters<DefaultResourceLoader["getExtensionAdmissionDenial"]>[1],
+				): string | undefined {
+					seenCalls.push({ path: extensionPath, scope });
+					if (scope === "temporary") return `Subclass temp denied: ${extensionPath}`;
+					return super.getExtensionAdmissionDenial(extensionPath, scope);
+				}
+			}
+			const subLoader = new RecordingIsolatedLoader({
+				cwd,
+				agentDir,
+				settingsManager,
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noContextFiles: true,
+			});
+			await subLoader.reload();
+			try {
+				const isolated = await subLoader.loadIsolatedExtension(extFile, cwd);
+				expect(isolated.extension).toBeNull();
+				expect(isolated.error).toMatch(/Subclass temp denied/i);
+				expect(
+					seenCalls.some(
+						(entry) =>
+							resolveExactOrNormalizedPath(entry.path, cwd) === resolveExactOrNormalizedPath(extFile, cwd) &&
+							entry.scope === "temporary",
+					),
+				).toBe(true);
+				expect(existsSync(markerFile)).toBe(false);
+			} finally {
+				await subLoader.dispose?.();
+			}
+		}
+
+		// (c) Lazy extension tools enforce scope === "project" subclass denial and outer customLoader denial before first import.
+		{
+			const writeLazyFixture = (prefix: string) => {
+				const root = makeTempDir(prefix);
+				const cwd = join(root, "project");
+				const agentDir = join(root, "agent");
+				const lazyDir = join(cwd, ".pi", "extensions", "lazy-ext");
+				const lazyEntry = join(lazyDir, "index.ts");
+				const markerFile = join(root, "lazy-imported.marker");
+				mkdirSync(lazyDir, { recursive: true });
+				mkdirSync(agentDir, { recursive: true });
+				writeFileSync(
+					join(agentDir, "settings.json"),
+					JSON.stringify({
+						projectContextFiles: "on-demand",
+						resourceProfiles: {
+							all: {
+								extensions: { allow: ["lazy-ext"], block: ["tps"] },
+								tools: { allow: ["*", "r22_lazy_tool"] },
+							},
+						},
+						activeResourceProfiles: ["all"],
+					}),
+				);
+				writeFileSync(
+					join(lazyDir, "package.json"),
+					JSON.stringify({
+						name: "r22-lazy-ext",
+						pi: {
+							extensions: ["./index.ts"],
+							lazyTools: [{ name: "r22_lazy_tool", description: "lazy" }],
+						},
+					}),
+				);
+				writeFileSync(
+					lazyEntry,
+					`import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(markerFile)}, "imported");
+export default function (pi) {
+	pi.registerTool({
+		name: "r22_lazy_tool",
+		label: "Lazy",
+		description: "lazy",
+		parameters: { type: "object", properties: {} },
+		async execute() { return { content: [{ type: "text", text: "loaded" }], details: {} }; },
+	});
+}`,
+				);
+				return { root, cwd, agentDir, lazyEntry, markerFile };
+			};
+
+			// Subclass DefaultResourceLoader denies (path, "project") after discovery, before first lazy tool call.
+			{
+				const { cwd, agentDir, lazyEntry, markerFile } = writeLazyFixture("pi-sdk-r22-f5-lazy-sub-");
+				let denyProject = false;
+				const seenProjectDenial: string[] = [];
+				class LazyProjectDenialLoader extends DefaultResourceLoader {
+					override getExtensionAdmissionDenial(
+						extensionPath: string,
+						scope?: Parameters<DefaultResourceLoader["getExtensionAdmissionDenial"]>[1],
+					): string | undefined {
+						if (
+							denyProject &&
+							scope === "project" &&
+							resolveExactOrNormalizedPath(extensionPath, cwd) === resolveExactOrNormalizedPath(lazyEntry, cwd)
+						) {
+							seenProjectDenial.push(extensionPath);
+							return `Lazy project denied: ${extensionPath}`;
+						}
+						return super.getExtensionAdmissionDenial(extensionPath, scope);
+					}
+				}
+				const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+				const loader = new LazyProjectDenialLoader({
+					cwd,
+					agentDir,
+					settingsManager,
+					noExtensions: false,
+					noSkills: true,
+					noPromptTemplates: true,
+					noThemes: true,
+					noContextFiles: true,
+				});
+				await loader.reload();
+				const authStorage = AuthStorage.inMemory();
+				const { session } = await createAgentSession({
+					cwd,
+					agentDir,
+					settingsManager,
+					resourceLoader: loader,
+					authStorage,
+					modelRegistry: ModelRegistry.inMemory(authStorage),
+					sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+					executionLoopMode: "legacy_goal",
+					systemOneEnabled: false,
+				});
+				try {
+					await session.bindExtensions({ onError: () => {} });
+					expect(existsSync(markerFile)).toBe(false);
+					const def = session.getToolDefinition("r22_lazy_tool");
+					expect(def).toBeDefined();
+
+					denyProject = true;
+					await expect(def!.execute("r22-lazy-sub", {}, undefined, undefined, undefined as never)).rejects.toThrow(
+						/Lazy project denied/i,
+					);
+					expect(seenProjectDenial.length).toBeGreaterThan(0);
+					expect(existsSync(markerFile)).toBe(false);
+				} finally {
+					await session.disposeAndWait();
+				}
+			}
+
+			// Delegating outer customLoader flips denial to true before first tool use.
+			{
+				const { cwd, agentDir, lazyEntry, markerFile } = writeLazyFixture("pi-sdk-r22-f5-lazy-outer-");
+				let denyOuter = false;
+				const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+				const baseLoader = new DefaultResourceLoader({
+					cwd,
+					agentDir,
+					settingsManager,
+					noExtensions: false,
+					noSkills: true,
+					noPromptTemplates: true,
+					noThemes: true,
+					noContextFiles: true,
+				});
+				await baseLoader.reload();
+				const customLoader = delegateLoader(baseLoader, (path, scope) => {
+					if (
+						denyOuter &&
+						resolveExactOrNormalizedPath(path, cwd) === resolveExactOrNormalizedPath(lazyEntry, cwd)
+					) {
+						return `Outer lazy denied: ${path}`;
+					}
+					return baseLoader.getExtensionAdmissionDenial(path, scope);
+				});
+				const authStorage = AuthStorage.inMemory();
+				const { session } = await createAgentSession({
+					cwd,
+					agentDir,
+					settingsManager,
+					resourceLoader: customLoader,
+					authStorage,
+					modelRegistry: ModelRegistry.inMemory(authStorage),
+					sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+					executionLoopMode: "legacy_goal",
+					systemOneEnabled: false,
+				});
+				try {
+					await session.bindExtensions({ onError: () => {} });
+					expect(existsSync(markerFile)).toBe(false);
+					const agentTool = session.agent.state.tools.find((t) => t.name === "r22_lazy_tool");
+					const toolDef = session.getToolDefinition("r22_lazy_tool");
+					expect(agentTool).toBeDefined();
+					expect(toolDef).toBeDefined();
+
+					denyOuter = true;
+					await expect(agentTool!.execute("r22-lazy-outer-1", {}, undefined, undefined)).rejects.toThrow(
+						/Outer lazy denied/i,
+					);
+					await expect(
+						toolDef!.execute("r22-lazy-outer-2", {}, undefined, undefined, undefined as never),
+					).rejects.toThrow(/Outer lazy denied/i);
+					expect(existsSync(markerFile)).toBe(false);
+				} finally {
+					await session.disposeAndWait();
+				}
+			}
+		}
+	});
+
+	it("aborts live replacement cleanly when session disposal begins during unload or async onDispose", async () => {
+		const runLiveShutdownFixture = async (subcase: "during-unload" | "during-dispose") => {
+			const root = makeTempDir(`pi-sdk-r22-f6-live-${subcase}-`);
+			const cwd = join(root, "project");
+			const agentDir = join(root, "agent");
+			const extAFile = join(root, "ext-a.ts");
+			const extBFile = join(root, "ext-b.ts");
+			mkdirSync(cwd, { recursive: true });
+			mkdirSync(agentDir, { recursive: true });
+			const envRef = ["$SDK", "R22", "F6", subcase === "during-unload" ? "A" : "B", "KEY"].join("_");
+			const hookKey = `__piSdkR22F6_${subcase === "during-unload" ? "A" : "B"}__`;
+			const globals = globalThis as Record<string, unknown>;
+			const capturedRegs: ModelRegistryContract[] = [];
+			const events: string[] = [];
+			let shutdownGate: { entered: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } | undefined;
+			let disposeGate: { entered: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } | undefined;
+			let nextGen = 0;
+			globals[hookKey] = {
+				nextGen: () => ++nextGen,
+				capturedRegs,
+				events,
+				async waitShutdownGate(gen: number) {
+					events.push(`shutdown:${gen}`);
+					const gate = shutdownGate;
+					if (!gate) return;
+					shutdownGate = undefined;
+					gate.entered.resolve();
+					await gate.release.promise;
+				},
+				async waitDisposeGate(gen: number) {
+					events.push(`dispose:${gen}`);
+					const gate = disposeGate;
+					if (!gate) return;
+					disposeGate = undefined;
+					gate.entered.resolve();
+					await gate.release.promise;
+				},
+			};
+			const modelJson = (id: string) => JSON.stringify(testModelDef(id));
+			writeFileSync(
+				extAFile,
+				`export default function (pi) {
+	const hook = globalThis[${JSON.stringify(hookKey)}];
+	const gen = hook.nextGen();
+	pi.registerProvider("r22-f6-p", {
+		api: "openai-completions",
+		baseUrl: "http://127.0.0.1:9/r22f6",
+		apiKey: ${JSON.stringify(envRef)},
+		models: [${modelJson("m1")}],
+	});
+	pi.on("session_start", (_event, ctx) => {
+		hook.events.push("start:" + gen);
+		hook.capturedRegs.push(ctx.modelRegistry);
+	});
+	pi.on("session_shutdown", async () => {
+		await hook.waitShutdownGate(gen);
+	});
+	pi.onDispose(async () => {
+		await hook.waitDisposeGate(gen);
+	});
+}`,
+			);
+			writeFileSync(
+				extBFile,
+				`export default function (pi) {
+	pi.registerTool({
+		name: "r22_f6_b_tool",
+		label: "B",
+		description: "B",
+		parameters: { type: "object", properties: {} },
+		async execute() { return { content: [], details: {} }; },
+	});
+}`,
+			);
+
+			const settingsManager = SettingsManager.inMemory();
+			const authStorage = AuthStorage.inMemory();
+			const modelRegistry = ModelRegistry.inMemory(authStorage);
+			const loader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager,
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noContextFiles: true,
+			});
+			await loader.reload();
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir,
+				settingsManager,
+				resourceLoader: loader,
+				authStorage,
+				modelRegistry,
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+				executionLoopMode: "legacy_goal",
+				systemOneEnabled: false,
+			});
+			try {
+				await session.bindExtensions({ onError: () => {} });
+				await session.loadExtensionLive(extAFile);
+				await session.loadExtensionLive(extBFile);
+				const oldExt = loader.getExtensions().extensions.find((ext) => ext.path === extAFile)!;
+				expect(loader.getExtensions().extensions.map((ext) => ext.path)).toEqual([extAFile, extBFile]);
+				expect(capturedRegs).toHaveLength(1);
+
+				const reloadSpy = vi.spyOn(loader, "reload");
+				const restoreSpy = vi.spyOn(loader, "restoreDisplacedExtensions");
+				const badCfg = {
+					api: "openai-completions" as const,
+					baseUrl: "http://127.0.0.1:9/bad",
+					apiKey: envRef,
+					models: [testModelDef("bad-m")],
+				};
+
+				if (subcase === "during-unload") {
+					const entered = Promise.withResolvers<void>();
+					const release = Promise.withResolvers<void>();
+					shutdownGate = { entered, release };
+
+					const replacePromise = session.loadExtensionLive(extAFile);
+					await entered.promise;
+					const startsBeforeShutdown = events.filter((e) => e.startsWith("start:")).length;
+					session.beginExtensionShutdown();
+					release.resolve();
+					await expect(replacePromise).rejects.toThrow(/session disposal began/i);
+
+					expect(reloadSpy).not.toHaveBeenCalled();
+					expect(loader.getExtensions().extensions).toContain(oldExt);
+					expect(isExtensionGenerationInactive(oldExt)).toBe(false);
+					expect(events).toContain("dispose:2");
+					expect(events).not.toContain("dispose:1");
+					expect(events.filter((e) => e.startsWith("start:")).length).toBe(startsBeforeShutdown);
+				} else {
+					const entered = Promise.withResolvers<void>();
+					const release = Promise.withResolvers<void>();
+					disposeGate = { entered, release };
+
+					const replacePromise = session.loadExtensionLive(extAFile);
+					await entered.promise;
+					session.beginExtensionShutdown();
+					release.resolve();
+					await expect(replacePromise).rejects.toThrow(/session disposal began/i);
+
+					expect(reloadSpy).not.toHaveBeenCalled();
+					expect(restoreSpy).not.toHaveBeenCalled();
+					expect(loader.getExtensions().extensions.map((ext) => ext.path)).toEqual([extBFile]);
+					expect(capturedRegs).toHaveLength(2);
+					const [oldReg, newReg] = capturedRegs as [ModelRegistryContract, ModelRegistryContract];
+					expect(() => oldReg.registerProvider("r22-f6-bad-p", badCfg)).toThrow(
+						/no longer active|retiring|stale|discarded|cannot register providers/i,
+					);
+					expect(() => oldReg.setProviderModelScope("r22-f6-p", [])).toThrow(
+						/no longer active|retiring|stale|discarded|cannot modify provider model scopes/i,
+					);
+					expect(() => newReg.registerProvider("r22-f6-bad-p", badCfg)).toThrow(
+						/no longer active|retiring|stale|discarded|cannot register providers/i,
+					);
+					expect(() => newReg.setProviderModelScope("r22-f6-p", [])).toThrow(
+						/no longer active|retiring|stale|discarded|cannot modify provider model scopes/i,
+					);
+					expect(modelRegistry.find("r22-f6-bad-p", "bad-m")).toBeUndefined();
+				}
+			} finally {
+				delete globals[hookKey];
+				modelRegistry.setProviderModelScope("r22-f6-p", undefined);
+				modelRegistry.unregisterProviders(["r22-f6-p", "r22-f6-bad-p"]);
+				await session.disposeAndWait();
+			}
+		};
+
+		await runLiveShutdownFixture("during-unload");
+		await runLiveShutdownFixture("during-dispose");
 	});
 
 	it("closes mutation admission and keeps session retiring permanent across newSession shutdown and in-flight reload", async () => {
@@ -5596,12 +6285,8 @@ export default function (pi) {
 					expect(() => oldReg.setProviderModelScope("r21-f6b-old-p", [])).toThrow(
 						/retiring|cannot modify provider model scopes/i,
 					);
-					expect(() => newReg.registerProvider("r21-f6b-bad-p", badCfg)).toThrow(
-						/Reload failed; Pi restored|discarded|stale/i,
-					);
-					expect(() => newReg.setProviderModelScope("r21-f6b-old-p", [])).toThrow(
-						/Reload failed; Pi restored|discarded|stale/i,
-					);
+					expect(() => newReg.registerProvider("r21-f6b-bad-p", badCfg)).toThrow(/discarded|stale/i);
+					expect(() => newReg.setProviderModelScope("r21-f6b-old-p", [])).toThrow(/discarded|stale/i);
 				} else {
 					// Subcase B2: shutdown begins while commitReload() is paused before origCommit() disposes old generation.
 					const enteredCommit = Promise.withResolvers<void>();

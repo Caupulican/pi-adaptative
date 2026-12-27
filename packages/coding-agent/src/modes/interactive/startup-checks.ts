@@ -18,6 +18,7 @@ import type {
 	PackageSource,
 	ResourceProfileFilterSettings,
 	ResourceProfileKind,
+	ResourceProfileLookupOptions,
 	ResourceProfileSettings,
 	Settings,
 } from "../../core/settings/settings-schema.ts";
@@ -51,8 +52,18 @@ export interface StartupChecksSettingsSource {
 	getProjectSettings(): Settings;
 	getResourceProfileFilter(kind: ResourceProfileKind): Required<ResourceProfileFilterSettings>;
 	isProjectTrusted(): boolean;
-	isResourceAllowedByProfile(kind: ResourceProfileKind, resourcePath: string, baseDir?: string): boolean;
-	isResourceExplicitlyDisabled(kind: ResourceProfileKind, resourcePath: string, baseDir?: string): boolean;
+	isResourceAllowedByProfile(
+		kind: ResourceProfileKind,
+		resourcePath: string,
+		baseDir?: string,
+		options?: ResourceProfileLookupOptions,
+	): boolean;
+	isResourceExplicitlyDisabled(
+		kind: ResourceProfileKind,
+		resourcePath: string,
+		baseDir?: string,
+		options?: ResourceProfileLookupOptions,
+	): boolean;
 	replaceDiscoveredResourceProfileDefinitions(profiles: Record<string, ResourceProfileSettings>): void;
 	setLastChangelogVersion(version: string): void;
 	setPackages(packages: PackageSource[]): void;

@@ -1489,11 +1489,12 @@ export class RuntimeBuilder {
 			skillify: { getSkills: () => resourceLoader.getSkills().skills, agentDir: this.deps.getAgentDir() },
 			extensionify: {
 				agentDir: this.deps.getAgentDir(),
-				loadExtension: async ({ extensionPath, cwd }) => {
-					if (!resourceLoader.loadIsolatedExtension) {
-						return { extension: null, error: "Isolated extension loading is unavailable in this runtime" };
-					}
-					return resourceLoader.loadIsolatedExtension(extensionPath, cwd);
+				loadExtension: async ({ extensionPath: p, cwd }) => {
+					const denied = extensionDenial(resourceLoader, resolveExactOrNormalizedPath(p, cwd), "temporary");
+					if (denied !== undefined) return { extension: null, error: denied };
+					return resourceLoader.loadIsolatedExtension
+						? resourceLoader.loadIsolatedExtension(p, cwd)
+						: { extension: null, error: "Isolated extension loading is unavailable in this runtime" };
 				},
 			},
 		};
@@ -2120,6 +2121,7 @@ export class RuntimeBuilder {
 			this.deps.getCwd(),
 			this.deps.getSessionManager(),
 			this.deps.getModelRegistry(),
+			(ext) => extensionDenial(this.deps.getResourceLoader(), ext.path, ext.sourceInfo.scope),
 		);
 		const offBuildErrors = options.onError ? runner.onError(options.onError) : undefined;
 		this.deps.setExtensionRunner(runner);
@@ -2252,6 +2254,7 @@ export class RuntimeBuilder {
 
 	private async _reloadOnce(writer: RuntimeMutationLease, requiredExtensionPath?: string): Promise<void> {
 		writer.assertCurrent();
+		if (this._mutationAdmissionClosed) throw new Error("Runtime mutation aborted: session disposal began.");
 		const candidateAttempt = writer.beginCandidateAttempt();
 		const deps = this.deps;
 		const registry = deps.getModelRegistry();
@@ -2273,6 +2276,7 @@ export class RuntimeBuilder {
 				// Reuse the reloaded settings generation; derive tool filter after embedded profiles are discovered.
 				const reloadOpts = { failOnExtensionErrors: true, deferExtensionDispose: true, skipSettingsReload: true };
 				await writer.runCandidateCallback(previousRunner, () => loader.reload(reloadOpts));
+				if (this._mutationAdmissionClosed) throw new Error("Runtime mutation aborted: session disposal began.");
 				deps.setToolProfileFilter(deps.profileFilter().deriveToolProfileFilter());
 				// Restore approved live-load paths into the new generation before binding it.
 				for (const extPath of this._explicitLiveExtensionPaths) {
@@ -2282,7 +2286,7 @@ export class RuntimeBuilder {
 						if (required) this._assertExtensionLoadAllowed(extPath, "explicit", deps.getCwd());
 						continue;
 					}
-					const denial = extensionDenial(loader, extPath, loaded?.sourceInfo.scope);
+					const denial = extensionDenial(loader, extPath, loaded?.sourceInfo.scope ?? "temporary");
 					if (denial !== undefined) {
 						if (!required) continue;
 						throw new Error(denial);
@@ -2359,7 +2363,9 @@ export class RuntimeBuilder {
 					throw error;
 				}
 				if (newRunner && newRunner !== previousRunner)
-					newRunner.invalidate("Reload failed; Pi restored the previous valid runtime.");
+					newRunner.invalidate(
+						"This extension ctx was discarded because reload failed; Pi restored the previous valid runtime.",
+					);
 				const cleanupAttempt = writer.beginCandidateAttempt();
 				try {
 					await writer.runCandidateCallback(newRunner ?? previousRunner, async () => loader.rollbackReload?.());
@@ -2442,19 +2448,21 @@ export class RuntimeBuilder {
 				rolledBack = true;
 			});
 		} catch (error) {
-			if (!rolledBack) await this._recoverLiveExtensionFailure(writer);
+			if (!rolledBack && !this._mutationAdmissionClosed) await this._reloadOnce(writer).catch(() => {});
 			throw error;
 		} finally {
 			writer.release();
 		}
 	}
 	private _resolveRuntimeExtensions(flags?: ReadonlyMap<string, boolean | string>) {
-		const { extensions: loadedExtensions, runtime } = this.deps.getResourceLoader().getExtensions();
-		if (flags) for (const [name, value] of flags) runtime.flagValues.set(name, value);
+		const loader = this.deps.getResourceLoader();
+		const { extensions: loaded, runtime } = loader.getExtensions();
+		if (flags) for (const [k, v] of flags) runtime.flagValues.set(k, v);
+		const admitted = loaded.filter((e) => extensionDenial(loader, e.path, e.sourceInfo.scope) === undefined);
 		const extensions = this.deps
 			.profileFilter()
-			.filterExtensionsForRuntime(loadedExtensions, this._explicitLiveExtensionPaths);
-		return { loadedExtensions, extensions, runtime };
+			.filterExtensionsForRuntime(admitted, this._explicitLiveExtensionPaths);
+		return { loadedExtensions: loaded, extensions, runtime };
 	}
 	/** A capability or profile filter can narrow active tools for one generation without changing the request. */
 	private get requestedTools(): string[] {
@@ -2497,6 +2505,7 @@ export class RuntimeBuilder {
 		onRollbackComplete?: () => void,
 	): Promise<void> {
 		writer.assertCurrent();
+		if (this._mutationAdmissionClosed) throw new Error("Runtime mutation aborted: session disposal began.");
 		const unloading = action === "unload" || action === "deactivate";
 		const ext = unloading ? this.deps.getResourceLoader().getLoadedExtension(extensionPath) : undefined;
 		const grantPath = ext?.path ?? extensionPath;
@@ -2519,6 +2528,7 @@ export class RuntimeBuilder {
 			if (ext) {
 				await binding.retireLoadedExtension(previousRunner, runtime, ext, writer, { pruneMemory });
 				this.deps.getResourceLoader().removeLoadedExtension(extensionPath);
+				if (this._mutationAdmissionClosed) throw new Error("Runtime mutation aborted: session disposal began.");
 				this.buildRuntime(this._extensionRebuildOptions(previousRunner, writer));
 			} else {
 				const snapshot = this._createReloadRuntimeSnapshot();
@@ -2556,10 +2566,10 @@ export class RuntimeBuilder {
 		metadata?: PathMetadata,
 	): Promise<{ extension: Extension; displaced: Extension[] }> {
 		const loader = this.deps.getResourceLoader();
-		const denial = extensionDenial(loader, extensionPath, metadata?.scope);
-		if (denial !== undefined) throw new Error(denial);
 		const baseDir = this.deps.getCwd();
 		const meta: PathMetadata = metadata ?? { source: "local", scope: "temporary", origin: "top-level", baseDir };
+		const denial = extensionDenial(loader, extensionPath, meta.scope);
+		if (denial !== undefined) throw new Error(denial);
 		const { extension, error, displaced } = await writer.runCandidateCallback(this.deps.getExtensionRunner(), () =>
 			loader.loadSingleExtension(extensionPath, { exact: true, metadata: meta }),
 		);
@@ -2569,13 +2579,6 @@ export class RuntimeBuilder {
 	private _assertExtensionLoadAllowed(extensionPath: string, authority: ExtensionImportAuthority, baseDir = ""): void {
 		if (!this.deps.profileFilter().isExtensionPathAllowed(extensionPath, authority, baseDir)) {
 			throw new Error(`Cannot load extension outside the active resource profile: ${extensionPath}`);
-		}
-	}
-	private async _recoverLiveExtensionFailure(writer: RuntimeMutationLease): Promise<void> {
-		try {
-			await this._reloadOnce(writer);
-		} catch {
-			// Preserve the original live-operation error; recovery is best effort.
 		}
 	}
 	/**

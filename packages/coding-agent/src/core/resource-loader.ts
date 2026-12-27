@@ -46,6 +46,7 @@ import {
 import { assertNoExtensionReloadErrors, disposeExtensionEventSubscriptions } from "./extensions/lifecycle.ts";
 import {
 	createExtensionRuntime,
+	type ExtensionLoadSpec,
 	loadExtension,
 	loadExtensionFromFactory,
 	loadExtensions,
@@ -67,13 +68,14 @@ import type {
 	PackageSource,
 	ResourceProfileFilterSettings,
 	ResourceProfileKind,
+	ResourceProfileLookupOptions,
 	ResourceProfileSettings,
 	Settings,
 } from "./settings/settings-schema.ts";
 import { configFile, resourceDir } from "./storage/agent-paths.ts";
 import { collectResourceFilesRecursively, readResourceDirectory } from "./util/resource-traversal.ts";
 
-type ProfileOpts = { includeDiscovered?: boolean };
+type ProfileOpts = ResourceProfileLookupOptions;
 /** Settings read by this module; the composition root passes SettingsManager. */
 export interface ResourceLoaderSettingsSource {
 	addDiscoveredResourceProfileDefinitions(profiles: Record<string, ResourceProfileSettings>): void;
@@ -445,7 +447,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 	private readonly alwaysTrustedInstructionRoots: string[];
 	private pendingReloadSnapshot: ResourceLoaderSnapshot | undefined;
 	private reloadCanonicalPaths: Map<string, string> | undefined;
-	private readonly displacedOrderByCandidate = new WeakMap<Extension, Extension[]>();
 
 	constructor(options: DefaultResourceLoaderOptions) {
 		this.cwd = resolvePath(options.cwd);
@@ -956,7 +957,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 			if (firstIndex >= 0) remaining.splice(firstIndex, 0, loaded);
 			else remaining.push(loaded);
 			this.extensionsResult.extensions = remaining;
-			this.displacedOrderByCandidate.set(loaded, previousOrder);
 		}
 		return displaced?.length ? { ...result, displaced } : result;
 	}
@@ -965,14 +965,12 @@ export class DefaultResourceLoader implements ResourceLoader {
 		displaced: readonly Extension[],
 		prev?: readonly Extension[],
 	): void {
-		const order = prev ?? this.displacedOrderByCandidate.get(candidate);
-		this.displacedOrderByCandidate.delete(candidate);
 		const cur = this.extensionsResult.extensions;
 		const without = cur.filter((e) => e !== candidate && e.disposers !== candidate.disposers);
-		if (order) {
+		if (prev) {
 			const available = new Map([...without, ...displaced].map((e) => [e.disposers, e]));
 			const seen = new Set<object>();
-			this.extensionsResult.extensions = [...order, ...without].flatMap((ext) => {
+			this.extensionsResult.extensions = [...prev, ...without].flatMap((ext) => {
 				const resolved = available.get(ext.disposers);
 				if (!resolved || seen.has(resolved.disposers)) return [];
 				seen.add(resolved.disposers);
@@ -986,11 +984,8 @@ export class DefaultResourceLoader implements ResourceLoader {
 		else without.push(...missing);
 		this.extensionsResult.extensions = without;
 	}
-	async loadIsolatedExtension(
-		extensionPath: string,
-		cwd: string,
-	): Promise<{ extension: Extension | null; error: string | null }> {
-		return this.loadAdmittedExtension(extensionPath, cwd, createEventBus(), createExtensionRuntime());
+	async loadIsolatedExtension(path: string, cwd: string) {
+		return this.loadAdmittedExtension(path, cwd, createEventBus(), createExtensionRuntime(), { scope: "temporary" });
 	}
 	/** One fresh load behind the project-instruction boundary and the worker ceiling (a granted file loads tool-only). */
 	private async loadAdmittedExtension(
@@ -1162,21 +1157,24 @@ export class DefaultResourceLoader implements ResourceLoader {
 			const workerCeiling = isWorkerSession();
 			const cliEnabledSet = new Set(cliEnabledExtensions.map((entry) => canonicalizePath(entry)));
 			const admissionErrors: Array<{ path: string; error: string }> = [];
-			const admittedExtensionPaths: Array<string | { path: string; toolOnly: readonly string[] }> = [];
-			for (const entryCandidate of candidates) {
-				const entry = entryCandidate.path;
+			const admittedExtensionPaths: ExtensionLoadSpec[] = [];
+			for (const { path: entry, metadata } of candidates) {
 				if (workerCeiling && !isWorkerAdmittedExtensionPath(entry, workerGrantedExtensionPaths)) continue;
 				const toolOnly = workerCeiling ? this.workerToolOnlyGrant(entry) : undefined;
 				if (toolOnly !== undefined && toolOnly.length === 0) {
 					admissionErrors.push({ path: entry, error: WORKER_EMPTY_TOOL_GRANT_MESSAGE });
 					continue;
 				}
-				const denial = extensionDenial(this, entry, entryCandidate.metadata?.scope);
+				const denial = extensionDenial(this, entry, metadata?.scope);
 				if (denial !== undefined) {
 					if (cliEnabledSet.has(canonicalizePath(entry))) admissionErrors.push({ path: entry, error: denial });
 					continue;
 				}
-				admittedExtensionPaths.push(toolOnly ? { path: entry, toolOnly } : entry);
+				const assertAdmitted = () => {
+					const reason = extensionDenial(this, entry, metadata?.scope);
+					if (reason !== undefined) throw new Error(reason);
+				};
+				admittedExtensionPaths.push({ path: entry, ...(toolOnly ? { toolOnly } : {}), assertAdmitted });
 			}
 			const extensionsResult = await loadExtensions(admittedExtensionPaths, this.cwd, this.eventBus, {
 				agentDir: this.agentDir,

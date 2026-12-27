@@ -122,7 +122,7 @@ it.each([true, false])("pins the exact revision and verifies the observed remote
 	const { input, git, local } = fixture(commit);
 	const result = await executeDelivery(input);
 	const target = { ...upstream, expectedSha: local.head };
-	expect(git.push).toHaveBeenCalledExactlyOnceWith(target, undefined, undefined);
+	expect(git.push).toHaveBeenCalledExactlyOnceWith(target, undefined);
 	expect(git.proveDelivery).toHaveBeenLastCalledWith({ candidateUntrackedPaths: [], push: target }, undefined);
 	expect(result.push).toEqual({ state: "proven", detail: { ...upstream, observedSha: local.head } });
 	if (commit) expect(git.proveDelivery.mock.invocationCallOrder[0]).toBeLessThan(git.push.mock.invocationCallOrder[0]);
@@ -234,7 +234,7 @@ it.each([false, true])(
 				attributedPaths: paths,
 				candidateUntrackedPaths: [],
 			});
-			expect(approve).toHaveBeenCalledTimes(invalidate ? 2 : 3);
+			expect(approve).toHaveBeenCalledTimes(invalidate ? 2 : 4);
 			const head = git("rev-parse", "HEAD");
 			if (invalidate) {
 				expect(head).toBe(approved.parent);
@@ -292,6 +292,55 @@ it("aborts before git commit when admission fails on call 3 after recheck", asyn
 		expect(approve).toHaveBeenCalledTimes(3);
 		expect(git("rev-parse", "HEAD")).toBe(approved.parent);
 		expect(result.commit).toEqual({ state: "failed", error: "held-after-recheck" });
+	} finally {
+		rmSync(cwd, { recursive: true, force: true, maxRetries: 5 });
+	}
+});
+
+it("aborts before update-ref when admission fails on call 4 after bound commit", async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-delivery-"));
+	const git = (...args: string[]) =>
+		execFileSync("git", args, {
+			cwd,
+			encoding: "utf8",
+			env: withoutInheritedGitLocation(),
+			stdio: ["ignore", "pipe", "pipe"],
+		}).trim();
+	try {
+		git("init", "--quiet");
+		git("config", "user.name", "Fixture");
+		git("config", "user.email", "fixture@example.invalid");
+		writeFileSync(join(cwd, "tracked.txt"), "before\n");
+		git("add", "tracked.txt");
+		git("commit", "-m", "base");
+		const adapter = createRepoGitDelivery(cwd);
+		writeFileSync(join(cwd, "tracked.txt"), "after\n");
+		const paths = ["tracked.txt"];
+		const approved = await adapter.certifyOwnedCandidate(paths);
+		const approve = vi
+			.fn()
+			.mockImplementationOnce(() => {})
+			.mockImplementationOnce(() => {})
+			.mockImplementationOnce(() => {})
+			.mockImplementation(() => {
+				throw new Error("held-before-update-ref");
+			});
+		const result = await executeDelivery({
+			charter: compileExecutionCharter({
+				objectiveId: "local-call-4",
+				initialGrants: { git: { commit: true } },
+				admission: { upstream: null, baselineDirty: false, detached: false },
+			}),
+			git: adapter,
+			beforeEffect: approve,
+			candidateRevision: approved.parent,
+			approvedCandidate: approved,
+			attributedPaths: paths,
+			candidateUntrackedPaths: [],
+		});
+		expect(approve).toHaveBeenCalledTimes(4);
+		expect(git("rev-parse", "HEAD")).toBe(approved.parent);
+		expect(result.commit).toEqual({ state: "failed", error: "held-before-update-ref" });
 	} finally {
 		rmSync(cwd, { recursive: true, force: true, maxRetries: 5 });
 	}
@@ -526,7 +575,7 @@ it("strips credential-bearing push URLs from receipts and errors and forwards lo
 	expect(result.tag_push?.state).toBe("proven");
 	expect(result.push?.state).toBe("proven");
 	const expectedBranchTarget = { ...localUpstream, expectedSha: local.head };
-	expect(git.push).toHaveBeenCalledExactlyOnceWith(expectedBranchTarget, undefined, undefined);
+	expect(git.push).toHaveBeenCalledExactlyOnceWith(expectedBranchTarget, undefined);
 	expect(git.proveDelivery).toHaveBeenLastCalledWith(
 		{ candidateUntrackedPaths: [], push: expectedBranchTarget },
 		undefined,
@@ -540,7 +589,6 @@ it("strips credential-bearing push URLs from receipts and errors and forwards lo
 			endpoint: localUpstream.endpoint,
 			localDestination,
 		},
-		undefined,
 		undefined,
 	);
 });
