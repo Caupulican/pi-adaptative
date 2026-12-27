@@ -37,7 +37,7 @@ import { isExtensionPathAllowedForImport } from "./extension-import-authority.ts
 import { resolveExtensionIndexEntry } from "./extensions/entry-resolution.ts";
 import { isStdoutTakenOver } from "./output-guard.ts";
 import { collectProjectInstructionRoots, isProjectInstructionDenied } from "./project-instruction-boundary.ts";
-import { collectResourceProfileBlocks } from "./settings/resource-profile-blocks.ts";
+import { collectResourceProfileBlocks, mergeResourceProfileMap } from "./settings/resource-profile-blocks.ts";
 import {
 	isResourceOverridePattern,
 	resourceProfileAllowsPath,
@@ -110,7 +110,10 @@ export interface ConfiguredPackage {
 	installedPath?: string;
 }
 export interface PackageManager {
-	resolve(onMissing?: (source: string) => Promise<MissingSourceAction>): Promise<ResolvedPaths>;
+	resolve(
+		onMissing?: (source: string) => Promise<MissingSourceAction>,
+		options?: { additionalDiscoveredProfiles?: Record<string, ResourceProfileSettings> },
+	): Promise<ResolvedPaths>;
 	install(source: string, options?: { local?: boolean }): Promise<void>;
 	installAndPersist(source: string, options?: { local?: boolean }): Promise<void>;
 	remove(source: string, options?: { local?: boolean }): Promise<void>;
@@ -409,7 +412,10 @@ export class DefaultPackageManager implements PackageManager {
 			throw error;
 		}
 	}
-	async resolve(onMissing?: (source: string) => Promise<MissingSourceAction>): Promise<ResolvedPaths> {
+	async resolve(
+		onMissing?: (source: string) => Promise<MissingSourceAction>,
+		options?: { additionalDiscoveredProfiles?: Record<string, ResourceProfileSettings> },
+	): Promise<ResolvedPaths> {
 		const accumulator = this.createAccumulator();
 		const globalSettings = this.settingsManager.getGlobalSettings();
 		const projectSettings = this.settingsManager.getProjectSettings();
@@ -457,7 +463,7 @@ export class DefaultPackageManager implements PackageManager {
 			);
 		}
 		this.addAutoDiscoveredResources(accumulator, globalSettings, projectSettings, globalBaseDir, projectBaseDir);
-		this.collectEmbeddedResourceProfiles(accumulator);
+		this.collectEmbeddedResourceProfiles(accumulator, options?.additionalDiscoveredProfiles);
 		this.applyResourceProfileFilters(accumulator);
 		return this.toResolvedPaths(accumulator);
 	}
@@ -1442,7 +1448,13 @@ export class DefaultPackageManager implements PackageManager {
 		} catch {}
 		return undefined;
 	}
-	private collectEmbeddedResourceProfiles(accumulator: ResourceAccumulator): void {
+	private collectEmbeddedResourceProfiles(
+		accumulator: ResourceAccumulator,
+		additionalDiscoveredProfiles?: Record<string, ResourceProfileSettings>,
+	): void {
+		this.settingsManager.replaceDiscoveredResourceProfileDefinitions(
+			additionalDiscoveredProfiles ? { ...additionalDiscoveredProfiles } : {},
+		);
 		const activeProfileNames = this.settingsManager.getActiveResourceProfileNames();
 		const allowProjectContent =
 			this.settingsManager.isProjectTrusted() && this.settingsManager.areProjectInstructionsEnabled();
@@ -1484,7 +1496,10 @@ export class DefaultPackageManager implements PackageManager {
 				} catch {}
 			}
 		}
-		this.settingsManager.replaceDiscoveredResourceProfileDefinitions(discoveredProfiles);
+		const merged = additionalDiscoveredProfiles
+			? mergeResourceProfileMap(discoveredProfiles, additionalDiscoveredProfiles)
+			: discoveredProfiles;
+		this.settingsManager.replaceDiscoveredResourceProfileDefinitions(merged);
 	}
 	private applyResourceProfileFilters(accumulator: ResourceAccumulator): void {
 		for (const resourceType of RESOURCE_TYPES) {

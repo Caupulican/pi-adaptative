@@ -77,11 +77,9 @@ type EditPreview = EditDiffResult | EditDiffError;
 
 // Retry budget for observed identity changes before the pre-write check passes.
 const MAX_STALE_LEASE_REFRESHES = 2;
-
 type EditRenderState = {
 	callComponent?: EditCallRenderComponent;
 };
-
 const ATOMIC_STAGING_FALLBACK_CODES = new Set(["EACCES", "EPERM", "EROFS", "EXDEV"]);
 
 export const localEditOperations: EditOperations = {
@@ -202,16 +200,13 @@ export interface EditToolOptions extends FileMutationToolOptions<EditOperations>
 	/** User-declared source charsets by glob, consulted before the project's `.editorconfig`. */
 	fileEncodings?: readonly FileEncodingRule[];
 }
-
 function isSingleEditInput(value: unknown, accepts: typeof isNonNullObject): value is Edit {
 	return accepts(value) && typeof value.oldText === "string" && typeof value.newText === "string";
 }
-
 function prepareEditArguments(input: unknown): EditToolInput {
 	if (!isRecordObject(input)) {
 		return input as EditToolInput;
 	}
-
 	let args = input;
 	if (isSingleEditInput(args, isRecordObject)) {
 		const edits = Array.isArray(args.edits) ? [...args.edits] : [];
@@ -221,10 +216,8 @@ function prepareEditArguments(input: unknown): EditToolInput {
 	} else if (isSingleEditInput(args.edits, isRecordObject)) {
 		args = { ...args, edits: [args.edits] };
 	}
-
 	return args as EditToolInput;
 }
-
 function validateEdits(edits: unknown): Edit[] {
 	if (!Array.isArray(edits) || edits.length === 0) {
 		throw new Error("Edit tool input is invalid. edits must contain at least one replacement.");
@@ -238,7 +231,6 @@ function validateEdits(edits: unknown): Edit[] {
 	assertNoNulInEditReplacements(edits as Edit[]);
 	return edits as Edit[];
 }
-
 function validateEditInput(
 	input: EditToolInput,
 ): (
@@ -248,7 +240,6 @@ function validateEditInput(
 	if ("payloadRef" in input) return { path: input.path, payloadRef: input.payloadRef, encoding: input.encoding };
 	return { path: input.path, edits: validateEdits(input.edits), encoding: input.encoding };
 }
-
 type RenderableEditArgs = {
 	path?: string;
 	file_path?: string;
@@ -257,19 +248,16 @@ type RenderableEditArgs = {
 	oldText?: string;
 	newText?: string;
 };
-
 type EditToolResultLike = {
 	content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
 	details?: EditToolDetails;
 };
-
 type EditCallRenderComponent = Box & {
 	preview?: EditPreview;
 	previewRequestId: number;
 	previewPending?: boolean;
 	settledError?: boolean;
 };
-
 function createEditCallRenderComponent(): EditCallRenderComponent {
 	return Object.assign(new Box(1, 1, (text: string) => text), {
 		preview: undefined as EditPreview | undefined,
@@ -278,13 +266,11 @@ function createEditCallRenderComponent(): EditCallRenderComponent {
 		settledError: false,
 	});
 }
-
 function getEditCallRenderComponent(state: EditRenderState, lastComponent: unknown): EditCallRenderComponent {
 	if (lastComponent instanceof Box) state.callComponent = lastComponent as EditCallRenderComponent;
 	else state.callComponent ??= createEditCallRenderComponent();
 	return state.callComponent;
 }
-
 function getRenderablePreviewInput(args: RenderableEditArgs | undefined): { path: string; edits: Edit[] } | null {
 	if (!args) return null;
 	const path = typeof args.path === "string" ? args.path : typeof args.file_path === "string" ? args.file_path : null;
@@ -300,7 +286,6 @@ function getRenderablePreviewInput(args: RenderableEditArgs | undefined): { path
 		return { path, edits: [{ oldText: args.oldText, newText: args.newText }] };
 	return null;
 }
-
 interface CachedEditMatchPlan {
 	absolutePath: string;
 	edits: Edit[];
@@ -309,7 +294,6 @@ interface CachedEditMatchPlan {
 	diff: string;
 	firstChangedLine: number | undefined;
 }
-
 function snapshotEdits(edits: Edit[]): Edit[] {
 	return edits.map((edit) => ({
 		oldText: edit.oldText,
@@ -317,7 +301,6 @@ function snapshotEdits(edits: Edit[]): Edit[] {
 		...(edit.range ? { range: { startLine: edit.range.startLine, endLine: edit.range.endLine } } : {}),
 	}));
 }
-
 function editsMatch(left: Edit[], right: Edit[]): boolean {
 	if (left.length !== right.length) return false;
 	for (let index = 0; index < left.length; index++) {
@@ -334,12 +317,10 @@ function editsMatch(left: Edit[], right: Edit[]): boolean {
 	}
 	return true;
 }
-
 function formatEditCall(args: RenderableEditArgs | undefined, theme: Theme, cwd: string): string {
 	const pathDisplay = renderToolPath(str(args?.file_path ?? args?.path), theme, cwd);
 	return `${theme.fg("toolTitle", theme.bold("edit"))} ${pathDisplay}`;
 }
-
 function formatEditResult(
 	args: RenderableEditArgs | undefined,
 	preview: EditPreview | undefined,
@@ -357,13 +338,11 @@ function formatEditResult(
 			.join("\n");
 		return !errorText || errorText === previewError ? undefined : theme.fg("error", errorText);
 	}
-
 	const resultDiff = result.details?.diff;
 	return resultDiff && resultDiff !== previewDiff
 		? renderDiff(resultDiff, { filePath: rawPath ?? undefined })
 		: undefined;
 }
-
 async function editPathFailureWithRetainedPayload(
 	error: FileMutationPreflightError,
 	validated: ReturnType<typeof validateEditInput>,
@@ -377,7 +356,6 @@ async function editPathFailureWithRetainedPayload(
 			`PI_FILE_MUTATION_RETARGET ${failureIdentity}: payloadRef ${validated.payloadRef}. Choose only a corrected path naming an existing file; the exact valid edit payload is retained for full revalidation.`,
 		);
 	}
-
 	try {
 		const retained = await intentController.retainMutationPayload(
 			"edit",
@@ -393,7 +371,6 @@ async function editPathFailureWithRetainedPayload(
 	}
 	return new Error(`${error.message} The edit payload could not be retained within the secure retry-cache bound.`);
 }
-
 function getEditHeaderBg(
 	preview: EditPreview | undefined,
 	settledError: boolean | undefined,
@@ -402,13 +379,10 @@ function getEditHeaderBg(
 	if (preview) return (text: string) => theme.bg("error" in preview ? "toolErrorBg" : "toolSuccessBg", text);
 	return (text: string) => theme.bg(settledError ? "toolErrorBg" : "toolPendingBg", text);
 }
-
 const COLLAPSED_EDIT_SNIPPET_LINES = 2;
-
 function countEditBlocks(args: RenderableEditArgs | undefined): number | undefined {
 	return getRenderablePreviewInput(args)?.edits.length;
 }
-
 function snippetLines(text: string, maxLines: number): string {
 	return text
 		.split("\n")
@@ -416,7 +390,6 @@ function snippetLines(text: string, maxLines: number): string {
 		.slice(0, maxLines)
 		.join("\n");
 }
-
 function buildEditCallComponent(
 	component: EditCallRenderComponent,
 	args: RenderableEditArgs | undefined,
@@ -430,7 +403,6 @@ function buildEditCallComponent(
 	const blockCount = countEditBlocks(args);
 	const blockMeta =
 		blockCount === undefined ? "" : theme.fg("dim", ` · ${blockCount} block${blockCount === 1 ? "" : "s"}`);
-
 	component.addChild(new Text(options?.expanded ? header : header + blockMeta, 0, 0));
 	if (!component.preview) return component;
 	const body =
@@ -444,7 +416,6 @@ function buildEditCallComponent(
 	}
 	return component;
 }
-
 function setEditPreview(component: EditCallRenderComponent, preview: EditPreview): boolean {
 	const current = component.preview;
 	const changed =
@@ -466,7 +437,6 @@ export function createEditToolDefinition(
 ): ToolDefinition<typeof editSchema, EditToolDetails | undefined, EditRenderState> {
 	return traceToolCalls(buildEditToolDefinition(cwd, options));
 }
-
 function buildEditToolDefinition(
 	cwd: string,
 	options?: EditToolOptions,
@@ -509,7 +479,6 @@ function buildEditToolDefinition(
 				}
 				throw error;
 			}
-
 			return intentController.withMutationQueue(
 				absolutePath,
 				async () => {
@@ -598,7 +567,6 @@ function buildEditToolDefinition(
 						try {
 							if (!(await confirmLeaseOrRefresh(opened))) return undefined;
 							assertMutationActive(signal);
-
 							const buffer = await opened.readFile();
 							const {
 								text: content,
@@ -632,7 +600,6 @@ function buildEditToolDefinition(
 									: error;
 							}
 							assertMutationActive(signal);
-
 							const finalContent = recovered
 								? await recovered.encode(applied.splices)
 								: bom + applied.sourceContent;
@@ -685,17 +652,14 @@ function buildEditToolDefinition(
 							await opened.close();
 						}
 					};
-
 					let completedRound: Awaited<ReturnType<typeof runEditRound>>;
 					do {
 						completedRound = await runEditRound();
 					} while (completedRound === undefined);
 					const { finalContent, matchPlanReused, diffResult, baseContent, newContent } = completedRound;
-
 					const contentReference = intentController.rememberContent(absolutePath, finalContent);
 					history?.record(path, edits, baseContent, newContent);
 					if (payloadRef) await intentController.discardMutationPayload(payloadRef);
-
 					const patch = generateUnifiedPatch(path, baseContent, newContent);
 					return {
 						content: [
@@ -726,14 +690,12 @@ function buildEditToolDefinition(
 		renderCall(args, theme, context) {
 			const component = getEditCallRenderComponent(context.state, context.lastComponent);
 			const previewInput = getRenderablePreviewInput(args as RenderableEditArgs | undefined);
-
 			if ((!context.argsComplete || !previewInput) && (component.preview || component.previewPending)) {
 				component.preview = undefined;
 				component.previewPending = false;
 				component.settledError = false;
 				component.previewRequestId++;
 			}
-
 			if (context.argsComplete && previewInput && !component.preview && !component.previewPending) {
 				component.previewPending = true;
 				const requestId = ++component.previewRequestId;
@@ -763,7 +725,6 @@ function buildEditToolDefinition(
 					}
 				});
 			}
-
 			return buildEditCallComponent(component, args, theme, context.cwd, {
 				expanded: context.expanded,
 			});
@@ -798,13 +759,11 @@ function buildEditToolDefinition(
 					);
 				}
 			}
-
 			if (!options.expanded && !context.isError) {
 				const hidden = (context.lastComponent as Container | undefined) ?? new Container();
 				hidden.clear();
 				return hidden;
 			}
-
 			const output = formatEditResult(context.args, callComponent?.preview, typedResult, theme, context.isError);
 			const component = (context.lastComponent as Container | undefined) ?? new Container();
 			component.clear();

@@ -87,7 +87,6 @@ export interface WorkerLaneFlow {
 	readonly subtreeId: string;
 	readonly writes: boolean;
 }
-
 function laneFlow(laneId: string, objectiveId: string, attempt: AttemptRuntimeState): WorkerLaneFlow {
 	return {
 		laneId,
@@ -155,7 +154,6 @@ export class WorkerLifecycle {
 	private readonly outcomes: WorkerOutcomeRecorder;
 	private nextLaneNumber: number;
 	private readonly isProcessAlive: (pid: number) => boolean;
-
 	constructor(options: DelegationLedgerOptions & { isProcessAlive?: (pid: number) => boolean }) {
 		this.orchestrationHome = options.orchestrationHome;
 		this.sessionId = options.sessionId;
@@ -174,7 +172,6 @@ export class WorkerLifecycle {
 		);
 		this.nextLaneNumber = highest + 1;
 	}
-
 	prepare(
 		input: Omit<PrepareDelegationInput, "laneId">,
 		laneId?: string,
@@ -209,7 +206,6 @@ export class WorkerLifecycle {
 		}
 		return generatedWorkerLaneId(candidateNumber);
 	}
-
 	private hasRetainedWorkerConversation(laneId: string): boolean {
 		const { sessionFile } = workerTranscriptLocation(this.orchestrationHome, {
 			parentSessionId: this.sessionId,
@@ -233,7 +229,6 @@ export class WorkerLifecycle {
 		if (!record) throw new Error(`Logical worker '${input.agentId}' turn was not projected after enqueue.`);
 		return { record, attempt, created };
 	}
-
 	ensureAgent(input: {
 		agentId: string;
 		contextOrigin?: AgentBindingContract["contextOrigin"];
@@ -296,7 +291,6 @@ export class WorkerLifecycle {
 		}
 		return archived;
 	}
-
 	prepareManaged(
 		input: PrepareManagedDelegationInput & {
 			leaseTtlMs: number;
@@ -397,7 +391,6 @@ export class WorkerLifecycle {
 		});
 		return this.getManagedRecord(laneId);
 	}
-
 	synchronizeGoalState(goal: GoalState): LaneRecord[] {
 		const before = new Map(this.getRecords().map((record) => [record.laneId, record.status]));
 		this.ledger.synchronizeGoalState(goal);
@@ -405,12 +398,10 @@ export class WorkerLifecycle {
 			(record) => isActiveLaneStatus(before.get(record.laneId)) && !isActiveLaneStatus(record.status),
 		);
 	}
-
 	start(laneId: string, leaseTtlMs: number): StartedDelegationAttempt {
 		const attempt = this.requireActiveAttempt(laneId);
 		return this.ledger.start(attempt.attemptId, leaseTtlMs);
 	}
-
 	startAgent(laneId: string, agentId: string, leaseTtlMs: number, ownerId = agentId): StartedDelegationAttempt {
 		const attempt = this.requireActiveAttempt(laneId);
 		return this.ledger.start(attempt.attemptId, leaseTtlMs, ownerId, agentId);
@@ -427,7 +418,6 @@ export class WorkerLifecycle {
 			model,
 		);
 	}
-
 	renewLease(laneId: string, leaseTtlMs: number) {
 		const attempt = this.requireActiveAttempt(laneId);
 		if (!attempt.lease) throw new Error(`Durable worker '${laneId}' has no live lease.`);
@@ -438,7 +428,6 @@ export class WorkerLifecycle {
 			leaseTtlMs,
 		);
 	}
-
 	checkpoint(
 		handle: Pick<StartedDelegationAttempt, "attemptId" | "leaseId" | "fencingToken">,
 		input: WorkerCheckpointInput,
@@ -555,7 +544,6 @@ export class WorkerLifecycle {
 			...(args.retry ? { retry: args.retry } : {}),
 		});
 	}
-
 	resumeAgent(laneId: string, agentId: string, leaseTtlMs: number, ownerId = agentId): StartedDelegationAttempt {
 		const attempt = this.getActiveAttempt(laneId);
 		if (!attempt) throw new Error(`Durable worker '${laneId}' has no resumable attempt.`);
@@ -564,7 +552,6 @@ export class WorkerLifecycle {
 		const lease = this.ledger.runtime.resumeAttempt(attempt.attemptId, agentId, leaseTtlMs, ownerId);
 		return this.startedHandle(this.ledger.runtime.startAttempt(attempt.attemptId, lease.leaseId, lease.fencingToken));
 	}
-
 	suspendAgent(
 		laneId: string,
 		agentId: string,
@@ -585,7 +572,6 @@ export class WorkerLifecycle {
 			...(retry ? { retry } : {}),
 		});
 	}
-
 	scheduleAgentRetry(args: {
 		laneId: string;
 		agentId: string;
@@ -603,7 +589,6 @@ export class WorkerLifecycle {
 		if (!attempt) throw new Error(`Durable worker '${args.laneId}' disappeared after retry suspension.`);
 		return attempt;
 	}
-
 	bindGrant(attemptId: string, grant: ExecutionGrant): void {
 		this.ledger.runtime.bindAttemptGrant(attemptId, grant);
 	}
@@ -622,7 +607,6 @@ export class WorkerLifecycle {
 		if (options.notify !== false) this.enqueueTerminalNotification(record);
 		return record;
 	}
-
 	reconcileVerification(args: {
 		subjectTaskId: string;
 		subjectAttemptId?: string;
@@ -681,7 +665,6 @@ export class WorkerLifecycle {
 		this.outcomes.record(handle.attemptId);
 		return this.getAttemptTerminalNotification(handle.attemptId)?.record;
 	}
-
 	cancel(
 		laneId: string,
 		reasonCode: string,
@@ -756,7 +739,6 @@ export class WorkerLifecycle {
 		if (terminal) this.enqueueTerminalNotification(terminal);
 		return { cancelled: true, record: terminal };
 	}
-
 	recoverQueued(): Array<{
 		record: LaneRecord;
 		attempt: AttemptRuntimeState;
@@ -838,15 +820,12 @@ export class WorkerLifecycle {
 			];
 		});
 	}
-
 	getTask(taskId: string): TaskRuntimeProjection["tasks"][string] | undefined {
 		return this.ledger.runtime.getSnapshot().tasks[taskId];
 	}
-
 	getAgent(agentId: string): AgentBindingContract | undefined {
 		return this.ledger.runtime.getSnapshot().agents[agentId];
 	}
-
 	getLatestAgentAttempt(agentId: string): AttemptRuntimeState | undefined {
 		return latestAgentAttemptByDurableOrder(this.ledger.runtime.getSnapshot(), agentId);
 	}
@@ -865,7 +844,6 @@ export class WorkerLifecycle {
 	outcomeRecorder(): Pick<WorkerOutcomeRecorder, "record" | "useLadderContext"> {
 		return this.outcomes;
 	}
-
 	getTaskRuntimeSnapshot(): TaskRuntimeProjection {
 		return this.ledger.runtime.getSnapshot();
 	}
@@ -874,30 +852,24 @@ export class WorkerLifecycle {
 	getAttemptDispatchReadiness(attemptId: string): AttemptDispatchReadiness {
 		return this.ledger.runtime.getAttemptDispatchReadiness(attemptId);
 	}
-
 	getRecords(): LaneRecord[] {
 		return projectWorkerLaneRecords(this.ledger.runtime.getSnapshot(), "worker");
 	}
-
 	getManagedRecords(): LaneRecord[] {
 		return projectWorkerLaneRecords(this.ledger.runtime.getSnapshot(), "managed-worker");
 	}
-
 	getAllRecords(): LaneRecord[] {
 		return projectWorkerLaneRecords(this.ledger.runtime.getSnapshot(), "all");
 	}
-
 	getRecord(laneId: string): LaneRecord | undefined {
 		return projectWorkerLaneRecord(this.ledger.runtime.getSnapshot(), laneId);
 	}
-
 	getManagedRecord(laneId: string, snapshot = this.ledger.runtime.getSnapshot()): LaneRecord | undefined {
 		for (const attempt of selectedWorkerLaneAttempts(snapshot, "managed-worker")) {
 			if (managedLaneId(attempt) === laneId) return projectWorkerAttemptLaneRecord(snapshot, attempt.attemptId);
 		}
 		return undefined;
 	}
-
 	getManagedAttempt(laneId: string): AttemptRuntimeState | undefined {
 		return selectedManagedWorkerAttempt(this.ledger.runtime.getSnapshot(), laneId);
 	}
@@ -922,25 +894,20 @@ export class WorkerLifecycle {
 		}
 		return bindings;
 	}
-
 	getManagedHandle(laneId: string): StartedDelegationAttempt | undefined {
 		const attempt = this.getManagedAttempt(laneId);
 		return attempt?.lease ? this.startedHandle(attempt) : undefined;
 	}
-
 	getActiveAttempt(laneId: string): AttemptRuntimeState | undefined {
 		return selectedTaskAttempt(this.ledger.runtime.getSnapshot(), laneId);
 	}
-
 	getResult(laneId: string): WorkerResultContract | undefined {
 		return this.getActiveAttempt(laneId)?.result;
 	}
-
 	getAttemptUsage(laneId: string): AttemptUsageSnapshot | undefined {
 		const attempt = this.getActiveAttempt(laneId);
 		return attempt ? this.ledger.getAttemptUsage(attempt.attemptId) : undefined;
 	}
-
 	getRunningCount(profileId?: string): number {
 		const snapshot = this.ledger.runtime.getSnapshot();
 		return Object.keys(snapshot.tasks).filter((taskId) => {
@@ -972,7 +939,6 @@ export class WorkerLifecycle {
 		}
 		return flows;
 	}
-
 	getPendingTerminalNotifications(): Array<{ notificationId: string; record: LaneRecord }> {
 		this.ensureTerminalNotifications();
 		const snapshot = this.ledger.runtime.getSnapshot();
@@ -1001,7 +967,6 @@ export class WorkerLifecycle {
 		const notification = snapshot.notifications[notificationId];
 		return notification ? { notificationId, status: notification.status, record } : undefined;
 	}
-
 	getTerminalNotification(
 		laneId: string,
 	): { notificationId: string; status: "pending" | "delivered"; record: LaneRecord } | undefined {
@@ -1015,11 +980,9 @@ export class WorkerLifecycle {
 		const notification = snapshot.notifications[notificationId];
 		return notification ? { notificationId, status: notification.status, record } : undefined;
 	}
-
 	markNotificationsDelivered(notificationIds: readonly string[]): void {
 		for (const notificationId of notificationIds) this.ledger.runtime.markNotificationDelivered(notificationId);
 	}
-
 	private ensureTerminalNotifications(): void {
 		const snapshot = this.ledger.runtime.getSnapshot();
 		for (const taskId of Object.keys(snapshot.tasks)) {
@@ -1029,7 +992,6 @@ export class WorkerLifecycle {
 			}
 		}
 	}
-
 	private enqueueTerminalNotification(record: LaneRecord): void {
 		this.enqueueTerminalNotificationFrom(this.ledger.runtime.getSnapshot(), record);
 	}
@@ -1044,7 +1006,6 @@ export class WorkerLifecycle {
 			selectedTaskAttempt(snapshot, record.laneId) ?? selectedManagedWorkerAttempt(snapshot, record.laneId);
 		return attempt ? this.enqueueAttemptTerminalNotificationFrom(snapshot, attempt, record) : false;
 	}
-
 	private enqueueAttemptTerminalNotificationFrom(
 		snapshot: TaskRuntimeProjection,
 		attempt: AttemptRuntimeState,
@@ -1073,7 +1034,6 @@ export class WorkerLifecycle {
 		this.ledger.runtime.enqueueNotification(notification);
 		return true;
 	}
-
 	private requireActiveAttempt(laneId: string): AttemptRuntimeState {
 		const attempt = this.getActiveAttempt(laneId);
 		if (!attempt || !ACTIVE_WORKER_ATTEMPT_STATUSES.has(attempt.status)) {
@@ -1081,7 +1041,6 @@ export class WorkerLifecycle {
 		}
 		return attempt;
 	}
-
 	private startedHandle(attempt: AttemptRuntimeState): StartedDelegationAttempt {
 		const task = this.ledger.runtime.getSnapshot().tasks[attempt.taskId];
 		if (!task || !attempt.lease) throw new Error(`Attempt '${attempt.attemptId}' has no started handle.`);
@@ -1094,7 +1053,6 @@ export class WorkerLifecycle {
 			expiresAt: attempt.lease.expiresAt,
 		};
 	}
-
 	private startPreparedManagedAttempt(
 		attempt: AttemptRuntimeState,
 		leaseTtlMs: number,

@@ -1,5 +1,15 @@
 /** Immutable delivery grants, checkout observations and exact delivery actions shared by admission and execution. */
 
+export interface LocalGitDestinationIdentity {
+	readonly canonicalPath: string;
+	readonly pathId: string;
+	readonly gitDir: string;
+	readonly gitDirId: string;
+	readonly commonDir: string;
+	readonly commonDirId: string;
+	readonly objectsId: string;
+}
+
 export interface GitCommitIntent {
 	readonly exact: true;
 	readonly message?: string;
@@ -10,6 +20,7 @@ export interface GitPushIntent {
 	readonly remote: string;
 	readonly ref: string;
 	readonly endpoint?: string;
+	readonly localDestination?: LocalGitDestinationIdentity;
 }
 
 export interface GitTagIntent {
@@ -19,6 +30,7 @@ export interface GitTagIntent {
 	/** Frozen at admission when this tag is pushed. Branch push is a separate intent. */
 	readonly remote?: string;
 	readonly endpoint?: string;
+	readonly localDestination?: LocalGitDestinationIdentity;
 }
 
 export interface PackagePublishIntent {
@@ -56,7 +68,12 @@ export interface DeliveryIntent {
 }
 
 export interface DeliveryAdmission {
-	readonly upstream: { readonly remote: string; readonly ref: string; readonly endpoint?: string } | null;
+	readonly upstream: {
+		readonly remote: string;
+		readonly ref: string;
+		readonly endpoint?: string;
+		readonly localDestination?: LocalGitDestinationIdentity;
+	} | null;
 	readonly baselineDirty: boolean;
 	readonly detached: boolean;
 	readonly packageName?: string;
@@ -148,4 +165,92 @@ export function validateExactTagPushTarget(target: {
 	if (!isValidRemoteName(target.remote)) return "tag_push_upstream_unavailable";
 	if (target.endpoint !== undefined && !isValidPushEndpoint(target.endpoint)) return "tag_push_upstream_unavailable";
 	return undefined;
+}
+
+const SCHEME_URL_PREFIX_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
+const SCHEME_URL_TOKEN_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s'"`<>]+/g;
+const SCHEME_USERINFO_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/?#]*@/;
+const SCP_USERINFO_RE = /(^|[\s'"`<>(=]|::)[^\s:@/\\'"`<>]+:[^\s@/\\'"`<>]+@([^\s:/\\'"`<>]+:[^\s'"`<>]+)/g;
+
+function remoteHelperSplit(endpoint: string): number {
+	if (
+		endpoint.startsWith("/") ||
+		endpoint.startsWith("./") ||
+		endpoint.startsWith("../") ||
+		endpoint.startsWith("\\")
+	) {
+		return -1;
+	}
+	const doubleColon = endpoint.indexOf("::");
+	if (doubleColon <= 0) return -1;
+	const firstSlash = endpoint.search(/[/\\]/);
+	return firstSlash < 0 || doubleColon < firstSlash ? doubleColon : -1;
+}
+
+export function isLocalGitEndpoint(endpoint: string, platform: NodeJS.Platform = process.platform): boolean {
+	if (/^file:\/\//i.test(endpoint)) return true;
+	if (SCHEME_URL_PREFIX_RE.test(endpoint)) return false;
+	const windowsDrive = platform === "win32" ? /^[a-zA-Z]:/ : /^[a-zA-Z]:[\\/]/;
+	if (windowsDrive.test(endpoint) || endpoint.startsWith("\\\\") || endpoint.startsWith("//")) return true;
+	if (remoteHelperSplit(endpoint) > 0) return false;
+	const colon = endpoint.indexOf(":");
+	if (colon > 0) {
+		const beforeColon = endpoint.slice(0, colon);
+		if (!beforeColon.includes("/") && !beforeColon.includes("\\")) return false;
+	}
+	return true;
+}
+
+function sanitizeSchemeUrl(endpoint: string): string {
+	let cleaned = endpoint;
+	try {
+		const url = new URL(endpoint);
+		url.username = "";
+		url.password = "";
+		url.search = "";
+		url.hash = "";
+		cleaned = url.toString();
+	} catch {
+		cleaned = endpoint;
+	}
+	return cleaned.replace(/[?#].*$/, "").replace(SCHEME_USERINFO_RE, "$1");
+}
+
+function sanitizeSchemeUrlToken(token: string): string {
+	const trailingMatch = /[.,;:)]+$/.exec(token);
+	const trailing = trailingMatch ? trailingMatch[0] : "";
+	const core = trailing ? token.slice(0, -trailing.length) : token;
+	return `${sanitizeSchemeUrl(core)}${trailing}`;
+}
+
+export function sanitizeDeliveryEndpoint(endpoint: string): string {
+	if (SCHEME_URL_PREFIX_RE.test(endpoint)) return sanitizeSchemeUrl(endpoint);
+	if (isLocalGitEndpoint(endpoint)) return endpoint;
+	const helperIdx = remoteHelperSplit(endpoint);
+	if (helperIdx > 0) {
+		const helper = endpoint.slice(0, helperIdx);
+		const rhs = endpoint.slice(helperIdx + 2);
+		const sanitizedRhs = sanitizeDeliveryEndpoint(rhs)
+			.replace(SCHEME_URL_TOKEN_RE, sanitizeSchemeUrlToken)
+			.replace(SCP_USERINFO_RE, "$1$2");
+		return `${helper}::${sanitizedRhs}`;
+	}
+	return endpoint.replace(/[?#].*$/, "").replace(/^[^@/?#\s]+@/, "");
+}
+
+export function sanitizeDeliveryErrorText(text: string, rawEndpoints?: readonly string[]): string {
+	let out = text;
+	if (rawEndpoints?.length) {
+		const unique = [...new Set(rawEndpoints.filter((value) => value.length > 0))].sort((a, b) => b.length - a.length);
+		for (const raw of unique) {
+			const sanitized = sanitizeDeliveryEndpoint(raw);
+			const variants = raw.endsWith("/") ? [raw, raw.slice(0, -1)] : [raw, `${raw}/`];
+			for (const variant of variants) {
+				if (!variant) continue;
+				const replacement = variant === raw ? sanitized : sanitizeDeliveryEndpoint(variant);
+				if (replacement !== variant) out = out.replaceAll(variant, replacement);
+			}
+		}
+	}
+	return out.replace(SCHEME_URL_TOKEN_RE, sanitizeSchemeUrlToken).replace(SCP_USERINFO_RE, "$1$2");
 }

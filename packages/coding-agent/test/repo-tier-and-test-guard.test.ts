@@ -1582,4 +1582,108 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			expect(classify(command), command).toEqual([]);
 		}
 	});
+
+	it("blocks Round 21 shell policy gaps (Codex R20 #7, #8, #9) without benign false positives", () => {
+		const repoCwd = process.cwd();
+		const classify = (command: string, effectiveCwd = repoCwd) =>
+			classifyTier1BoundaryOperations({
+				toolName: "bash",
+				args: { command },
+				cwd: effectiveCwd,
+				scopeCwd: effectiveCwd,
+				repoTier: "personal",
+			});
+		const classes = (command: string) => classify(command).map((op) => op.class);
+
+		// #7: Word splitting in unquoted fallbacks and fresh shell IFS semantics
+		for (const command of [
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			"unset F; git push ${F:---force origin main}",
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			"unset A; unset B; git push ${A:-${B:---force origin main}}",
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'unset F; git push ${F:-"--force" origin main}',
+			"IFS=,; sh -c 'F=\"--force,origin,main\"; git push $F'",
+			"IFS=, sh -c 'F=\"--force,origin,main\"; git push $F'",
+		]) {
+			expect(classes(command), command).toContain("git.publish");
+		}
+		for (const command of [
+			"IFS=, bash -c 'F=\"--force,origin,main\"; git push $F'",
+			'IFS=, sh -c \'F="--force,origin,main"; git push "$F"\'',
+			'IFS=, sh -c \'IFS=" "; F="--force,origin,main"; git push $F\'',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'unset F; git push "${F:---force origin main}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			"unset F; git push ${F:---force\\ origin}",
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+
+		// #8: Declaration flags, append assigns, export preservation, readonly, and namerefs
+		for (const command of [
+			"X=/tmp/safe; export X+=/../../home/me/data; sh -c 'rm -f \"$X\"'",
+			"X=/tmp/safe; declare -x X+=/../../home/me/data; sh -c 'rm -f \"$X\"'",
+			"export -p X=/home/me/data; sh -c 'rm -f \"$X\"'",
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			"unset X; declare -u -x X=/tmp/safe; sh -c 'rm -f \"${X:-/tmp/safe}\"'",
+			'declare -u X; X=/tmp/safe; rm -f "$X"',
+			'readonly X=/tmp/safe; X=/home/me/data; rm -f "$X"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'readonly X=/tmp/safe; unset X; rm -f "${X:-/tmp/safe}"',
+			'readonly -A X=/tmp/safe; rm -f "$X"',
+			'X=/tmp/safe; declare -n R=X; R=/home/me/data; rm -f "$X"',
+			'X=/tmp/safe; declare -n R=X; command read -r R; rm -f "$X"',
+			'X=/tmp/safe; declare -n R=X; printf -v R /home/me/data; rm -f "$X"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'X=/tmp/safe; declare -n R=X; unset R; rm -f "${X:-/home/me/data}"',
+			'X=/tmp/safe; declare -n R=X; for R in /home/me/data; do :; done; rm -f "$X"',
+			'X=/tmp/safe; if true; then declare -n R=X; fi; R=/home/me/data; rm -f "$X"',
+			'X=/tmp/safe; declare -n R=X; readonly R; unset -n R; R=/home/me/data; rm -f "$X"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			"unset X; declare -n R=X; X=/home/me/data; declare -nx R; sh -c 'rm -f \"${X:-/tmp/safe}\"'",
+		]) {
+			expect(classes(command), command).toContain("destructive.fs");
+		}
+		for (const command of [
+			"export GIT_CONFIG_COUNT+=1; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
+			"declare -i GIT_CONFIG_COUNT; GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
+		]) {
+			expect(classes(command), command).toContain("settings.authority");
+		}
+		for (const command of [
+			'X=/tmp/safe; declare -n R=X; unset -n R; R=/home/me/data; rm -f "$X"',
+			'X=/tmp/safe; declare -n R=X; declare +n R; R=/home/me/data; rm -f "$X"',
+			'readonly X=/tmp/safe; rm -f "$X"',
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+
+		// #9: Git global operands, --attr-source, alias metadata, and multi-child wrappers
+		for (const command of [
+			"git -C $(printf -- '-c core.hooksPath=/dev/null') status",
+			"git --git-dir $UNKNOWN status",
+			"git --attr-source $UNKNOWN status",
+			"caffeinate -t $UNKNOWN git status",
+			"env -C $(printf '/etc') true",
+			"env -u $(printf 'HOME') true",
+		]) {
+			expect(classes(command), command).toContain("settings.authority");
+		}
+		for (const command of [
+			"git -c alias.p=push p $UNKNOWN",
+			"git -c alias.p='!git push' p $UNKNOWN",
+			"caffeinate git push $UNKNOWN",
+		]) {
+			expect(classes(command), command).toContain("git.publish");
+		}
+		for (const command of [
+			'git -C "$DIR" status',
+			'git --attr-source "$SRC" status',
+			'git -c alias.c=commit c -m "$MSG"',
+			"git -c alias.c='!git commit' c -m \"$MSG\"",
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+	});
 });

@@ -88,9 +88,7 @@ export interface AutoLearnHistoryPruneOptions {
 	activeRunIds?: Iterable<string | undefined>;
 	activeSessionIds?: Iterable<string | undefined>;
 }
-
 type AutoLearnHistoryPruneCounter = Exclude<keyof AutoLearnHistoryPruneResult, "errors">;
-
 function sanitizeAutoLearnPathPart(input: string | undefined, fallback: string): string {
 	const cleaned = (input || fallback)
 		.replace(/[^a-zA-Z0-9._-]+/g, "-")
@@ -108,7 +106,6 @@ export function pruneAutoLearnConversationHistory(options: AutoLearnHistoryPrune
 	if (retentionMs <= 0 || !fs.existsSync(dataDir)) return result;
 	const activeRunIds = new Set(options.activeRunIds);
 	const activeSessionIds = new Set(options.activeSessionIds);
-
 	function pruneFile(filePath: string, name: string): void {
 		let counter: AutoLearnHistoryPruneCounter;
 		if (name.endsWith(".jsonl")) {
@@ -141,7 +138,6 @@ export function pruneAutoLearnConversationHistory(options: AutoLearnHistoryPrune
 		fs.rmSync(filePath, { force: true });
 		result[counter]++;
 	}
-
 	try {
 		withAutoLearnAccountingProtection(options.accountingDir, (protectedRuns) => {
 			for (const runId of protectedRuns) activeRunIds.add(runId);
@@ -192,9 +188,7 @@ export interface AutoLearnRunRecord {
 	authority?: string;
 	status?: "reserved" | "running";
 }
-
 type AutoLearnRuns = Record<string, AutoLearnRunRecord>;
-
 interface AutoLearnOwner {
 	skillBaselines?: AutoLearnSkillBaselines;
 	session: AgentSession;
@@ -265,15 +259,12 @@ export class AutoLearnController {
 	private accounting: AutoLearnAccounting | undefined;
 	private accountingRecoveryScheduled = false;
 	private accountingRecoveryRequested = false;
-
 	constructor(deps: AutoLearnControllerDeps) {
 		this.deps = deps;
 	}
-
 	getAutoLearnDataDir(): string {
 		return getProcessWorkRun(getAgentDir(), "learning", "auto-learn", "state").path;
 	}
-
 	private getAccounting(): AutoLearnAccounting {
 		const workRun = getProcessWorkRun(getAgentDir(), "learning", "auto-learn", "state");
 		this.accounting ??= new AutoLearnAccounting(
@@ -288,7 +279,6 @@ export class AutoLearnController {
 		);
 		return this.accounting;
 	}
-
 	private accountingOwner(owner: AutoLearnOwner): AutoLearnAccountingOwner {
 		return {
 			sessionId: owner.sessionId,
@@ -302,7 +292,6 @@ export class AutoLearnController {
 			deliver: (usage, options) => owner.session.spawnedUsageReceipts.deliver(usage, options),
 		};
 	}
-
 	private scheduleAccountingRecovery(): void {
 		if (!this.deps.isActive()) return;
 		this.accountingRecoveryRequested = true;
@@ -325,7 +314,6 @@ export class AutoLearnController {
 			}
 		});
 	}
-
 	private cancelPreparedAccounting(runId: string, logPath: string): void {
 		try {
 			this.getAccounting().cancelBeforeSpawn(runId);
@@ -377,7 +365,6 @@ export class AutoLearnController {
 			{ realpath: false, stale: 30_000, retries: 19, minRetryDelayMs: 25, maxRetryDelayMs: 25 },
 		);
 	}
-
 	private appendAutoLearnLog(logPath: string, message: string): void {
 		try {
 			fs.appendFileSync(logPath, `${message}\n`, "utf-8");
@@ -385,7 +372,6 @@ export class AutoLearnController {
 			// Logging must never turn a background learner startup failure into an interactive crash.
 		}
 	}
-
 	applyAutonomyMode(mode: AutonomyMode, scope: SettingsScope = "global"): void {
 		const settings = this.deps.getSettingsManager();
 		const layer = scope === "project" ? settings.getProjectSettings() : settings.getGlobalSettings();
@@ -397,28 +383,22 @@ export class AutoLearnController {
 		settings.setAutoLearnSettings(getAutoLearnPreset(mode, { model }), scope);
 		this.updateAutoLearnFooter();
 	}
-
 	getEffectiveAutoLearnSettings(): Required<AutoLearnSettings> {
 		return readAutoLearnPolicy(this.deps.getSettingsManager()).autoLearn;
 	}
-
 	private getAutoLearnTenantKey(): string {
 		return `${this.deps.getSessionManager().getCwd()}::${this.deps.getSession().sessionId}`;
 	}
-
 	private cwdHash(): string {
 		return sha256Hex(this.deps.getSessionManager().getCwd()).slice(0, 8);
 	}
-
 	private getAutoLearnTenantId(): string {
 		const sessionPart = sanitizeAutoLearnPathPart(this.deps.getSession().sessionId, "session");
 		return `${sessionPart}-${this.cwdHash()}`;
 	}
-
 	private getAutoLearnTenantDataDir(): string {
 		return path.join(this.getAutoLearnDataDir(), "tenants", this.getAutoLearnTenantId());
 	}
-
 	private comparisonContext() {
 		return {
 			handoffs: this.handoffs,
@@ -460,13 +440,11 @@ export class AutoLearnController {
 		].join("\n");
 		return { runs, summary };
 	}
-
 	private concurrencyBlock(count: number, settings: Required<AutoLearnSettings>): string | undefined {
 		if (count >= settings.maxConcurrentLearners)
 			return interfaceText().autoLearn.atCapacity(count, settings.maxConcurrentLearners);
 		return undefined;
 	}
-
 	private manualLaunchTarget(settings: Required<AutoLearnSettings>) {
 		const current = this.deps.getSession().model;
 		const modelPattern =
@@ -476,20 +454,17 @@ export class AutoLearnController {
 		if (!spawnTarget) return { reason: interfaceText().autoLearn.cliPathMissing };
 		return { modelPattern, spawnTarget };
 	}
-
 	private getAutoLearnSpawnTarget(): AutoLearnSpawnTarget | undefined {
 		const overridePath = process.env.PI_AUTO_LEARN_CLI_PATH?.trim();
 		if (overridePath) {
 			return { command: overridePath, argsPrefix: [] };
 		}
-
 		const execBase = path.basename(process.execPath).toLowerCase();
 		const isScriptRuntime =
 			execBase === "node" || execBase === "node.exe" || execBase === "bun" || execBase === "bun.exe";
 		if (!isScriptRuntime) {
 			return { command: process.execPath, argsPrefix: [] };
 		}
-
 		const cliPath = process.argv[1];
 		if (!cliPath || cliPath.startsWith("-")) {
 			return undefined;
@@ -501,7 +476,6 @@ export class AutoLearnController {
 	validateAutoLearnModelValue(value: string | undefined, setting?: UnverifiedModelSetting): string | undefined {
 		return unverifiedModelWarning(value, this.deps.getModelRegistry().getAvailable(), setting);
 	}
-
 	private skillContext(): AutoLearnSkillContext | undefined {
 		return activeAutoLearnSkillContext(
 			getAgentDir(),
@@ -510,7 +484,6 @@ export class AutoLearnController {
 			this.deps.getSession().thinkingLevel,
 		);
 	}
-
 	private reserveAutoLearnRun(params: {
 		settings: Required<AutoLearnSettings>;
 		runId: string;
@@ -548,7 +521,6 @@ export class AutoLearnController {
 			return undefined;
 		});
 	}
-
 	private releaseAutoLearnReservation(runId: string): void {
 		this.withAutoLearnRuns((runs) => {
 			delete runs[runId];
@@ -665,7 +637,6 @@ export class AutoLearnController {
 		this.getAccounting().deliver(run.runId, this.accountingOwner(run.owner));
 		if (publication.status === "held" || publication.status === "conflict")
 			this.appendAutoLearnLog(run.logPath, `Auto Learn handoff not persisted: ${publication.reason}`);
-
 		if (run.owner.session.sessionId === run.owner.sessionId)
 			await this.sendHandoffNotice(run.owner.session, record, persisted ? run.handoffDir : undefined, () =>
 				this.appendAutoLearnLog(run.logPath, "Auto Learn notice delivered; receipt cleanup remains pending."),
@@ -678,7 +649,6 @@ export class AutoLearnController {
 		this.deps.ui.showStatus(words.settled(words.outcome[record.status], detailText, applied, open, persisted));
 		this.updateAutoLearnFooter();
 	}
-
 	private sendHandoffNotice(
 		session: AgentSession,
 		record: AutoLearnHandoffRecord,
@@ -768,7 +738,6 @@ export class AutoLearnController {
 		}
 		this.scheduleAccountingRecovery();
 	}
-
 	launchManualAutoLearn(): string {
 		const settings = this.getEffectiveAutoLearnSettings();
 		const target = this.manualLaunchTarget(settings);
@@ -832,7 +801,6 @@ export class AutoLearnController {
 			this.updateAutoLearnFooter();
 			return `${message} Log: ${logPath}`;
 		}
-
 		const blocked = this.reserveAutoLearnRun({
 			settings,
 			runId,
@@ -843,7 +811,6 @@ export class AutoLearnController {
 			promptPath,
 		});
 		if (blocked) return interfaceText().autoLearn.notStarted(blocked);
-
 		try {
 			fs.writeFileSync(promptPath, prompt, "utf-8");
 		} catch (error: unknown) {
@@ -853,7 +820,6 @@ export class AutoLearnController {
 			this.updateAutoLearnFooter();
 			return interfaceText().autoLearn.promptWriteFailed(message, logPath);
 		}
-
 		let child: ReturnType<typeof spawn> | undefined;
 		let outFd: number | undefined;
 		try {
@@ -950,16 +916,13 @@ export class AutoLearnController {
 			run.expiresAt = now + settings.leaseMinutes * 60_000;
 			run.status = "running";
 		});
-
 		this.updateAutoLearnFooter();
 		return interfaceText().autoLearn.started(logPath);
 	}
-
 	onAgentEnd(interactive: boolean): void {
 		this.scheduleAccountingRecovery();
 		if (interactive && !this.deps.getSession().automaticReflectionEnabled) this.updateAutoLearnFooter();
 	}
-
 	updateAutoLearnFooter(settings = this.getEffectiveAutoLearnSettings()): void {
 		if (!settings.enabled) {
 			this.deps.ui.footerDataProvider.setExtensionStatus("auto-learn", undefined);
@@ -981,7 +944,6 @@ export class AutoLearnController {
 		this.deps.ui.invalidateFooter();
 		this.deps.ui.requestRender();
 	}
-
 	formatAutoLearnStatus(): string {
 		const settings = this.getEffectiveAutoLearnSettings();
 		const { runs, summary } = this.getRunStatus(settings);

@@ -513,7 +513,10 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 		) {
 			let cursor = start + initialRaw.length;
 			let pendingEnd: number | undefined;
-			for (let count = 0; count < 6; count++) {
+			let sawVerb = false;
+			let sawNonVerbAfterVerb = false;
+			let awaitingVerbAfterExt = false;
+			for (let count = 0; count < 7; count++) {
 				const wsMatch = HORIZONTAL_WS.exec(target.slice(cursor));
 				if (!wsMatch) break;
 				const nextStart = cursor + wsMatch[0].length;
@@ -525,15 +528,35 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 				if (!nextTrimmed) break;
 				const nextLower = nextTrimmed.toLowerCase();
 				if (RELATIVE_STOP_WORDS.has(nextLower)) {
-					if (pendingEnd !== undefined && SUPPRESSION_VERBS.has(nextLower)) end = pendingEnd;
+					if (SUPPRESSION_VERBS.has(nextLower)) {
+						if (pendingEnd !== undefined && (!sawVerb || sawNonVerbAfterVerb || awaitingVerbAfterExt)) {
+							end = pendingEnd;
+							if (sawVerb || awaitingVerbAfterExt) break;
+						}
+						if (!awaitingVerbAfterExt && count < 6 && nextTrimmed.length === nextRaw.length) {
+							sawVerb = true;
+							sawNonVerbAfterVerb = false;
+							cursor = nextStart + nextRaw.length;
+							continue;
+						}
+					}
 					break;
 				}
+				if (awaitingVerbAfterExt || count === 6) break;
 				const tokEnd = nextStart + nextTrimmed.length;
 				if (HAS_FILE_EXTENSION.test(nextTrimmed)) {
-					end = tokEnd;
-					break;
+					if (!sawVerb) {
+						end = tokEnd;
+						break;
+					}
+					if (nextTrimmed.length < nextRaw.length) break;
+					pendingEnd = tokEnd;
+					awaitingVerbAfterExt = true;
+					cursor = nextStart + nextRaw.length;
+					continue;
 				}
 				if (nextTrimmed.length < nextRaw.length) break;
+				if (sawVerb) sawNonVerbAfterVerb = true;
 				pendingEnd = tokEnd;
 				cursor = nextStart + nextRaw.length;
 			}

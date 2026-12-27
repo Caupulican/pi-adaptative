@@ -1,13 +1,61 @@
+import { sanitizeDeliveryErrorText } from "../../kernel/delivery-intent.ts";
 import type { GoalOwnerCorrection } from "../goals/goal-correction-contract.ts";
+import { redactKnownSecrets } from "../security/secret-text.ts";
 import { SystemOneDisabledError } from "../system-one/access.ts";
 import {
 	TerminalCompletionConflictError,
 	type TerminalCompletionProof,
 	TerminalHookRejectedError,
 } from "../system-one/completion-proof.ts";
-import type { DeliveryBundle, DeliveryTerminalStatus } from "./delivery-bundle.ts";
+import type { DeliveryBundle, DeliveryTerminalStatus, SideEffectReceipt } from "./delivery-bundle.ts";
 import { deliveryReceiptFailed } from "./delivery-coordinator.ts";
+import { formatDeliveryReceiptEndpoint } from "./delivery-intent.ts";
 import { judgeTransition, type TransitionCertificate, type TransitionCertifier } from "./transition-judgment.ts";
+
+function sanitizeReceiptForReview<T extends { readonly endpoint?: string }>(
+	receipt: SideEffectReceipt<T> | undefined,
+): SideEffectReceipt<T> | undefined {
+	if (!receipt) return receipt;
+	const detail =
+		receipt.detail?.endpoint !== undefined
+			? { ...receipt.detail, endpoint: formatDeliveryReceiptEndpoint(receipt.detail.endpoint) }
+			: receipt.detail;
+	if (receipt.state === "failed") {
+		return {
+			...receipt,
+			error: redactKnownSecrets(sanitizeDeliveryErrorText(receipt.error)),
+			...(detail !== undefined ? { detail } : {}),
+		};
+	}
+	return detail !== undefined && detail !== receipt.detail ? { ...receipt, detail } : receipt;
+}
+
+function sanitizeErrorOnlyReceipt<T>(receipt: SideEffectReceipt<T> | undefined): SideEffectReceipt<T> | undefined {
+	if (receipt?.state !== "failed") return receipt;
+	return { ...receipt, error: redactKnownSecrets(sanitizeDeliveryErrorText(receipt.error)) };
+}
+
+function sanitizeDeliveryBundleForReview(bundle: DeliveryBundle): DeliveryBundle {
+	const sideEffects = bundle.side_effects;
+	if (!sideEffects) return bundle;
+	return {
+		...bundle,
+		side_effects: {
+			...sideEffects,
+			...(sideEffects.commit !== undefined ? { commit: sanitizeErrorOnlyReceipt(sideEffects.commit) } : {}),
+			...(sideEffects.push !== undefined ? { push: sanitizeReceiptForReview(sideEffects.push) } : {}),
+			...(sideEffects.tag !== undefined ? { tag: sanitizeErrorOnlyReceipt(sideEffects.tag) } : {}),
+			...(sideEffects.tag_push !== undefined ? { tag_push: sanitizeReceiptForReview(sideEffects.tag_push) } : {}),
+			...(sideEffects.publish !== undefined ? { publish: sanitizeErrorOnlyReceipt(sideEffects.publish) } : {}),
+			...(sideEffects.github_release !== undefined
+				? { github_release: sanitizeErrorOnlyReceipt(sideEffects.github_release) }
+				: {}),
+			...(sideEffects.deploy !== undefined
+				? { deploy: sideEffects.deploy.map((entry) => sanitizeErrorOnlyReceipt(entry)!) }
+				: {}),
+		},
+	};
+}
 
 /**
  * JEV-027 and the terminal store transition. No repo mutation runs here.
@@ -45,12 +93,13 @@ export async function finalizeDelivery(input: {
 		return finish("unrecoverable", ["delivery_side_effect_failed"]);
 
 	if (input.steeringPlane) {
+		const reviewBundle = sanitizeDeliveryBundleForReview(bundle);
 		const judgment = await judgeTransition(
 			input.steeringPlane,
 			"JEV-027",
 			{
-				...bundle,
-				candidateSnapshot: bundle.candidate_snapshot,
+				...reviewBundle,
+				candidateSnapshot: reviewBundle.candidate_snapshot,
 				...(input.ownerCorrection ? { ownerCorrection: input.ownerCorrection } : {}),
 			},
 			{

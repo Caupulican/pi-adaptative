@@ -154,6 +154,8 @@ export interface ResourceLoader {
 	): Promise<{ extension: Extension | null; error: string | null; displaced?: Extension[] }>;
 	restoreDisplacedExtensions?(candidate: Extension, displaced: readonly Extension[]): void;
 	getReconcilableExtensionCandidates?(): Promise<ReconcilableExtensionCandidate[]>;
+	/** Pure admission denial reason for an extension path, or undefined when admitted. */
+	getExtensionAdmissionDenial?(path: string, scope?: PathMetadata["scope"]): string | undefined;
 	/** Revalidate whether an extension path is currently admitted by instruction and worker boundaries. */
 	isExtensionPathAdmitted?(path: string, scope?: PathMetadata["scope"]): boolean;
 	/** Load one draft against a fresh runtime without mutating the live extension generation. */
@@ -191,6 +193,20 @@ interface ResourceLoaderSnapshot {
 	extensionThemeSourceInfos: Map<string, SourceInfo>;
 	lastPromptPaths: string[];
 	lastThemePaths: string[];
+}
+
+/** Pure extension admission denial helper shared across loaders with or without `getExtensionAdmissionDenial`. */
+export function extensionDenial(
+	loader: Pick<ResourceLoader, "getExtensionAdmissionDenial" | "isExtensionPathAdmitted">,
+	extensionPath: string,
+	scope?: PathMetadata["scope"],
+): string | undefined {
+	const denial = loader.getExtensionAdmissionDenial?.(extensionPath, scope);
+	if (denial !== undefined) return denial;
+	if (loader.isExtensionPathAdmitted && !loader.isExtensionPathAdmitted(extensionPath, scope)) {
+		return `Extension path is not admitted: ${extensionPath}`;
+	}
+	return undefined;
 }
 
 const WORKER_EXTENSION_CEILING_MESSAGE =
@@ -589,12 +605,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 	private filterInstructionPaths(paths: string[], metadataByPath?: Map<string, PathMetadata>): string[] {
 		return paths.filter((path) => this.isInstructionPathAdmitted(path, metadataByPath?.get(path)?.scope));
 	}
-	private blockedExtensionLoadResult(extensionPath: string): { extension: Extension | null; error: string | null } {
-		return { extension: null, error: refusedProjectInstructionMessage(extensionPath) };
-	}
-	private workerCeilingLoadResult(): { extension: Extension | null; error: string | null } {
-		return { extension: null, error: WORKER_EXTENSION_CEILING_MESSAGE };
-	}
 	/** Extension files this worker process's launch profile explicitly granted a tool from (none outside a worker). */
 	private workerGrantedExtensionPaths(): string[] {
 		return isWorkerSession() ? readWorkerExtensionToolGrants().map((grant) => grant.extensionPath) : [];
@@ -634,11 +644,35 @@ export class DefaultResourceLoader implements ResourceLoader {
 			.filter((path) => !this.isInstructionPathAdmitted(path))
 			.map((path) => (exact ? resolvePath(path, this.cwd) : this.resolveExactOrTrimmedPath(path)));
 	}
+	private collectAdmittedAgentsProfiles(projectRoots?: readonly string[]): {
+		rawAgentsFiles: Array<{ path: string; rawContent: string }>;
+		agentEmbeddedProfiles: Record<string, ResourceProfileSettings>;
+	} {
+		// Global files always load; project/ancestor files require `projectContextFiles: "on-demand"` and no `-nc`.
+		const rawAgentsFiles = loadRawProjectContextFiles({
+			cwd: this.cwd,
+			agentDir: this.agentDir,
+			projectTrusted: this.settingsManager.isProjectTrusted(),
+			includeProject: !this.noContextFiles && this.settingsManager.getProjectContextFiles() === "on-demand",
+		}).filter((file) => this.isInstructionPathAdmitted(file.path, undefined, projectRoots));
+		const agentEmbeddedProfiles: Record<string, ResourceProfileSettings> = {};
+		const activeProfileNames = this.settingsManager.getActiveResourceProfileNames();
+		// Metadata-only discovery of `<resource-profile>` blocks; denied/disabled files never contribute definitions.
+		for (const file of rawAgentsFiles) {
+			if (this.settingsManager.isResourceExplicitlyDisabled("agents", file.path, this.cwd)) continue;
+			try {
+				collectResourceProfileBlocks(file.rawContent, activeProfileNames, agentEmbeddedProfiles);
+			} catch {}
+		}
+		return { rawAgentsFiles, agentEmbeddedProfiles };
+	}
 	/** The configured packages' resources; a loader that installs nothing skips each package that is not installed. */
-	private async resolveConfiguredPackages(skipSettingsReload = false) {
+	private async resolveConfiguredPackages(skipSettingsReload = false, projectRoots?: readonly string[]) {
 		if (!skipSettingsReload) await this.settingsManager.reload();
+		const { rawAgentsFiles, agentEmbeddedProfiles } = this.collectAdmittedAgentsProfiles(projectRoots);
 		const resolvedPaths = await this.packageManager.resolve(
 			this.installMissingPackages ? undefined : async () => "skip",
+			{ additionalDiscoveredProfiles: agentEmbeddedProfiles },
 		);
 		const resolvedAdditionalExtensionPaths = this.resolveAdditionalExtensionSources();
 		const additionalExtensionPaths = this.filterInstructionPaths(resolvedAdditionalExtensionPaths);
@@ -646,11 +680,20 @@ export class DefaultResourceLoader implements ResourceLoader {
 			temporary: true,
 			exact: true,
 		});
-		return { resolvedPaths, additionalExtensionPaths, resolvedAdditionalExtensionPaths, cliExtensionPaths };
+		return {
+			resolvedPaths,
+			additionalExtensionPaths,
+			resolvedAdditionalExtensionPaths,
+			cliExtensionPaths,
+			rawAgentsFiles,
+		};
 	}
 	/** The profile editor also needs paths disabled in the active profile. */
 	async getDiscoverableExtensionPaths(): Promise<string[]> {
-		const { resolvedPaths, cliExtensionPaths } = await this.resolveConfiguredPackages();
+		const { resolvedPaths, cliExtensionPaths } = await this.resolveConfiguredPackages(
+			false,
+			collectProjectInstructionRoots(this.cwd),
+		);
 		// Return all admitted paths (enabled and disabled) from resolved, CLI, AND external-resource-root sources.
 		const allPaths = new Set<string>();
 		for (const { extensions } of [resolvedPaths, cliExtensionPaths]) {
@@ -824,22 +867,57 @@ export class DefaultResourceLoader implements ResourceLoader {
 		return { candidates, cliEnabledExtensions, workerGrantedExtensionPaths };
 	}
 	async getReconcilableExtensionCandidates(): Promise<ReconcilableExtensionCandidate[]> {
-		const { resolvedPaths, cliExtensionPaths } = await this.resolveConfiguredPackages();
-		const metadataByPath = new Map<string, PathMetadata>();
 		const projectRoots = collectProjectInstructionRoots(this.cwd);
+		const { resolvedPaths, cliExtensionPaths } = await this.resolveConfiguredPackages(false, projectRoots);
+		const metadataByPath = new Map<string, PathMetadata>();
 		return this.collectAdmittedExtensionPlan(resolvedPaths, cliExtensionPaths, metadataByPath, projectRoots)
 			.candidates;
 	}
-	isExtensionPathAdmitted(extensionPath: string, scope?: PathMetadata["scope"]): boolean {
-		if (syntheticSourceName(extensionPath) !== undefined) return true;
-		const exactPath = resolvePath(extensionPath, this.cwd);
-		const projectRoots = collectProjectInstructionRoots(this.cwd);
-		if (!this.isInstructionPathAdmitted(exactPath, scope, projectRoots)) return false;
-		if (isWorkerSession() && !isWorkerAdmittedExtensionPath(exactPath, this.workerGrantedExtensionPaths())) {
-			return false;
+	private checkExtensionAdmission(
+		extensionPath: string,
+		cwd: string,
+		scope?: PathMetadata["scope"],
+		options?: { exact?: boolean; allowSynthetic?: boolean },
+	): { finalPath: string; error: string | null; toolOnly?: readonly string[] } {
+		if (options?.allowSynthetic && syntheticSourceName(extensionPath) !== undefined) {
+			return { finalPath: extensionPath, error: null };
 		}
-		const toolOnly = this.workerToolOnlyGrant(exactPath);
-		return toolOnly === undefined || toolOnly.length > 0;
+		const exactPath = resolvePath(extensionPath, cwd);
+		const finalPath =
+			options?.exact === true
+				? exactPath
+				: existsSync(exactPath)
+					? exactPath
+					: resolvePath(extensionPath, cwd, { normalizeUnicodeSpaces: true });
+		const projectRoots =
+			cwd === this.cwd
+				? collectProjectInstructionRoots(this.cwd)
+				: Array.from(
+						new Set([...collectProjectInstructionRoots(this.cwd), ...collectProjectInstructionRoots(cwd)]),
+					);
+		if (
+			!this.isInstructionPathAdmitted(exactPath, scope, projectRoots) ||
+			!this.isInstructionPathAdmitted(finalPath, scope, projectRoots)
+		) {
+			return { finalPath, error: refusedProjectInstructionMessage(finalPath) };
+		}
+		if (isWorkerSession() && !isWorkerAdmittedExtensionPath(finalPath, this.workerGrantedExtensionPaths())) {
+			return { finalPath, error: WORKER_EXTENSION_CEILING_MESSAGE };
+		}
+		const toolOnly = this.workerToolOnlyGrant(finalPath);
+		if (toolOnly !== undefined && toolOnly.length === 0) {
+			return { finalPath, error: WORKER_EMPTY_TOOL_GRANT_MESSAGE };
+		}
+		return { finalPath, error: null, ...(toolOnly ? { toolOnly } : {}) };
+	}
+	getExtensionAdmissionDenial(extensionPath: string, scope?: PathMetadata["scope"]): string | undefined {
+		return (
+			this.checkExtensionAdmission(extensionPath, this.cwd, scope, { exact: true, allowSynthetic: true }).error ??
+			undefined
+		);
+	}
+	isExtensionPathAdmitted(extensionPath: string, scope?: PathMetadata["scope"]): boolean {
+		return this.getExtensionAdmissionDenial(extensionPath, scope) === undefined;
 	}
 	/** Load one extension with a fresh import on the shared runtime; returns null plus error on failure. */
 	async loadSingleExtension(
@@ -851,7 +929,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 			this.cwd,
 			this.eventBus,
 			this.extensionsResult.runtime,
-			options?.exact ? { exact: true } : undefined,
+			{ exact: options?.exact, scope: options?.metadata?.scope },
 		);
 		let displaced: Extension[] | undefined;
 		if (result.extension && !result.error) {
@@ -889,36 +967,15 @@ export class DefaultResourceLoader implements ResourceLoader {
 		cwd: string,
 		eventBus: EventBus,
 		runtime: ExtensionRuntime,
-		options?: { exact?: boolean },
+		options?: { exact?: boolean; scope?: PathMetadata["scope"] },
 	): Promise<{ extension: Extension | null; error: string | null }> {
-		const exactPath = resolvePath(extensionPath, cwd);
-		const finalPath =
-			options?.exact === true
-				? exactPath
-				: existsSync(exactPath)
-					? exactPath
-					: resolvePath(extensionPath, cwd, { normalizeUnicodeSpaces: true });
-		const projectRoots = Array.from(
-			new Set([
-				...collectProjectInstructionRoots(this.cwd),
-				...(cwd === this.cwd ? [] : collectProjectInstructionRoots(cwd)),
-			]),
-		);
-		if (
-			!this.isInstructionPathAdmitted(exactPath, undefined, projectRoots) ||
-			!this.isInstructionPathAdmitted(finalPath, undefined, projectRoots)
-		)
-			return this.blockedExtensionLoadResult(finalPath);
-		if (isWorkerSession() && !isWorkerAdmittedExtensionPath(finalPath, this.workerGrantedExtensionPaths()))
-			return this.workerCeilingLoadResult();
-		const toolOnly = this.workerToolOnlyGrant(finalPath);
-		if (toolOnly !== undefined && toolOnly.length === 0)
-			return { extension: null, error: WORKER_EMPTY_TOOL_GRANT_MESSAGE };
-		return loadExtension(finalPath, cwd, eventBus, runtime, {
+		const admission = this.checkExtensionAdmission(extensionPath, cwd, options?.scope, options);
+		if (admission.error !== null) return { extension: null, error: admission.error };
+		return loadExtension(admission.finalPath, cwd, eventBus, runtime, {
 			fresh: true,
 			alreadyResolved: true,
 			agentDir: this.agentDir,
-			...(toolOnly ? { toolOnly } : {}),
+			...(admission.toolOnly ? { toolOnly: admission.toolOnly } : {}),
 		});
 	}
 	/** Read the live filter once per list. Built-in themes have no path and always remain available. */
@@ -1023,8 +1080,13 @@ export class DefaultResourceLoader implements ResourceLoader {
 		let loaded: readonly Extension[] = [];
 		let candidate: LoadExtensionsResult | undefined;
 		try {
-			const { resolvedPaths, additionalExtensionPaths, resolvedAdditionalExtensionPaths, cliExtensionPaths } =
-				await this.resolveConfiguredPackages(options.skipSettingsReload);
+			const {
+				resolvedPaths,
+				additionalExtensionPaths,
+				resolvedAdditionalExtensionPaths,
+				cliExtensionPaths,
+				rawAgentsFiles,
+			} = await this.resolveConfiguredPackages(options.skipSettingsReload);
 			const metadataByPath = new Map<string, PathMetadata>();
 			this.extensionSkillSourceInfos = new Map();
 			this.extensionPromptSourceInfos = new Map();
@@ -1210,22 +1272,6 @@ export class DefaultResourceLoader implements ResourceLoader {
 			this.lastThemePaths = themePaths;
 			this.updateThemesFromPaths(themePaths, metadataByPath);
 			this.reportAdditionalPaths("Theme", this.themeDiagnostics, this.additionalThemePaths);
-			// Global files always load; project/ancestor files require `projectContextFiles: "on-demand"` and no `-nc`.
-			const rawAgentsFiles = loadRawProjectContextFiles({
-				cwd: this.cwd,
-				agentDir: this.agentDir,
-				projectTrusted: this.settingsManager.isProjectTrusted(),
-				includeProject: !this.noContextFiles && this.settingsManager.getProjectContextFiles() === "on-demand",
-			}).filter((file) => this.isInstructionPathAdmitted(file.path));
-			const agentEmbeddedProfiles: Record<string, ResourceProfileSettings> = {};
-			const activeProfileNames = this.settingsManager.getActiveResourceProfileNames();
-			// Metadata-only discovery of `<resource-profile>` blocks; denied files never have instructional content exposed.
-			for (const file of rawAgentsFiles) {
-				try {
-					collectResourceProfileBlocks(file.rawContent, activeProfileNames, agentEmbeddedProfiles);
-				} catch {}
-			}
-			this.settingsManager.addDiscoveredResourceProfileDefinitions(agentEmbeddedProfiles);
 			// Full pre-filter path set for profile editor (discovery is metadata, not loading).
 			this.lastAgentsFilePaths = rawAgentsFiles.map((file) => file.path);
 			const agentsFiles = {

@@ -1160,21 +1160,7 @@ export class VirtualGit {
 			case "write-tree":
 				return this.writeTree(env);
 			case "config":
-				// git init writes core.filemode; the repository's own identity is set by a journey; any other unset key is
-				// exit status 1 unless --default is supplied.
-				if (
-					(rest[0] === "--get" && rest[1] === "core.filemode") ||
-					(rest[0] === "--default" && rest[2] === "--get" && rest[3] === "core.filemode")
-				)
-					return { code: 0, stdout: "true\n", stderr: "" };
-				if (rest[0] === "--get" && rest[1] === "user.email") {
-					if (this.identity !== undefined) return { code: 0, stdout: `${this.identity.email}\n`, stderr: "" };
-					return { code: 1, stdout: "", stderr: "" };
-				}
-				if (rest[0] === "--default" && rest[2] === "--get" && rest[3] !== undefined)
-					return { code: 0, stdout: `${rest[1] ?? ""}\n`, stderr: "" };
-				if (rest[0] === "--get" && rest[1] !== undefined) return { code: 1, stdout: "", stderr: "" };
-				throw new Error(`Unscripted config: ${rest.join(" ")}`);
+				return this.configCommand(rest);
 			case "rev-parse":
 				return this.revParse(rest, cwd);
 			case "symbolic-ref":
@@ -1184,7 +1170,9 @@ export class VirtualGit {
 			case "branch":
 				return this.branchCommand(rest, cwd);
 			case "status":
-				return rest.includes("--porcelain=v2") ? this.statusV2(rest, cwd) : this.statusCommand(cwd);
+				return rest.includes("--porcelain=v2")
+					? this.statusV2(rest, cwd)
+					: this.statusCommand(cwd, rest.includes("-z"));
 			case "add":
 				return this.addCommand(rest, cwd);
 			case "commit":
@@ -1208,10 +1196,29 @@ export class VirtualGit {
 			case "rebase":
 				return this.rebaseCommand(rest, cwd);
 			case "remote":
-				// The fixture repository has no remote: real git refuses the lookup with exit status 2.
-				if (rest[0] === "get-url" && rest[1] === "origin")
-					return { code: 2, stdout: "", stderr: "error: No such remote 'origin'\n" };
+				// The fixture repository has no remote: real git returns empty output for `remote` and exit status 2 for `get-url`.
+				if (rest.length === 0) return { code: 0, stdout: "", stderr: "" };
+				if (rest[0] === "get-url") {
+					const sep = rest.indexOf("--");
+					const name =
+						sep >= 0 && rest[sep + 1] !== undefined
+							? rest[sep + 1]!
+							: ([...rest.slice(1)].reverse().find((arg) => !arg.startsWith("-")) ?? "");
+					return { code: 2, stdout: "", stderr: `error: No such remote '${name}'\n` };
+				}
 				throw new Error(`Unscripted remote: ${rest.join(" ")}`);
+			case "check-ref-format": {
+				const ref = rest.at(-1) ?? "";
+				const valid =
+					ref.startsWith("refs/") &&
+					!ref.endsWith("/") &&
+					!ref.endsWith(".") &&
+					!ref.includes("..") &&
+					!ref.includes("@{") &&
+					!/[\x00-\x20\x7f~^:?*[\\]/.test(ref) &&
+					ref.split("/").every((part) => part.length > 0 && !part.startsWith(".") && !part.endsWith(".lock"));
+				return { code: valid ? 0 : 1, stdout: "", stderr: "" };
+			}
 			case "push":
 				return this.transport(args, cwd);
 			default:
@@ -1767,11 +1774,52 @@ export class VirtualGit {
 		return sha === undefined ? this.trees.get(ref) : this.commits.get(sha)?.tree;
 	}
 
-	private statusCommand(cwd: string): GitOutcome {
+	private configCommand(rest: readonly string[]): GitOutcome {
+		let args = rest;
+		const nul = args[0] === "--null";
+		if (nul) args = args.slice(1);
+		const term = nul ? "\0" : "\n";
+		const entries: ReadonlyArray<readonly [string, string]> = [
+			["core.filemode", "true"],
+			...(this.identity !== undefined ? ([["user.email", this.identity.email]] as const) : []),
+		];
+		const getValue = (key: string): string | undefined => entries.find(([k]) => k === key)?.[1];
+		if ((args[0] === "--get" || args[0] === "--get-all") && args[1] !== undefined) {
+			const value = getValue(args[1]);
+			return value !== undefined
+				? { code: 0, stdout: `${value}${term}`, stderr: "" }
+				: { code: 1, stdout: "", stderr: "" };
+		}
+		let defaultValue: string | undefined;
+		let idx = 0;
+		if (args[idx]?.startsWith("--type=")) idx += 1;
+		if (args[idx] === "--default" && args[idx + 1] !== undefined) {
+			defaultValue = args[idx + 1];
+			idx += 2;
+		} else if (args[idx]?.startsWith("--default=")) {
+			defaultValue = args[idx]!.slice("--default=".length);
+			idx += 1;
+		}
+		if (defaultValue !== undefined && args[idx] === "--get" && args[idx + 1] !== undefined) {
+			const value = getValue(args[idx + 1]!) ?? defaultValue;
+			return { code: 0, stdout: `${value}${term}`, stderr: "" };
+		}
+		if (args[0] === "--get-regexp" && args[1] !== undefined) {
+			const re = new RegExp(args[1], "i");
+			const matched = entries.filter(([k]) => re.test(k));
+			if (matched.length === 0) return { code: 1, stdout: "", stderr: "" };
+			const sep = nul ? "\n" : " ";
+			return { code: 0, stdout: matched.map(([k, v]) => `${k}${sep}${v}${term}`).join(""), stderr: "" };
+		}
+		throw new Error(`Unscripted config: ${rest.join(" ")}`);
+	}
+
+	private statusCommand(cwd: string, nul = false): GitOutcome {
 		const worktree = this.worktreeFor(cwd);
 		if (!worktree) return { code: 128, stdout: "", stderr: NOT_A_REPOSITORY };
 		const lines = this.statusLines(worktree);
-		return { code: 0, stdout: lines.map((line) => `${line}\n`).join(""), stderr: "" };
+		const sep = nul ? "\0" : "\n";
+		return { code: 0, stdout: lines.map((line) => `${line}${sep}`).join(""), stderr: "" };
 	}
 
 	private addCommand(args: readonly string[], cwd: string): GitOutcome {

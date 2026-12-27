@@ -167,7 +167,6 @@ export type SelfCompactionNowOutcome =
 export type SelfCompactionRequestOutcome =
 	| { readonly accepted: true; readonly record: SelfCompactionRequestRecord; readonly replaced: boolean }
 	| { readonly accepted: false; readonly reason: string };
-
 let latestCachedReadTokensMemo: { ref: readonly AgentMessage[]; revision: number; result: number | null } | undefined;
 
 /** Latest successful assistant cache usage; arbitrary caller arrays are never memoized. */
@@ -175,7 +174,6 @@ export function latestCachedReadTokens(messages: readonly AgentMessage[]): numbe
 	const revision = messageRevision(messages);
 	const cached = latestCachedReadTokensMemo;
 	if (revision !== undefined && cached?.ref === messages && cached.revision === revision) return cached.result;
-
 	let result: number | null = null;
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index]!;
@@ -192,7 +190,6 @@ export function latestCachedReadTokens(messages: readonly AgentMessage[]): numbe
 	latestCachedReadTokensMemo = revision === undefined ? undefined : { ref: messages, revision, result };
 	return result;
 }
-
 interface SuppressedHandoff {
 	readonly requestId: string;
 	readonly noteChars: number;
@@ -203,7 +200,6 @@ interface SuppressedHandoff {
 	assertBranch: () => void;
 	pending?: Promise<boolean>;
 }
-
 function branchIsCurrent(assertBranch: () => void): boolean {
 	try {
 		assertBranch();
@@ -243,11 +239,9 @@ export class SelfCompactionController {
 			}
 		},
 	};
-
 	constructor(deps: SelfCompactionControllerDeps) {
 		this.deps = deps;
 	}
-
 	private pressure(settings = this.deps.getSettings()) {
 		const usage = this.deps.getContextUsage();
 		const triggers = this.deps.getTriggerTokens();
@@ -258,7 +252,6 @@ export class SelfCompactionController {
 		const level = selfCompactionLevel(usage?.tokens, thresholds);
 		return { settings, usage, hard: triggers?.hard, toolActive, thresholds, level };
 	}
-
 	private readState(suppressedId?: string): SelfCompactionState {
 		const manager = this.deps.getSessionManager();
 		const index = resolveSessionEntryIndex(manager);
@@ -283,12 +276,10 @@ export class SelfCompactionController {
 			ownerRequested: raw.ownerRequested || replayed.ownerRequested,
 		};
 	}
-
 	private captureCurrentBranch(manager: SessionManager): () => boolean {
 		const assertBranch = manager.captureBranchContext();
 		return () => manager === this.deps.getSessionManager() && branchIsCurrent(assertBranch);
 	}
-
 	private onStoppedBranch(stopped: SuppressedHandoff): boolean {
 		const { manager } = stopped;
 		if (manager !== this.deps.getSessionManager()) return false;
@@ -301,7 +292,6 @@ export class SelfCompactionController {
 		}
 		return true;
 	}
-
 	private async reportStopFailure(error: unknown, onFailed?: (error: unknown) => void): Promise<void> {
 		try {
 			if (onFailed) await onFailed(error);
@@ -310,12 +300,10 @@ export class SelfCompactionController {
 			harnessLog.warn("compaction", "handoff stop failure reporter threw", () => ({ reason: String(reportError) }));
 		}
 	}
-
 	private retireStop(stopped: SuppressedHandoff): void {
 		const targets = this.suppressedHandoffs.get(stopped.requestId);
 		if (targets?.delete(stopped) && targets.size === 0) this.suppressedHandoffs.delete(stopped.requestId);
 	}
-
 	private suppressAndRelease(request: SelfCompactionRequestRecord, reason: string): Promise<boolean> {
 		const targets = this.suppressedHandoffs.get(request.id) ?? new Set<SuppressedHandoff>();
 		for (const stopped of targets) {
@@ -336,7 +324,6 @@ export class SelfCompactionController {
 		this.suppressedHandoffs.set(request.id, targets);
 		return this.retryStop(stopped);
 	}
-
 	private retryStop(stopped: SuppressedHandoff): Promise<boolean> {
 		if (stopped.pending) return stopped.pending;
 		const pending = this.release(stopped).finally(() => {
@@ -345,7 +332,6 @@ export class SelfCompactionController {
 		stopped.pending = pending;
 		return pending;
 	}
-
 	private retryStoppedHandoff(joinPending = false): Promise<unknown> | undefined {
 		if (!this.suppressedHandoffs.size) return;
 		const { request, status } = this.readState();
@@ -364,7 +350,6 @@ export class SelfCompactionController {
 		}
 		return writes?.length ? Promise.all(writes) : undefined;
 	}
-
 	resetBranchState(): void {
 		this.scan.reset();
 		this.stoppedScan.reset();
@@ -372,7 +357,6 @@ export class SelfCompactionController {
 		this.announcedLevel = "idle";
 		this.renderedGuidance = undefined;
 	}
-
 	guidance() {
 		const cleared = (cause: SelfCompactionClearedCause) => ({
 			content: undefined,
@@ -415,7 +399,6 @@ export class SelfCompactionController {
 		}
 		return { content: this.renderedGuidance.text, cleared: SELF_COMPACTION_GUIDANCE_CLEARED_TEXTS["below-notice"] };
 	}
-
 	private announce(level: SelfCompactionLevel, blocked: string | undefined, tokens: number | null | undefined): void {
 		if (level === "unknown") return;
 		if (!isSelfCompactionLevelAtLeast(level, "warning")) {
@@ -443,7 +426,6 @@ export class SelfCompactionController {
 					: `self-compaction: context passed the warning line at ${at} tokens; the agent was asked to write its note and compact.`,
 		);
 	}
-
 	private toolsLocked(
 		state: SelfCompactionState,
 		level: SelfCompactionLevel,
@@ -486,7 +468,6 @@ export class SelfCompactionController {
 			? "this turn's context is released when the turn ends (the next turn starts from the chat view)"
 			: "the context is compacted when this turn ends";
 	}
-
 	private phase(
 		thresholds: SelfCompactionThresholds | undefined,
 		state: SelfCompactionState,
@@ -501,11 +482,9 @@ export class SelfCompactionController {
 		if (level === "warning" || level === "notice") return level;
 		return "clear";
 	}
-
 	view(): SelfCompactionView {
 		return this.renderView(this.pressure(), this.state());
 	}
-
 	private renderView(
 		{ settings, usage, thresholds, level, toolActive, hard }: ReturnType<SelfCompactionController["pressure"]>,
 		state: SelfCompactionState,
@@ -539,7 +518,6 @@ export class SelfCompactionController {
 			},
 		};
 	}
-
 	info(): SelfCompactionInfo {
 		const settings = this.deps.getSettings();
 		const state = this.state();
@@ -554,7 +532,6 @@ export class SelfCompactionController {
 			running: this.running !== undefined,
 		};
 	}
-
 	private summaryInstructions(): string {
 		const settings = this.deps.getSettings();
 		const summary = settings.prompts.summary;
@@ -578,7 +555,6 @@ export class SelfCompactionController {
 			? `self-compaction is disabled because its settings were rejected: ${error}`
 			: "self-compaction is not available: compaction is disabled or the model has no known context window";
 	}
-
 	async compactNow(): Promise<SelfCompactionNowOutcome> {
 		if (this.suppressedHandoffs.size) {
 			const current = this.captureCurrentBranch(this.deps.getSessionManager());
@@ -622,7 +598,6 @@ export class SelfCompactionController {
 		}));
 		return { kind: "asked" };
 	}
-
 	private refusal(note: unknown, pressure = this.pressure(), current?: SelfCompactionState) {
 		const { thresholds, usage, level } = pressure;
 		if (!thresholds) {
@@ -652,7 +627,6 @@ export class SelfCompactionController {
 		}
 		return { note: validation.note, level, state, tokens: usage?.tokens };
 	}
-
 	async request(note: unknown, signal?: AbortSignal): Promise<SelfCompactionRequestOutcome> {
 		const stopGeneration = this.stopGeneration;
 		const preflight = this.refusal(note);
@@ -708,7 +682,6 @@ export class SelfCompactionController {
 			return { accepted: false, reason: `Could not save the self-compaction note: ${String(error)}` };
 		}
 	}
-
 	gateToolCall(
 		toolName: string,
 		assistantMessage: AssistantMessage,
@@ -769,27 +742,21 @@ export class SelfCompactionController {
 	savedNoteText(noteChars: number, at: string, replaced: boolean): string {
 		return `Note saved (${noteChars.toLocaleString("en-US")} chars) at ${at}${replaced ? ", replacing the earlier saved note" : ""}. Stop now: ${this.releaseText()} and your note comes back verbatim.`;
 	}
-
 	hasPendingContinuation(): boolean {
 		return this.running !== undefined;
 	}
-
 	isStatusActive(): boolean {
 		return isActiveSelfCompactionStatus(this.state().status);
 	}
-
 	hasActiveSelfCompaction(): boolean {
 		return this.isStatusActive() || this.hasPendingContinuation();
 	}
-
 	async whenSettled(): Promise<void> {
 		while (this.running) await this.running;
 	}
-
 	subscribeActivity(listener: () => void): () => void {
 		return this.activityListeners.subscribe(listener);
 	}
-
 	private notifyActivity(): void {
 		this.activityListeners.notify(
 			(listener) => listener(),
@@ -800,11 +767,9 @@ export class SelfCompactionController {
 			},
 		);
 	}
-
 	private continues(state: SelfCompactionState): boolean {
 		return isActiveSelfCompactionStatus(state.status) && !this.deps.isDisposed() && !this.deps.isAwaitingOwner();
 	}
-
 	schedule(): boolean {
 		this.retryStoppedHandoff();
 		const state = this.state();
@@ -823,7 +788,6 @@ export class SelfCompactionController {
 		this.notifyActivity();
 		return true;
 	}
-
 	private wasHostedTurnInterrupted(leafBeforeTurn: string | null): boolean {
 		const branch = this.deps.getSessionManager().getBranch();
 		let foundLeafBeforeTurn = leafBeforeTurn === null;
@@ -851,7 +815,6 @@ export class SelfCompactionController {
 		}
 		return false;
 	}
-
 	private async run(): Promise<boolean | "branch-changed"> {
 		let settled = false;
 		const continuedIds = new Set<string>();
@@ -962,7 +925,6 @@ export class SelfCompactionController {
 		}
 		return undefined;
 	}
-
 	private async releaseTurnContext(
 		request: SelfCompactionRequestRecord,
 	): Promise<undefined | "branch-changed" | "busy"> {
@@ -1000,7 +962,6 @@ export class SelfCompactionController {
 		}
 		return committed ? undefined : "busy";
 	}
-
 	private publishTurnRelease(request: SelfCompactionRequestRecord, legacyTokens: number | undefined): void {
 		const evidence =
 			request.releaseEvidence ??
@@ -1019,7 +980,6 @@ export class SelfCompactionController {
 				: undefined;
 		this.deps.onTurnContextReleased?.(outcome);
 	}
-
 	private async hostTurn(turn: () => Promise<void>): Promise<boolean> {
 		if (this.deps.isForegroundBusy()) return false;
 		this.hosting = true;
@@ -1063,7 +1023,6 @@ export class SelfCompactionController {
 			return true;
 		});
 	}
-
 	private async abandon(request: SelfCompactionRequestRecord, why: string): Promise<void> {
 		if (!(await this.suppressAndRelease(request, why))) return;
 		this.deps.warn(

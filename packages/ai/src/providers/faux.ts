@@ -24,7 +24,6 @@ const DEFAULT_MODEL_NAME = "Faux Model";
 const DEFAULT_BASE_URL = "http://localhost:0";
 const DEFAULT_MIN_TOKEN_SIZE = 3;
 const DEFAULT_MAX_TOKEN_SIZE = 5;
-
 const DEFAULT_USAGE: Usage = {
 	input: 0,
 	output: 0,
@@ -65,7 +64,6 @@ export function fauxToolCall(name: string, arguments_: ToolCall["arguments"], op
 		arguments: arguments_,
 	};
 }
-
 function normalizeFauxAssistantContent(content: string | FauxContentBlock | FauxContentBlock[]): FauxContentBlock[] {
 	if (typeof content === "string") {
 		return [fauxText(content)];
@@ -152,15 +150,12 @@ export interface FauxProviderRegistration {
 	getPendingResponseCount: () => number;
 	unregister: () => void;
 }
-
 function estimateTokens(text: string): number {
 	return Math.ceil(text.length / 4);
 }
-
 function randomId(prefix: string): string {
 	return `${prefix}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
 }
-
 function contentToText(content: string | Array<TextContent | ImageContent>): string {
 	if (typeof content === "string") {
 		return content;
@@ -174,7 +169,6 @@ function contentToText(content: string | Array<TextContent | ImageContent>): str
 		})
 		.join("\n");
 }
-
 function assistantContentToText(content: Array<TextContent | ThinkingContent | ToolCall>): string {
 	return content
 		.map((block) => {
@@ -188,11 +182,9 @@ function assistantContentToText(content: Array<TextContent | ThinkingContent | T
 		})
 		.join("\n");
 }
-
 function toolResultToText(message: ToolResultMessage): string {
 	return [message.toolName, ...message.content.map((block) => contentToText([block]))].join("\n");
 }
-
 function messageToText(message: Message): string {
 	if (message.role === "user") {
 		return contentToText(message.content);
@@ -202,13 +194,11 @@ function messageToText(message: Message): string {
 	}
 	return toolResultToText(message);
 }
-
 interface SerializedContext {
 	text: string;
 	/** `[start, end)` of each message's part inside `text`, by message index. */
 	messageSpans: Array<readonly [number, number]>;
 }
-
 function serializeContext(context: Context): SerializedContext {
 	const parts: string[] = [];
 	const messageSpans: Array<readonly [number, number]> = [];
@@ -236,7 +226,6 @@ function serializeContext(context: Context): SerializedContext {
 function flatSlice(text: string, start: number, end: number): string {
 	return Buffer.from(text.slice(start, end), "utf8").toString("utf8");
 }
-
 function commonPrefixLength(a: string, b: string): number {
 	const length = Math.min(a.length, b.length);
 	let index = 0;
@@ -245,7 +234,6 @@ function commonPrefixLength(a: string, b: string): number {
 	}
 	return index;
 }
-
 function withUsageEstimate(
 	message: AssistantMessage,
 	context: Context,
@@ -306,7 +294,6 @@ function withUsageEstimate(
 					: undefined,
 		});
 	}
-
 	return {
 		...message,
 		usage: {
@@ -319,7 +306,6 @@ function withUsageEstimate(
 		},
 	};
 }
-
 function* splitStringByTokenSize(text: string, minTokenSize: number, maxTokenSize: number): Generator<string> {
 	if (text.length === 0) {
 		yield "";
@@ -333,7 +319,6 @@ function* splitStringByTokenSize(text: string, minTokenSize: number, maxTokenSiz
 		index += charSize;
 	}
 }
-
 function cloneMessage(message: AssistantMessage, api: string, provider: string, modelId: string): AssistantMessage {
 	const cloned = structuredClone(message);
 	return {
@@ -345,7 +330,6 @@ function cloneMessage(message: AssistantMessage, api: string, provider: string, 
 		usage: cloned.usage ?? DEFAULT_USAGE,
 	};
 }
-
 function createErrorMessage(error: unknown, api: string, provider: string, modelId: string): AssistantMessage {
 	return {
 		role: "assistant",
@@ -359,7 +343,6 @@ function createErrorMessage(error: unknown, api: string, provider: string, model
 		timestamp: Date.now(),
 	};
 }
-
 function createAbortedMessage(partial: AssistantMessage): AssistantMessage {
 	return {
 		...partial,
@@ -368,7 +351,6 @@ function createAbortedMessage(partial: AssistantMessage): AssistantMessage {
 		timestamp: Date.now(),
 	};
 }
-
 function scheduleChunk(chunk: string, tokensPerSecond: number | undefined): Promise<void> {
 	if (!tokensPerSecond || tokensPerSecond <= 0) {
 		return new Promise((resolve) => queueMicrotask(resolve));
@@ -376,7 +358,6 @@ function scheduleChunk(chunk: string, tokensPerSecond: number | undefined): Prom
 	const delayMs = (estimateTokens(chunk) / tokensPerSecond) * 1000;
 	return new Promise((resolve) => setTimeout(resolve, delayMs));
 }
-
 function abortStreamIfNeeded(
 	stream: AssistantMessageEventStream,
 	partial: AssistantMessage,
@@ -388,7 +369,6 @@ function abortStreamIfNeeded(
 	stream.end(aborted);
 	return true;
 }
-
 async function emitScheduledChunks(options: {
 	text: string;
 	minTokenSize: number;
@@ -406,7 +386,6 @@ async function emitScheduledChunks(options: {
 	}
 	return true;
 }
-
 async function streamWithDeltas(
 	stream: AssistantMessageEventStream,
 	message: AssistantMessage,
@@ -417,14 +396,10 @@ async function streamWithDeltas(
 ): Promise<void> {
 	const partial: AssistantMessage = { ...message, content: [] };
 	if (abortStreamIfNeeded(stream, partial, signal)) return;
-
 	stream.push({ type: "start", partial: { ...partial } });
-
 	for (let index = 0; index < message.content.length; index++) {
 		if (abortStreamIfNeeded(stream, partial, signal)) return;
-
 		const block = message.content[index];
-
 		if (block.type === "thinking") {
 			partial.content = [...partial.content, { type: "thinking", thinking: "" }];
 			stream.push({ type: "thinking_start", contentIndex: index, partial: { ...partial } });
@@ -450,7 +425,6 @@ async function streamWithDeltas(
 			});
 			continue;
 		}
-
 		if (block.type === "text") {
 			partial.content = [...partial.content, { type: "text", text: "" }];
 			stream.push({ type: "text_start", contentIndex: index, partial: { ...partial } });
@@ -471,7 +445,6 @@ async function streamWithDeltas(
 			stream.push({ type: "text_end", contentIndex: index, content: block.text, partial: { ...partial } });
 			continue;
 		}
-
 		partial.content = [...partial.content, { type: "toolCall", id: block.id, name: block.name, arguments: {} }];
 		stream.push({ type: "toolcall_start", contentIndex: index, partial: { ...partial } });
 		const emitted = await emitScheduledChunks({
@@ -490,13 +463,11 @@ async function streamWithDeltas(
 		(partial.content[index] as ToolCall).arguments = block.arguments;
 		stream.push({ type: "toolcall_end", contentIndex: index, toolCall: block, partial: { ...partial } });
 	}
-
 	if (message.stopReason === "error" || message.stopReason === "aborted") {
 		stream.push({ type: "error", reason: message.stopReason, error: message });
 		stream.end(message);
 		return;
 	}
-
 	stream.push({ type: "done", reason: message.stopReason, message });
 	stream.end(message);
 }
@@ -514,7 +485,6 @@ export function registerFauxProvider(options: RegisterFauxProviderOptions = {}):
 	const tokensPerSecond = options.tokensPerSecond;
 	const state = { callCount: 0 };
 	const promptCache = new Map<string, SerializedContext & { storedAt: number }>();
-
 	const modelDefinitions = options.models?.length
 		? options.models
 		: [
@@ -544,12 +514,10 @@ export function registerFauxProvider(options: RegisterFauxProviderOptions = {}):
 		contextWindow: definition.contextWindow ?? 128000,
 		maxTokens: definition.maxTokens ?? 16384,
 	})) as [Model<string>, ...Model<string>[]];
-
 	const stream: StreamFunction<string, SimpleStreamOptions> = (requestModel, context, streamOptions) => {
 		const outer = createAssistantMessageEventStream();
 		const step = pendingResponses.shift();
 		state.callCount++;
-
 		queueMicrotask(async () => {
 			try {
 				if (streamOptions?.onPayload) {
@@ -575,7 +543,6 @@ export function registerFauxProvider(options: RegisterFauxProviderOptions = {}):
 					outer.end(message);
 					return;
 				}
-
 				const resolved =
 					typeof step === "function" ? await step(context, streamOptions, state, requestModel) : step;
 				let message = cloneMessage(resolved, api, provider, requestModel.id);
@@ -594,15 +561,11 @@ export function registerFauxProvider(options: RegisterFauxProviderOptions = {}):
 				outer.end(message);
 			}
 		});
-
 		return outer;
 	};
-
 	const streamSimple: StreamFunction<string, SimpleStreamOptions> = (streamModel, context, streamOptions) =>
 		stream(streamModel, context, streamOptions);
-
 	registerApiProvider({ api, stream, streamSimple }, sourceId);
-
 	function getModel(): Model<string>;
 	function getModel(requestedModelId: string): Model<string> | undefined;
 	function getModel(requestedModelId?: string): Model<string> | undefined {
@@ -611,7 +574,6 @@ export function registerFauxProvider(options: RegisterFauxProviderOptions = {}):
 		}
 		return models.find((candidate) => candidate.id === requestedModelId);
 	}
-
 	return {
 		api,
 		models,

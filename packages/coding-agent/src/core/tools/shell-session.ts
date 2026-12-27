@@ -171,12 +171,10 @@ function buildBashStartupBootstrap(env: NodeJS.ProcessEnv): string {
 		"",
 	].join("\n");
 }
-
 function buildBashEvaluation(command: string, nonce: string, outputRedirect?: string): string[] {
 	const redirect = outputRedirect === undefined ? "" : ` ${outputRedirect}`;
 	return [`{ eval "$(cat <<'PI_EOF_${nonce}'`, command, `PI_EOF_${nonce}`, `)"; } < /dev/null${redirect} 2>&1`];
 }
-
 function buildBashOneShotJobWait(excludedPidVariable: string): string[] {
 	return [
 		`for __pi_job_pid in $(jobs -pr); do if [ "$__pi_job_pid" != "$${excludedPidVariable}" ]; then wait "$__pi_job_pid" || [[ 0 -eq 0 ]]; fi; done`,
@@ -206,7 +204,6 @@ export function buildBashOneShotWire(command: string, completionToken?: string):
 		"",
 	].join("\n");
 }
-
 const RESET_SHELL_OPTIONS = "set +e +u; set +o pipefail 2>/dev/null || [[ 0 -eq 0 ]]";
 
 /**
@@ -234,7 +231,6 @@ export function buildBashWire(
 	const runLines = exportPrelude ? buildBashExportReplayGate(exportPrelude, evalWithPreSnapshot) : evalWithPreSnapshot;
 	return [...runLines, `'__pi_finish' "$?" '${nonce}' '${captureExports ? "1" : "0"}'`, ""].join("\n");
 }
-
 function shallowEnvEquals(a: NodeJS.ProcessEnv, b: NodeJS.ProcessEnv): boolean {
 	const aKeys = Object.keys(a);
 	const bKeys = Object.keys(b);
@@ -244,7 +240,6 @@ function shallowEnvEquals(a: NodeJS.ProcessEnv, b: NodeJS.ProcessEnv): boolean {
 	}
 	return true;
 }
-
 function assertNoNulInEnv(env: NodeJS.ProcessEnv): void {
 	for (const [name, value] of Object.entries(env)) {
 		if (name.includes("\0") || value?.includes("\0")) {
@@ -252,7 +247,6 @@ function assertNoNulInEnv(env: NodeJS.ProcessEnv): void {
 		}
 	}
 }
-
 interface ActiveExec {
 	onStdout(data: Buffer): void;
 	onStderr(data: Buffer): void;
@@ -278,7 +272,6 @@ export class PersistentShellSession {
 	private rejectStartup: ((error: Error) => void) | null = null;
 	private bashInfrastructurePids = new Set<number>();
 	private disposed = false;
-
 	constructor(key: string, kind: PlatformShellToolName, options: PersistentShellSessionOptions = {}) {
 		this.key = key;
 		this.kind = kind;
@@ -286,7 +279,6 @@ export class PersistentShellSession {
 		this.spawnProcess = options.spawn ?? spawn;
 		this.startupTimeoutMs = options.startupTimeoutMs ?? POWERSHELL_STARTUP_PROBE_TIMEOUT_MS;
 	}
-
 	get sessionKind(): PlatformShellToolName {
 		return this.kind;
 	}
@@ -295,7 +287,6 @@ export class PersistentShellSession {
 	exec(command: string, cwd: string, options: ShellSessionExecOptions): Promise<ShellSessionExecutionResult> {
 		return this.coordinator.runSerialized(() => this.execNow(command, cwd, options));
 	}
-
 	private prepareEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 		const resolved = this.kind === "powershell" ? createPowerShellHostEnvironment(env) : env;
 		assertNoNulInEnv(resolved);
@@ -331,11 +322,9 @@ export class PersistentShellSession {
 			this.coordinator.setLoopRef(false);
 		});
 	}
-
 	get terminalPromise(): Promise<void> {
 		return this.coordinator.terminalPromise;
 	}
-
 	dispose(): void {
 		if (this.disposed) return;
 		this.disposed = true;
@@ -344,7 +333,6 @@ export class PersistentShellSession {
 		this.coordinator.dispose();
 		this.resetChildState();
 	}
-
 	private async execNow(
 		command: string,
 		cwd: string,
@@ -353,7 +341,6 @@ export class PersistentShellSession {
 		if (this.disposed) throw new Error(`Shell session "${this.key}" is disposed`);
 		if (signal?.aborted) throw new Error("aborted");
 		if (command.includes("\0") || cwd.includes("\0")) throw new Error("Shell command cannot contain NUL bytes.");
-
 		const resolvedEnv = this.prepareEnvironment(env ?? getShellEnv());
 
 		// Unpinned calls retain shell-local cd. A task pin restores its directory under the same
@@ -363,7 +350,6 @@ export class PersistentShellSession {
 		if (forceCwd || this.lastRequestedCwd !== cwd) cdTo = cwd;
 		const previousReportedCwd = this.lastReportedCwd;
 		const initialCwd = cdTo ?? this.lastReportedCwd;
-
 		const nonce = randomBytes(8).toString("hex");
 		let environmentPrelude: string | null = null;
 		let nextChildEnv: NodeJS.ProcessEnv | undefined;
@@ -384,13 +370,11 @@ export class PersistentShellSession {
 		if (environmentPrelude?.includes("\0") || exportPrelude?.includes("\0") || command.includes("\0")) {
 			throw new Error("Shell command cannot contain NUL bytes.");
 		}
-
 		const child = this.coordinator.child;
 		if (!child?.stdin || !child.stdout || !child.stderr) {
 			this.killChild();
 			throw new Error(`Failed to start ${this.kind} session`);
 		}
-
 		const captureExports = this.kind !== "powershell" && exportLedger !== undefined;
 		const emitPreSnapshot = captureExports && (this.lastReportedExports === undefined || exportPrelude !== null);
 		const wire =
@@ -402,7 +386,6 @@ export class PersistentShellSession {
 			? Buffer.from(`\x1e${nonce}:${POWERSHELL_ENV_ACK_LABEL}\x1e\n`, "latin1")
 			: undefined;
 		const stderrBarrier = Buffer.from(`\x1e${nonce}:${POWERSHELL_STDERR_BARRIER_LABEL}\x1e\n`, "latin1");
-
 		this.coordinator.setLoopRef(true);
 		try {
 			return await new Promise<ShellSessionExecutionResult>((resolve, reject) => {
@@ -418,7 +401,6 @@ export class PersistentShellSession {
 				let stderrBarrierSeen = this.kind !== "powershell";
 				let timeoutTimer: NodeJS.Timeout | undefined;
 				const trackAbort = new AbortController();
-
 				const silenceWatchdog =
 					silenceMs !== undefined && silenceMs > 0
 						? createSilenceWatchdog({
@@ -426,7 +408,6 @@ export class PersistentShellSession {
 								onSilence: () => fail(new Error(`silence:${silenceMs / 1000}`)),
 							})
 						: undefined;
-
 				const settle = (finish: () => void) => {
 					if (settled) return;
 					settled = true;
@@ -437,7 +418,6 @@ export class PersistentShellSession {
 					this.activeExec = null;
 					finish();
 				};
-
 				const rejectExecution = (error: unknown) =>
 					settle(() => reject(error instanceof Error ? error : new Error(String(error))));
 				const fail = (error: Error) => {
@@ -446,7 +426,6 @@ export class PersistentShellSession {
 					rejectExecution(error);
 				};
 				const onAbort = () => fail(new Error("aborted"));
-
 				let tracking = false;
 				const resolveWhenComplete = () => {
 					const exitCode = commandExitCode;
@@ -535,7 +514,6 @@ export class PersistentShellSession {
 					}
 					return 0;
 				};
-
 				const consumeStderrMarker = (marker: Buffer): boolean => {
 					const index = stderrPending.indexOf(marker);
 					if (index === -1) return false;
@@ -543,7 +521,6 @@ export class PersistentShellSession {
 					stderrPending = stderrPending.subarray(marker.length);
 					return true;
 				};
-
 				this.activeExec = {
 					onStdout: (data) => {
 						silenceWatchdog?.touch();
@@ -622,7 +599,6 @@ export class PersistentShellSession {
 					},
 					fail,
 				};
-
 				if (signal) {
 					signal.addEventListener("abort", onAbort, { once: true });
 					if (signal.aborted) {
@@ -634,7 +610,6 @@ export class PersistentShellSession {
 					timeoutTimer = setTimeout(() => fail(new Error(`timeout:${timeoutSeconds}`)), timeoutSeconds * 1000);
 					timeoutTimer.unref();
 				}
-
 				child.stdin?.write(wire, (error) => {
 					if (error) fail(new Error(`Failed to write to ${this.kind} session: ${error.message}`));
 				});
@@ -643,7 +618,6 @@ export class PersistentShellSession {
 			this.coordinator.setLoopRef(false);
 		}
 	}
-
 	private async spawnChild(cwd: string, env: NodeJS.ProcessEnv): Promise<void> {
 		if (this.kind === "powershell") {
 			await this.spawnPowerShellChild(cwd, env);
@@ -659,14 +633,12 @@ export class PersistentShellSession {
 		this.lastReportedExports = undefined;
 		this.appliedExportVersion = 0;
 	}
-
 	private spawnBashChild(shell: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<void> {
 		return new Promise<void>((resolve, reject) => {
 			let startupSettled = false;
 			let startupStderr: Buffer = Buffer.alloc(0);
 			let timeoutTimer: NodeJS.Timeout | undefined;
 			let child: ChildProcess;
-
 			const settleStartup = (finish: () => void): void => {
 				if (startupSettled) return;
 				startupSettled = true;
@@ -710,7 +682,6 @@ export class PersistentShellSession {
 				rejectStartup(new Error(`spawn failed: ${error.message}${diagnostic()}`));
 			const onClose = (code: number | null): void =>
 				rejectStartup(new Error(`exited with code ${code ?? "null"} before readiness${diagnostic()}`));
-
 			const spawnEnv = { ...env };
 			delete spawnEnv.BASH_ENV;
 			delete spawnEnv.ENV;
@@ -721,7 +692,6 @@ export class PersistentShellSession {
 				reject(new Error(`spawn failed: ${message}`));
 				return;
 			}
-
 			this.attachReadyChild(child);
 			this.rejectStartup = rejectStartup;
 			child.stderr?.on("data", onStderr);
@@ -742,7 +712,6 @@ export class PersistentShellSession {
 			});
 		});
 	}
-
 	private async spawnPowerShellChild(cwd: string, env: NodeJS.ProcessEnv): Promise<void> {
 		const failures: string[] = [];
 		for (const candidate of this.resolvePowerShellCandidates()) {
@@ -758,13 +727,11 @@ export class PersistentShellSession {
 		const detail = failures.length > 0 ? ` Candidate failures: ${failures.join("; ")}` : "";
 		throw new Error(`PowerShell 7 (pwsh) was not found. Install pwsh before using the Windows shell.${detail}`);
 	}
-
 	private spawnPowerShellCandidate(shell: string, cwd: string, env: NodeJS.ProcessEnv): Promise<void> {
 		return new Promise<void>((resolve, reject) => {
 			let startupSettled = false;
 			const readiness = new PowerShellReadiness();
 			let timeoutTimer: NodeJS.Timeout | undefined;
-
 			const settleStartup = (finish: () => void): void => {
 				if (startupSettled) return;
 				startupSettled = true;
@@ -783,7 +750,6 @@ export class PersistentShellSession {
 				rejectStartup(new Error(`spawn failed: ${message}`));
 				return;
 			}
-
 			this.rejectStartup = rejectStartup;
 			this.coordinator.attach(child, {
 				onStdout: (data) => {
@@ -836,7 +802,6 @@ export class PersistentShellSession {
 		claimOwnedProcessGroup(child);
 		return child;
 	}
-
 	private attachReadyChild(child: ChildProcess): void {
 		this.coordinator.attach(child, {
 			onStdout: (data) => this.activeExec?.onStdout(data),
@@ -851,7 +816,6 @@ export class PersistentShellSession {
 			},
 		});
 	}
-
 	private resetChildState(): void {
 		this.childEnv = null;
 		this.lastRequestedCwd = null;
@@ -860,16 +824,13 @@ export class PersistentShellSession {
 		this.appliedExportVersion = 0;
 		this.bashInfrastructurePids = new Set();
 	}
-
 	private killChild(): void {
 		this.coordinator.kill();
 		this.resetChildState();
 	}
 }
-
 const shellSessions = new Map<string, PersistentShellSession>();
 const retiredShellSessionTerminals = new Map<string, Promise<void>>();
-
 function retainShellSessionTerminal(key: string, terminalPromise: Promise<void>): Promise<void> {
 	const previous = retiredShellSessionTerminals.get(key);
 	const combined = Promise.all([previous ?? Promise.resolve(), terminalPromise])

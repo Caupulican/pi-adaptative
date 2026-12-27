@@ -557,6 +557,8 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 	}
 
 	beginExtensionShutdown(): void {
+		this._runtimeBuilder.closeMutationAdmission();
+		this._extensionBinding.markSessionRetiring();
 		this._extensionBinding.setRetiringProviderRunner(this._extensionRunner);
 	}
 
@@ -571,7 +573,6 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 		this._goals.executionCustody.changed();
 		this._ownerReturnBrief.dispose();
 		const humanInputPreparation = this._humanInput.invalidate("session dispose");
-		this._runtimeBuilder.closeMutationAdmission();
 		this.beginExtensionShutdown();
 		this._runtimeAdmission.close();
 		trackRequired(async () => this._compaction.cancelIdlePreparation());

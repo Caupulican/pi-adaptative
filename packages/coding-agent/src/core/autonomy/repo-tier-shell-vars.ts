@@ -12,37 +12,24 @@ import { pathContains } from "../../kernel/utils/paths.ts";
 import { expandPath } from "../util/path-utils.ts";
 import { commandBasename, type EdgeOperation } from "./edge-policy.ts";
 
-export const SHELL_VAR_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s;
 export const SHELL_PREFIX_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)(\+?)=(.*)$/s;
 const SHELL_VAR_REF_RE = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|([A-Za-z_][A-Za-z0-9_]*))/g;
 const GIT_CONFIG_KEY_INDEX_RE = /^GIT_CONFIG_KEY_(0|[1-9]\d*)$/;
 const GIT_CONFIG_VALUE_INDEX_RE = /^GIT_CONFIG_VALUE_(0|[1-9]\d*)$/;
 const GIT_HOOKS_KEY_RE = /^core\.hookspath$/i;
-export const GIT_GLOBAL_SKIP_OPTS = new Set(["-C", "--git-dir", "--work-tree", "--namespace", "--exec-path"]);
+export const GIT_GLOBAL_SKIP_OPTS = new Set(
+	"-C --git-dir --work-tree --namespace --exec-path --attr-source".split(" "),
+);
 const FIND_SAFE_VALUE_PREDS = new Set(
-	[
-		"-name -iname -path -ipath -wholename -iwholename -regex -iregex",
-		"-type -maxdepth -mindepth -mtime -mmin -size -user -group -perm -newer",
-	]
-		.join(" ")
-		.split(" "),
+	"-name -iname -path -ipath -wholename -iwholename -regex -iregex -type -maxdepth -mindepth -mtime -mmin -size -user -group -perm -newer".split(
+		" ",
+	),
 );
 const PUBLISH_TOOLS = new Set(["npm", "pnpm", "yarn", "cargo", "twine", "docker"]);
 const DEPLOY_TOOLS = new Set(["wrangler", "fly", "flyctl", "terraform", "kubectl", "helm", "vercel", "netlify"]);
 const SIMPLE_ANSI_C: Record<string, string> = {
-	a: "\x07",
-	b: "\x08",
-	e: "\x1b",
-	E: "\x1b",
-	f: "\x0c",
-	n: "\n",
-	r: "\r",
-	t: "\t",
-	v: "\x0b",
-	"\\": "\\",
-	"'": "'",
-	'"': '"',
-	"?": "?",
+	...{ a: "\x07", b: "\x08", e: "\x1b", E: "\x1b", f: "\x0c", n: "\n", r: "\r", t: "\t", v: "\x0b" },
+	...{ "\\": "\\", "'": "'", '"': '"', "?": "?" },
 };
 
 export const UNRESOLVED_SHELL_VALUE = "$?";
@@ -98,6 +85,22 @@ export const unknownBinding = (exported: ShellVarExport = "unknown"): ShellVarBi
 	kind: "unknown",
 	exported,
 });
+
+export function resolveNamerefTarget(
+	namerefs: ReadonlyMap<string, string | "unknown"> | undefined,
+	name: string,
+): { poisonAll: true } | { poisonAll: false; target: string; isRef: boolean } {
+	if (!namerefs || namerefs.size === 0) return { poisonAll: false, target: name, isRef: false };
+	let [cur, isRef] = [name, false];
+	const seen = new Set<string>();
+	while (true) {
+		const ref = namerefs.get(cur);
+		if (ref === undefined) return namerefs.has("*") ? { poisonAll: true } : { poisonAll: false, target: cur, isRef };
+		if (ref === "unknown" || seen.has(cur)) return { poisonAll: true };
+		seen.add(cur);
+		[cur, isRef] = [ref, true];
+	}
+}
 
 export function lookupShellVarBinding(
 	vars: ReadonlyShellVarMap,
@@ -286,7 +289,7 @@ export function expandPosixShellWord(
 		unresolved = true;
 		if (sub) push(UNRESOLVED_SHELL_VALUE, split, true);
 	};
-	const expandParam = (src: string, start: number, inDouble: boolean): number => {
+	const expandParam = (src: string, start: number, inDouble: boolean, d: number, splitLiteral: boolean): number => {
 		const [next, split] = [src[start + 1], !inDouble];
 		if (!inDouble && next === "'") {
 			expanded = true;
@@ -333,13 +336,13 @@ export function expandPosixShellWord(
 			if (bound?.kind === "unknown") markUnresolved(split);
 			else if (bound?.kind === "set") {
 				if (fallback === undefined || bound.value !== "") push(bound.value, split);
-				else walk(fallback, inDouble, depth + 1);
+				else walk(fallback, inDouble, d + 1, !inDouble);
 			} else if (bound?.kind === "unset") {
-				if (fallback !== undefined) walk(fallback, inDouble, depth + 1);
+				if (fallback !== undefined) walk(fallback, inDouble, d + 1, !inDouble);
 			} else if (!strict && !envCleared && (key === "TMPDIR" || key === "TMP" || key === "TEMP")) {
 				const envVal = process.env[key];
 				if (envVal) push(envVal, split);
-				else if (fallback !== undefined) walk(fallback, inDouble, depth + 1);
+				else if (fallback !== undefined) walk(fallback, inDouble, d + 1, !inDouble);
 				else push(tmpdir(), split);
 			} else markUnresolved(split);
 			return close;
@@ -364,21 +367,21 @@ export function expandPosixShellWord(
 			markUnresolved(split);
 			return start + 1;
 		}
-		push("$", false);
+		push("$", !inDouble && splitLiteral);
 		return start;
 	};
-	const consumeExpandable = (src: string, i: number, inDouble: boolean): number => {
+	const consumeExpandable = (src: string, i: number, inDouble: boolean, d: number, splitLiteral: boolean): number => {
 		const ch = src[i]!;
 		if (ch === "`") {
 			expanded = true;
 			markUnresolved(!inDouble);
 			return sub ? closeDelim(src, i + 1, "`", "`") : i;
 		}
-		if (ch === "$") return expandParam(src, i, inDouble);
-		push(ch, false);
+		if (ch === "$") return expandParam(src, i, inDouble, d, splitLiteral);
+		push(ch, !inDouble && splitLiteral);
 		return i;
 	};
-	const walk = (src: string, inDouble: boolean, d: number): void => {
+	const walk = (src: string, inDouble: boolean, d: number, splitLiteral = false): void => {
 		if (d > 4) {
 			expanded = true;
 			markUnresolved(!inDouble);
@@ -408,18 +411,18 @@ export function expandPosixShellWord(
 				if (ch === '"') quote = "";
 				else {
 					push("", false, false, true);
-					i = consumeExpandable(src, i, true);
+					i = consumeExpandable(src, i, true, d, splitLiteral);
 				}
 			} else if (ch === "'" || ch === '"') {
 				quote = ch;
 				push("", false, false, true);
-			} else i = consumeExpandable(src, i, false);
+			} else i = consumeExpandable(src, i, false, d, splitLiteral);
 		}
 	};
-	if (raw !== undefined) walk(stripPosixLineContinuations(raw), false, depth);
+	if (raw !== undefined) walk(stripPosixLineContinuations(raw), false, depth, false);
 	else {
 		const src = typeof token === "string" ? token : token.value;
-		for (let i = 0; i < src.length && (sub || !unresolved); i++) i = consumeExpandable(src, i, false);
+		for (let i = 0; i < src.length && (sub || !unresolved); i++) i = consumeExpandable(src, i, false, depth, false);
 	}
 	return { value, expanded, unresolved, ...(collect ? { parts } : {}) };
 }
@@ -537,7 +540,14 @@ export function splitShellPrefixTokens(words: readonly (ShellToken | string)[]):
 export function applyShellAssignment(
 	name: string,
 	rawValue: string,
-	state: { cwd: string; readonly vars: ShellVarMap; envCleared?: boolean; allexport?: boolean | "unknown" },
+	state: {
+		cwd: string;
+		readonly vars: ShellVarMap;
+		readonly namerefs?: ReadonlyMap<string, string | "unknown">;
+		readonly transformed?: ReadonlySet<string>;
+		envCleared?: boolean;
+		allexport?: boolean | "unknown";
+	},
 	scratchDirs: readonly string[],
 	touched?: Set<string>,
 	rawSource?: string,
@@ -545,6 +555,19 @@ export function applyShellAssignment(
 	readVars: ReadonlyShellVarMap = state.vars,
 	explicitExport?: boolean,
 ): void {
+	const ref = resolveNamerefTarget(state.namerefs, name);
+	if (ref.poisonAll) {
+		state.vars.set("*", unknownBinding("unknown"));
+		for (const k of state.vars.keys()) [state.vars.set(k, unknownBinding("unknown")), touched?.add(k)];
+		return void touched?.add("*");
+	}
+	if (ref.isRef) {
+		state.vars.set(name, unknownBinding("unknown"));
+		state.vars.set(ref.target, unknownBinding("unknown"));
+		touched?.add(name);
+		touched?.add(ref.target);
+		return;
+	}
 	touched?.add(name);
 	const prev = state.vars.get(name);
 	const nextExported: ShellVarExport =
@@ -557,6 +580,8 @@ export function applyShellAssignment(
 					: prev?.exported === false || state.envCleared
 						? false
 						: "unknown";
+	if (state.transformed?.has(name) || state.transformed?.has("*"))
+		return void state.vars.set(name, unknownBinding(nextExported));
 	const commit = (val: string) => {
 		if (!append) return void state.vars.set(name, setBinding(val, nextExported));
 		const prevRead = lookupShellVarBinding(readVars, name, state.envCleared);
@@ -589,7 +614,12 @@ export function buildCommandEnvVars(
 	cwd: string,
 	callerVars: ReadonlyShellVarMap,
 	scratchDirs: readonly string[],
-	opts: { exportedOnly: boolean; envCleared?: boolean },
+	opts: {
+		exportedOnly: boolean;
+		envCleared?: boolean;
+		namerefs?: ReadonlyMap<string, string | "unknown">;
+		transformed?: ReadonlySet<string>;
+	},
 ): ShellVarMap {
 	const cmdVars: ShellVarMap = new Map();
 	if (!opts.exportedOnly) for (const [k, v] of callerVars) cmdVars.set(k, v);
@@ -605,10 +635,11 @@ export function buildCommandEnvVars(
 	const readVars: ShellVarMap = new Map(callerVars);
 	for (const p of prefix) {
 		const prevRead = readVars.get(p.name);
+		const ref = resolveNamerefTarget(opts.namerefs, p.name);
 		applyShellAssignment(
 			p.name,
 			p.value,
-			{ cwd, vars: cmdVars, envCleared: opts.envCleared },
+			{ cwd, vars: cmdVars, namerefs: opts.namerefs, transformed: opts.transformed, envCleared: opts.envCleared },
 			scratchDirs,
 			undefined,
 			p.rawValue,
@@ -617,6 +648,8 @@ export function buildCommandEnvVars(
 			true,
 		);
 		const nextVal = cmdVars.get(p.name);
+		if (ref.poisonAll) readVars.set("*", unknownBinding("unknown"));
+		else if (ref.isRef) readVars.set(ref.target, unknownBinding("unknown"));
 		readVars.set(
 			p.name,
 			prevRead?.kind === "set" && nextVal?.kind === "set" && prevRead.value === nextVal.value
@@ -875,9 +908,11 @@ export function peelEnvPrefix(
 				else if (a === "-" || a === "-i" || a === "--ignore-environment") [nextCleared] = [true, next.clear()];
 				else if (a === "-C" || a === "--chdir" || a.startsWith("--chdir=")) {
 					const valArg = a.startsWith("--chdir=") ? { ...arg, value: a.slice(8) } : cur[++i];
+					if (valArg?.maySplit) return { unreadable: true };
 					nextCwd = !valArg || valArg.unresolved ? UNKNOWN_CWD : resolveEnvDir(nextCwd, valArg.value);
 				} else if (a === "-u" || a === "--unset" || a.startsWith("--unset=")) {
 					const valArg = a.startsWith("--unset=") ? { ...arg, value: a.slice(8) } : cur[++i];
+					if (valArg?.maySplit) return { unreadable: true };
 					if (!valArg || valArg.unresolved) next.set("*", unknownBinding("unknown"));
 					else next.set(valArg.value, unsetBinding(false));
 				} else if (a === "-S" || a === "--split-string" || a.startsWith("-S") || a.startsWith("--split-string=")) {
@@ -909,11 +944,14 @@ export function peelEnvPrefix(
 	return vars ? { argv: cur, vars, cwd, envCleared: cleared } : undefined;
 }
 
-export type InlineScriptResult = { script: string; unresolved: boolean } | { unresolved: true } | undefined;
+export type InlineScriptResult =
+	| { script: string; shell: string; unresolved: boolean }
+	| { unresolved: true }
+	| undefined;
 
 export function posixShellInlineScript(args: readonly ExpandedShellArg[]): InlineScriptResult {
-	if (args[0]?.unresolved || !/^(?:sh|bash|dash|ash|zsh|ksh|mksh)$/.test(commandBasename(args[0]?.value ?? "")))
-		return undefined;
+	const shell = commandBasename(args[0]?.value ?? "");
+	if (args[0]?.unresolved || !/^(?:sh|bash|dash|ash|zsh|ksh|mksh)$/.test(shell)) return undefined;
 	let [sawC, optUnresolved, i] = [false, false, 1];
 	for (; i < args.length; i++) {
 		const a = args[i]!;
@@ -935,7 +973,7 @@ export function posixShellInlineScript(args: readonly ExpandedShellArg[]): Inlin
 		} else if (!v.startsWith("--")) break;
 	}
 	if (!sawC) return optUnresolved ? { unresolved: true } : undefined;
-	return { script: args[i]?.value ?? "", unresolved: optUnresolved || Boolean(args[i]?.unresolved) };
+	return { script: args[i]?.value ?? "", shell, unresolved: optUnresolved || Boolean(args[i]?.unresolved) };
 }
 
 const isSafeUnresolvedGitConfig = (arg: ExpandedShellArg, inlinePrefixLen: number): boolean => {
@@ -968,14 +1006,9 @@ export function classifyUnresolvedSecurityArgs(
 				const cfg = rest[++i];
 				if (cfg?.unresolved && !isSafeUnresolvedGitConfig(cfg, 0))
 					push("settings.authority", "overrides git config with unresolved value");
-			} else if (a.value.startsWith("-c") && a.value.length > 2) {
-				if (a.unresolved && !isSafeUnresolvedGitConfig(a, 2))
-					push("settings.authority", "overrides git config with unresolved value");
-			} else if (a.value.startsWith("--config-env=")) {
-				if (a.unresolved && !isSafeUnresolvedGitConfig(a, 13))
-					push("settings.authority", "overrides git config with unresolved value");
-			} else if (GIT_GLOBAL_SKIP_OPTS.has(a.value)) i++;
-			else if (!a.value.startsWith("-")) {
+			} else if (GIT_GLOBAL_SKIP_OPTS.has(a.value)) {
+				if (rest[++i]?.maySplit) push("settings.authority", `passes splitting argument to ${a.value}`);
+			} else if (!a.value.startsWith("-")) {
 				subIdx = i;
 				break;
 			}

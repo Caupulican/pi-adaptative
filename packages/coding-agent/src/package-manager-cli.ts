@@ -18,7 +18,6 @@ import { spawnProcess, waitForChildProcess, waitForChildProcessWithTermination }
 export type PackageCommand = "install" | "remove" | "update" | "list";
 
 type UpdateTarget = { type: "all" } | { type: "self" } | { type: "extensions"; source?: string };
-
 interface PackageCommandOptions {
 	command: PackageCommand;
 	source?: string;
@@ -41,12 +40,10 @@ export interface PackageCommandDependencies {
 	platform?: NodeJS.Platform;
 	installMethod?: InstallMethod;
 }
-
 const runInstaller: PackageCommandInstallerRunner = async (command, args) => {
 	const child = spawnProcess(command, args, { stdio: "inherit" });
 	return waitForChildProcess(child);
 };
-
 function reportSettingsErrors(settingsManager: SettingsManager, context: string): void {
 	const errors = settingsManager.drainErrors();
 	for (const { scope, error } of errors) {
@@ -56,7 +53,6 @@ function reportSettingsErrors(settingsManager: SettingsManager, context: string)
 		}
 	}
 }
-
 function getPackageCommandUsage(command: PackageCommand): string {
 	switch (command) {
 		case "install":
@@ -68,7 +64,6 @@ function getPackageCommandUsage(command: PackageCommand): string {
 			return `${APP_NAME} list [--approve|--no-approve]`;
 	}
 }
-
 function printPackageCommandHelp(command: PackageCommand): void {
 	const usage = `${chalk.bold("Usage:")}\n  ${getPackageCommandUsage(command)}`;
 	switch (command) {

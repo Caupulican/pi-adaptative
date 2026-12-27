@@ -61,7 +61,6 @@ export type AuthStorageData = Record<string, AuthCredential>;
 function storedOAuthCredential(credentials: OAuthCredentials): OAuthCredential {
 	return { type: "oauth", ...providerOAuthCredentials(credentials) };
 }
-
 function providerOAuthCredentials(credentials: OAuthCredentials): OAuthCredentials {
 	const { type: _type, refreshRefused: _refreshRefused, ...providerCredentials } = credentials;
 	return providerCredentials;
@@ -94,7 +93,6 @@ export class OAuthCredentialUnusableError extends Error {
 	readonly providerId: string;
 	readonly expiresAt: Date;
 	readonly reason: string;
-
 	constructor(providerId: string, expiresAtMs: number, reason: string) {
 		const expiresAt = new Date(Number.isFinite(expiresAtMs) ? expiresAtMs : Number.NaN);
 		super(
@@ -111,7 +109,6 @@ export class OAuthCredentialUnusableError extends Error {
 export class CredentialPersistenceError extends Error {
 	readonly provider: string;
 	readonly operation: "save" | "remove";
-
 	constructor(provider: string, operation: "save" | "remove") {
 		super(
 			operation === "save"
@@ -130,7 +127,6 @@ export type AuthStatus = {
 	source?: "stored" | "session" | "runtime" | "environment" | "fallback" | "models_json_key" | "models_json_command";
 	label?: string;
 };
-
 type OAuthStorageRevision = {
 	data: number;
 	provider: number;
@@ -155,34 +151,27 @@ export class AuthStorage {
 	private reloadState = { readable: true, revision: 0 };
 	private errors: Error[] = [];
 	private storage: AuthStorageBackend;
-
 	private constructor(storage: AuthStorageBackend) {
 		this.storage = storage;
 		this.reload();
 	}
-
 	static create(authPath?: string): AuthStorage {
 		return new AuthStorage(new FileAuthStorageBackend(authPath ?? join(getAgentDir(), "auth.json")));
 	}
-
 	static fromStorage(storage: AuthStorageBackend): AuthStorage {
 		return new AuthStorage(storage);
 	}
-
 	static inMemory(data: AuthStorageData = {}): AuthStorage {
 		const storage = new InMemoryAuthStorageBackend();
 		storage.withLock(() => ({ result: undefined, next: JSON.stringify(data, null, 2) }));
 		return AuthStorage.fromStorage(storage);
 	}
-
 	onDidChange(listener: (provider?: string) => void): () => void {
 		return this.changeListeners.subscribe(listener);
 	}
-
 	get changeRevision(): number {
 		return this.authRevision;
 	}
-
 	private notifyChange(provider?: string): void {
 		this.authRevision++;
 		this.changeListeners.notify(
@@ -213,12 +202,10 @@ export class AuthStorage {
 		this.fallbackResolver = resolver;
 		this.notifyChange();
 	}
-
 	private recordError(error: unknown): void {
 		const normalizedError = error instanceof Error ? error : new Error(String(error));
 		this.errors.push(normalizedError);
 	}
-
 	private parseStorageData(content: string | undefined): AuthStorageData {
 		if (!content) {
 			return {};
@@ -254,13 +241,11 @@ export class AuthStorage {
 			if (readable) this.notifyChange();
 		}
 	}
-
 	private acceptReload(): void {
 		this.reloadRevision = ++this.dataRevision;
 		this.providerRevisions.clear();
 		this.reloadState = { readable: true, revision: this.reloadRevision };
 	}
-
 	private persistProviderChange(provider: string, credential: AuthCredential | undefined): boolean {
 		try {
 			const committed = this.storage.withLock((current) => {
@@ -283,7 +268,6 @@ export class AuthStorage {
 			return false;
 		}
 	}
-
 	private importDurableSnapshot(data: AuthStorageData, readRevision = this.dataRevision): void {
 		const retain = (provider: string) => {
 			if (this.data[provider]) data[provider] = this.data[provider];
@@ -298,14 +282,12 @@ export class AuthStorage {
 		}
 		this.data = data;
 	}
-
 	private supersedeLogin(provider: string): void {
 		const pending = this.pendingLogins.get(provider);
 		if (!pending) return;
 		this.pendingLogins.delete(provider);
 		pending.abort(new Error(`The sign-in for ${provider} was superseded by a newer credential change.`));
 	}
-
 	private syncRefreshRefusal(provider: string, credential: AuthCredential | undefined): void {
 		if (credential?.type === "oauth" && credential.refreshRefused && credential.refresh) {
 			this.refusedRefreshTokens.set(provider, credential.refresh);
@@ -313,7 +295,6 @@ export class AuthStorage {
 			this.refusedRefreshTokens.delete(provider);
 		}
 	}
-
 	private changeCredential(provider: string, credential: AuthCredential | undefined): boolean {
 		this.supersedeLogin(provider);
 		const type = credential?.type ?? this.data[provider]?.type ?? this.unpersistedChanges.get(provider);
@@ -349,7 +330,6 @@ export class AuthStorage {
 	list(): string[] {
 		return Object.keys(this.data);
 	}
-
 	listForRemoval(): { id: string; authType: AuthCredential["type"]; removalPending: boolean }[] {
 		const options = Object.entries(this.data).map(([id, credential]) => ({
 			id,
@@ -378,7 +358,6 @@ export class AuthStorage {
 			? "Cannot read saved OAuth credentials"
 			: undefined;
 	}
-
 	private canRenew(provider: string, credential: OAuthCredential): boolean {
 		return (
 			this.reloadState.readable &&
@@ -432,16 +411,13 @@ export class AuthStorage {
 		if (this.getRuntimeApiKey(provider)) return { configured: true, source: "runtime", label: "--api-key" };
 		const stored = this.getStoredAuthStatus(provider);
 		if (stored) return stored;
-
 		const envKeys = findEnvKeys(provider);
 		if (envKeys?.[0]) {
 			return { configured: false, source: "environment", label: envKeys[0] };
 		}
-
 		if (this.fallbackResolver?.(provider)) {
 			return { configured: false, source: "fallback", label: "custom provider config" };
 		}
-
 		return { configured: false };
 	}
 
@@ -480,7 +456,6 @@ export class AuthStorage {
 		}
 		return [...values];
 	}
-
 	drainErrors(): Error[] {
 		const drained = [...this.errors];
 		this.errors = [];
@@ -494,7 +469,6 @@ export class AuthStorage {
 		if (!provider) {
 			throw new Error(`Unknown OAuth provider: ${providerId}`);
 		}
-
 		this.supersedeLogin(providerId);
 		const attempt = new AbortController();
 		this.pendingLogins.set(providerId, attempt);
@@ -514,7 +488,6 @@ export class AuthStorage {
 	logout(provider: string): void {
 		if (!this.remove(provider)) throw new CredentialPersistenceError(provider, "remove");
 	}
-
 	private captureOAuthStorageRevision(providerId: string): OAuthStorageRevision {
 		return { data: this.dataRevision, provider: this.providerRevisions.get(providerId) ?? this.reloadRevision };
 	}
@@ -601,7 +574,6 @@ export class AuthStorage {
 			});
 			if (!posted || this.captureOAuthStorageRevision(providerId).provider !== revision.provider) return undefined;
 			lease.assertHeld();
-
 			let refreshed: OAuthCredentials | undefined;
 			let completedError: OAuthRefreshCompletedError | undefined;
 			try {
@@ -629,7 +601,6 @@ export class AuthStorage {
 			let fallbackCandidate: OAuthCredential | undefined;
 			let fallbackRevision: OAuthStorageRevision | undefined;
 			let readCommitSnapshot = false;
-
 			const commit = async () => {
 				if (this.unpersistedChanges.has(providerId)) return undefined;
 				// Anthropic's refresh-token CAS deliberately accepts metadata-only writes that
@@ -670,7 +641,6 @@ export class AuthStorage {
 					commitRevision,
 				);
 			};
-
 			let result: OAuthCredentials | undefined;
 			try {
 				result = await commit();
@@ -724,17 +694,14 @@ export class AuthStorage {
 			return run({ signal, assertHeld: () => signal.throwIfAborted() });
 		});
 	}
-
 	private async preflightRefreshPersistence(providerId: string): Promise<void> {
 		const assertAvailable = this.storage.preflightRefreshPersistence;
 		if (assertAvailable) await assertAvailable.call(this.storage, providerId);
 	}
-
 	private noteRefreshRefusal(providerId: string, credential: OAuthCredentials, error: unknown): void {
 		const rejection = error instanceof Error && !(error instanceof OAuthRefreshRejectedError) ? error.cause : error;
 		if (rejection instanceof OAuthRefreshRejectedError) this.refusedRefreshTokens.set(providerId, credential.refresh);
 	}
-
 	private staleCredentialKey(credential: OAuthCredentials): string {
 		return JSON.stringify(
 			Object.entries(credential)
@@ -742,7 +709,6 @@ export class AuthStorage {
 				.sort(([left], [right]) => left.localeCompare(right)),
 		);
 	}
-
 	private markStaleRefreshAttempted(providerId: string, credential: OAuthCredentials): void {
 		this.staleRefreshAttempted.set(providerId, this.staleCredentialKey(credential));
 	}
@@ -755,7 +721,6 @@ export class AuthStorage {
 			this.staleRefreshAttempted.get(providerId) !== this.staleCredentialKey(cred)
 		);
 	}
-
 	private refreshRefused(providerId: string, cred: OAuthCredential): boolean {
 		return (
 			!!cred.refreshRefused || (Boolean(cred.refresh) && this.refusedRefreshTokens.get(providerId) === cred.refresh)
@@ -860,7 +825,6 @@ export class AuthStorage {
 	getOAuthRequestContext(providerId: string, apiKey: string): Readonly<Record<string, unknown>> | undefined {
 		return this.getOAuthRequestProjection(providerId, apiKey).providerRequestContext;
 	}
-
 	async getOAuthApiKey(providerId: string): Promise<string | undefined> {
 		const cred = this.data[providerId];
 		const provider = getOAuthProvider(providerId);
@@ -881,7 +845,6 @@ export class AuthStorage {
 		if (!this.needsOAuthRefresh(providerId, provider, cred)) return provider.getApiKey(cred);
 		return this.resolvedOAuthKey(providerId, provider, await this.renewOAuthCredential(providerId, provider, cred));
 	}
-
 	private async renewOAuthCredential(
 		providerId: string,
 		provider: OAuthProviderInterface,
@@ -962,13 +925,10 @@ export class AuthStorage {
 		if (runtimeKey) {
 			return runtimeKey;
 		}
-
 		const cred = this.data[providerId];
-
 		if (cred?.type === "api_key") {
 			return resolveConfigValue(cred.key);
 		}
-
 		if (cred?.type === "oauth") {
 			const key = await this.getOAuthApiKey(providerId);
 			// Returning undefined here would let a registry resolve a different models.json account.
@@ -985,7 +945,6 @@ export class AuthStorage {
 		if (options?.includeFallback !== false) {
 			return this.fallbackResolver?.(providerId) ?? undefined;
 		}
-
 		return undefined;
 	}
 

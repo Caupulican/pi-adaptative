@@ -174,16 +174,13 @@ export class BotTeamChatController {
 	private refreshQueued?: ChatSwitch["editor"];
 	private readonly host: BotTeamChatHost;
 	private readonly targetViews = new TargetChatViewRegistry();
-
 	constructor(host: BotTeamChatHost) {
 		this.host = host;
 		this.selection = new ChatSwitch(host, (target) => this.targetCustodyKey(target));
 	}
-
 	private get activeTarget(): ActiveChatTarget {
 		return this.selection.editor.target;
 	}
-
 	getActiveContainer(): Container | undefined {
 		return this.targetViews.getActiveContainer(this.activeTarget);
 	}
@@ -200,15 +197,12 @@ export class BotTeamChatController {
 		if (!this.targetViews.matchesRenderedMessages(target, messages)) throw new Error(changed);
 		return messages;
 	}
-
 	invalidate(): void {
 		this.targetViews.invalidate();
 	}
-
 	syncTranscriptDisplay(state: Partial<HistoryDisplayState>): void {
 		this.targetViews.syncTranscriptDisplay(state);
 	}
-
 	resetViews(): void {
 		this.targetViews.reset();
 	}
@@ -219,7 +213,6 @@ export class BotTeamChatController {
 		this.resetViews();
 		this.selection.reset();
 	}
-
 	private targetCustodyKey(target: ActiveChatTarget): string {
 		if (target.kind === "root") return "__root__";
 		const port = this.host.getSessionPort();
@@ -255,17 +248,14 @@ export class BotTeamChatController {
 		const members = this.host.getSessionPort().getPersistentTeam(target.teamId)?.memberAgentIds ?? [];
 		return change.some((agentId) => members.includes(agentId));
 	}
-
 	dispose(): void {
 		this.unsubscribeUpdates?.();
 		this.unsubscribeUpdates = undefined;
 		this.resetTargetToRoot();
 	}
-
 	getActiveTarget(): ActiveChatTarget {
 		return this.activeTarget;
 	}
-
 	isRootChatActive(): boolean {
 		return this.activeTarget.kind === "root";
 	}
@@ -274,7 +264,6 @@ export class BotTeamChatController {
 	isRootDraftActive(): boolean {
 		return this.selection.rootDraftActive;
 	}
-
 	hasPendingAddressedInput(): boolean {
 		return this.selection.hasPendingAddressedInput();
 	}
@@ -285,7 +274,6 @@ export class BotTeamChatController {
 			this.host.showError(causeHeadline(error));
 		});
 	}
-
 	getActiveTargetBadge(): string {
 		return formatActiveChatTargetBadge(this.activeTarget, this.host.getSessionPort());
 	}
@@ -301,7 +289,6 @@ export class BotTeamChatController {
 			switchLabel: count ? text.switchCount(count) : text.switchChip,
 		};
 	}
-
 	getChatBots(active = this.activeTarget, defaultModelRef?: string) {
 		const openBotId = active.kind === "bot" ? active.agentId : undefined;
 		return this.host
@@ -309,7 +296,6 @@ export class BotTeamChatController {
 			.listPersistentBots(defaultModelRef)
 			.filter((bot) => isChatBot(bot, openBotId));
 	}
-
 	getChatRoster() {
 		const port = this.host.getSessionPort();
 		const activeTarget = this.activeTarget;
@@ -321,11 +307,9 @@ export class BotTeamChatController {
 			teams: port.listPersistentTeams(),
 		};
 	}
-
 	async switchTarget(target: ActiveChatTarget): Promise<void> {
 		await this.selection.select(target, () => this.refreshActiveChatView());
 	}
-
 	async refreshActiveChatView(): Promise<void> {
 		const target = this.activeTarget;
 		if (target.kind === "root") return this.host.renderRootConversation();
@@ -339,7 +323,6 @@ export class BotTeamChatController {
 		if (!draft) this.host.showWarning(interfaceText().chat.rootSendInterrupted);
 		return draft;
 	}
-
 	private async addressRoot(rawText: string, original?: OwnerWords): Promise<boolean> {
 		const input = original ?? { text: rawText };
 		const destination = await this.selection.select(ROOT_TARGET, () => this.refreshActiveChatView(), input);
@@ -363,7 +346,6 @@ export class BotTeamChatController {
 		const knownBotIds = new Set(port.listPersistentBots().map((b) => b.agentId));
 		const knownTeamIds = new Set(port.listPersistentTeams().map((t) => t.teamId));
 		const addressed = parseDirectChatAddress(rawText, knownBotIds, knownTeamIds);
-
 		if (addressed) {
 			const target = addressed.target;
 			switch (target.kind) {
@@ -382,7 +364,6 @@ export class BotTeamChatController {
 				}
 			}
 		}
-
 		const active = this.activeTarget;
 		return active.kind === "root" ? false : this.dispatchChat(port, active, rawText, { refreshOnly: true });
 	}
@@ -394,12 +375,10 @@ export class BotTeamChatController {
 	rootAddressBodyStart(rawText: string): number {
 		return /^\s*@(?:root|brain)\s+(?=\S)/.exec(rawText)?.[0].length ?? 0;
 	}
-
 	async handleChatCommand(rawText: string): Promise<void> {
 		const [, rest] = splitHead(rawText);
 		const [arg] = splitHead(rest);
 		const port = this.host.getSessionPort();
-
 		if (arg.length === 0) return void this.host.openSelectorModal();
 		if (arg === "root" || arg === "brain") return await this.switchTarget(ROOT_TARGET);
 		if (arg.startsWith("team:")) return await this.openTeam(arg.slice(5), port);
@@ -420,7 +399,6 @@ export class BotTeamChatController {
 			{ ...this.host, session: this.host.getSessionPort(), ui: this.host.ui },
 		);
 	}
-
 	async handleTargetCommand(kind: "bot" | "team", args: string): Promise<void> {
 		const port = this.host.getSessionPort();
 		const [sub, rest] = splitHead(args);
@@ -531,7 +509,6 @@ export class BotTeamChatController {
 			this.host.showError(causeHeadline(error));
 		}
 	}
-
 	private scheduleRefresh(): void {
 		const editor = this.selection.editor;
 		if (this.refreshQueued === editor) return;
@@ -545,11 +522,9 @@ export class BotTeamChatController {
 			});
 		});
 	}
-
 	private botChatMessages(port: BotTeamChatSessionPort, agentId: string): readonly AgentMessage[] {
 		return port.backgroundLanes?.botChat?.viewBotChatMessages(agentId) ?? port.readBotChatMessages(agentId);
 	}
-
 	private renderBotChat(agentId: string): void {
 		const text = interfaceText();
 		const port = this.host.getSessionPort();
@@ -558,7 +533,6 @@ export class BotTeamChatController {
 		const routines = (port.getBotTeamStore?.().listRoutines() ?? []).filter(
 			(r) => r.target.kind === "bot" && r.target.agentId === agentId,
 		);
-
 		const modelLabel = bot?.modelRef ?? text.chat.unknownModel;
 		const thinking = bot?.thinkingLevel ?? text.chat.defaultThinking;
 		const state = bot ? text.common.botState(bot.state) : text.chat.unknownState;
@@ -571,7 +545,6 @@ export class BotTeamChatController {
 			.map((part) => botDisplayText(part))
 			.filter(Boolean)
 			.join(" · ");
-
 		const remote = bot?.remote ? ` ${REMOTE_MARK} ${text.chat.remote}` : "";
 		const lines = [
 			theme.fg("accent", theme.bold(`${text.chat.liveBotChat(agentId)}${remote}`)) +
@@ -601,7 +574,6 @@ export class BotTeamChatController {
 		port.getBotTeamStore?.().acknowledgeBotInbox(agentId, extractBotChatAckSnapshot(messages));
 		this.host.ui.requestRender();
 	}
-
 	private renderTeamChat(teamId: string): void {
 		const port = this.host.getSessionPort();
 		const team = port.getPersistentTeam(teamId);
@@ -627,7 +599,6 @@ export class BotTeamChatController {
 			(r) => r.target.kind === "team" && r.target.teamId === teamId,
 		);
 		const messages = port.readTeamChatMessages(teamId);
-
 		const routineLine =
 			routines.length > 0
 				? `  ⏱ ${routines.map((r) => `${r.routineId} ${routineScheduleLabel(r)}`).join(", ")}`
@@ -697,7 +668,6 @@ export class BotTeamChatController {
 		}
 		return true;
 	}
-
 	private async openBot(rawId: string, port: BotTeamChatSessionPort): Promise<void> {
 		const agentId = normalizeBotOrTeamId(rawId, "agentId");
 		if (!port.listPersistentBots().some((b) => b.agentId === agentId)) {
@@ -705,7 +675,6 @@ export class BotTeamChatController {
 		}
 		await this.switchTarget({ kind: "bot", agentId });
 	}
-
 	private async openTeam(rawId: string, port: BotTeamChatSessionPort): Promise<void> {
 		const teamId = normalizeBotOrTeamId(rawId, "teamId");
 		if (!port.getPersistentTeam(teamId)) {
@@ -713,7 +682,6 @@ export class BotTeamChatController {
 		}
 		await this.switchTarget({ kind: "team", teamId });
 	}
-
 	private async createBot(rest: string, port: BotTeamChatSessionPort): Promise<void> {
 		const [rawId, afterIdRaw] = splitHead(rest);
 		const agentId = normalizeBotOrTeamId(rawId, "agentId");
@@ -779,7 +747,6 @@ export class BotTeamChatController {
 			leader ? interfaceText().botTeam.leaderOn(bot.agentId) : interfaceText().botTeam.leaderOff(bot.agentId),
 		);
 	}
-
 	private setBotModel(rest: string, port: BotTeamChatSessionPort): void {
 		const [id, rawModel] = splitHead(rest);
 		const bot = this.namedPersistentBot(id, "/bot model <id> <provider/model>", port);
@@ -791,7 +758,6 @@ export class BotTeamChatController {
 		const saved = port.upsertPersistentBot({ agentId: bot.agentId, ...spec });
 		this.host.showStatus(interfaceText().botTeam.botModelChanged(saved.agentId, saved.provider, saved.modelId));
 	}
-
 	private setBotWrite(rest: string, port: BotTeamChatSessionPort): void {
 		const [id, rawMode] = splitHead(rest);
 		const bot = this.namedPersistentBot(id, "/bot write <id> on|off", port);
@@ -820,7 +786,6 @@ export class BotTeamChatController {
 				: interfaceText().botTeam.soulCleared(agentId),
 		);
 	}
-
 	private async createTeam(rest: string, port: BotTeamChatSessionPort): Promise<void> {
 		const [rawId, afterId] = splitHead(rest);
 		const teamId = normalizeBotOrTeamId(rawId, "teamId");
@@ -835,7 +800,6 @@ export class BotTeamChatController {
 		await this.switchTarget({ kind: "team", teamId: team.teamId });
 		this.host.showStatus(interfaceText().botTeam.teamCreated(team.teamId, team.memberAgentIds.join(", ")));
 	}
-
 	private async setTeamMembersFromCommand(rest: string, port: BotTeamChatSessionPort): Promise<void> {
 		const [rawId, rawMembers] = splitHead(rest);
 		const teamId = normalizeBotOrTeamId(rawId, "teamId");
@@ -848,7 +812,6 @@ export class BotTeamChatController {
 			interfaceText().botTeam.teamMembers(team.teamId, team.memberAgentIds.join(", ") || undefined),
 		);
 	}
-
 	private handleInboxCommand(kind: "bot" | "team", rest: string, port: BotTeamChatSessionPort): void {
 		const words = interfaceText().botTeam;
 		const store = port.getBotTeamStore?.();
@@ -897,7 +860,6 @@ export class BotTeamChatController {
 		}
 		this.host.showStatus(summary.length > 0 ? words.inboxOverview(summary.join("\n")) : words.inboxesCaughtUp);
 	}
-
 	private handleInboxAck(kind: "bot" | "team", rest: string, port: BotTeamChatSessionPort): void {
 		const words = interfaceText().botTeam;
 		const store = port.getBotTeamStore?.();
@@ -918,7 +880,6 @@ export class BotTeamChatController {
 			this.host.showWarning(words.notFound(kind, normId));
 		}
 	}
-
 	private async handleSchedule(kind: "bot" | "team", rest: string, port: BotTeamChatSessionPort): Promise<void> {
 		const store = port.getBotTeamStore?.();
 		if (!store) return void this.host.showWarning(interfaceText().botTeam.storeUnavailable);
@@ -1052,7 +1013,6 @@ export class BotTeamChatController {
 			),
 		);
 	}
-
 	private async handleBotDaemonCommand(rest: string, port: BotTeamChatSessionPort): Promise<void> {
 		const [sub, subRest] = splitHead(rest);
 		switch (sub) {

@@ -384,7 +384,9 @@ const GIT_NETWORK_ACTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
 	["remote", new Set(["prune", "set-head", "show", "update"])],
 	["submodule", new Set(["add", "update"])],
 ]);
-const GIT_GLOBAL_VALUE_OPTIONS = new Set(["-C", "-c", "--config-env", "--git-dir", "--namespace", "--work-tree"]);
+const GIT_GLOBAL_VALUE_OPTIONS = new Set(
+	"-C -c --attr-source --config-env --exec-path --git-dir --namespace --work-tree".split(" "),
+);
 const GH_LOCAL_SUBCOMMANDS = new Set(["alias", "completion", "config", "help", "version"]);
 /** A .NET networking type named in a PowerShell type literal (`[Net.WebClient]`, `[System.Net.Http.HttpClient]`). */
 const DOTNET_NETWORK_TYPE_LITERAL_RE = /\[(?:system\.)?net\./iu;

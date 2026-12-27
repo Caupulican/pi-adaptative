@@ -27,7 +27,6 @@ export type SkillEffect = (typeof SKILL_EFFECTS)[number];
 function isSkillEffect(value: unknown): value is SkillEffect {
 	return typeof value === "string" && (SKILL_EFFECTS as readonly string[]).includes(value);
 }
-
 function parseSkillEffects(value: unknown): { effects: SkillEffect[]; unknown: string[] } {
 	const names = Array.isArray(value)
 		? value.map((entry) => String(entry).trim())
@@ -55,7 +54,6 @@ function skillPathPatternProblem(pattern: string): string | undefined {
 	}
 	return undefined;
 }
-
 function parseSkillPaths(value: unknown): { paths: string[]; rejected: Array<{ pattern: string; reason: string }> } {
 	const names: string[] = [];
 	if (Array.isArray(value)) {
@@ -155,35 +153,27 @@ export type ReportBlockedSkillAlias = (alias: string) => void;
 
 export function validateSkillName(name: string): string[] {
 	const errors: string[] = [];
-
 	if (name.length > MAX_SKILL_NAME_LENGTH) {
 		errors.push(`name exceeds ${MAX_SKILL_NAME_LENGTH} characters (${name.length})`);
 	}
-
 	if (!/^[a-z0-9-]+$/.test(name)) {
 		errors.push(`name contains invalid characters (must be lowercase a-z, 0-9, hyphens only)`);
 	}
-
 	if (name.startsWith("-") || name.endsWith("-")) {
 		errors.push(`name must not start or end with a hyphen`);
 	}
-
 	if (name.includes("--")) {
 		errors.push(`name must not contain consecutive hyphens`);
 	}
-
 	return errors;
 }
-
 function validateDescription(description: string | undefined): string[] {
 	const errors: string[] = [];
-
 	if (!description || description.trim() === "") {
 		errors.push("description is required");
 	} else if (description.length > MAX_SKILL_DESCRIPTION_LENGTH) {
 		errors.push(`description exceeds ${MAX_SKILL_DESCRIPTION_LENGTH} characters (${description.length})`);
 	}
-
 	return errors;
 }
 
@@ -193,7 +183,6 @@ export interface LoadSkillsFromDirOptions {
 	/** Profile UAC gate: when provided, files it denies are never read from disk. */
 	isPathAllowed?: (path: string) => boolean;
 }
-
 function createSkillSourceInfo(filePath: string, baseDir: string, source: string): SourceInfo {
 	switch (source) {
 		case "user":
@@ -217,7 +206,6 @@ function createSkillSourceInfo(filePath: string, baseDir: string, source: string
 			return createSyntheticSourceInfo(filePath, { source, baseDir });
 	}
 }
-
 interface SkillFrontmatterFile {
 	readonly text: string;
 	readonly version: Stats;
@@ -226,7 +214,6 @@ interface SkillFrontmatterFile {
 export function readSkillFrontmatterFile(filePath: string): string {
 	return readSkillFrontmatterSnapshot(filePath).text;
 }
-
 function readSkillFrontmatterSnapshot(filePath: string): SkillFrontmatterFile {
 	const fileDescriptor = openSync(filePath, "r");
 	try {
@@ -258,10 +245,8 @@ function readSkillFrontmatterSnapshot(filePath: string): SkillFrontmatterFile {
 		closeSync(fileDescriptor);
 	}
 }
-
 const MAX_CACHED_SKILL_HEADERS = 256;
 const MAX_CACHED_SKILL_HEADER_CHARS = 256 * 1024;
-
 interface CachedSkillFrontmatter {
 	readonly version: Stats;
 	readonly frontmatter: SkillFrontmatter;
@@ -271,7 +256,6 @@ interface CachedSkillFrontmatter {
 export class SkillFrontmatterCache {
 	private readonly entries = new Map<string, CachedSkillFrontmatter>();
 	private chars = 0;
-
 	read(filePath: string): SkillFrontmatter {
 		const cached = this.entries.get(filePath);
 		if (cached) {
@@ -294,7 +278,6 @@ export class SkillFrontmatterCache {
 		}
 		return frontmatter;
 	}
-
 	private delete(filePath: string, entry: CachedSkillFrontmatter): void {
 		this.entries.delete(filePath);
 		this.chars -= entry.chars;
@@ -305,7 +288,6 @@ export function loadSkillsFromDir(options: LoadSkillsFromDirOptions): LoadSkills
 	const { dir, source } = options;
 	return loadSkillsFromDirInternal(dir, source, options.isPathAllowed);
 }
-
 function loadSkillsFromDirInternal(
 	dir: string,
 	source: string,
@@ -320,10 +302,8 @@ function loadSkillsFromDirInternal(
 		if (result.skill) skills.push(result.skill);
 		diagnostics.push(...result.diagnostics);
 	}
-
 	return { skills, diagnostics };
 }
-
 function loadSkillFromFile(
 	filePath: string,
 	source: string,
@@ -331,31 +311,25 @@ function loadSkillFromFile(
 ): { skill: Skill | null; diagnostics: ResourceDiagnostic[] } {
 	const diagnostics: ResourceDiagnostic[] = [];
 	const isDeclaredSkill = basename(filePath) === "SKILL.md";
-
 	try {
 		const frontmatter =
 			frontmatterCache?.read(filePath) ??
 			parseFrontmatter<SkillFrontmatter>(readSkillFrontmatterFile(filePath)).frontmatter;
 		const skillDir = dirname(filePath);
 		const parentDirName = basename(skillDir);
-
 		if (!isDeclaredSkill && (!frontmatter.description || frontmatter.description.trim() === "")) {
 			return { skill: null, diagnostics: [] };
 		}
-
 		const descErrors = validateDescription(frontmatter.description);
 		for (const error of descErrors) {
 			diagnostics.push({ type: "warning", message: error, path: filePath });
 		}
-
 		const fallbackName = isDeclaredSkill ? parentDirName : basename(filePath, ".md");
 		const name = frontmatter.name || fallbackName;
-
 		const nameErrors = validateSkillName(name);
 		for (const error of nameErrors) {
 			diagnostics.push({ type: "warning", message: error, path: filePath });
 		}
-
 		const { effects, unknown: unknownEffects } = parseSkillEffects(frontmatter.effects);
 		for (const effect of unknownEffects) {
 			diagnostics.push({
@@ -364,18 +338,15 @@ function loadSkillFromFile(
 				path: filePath,
 			});
 		}
-
 		const { paths, rejected: rejectedPaths } = parseSkillPaths(frontmatter.paths);
 		for (const { pattern, reason } of rejectedPaths) {
 			diagnostics.push({ type: "warning", message: `ignored paths entry "${pattern}": ${reason}`, path: filePath });
 		}
 		const { triggers, error: triggerError } = parseSkillTriggers(frontmatter.triggers);
 		if (triggerError) diagnostics.push({ type: "warning", message: triggerError, path: filePath });
-
 		if (!frontmatter.description || frontmatter.description.trim() === "") {
 			return { skill: null, diagnostics };
 		}
-
 		return {
 			skill: {
 				name,
@@ -413,25 +384,20 @@ export interface LoadSkillsOptions {
 
 export function loadSkills(options: LoadSkillsOptions): LoadSkillsResult {
 	const { agentDir, skillPaths, includeDefaults } = options;
-
 	const resolvedCwd = resolvePath(options.cwd);
 	const resolvedAgentDir = resolvePath(agentDir ?? getAgentDir());
-
 	const skillMap = new Map<string, Skill>();
 	const realPathSet = new Set<string>();
 	const allDiagnostics: ResourceDiagnostic[] = [];
 	const collisionDiagnostics: ResourceDiagnostic[] = [];
-
 	function addSkills(result: LoadSkillsResult) {
 		allDiagnostics.push(...result.diagnostics);
 		for (const skill of result.skills) {
 			const realPath = canonicalizePath(skill.filePath);
-
 			if (!realPathSet.has(realPath) && admitNamedResource("skill", skillMap, skill, collisionDiagnostics))
 				realPathSet.add(realPath);
 		}
 	}
-
 	if (includeDefaults) {
 		addSkills(
 			loadSkillsFromDirInternal(
@@ -452,10 +418,8 @@ export function loadSkills(options: LoadSkillsOptions): LoadSkillsResult {
 			),
 		);
 	}
-
 	const userSkillsDir = join(resolvedAgentDir, "skills");
 	const projectSkillsDir = resolve(resolvedCwd, CONFIG_DIR_NAME, "skills");
-
 	const getSource = (resolvedPath: string): "user" | "project" | "path" => {
 		if (!includeDefaults) {
 			if (pathContains(userSkillsDir, resolvedPath)) return "user";
@@ -463,14 +427,12 @@ export function loadSkills(options: LoadSkillsOptions): LoadSkillsResult {
 		}
 		return "path";
 	};
-
 	for (const rawPath of skillPaths) {
 		const resolvedPath = resolvePath(rawPath, resolvedCwd, { trim: true });
 		if (!existsSync(resolvedPath)) {
 			allDiagnostics.push({ type: "warning", message: "skill path does not exist", path: resolvedPath });
 			continue;
 		}
-
 		try {
 			const stats = statSync(resolvedPath);
 			const source = getSource(resolvedPath);
@@ -494,7 +456,6 @@ export function loadSkills(options: LoadSkillsOptions): LoadSkillsResult {
 			allDiagnostics.push({ type: "warning", message, path: resolvedPath });
 		}
 	}
-
 	return {
 		skills: Array.from(skillMap.values()),
 		diagnostics: [...allDiagnostics, ...collisionDiagnostics],

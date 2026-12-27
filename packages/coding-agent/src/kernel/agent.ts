@@ -62,20 +62,17 @@ const DEFAULT_MODEL = {
 	contextWindow: 0,
 	maxTokens: 0,
 } satisfies Model<any>;
-
 type MutableAgentState = Omit<AgentState, "isStreaming" | "streamingMessage" | "pendingToolCalls" | "errorMessage"> & {
 	isStreaming: boolean;
 	streamingMessage?: AgentMessage;
 	pendingToolCalls: Set<string>;
 	errorMessage?: string;
 };
-
 function createMutableAgentState(
 	initialState?: Partial<Omit<AgentState, "pendingToolCalls" | "isStreaming" | "streamingMessage" | "errorMessage">>,
 ): MutableAgentState {
 	let tools = initialState?.tools?.slice() ?? [];
 	let messages = createVersionedMessageHistory(initialState?.messages);
-
 	return {
 		systemPrompt: initialState?.systemPrompt ?? "",
 		model: initialState?.model ?? DEFAULT_MODEL,
@@ -216,22 +213,18 @@ function copyLoopSettings(target: Agent | AgentLoopConfig, source: AgentOptions)
 	target.onRunawayStop = source.onRunawayStop;
 	target.toolConcurrency = source.toolConcurrency;
 }
-
 class PendingMessageQueue {
 	private messages: AgentMessage[] = [];
 	/** Drained occurrences belong to the run until their start event, or return when that run ends. */
 	private unstarted: Array<AgentMessage | undefined> = [];
 	private unstartedHead = 0;
 	public mode: QueueMode;
-
 	constructor(mode: QueueMode) {
 		this.mode = mode;
 	}
-
 	enqueue(message: AgentMessage): void {
 		this.messages.push(message);
 	}
-
 	hasItems(): boolean {
 		return this.messages.length > 0;
 	}
@@ -240,7 +233,6 @@ class PendingMessageQueue {
 	peek(): AgentMessage | undefined {
 		return this.messages[0];
 	}
-
 	drain(): AgentMessage[] {
 		const drained = this.messages.splice(0, this.mode === "all" ? this.messages.length : 1);
 		for (const message of drained) this.unstarted.push(message);
@@ -288,7 +280,6 @@ class PendingMessageQueue {
 		return true;
 	}
 }
-
 type ActiveRun = {
 	promise: Promise<void>;
 	resolve: () => void;
@@ -319,7 +310,6 @@ export class Agent {
 	private consumedQueuedInputs = 0;
 	private refusedQueuedInputs = 0;
 	private readonly startedQueuedInputs = new WeakSet<AgentMessage>();
-
 	public convertToLlm: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
 	public transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
 	public planContext?: (request: AgentContextPlanRequest, signal?: AbortSignal) => Promise<AgentContextPlan>;
@@ -416,7 +406,6 @@ export class Agent {
 	public toolExecution: ToolExecutionMode;
 	/** Pool width for "parallel" mode's parallel groups. Validated/defaulted in the agent loop. */
 	public toolConcurrency?: AgentLoopConfig["toolConcurrency"];
-
 	constructor(options: AgentOptions = {}) {
 		this._state = createMutableAgentState(options.initialState);
 		this.convertToLlm = options.convertToLlm ?? convertToLlm;
@@ -464,7 +453,6 @@ export class Agent {
 			allowed() && this.historyCallbacks().every((callback, index) => callback === installed[index]);
 		this.requestHistory.reset();
 	}
-
 	private historyCallbacks(): readonly unknown[] {
 		return [
 			this.planContext,
@@ -484,7 +472,6 @@ export class Agent {
 	allowBorrowedProviderSnapshotSource(): void {
 		this.borrowedProviderSnapshotCallback = this.onProviderRequestSnapshot;
 	}
-
 	private canonicalRequestMessages(): AgentMessage[] {
 		const { messages } = this._state;
 		if (!this.requestHistoryAllowed || !this.supportsIsolatedHistory) return messages;
@@ -511,7 +498,6 @@ export class Agent {
 	appendMessage(message: AgentMessage): void {
 		this._state.messages.push(message);
 	}
-
 	removeMessage(message: AgentMessage): boolean {
 		const index = this._state.messages.lastIndexOf(message);
 		if (index === -1) return false;
@@ -539,7 +525,6 @@ export class Agent {
 	set steeringMode(mode: QueueMode) {
 		this.steeringQueue.mode = mode;
 	}
-
 	get steeringMode(): QueueMode {
 		return this.steeringQueue.mode;
 	}
@@ -548,7 +533,6 @@ export class Agent {
 	set followUpMode(mode: QueueMode) {
 		this.followUpQueue.mode = mode;
 	}
-
 	get followUpMode(): QueueMode {
 		return this.followUpQueue.mode;
 	}
@@ -690,7 +674,6 @@ export class Agent {
 		if (this.activeRun) {
 			throw new AgentBusyError("Agent is already processing. Wait for completion before continuing.");
 		}
-
 		const lastMessage = this._state.messages[this._state.messages.length - 1];
 		if (lastMessage === undefined || lastMessage.role === "assistant") {
 			const queuedSteering = this.steeringQueue.drain();
@@ -698,18 +681,15 @@ export class Agent {
 				await this.runPromptMessages(queuedSteering, { skipInitialSteeringPoll: true, queuedPrompts: true });
 				return;
 			}
-
 			const queuedFollowUps = this.followUpQueue.drain();
 			if (queuedFollowUps.length > 0) {
 				await this.runPromptMessages(queuedFollowUps, { queuedPrompts: true });
 				return;
 			}
-
 			throw new Error(
 				lastMessage === undefined ? "No messages to continue from" : "Cannot continue from message role: assistant",
 			);
 		}
-
 		await this.runPromptMessages(undefined, {}, this.loopContinuationState);
 	}
 
@@ -719,7 +699,6 @@ export class Agent {
 			throw new AgentBusyError("An idle, previously started run is required.");
 		await this.runPromptMessages([message], {}, this.loopContinuationState);
 	}
-
 	private normalizePromptInput(
 		input: string | AgentMessage | AgentMessage[],
 		images?: ImageContent[],
@@ -727,18 +706,15 @@ export class Agent {
 		if (Array.isArray(input)) {
 			return input;
 		}
-
 		if (typeof input !== "string") {
 			return [input];
 		}
-
 		const content: Array<TextContent | ImageContent> = [{ type: "text", text: input }];
 		if (images && images.length > 0) {
 			content.push(...images);
 		}
 		return [{ role: "user", content, timestamp: Date.now() }];
 	}
-
 	private async runPromptMessages(
 		messages: AgentMessage[] | undefined,
 		options: { skipInitialSteeringPoll?: boolean; queuedPrompts?: boolean } = {},
@@ -813,7 +789,6 @@ export class Agent {
 			tools: this._state.tools.slice(),
 		};
 	}
-
 	private createLoopConfig(options: { skipInitialSteeringPoll?: boolean } = {}): AgentLoopConfig {
 		let skipInitialSteeringPoll = options.skipInitialSteeringPoll === true;
 		const config: AgentLoopConfig = {
@@ -863,24 +838,20 @@ export class Agent {
 
 	/** Whether the current run already delivered its `agent_end` (see {@link runWithLifecycle}). */
 	private agentEndDelivered = false;
-
 	private async runWithLifecycle(executor: (signal: AbortSignal) => Promise<void>): Promise<void> {
 		if (this.activeRun) {
 			throw new AgentBusyError("Agent is already processing.");
 		}
-
 		const abortController = new AbortController();
 		let resolvePromise = () => {};
 		const promise = new Promise<void>((resolve) => {
 			resolvePromise = resolve;
 		});
 		this.activeRun = { promise, resolve: resolvePromise, abortController };
-
 		this._state.isStreaming = true;
 		this._state.streamingMessage = undefined;
 		this._state.errorMessage = undefined;
 		this.agentEndDelivered = false;
-
 		try {
 			await executor(abortController.signal);
 		} catch (error) {
@@ -893,7 +864,6 @@ export class Agent {
 			this.finishRun();
 		}
 	}
-
 	private async handleRunFailure(error: unknown, aborted: boolean): Promise<void> {
 		// A named abort keeps its name here too, so every failure path reads the same in a transcript.
 		const errorMessage = abortedErrorMessage(
@@ -940,7 +910,6 @@ export class Agent {
 			);
 		}
 	}
-
 	private finishRun(): void {
 		// Idempotent fallback if a failure prevented the terminal event from reaching its normal boundary.
 		this.returnUnstartedMessages();
@@ -950,12 +919,10 @@ export class Agent {
 		this.activeRun?.resolve();
 		this.activeRun = undefined;
 	}
-
 	private returnUnstartedMessages(): void {
 		this.steeringQueue.returnUnstarted();
 		this.followUpQueue.returnUnstarted();
 	}
-
 	private settleQueuedInput(message: AgentMessage): boolean {
 		if (!this.steeringQueue.noteStarted(message) && !this.followUpQueue.noteStarted(message)) return false;
 		this.consumedQueuedInputs++;
@@ -980,41 +947,34 @@ export class Agent {
 				if (this.settleQueuedInput(event.message)) this.startedQueuedInputs.add(event.message);
 				this._state.streamingMessage = event.message;
 				break;
-
 			case "message_update":
 				this._state.streamingMessage = event.message;
 				break;
-
 			case "message_end":
 				this._state.streamingMessage = undefined;
 				this.appendMessage(event.message);
 				break;
-
 			case "tool_execution_start": {
 				const pendingToolCalls = new Set(this._state.pendingToolCalls);
 				pendingToolCalls.add(event.toolCallId);
 				this._state.pendingToolCalls = pendingToolCalls;
 				break;
 			}
-
 			case "tool_execution_end": {
 				const pendingToolCalls = new Set(this._state.pendingToolCalls);
 				pendingToolCalls.delete(event.toolCallId);
 				this._state.pendingToolCalls = pendingToolCalls;
 				break;
 			}
-
 			case "turn_end":
 				if (event.message.role === "assistant" && event.message.errorMessage) {
 					this._state.errorMessage = event.message.errorMessage;
 				}
 				break;
-
 			case "agent_end":
 				this._state.streamingMessage = undefined;
 				break;
 		}
-
 		const signal = this.activeRun?.abortController.signal;
 		if (!signal) {
 			throw new Error("Agent listener invoked outside active run");

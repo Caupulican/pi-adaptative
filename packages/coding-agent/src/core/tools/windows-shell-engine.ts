@@ -52,18 +52,15 @@ export interface WindowsShellEngineFrame {
 	unsupported: { code: "unsupported"; construct: string; message: string } | null;
 	shellExited?: boolean;
 }
-
 interface WindowsShellEngineControlFrame extends WindowsShellEngineFrame {
 	requestId: string;
 }
-
 interface WindowsShellEngineResult {
 	exitCode: number | null;
 	initialCwd: string;
 	cwd: string;
 	completionVerified?: true;
 }
-
 interface WindowsShellEngineRequest {
 	requestId: string;
 	command: string;
@@ -74,18 +71,15 @@ interface WindowsShellEngineRequest {
 	gnuToolsDir?: string;
 	timeoutMs?: number;
 }
-
 interface ParsedControlFrame {
 	kind: "frame";
 	frame: WindowsShellEngineControlFrame;
 	frameStart: number;
 	frameEnd: number;
 }
-
 interface InvalidControlFrame {
 	kind: "invalid";
 }
-
 interface ActiveEngineExec {
 	onStdout(data: Buffer): void;
 	onStderr(data: Buffer): void;
@@ -95,24 +89,20 @@ interface ActiveEngineExec {
 
 export class WindowsShellEngineFailure extends Error {
 	readonly capturedOutput: string;
-
 	constructor(message: string, capturedOutput: string) {
 		super(message);
 		this.name = "WindowsShellEngineFailure";
 		this.capturedOutput = capturedOutput;
 	}
 }
-
 function resolveEngineScriptPath(): string {
 	return join(getBundledResourcesDir(), "runtimes", "pi-shell-engine", "main.py");
 }
-
 function invokesPowerShellScript(command: string): boolean {
 	const tokens = tokenizeShellCommand(command);
 	// An unparseable command is already heading to the authoritative Python parser;
 	// resolve conservatively so script adaptation cannot lose an explicit host choice.
 	if (!tokens) return /\.ps1\b/iu.test(command);
-
 	let atCommandStart = true;
 	let skipRedirectTarget = false;
 	for (const token of tokens) {
@@ -135,7 +125,6 @@ function invokesPowerShellScript(command: string): boolean {
 	}
 	return false;
 }
-
 function parseControlFrame(buffer: Buffer): ParsedControlFrame | InvalidControlFrame | undefined {
 	const frameStart = buffer.indexOf(ENGINE_FRAME_SENTINEL);
 	if (frameStart === -1) return undefined;
@@ -196,7 +185,6 @@ export interface WindowsShellEngineOptions {
  */
 export class WindowsShellEngineUnavailableError extends Error {
 	readonly reason: string;
-
 	constructor(reason: string) {
 		super(
 			`The Windows shell engine (Python) is unavailable: ${reason} The simple-command PowerShell floor still works; fix the Python runtime (uv/network) to restore for loops, portable builtins such as printf, pipelines, redirection, expansion, and chaining.`,
@@ -205,13 +193,11 @@ export class WindowsShellEngineUnavailableError extends Error {
 		this.reason = reason;
 	}
 }
-
 function degradationError(
 	outcome: Extract<PythonRuntimeOutcome, { status: "offline" | "uv-unavailable" | "python-unavailable" }>,
 ): Error {
 	return new WindowsShellEngineUnavailableError(outcome.reason);
 }
-
 class PersistentWindowsShellEngineSession {
 	private readonly key: string;
 	private readonly resolveRuntime: (options: { acquire: boolean }) => Promise<PythonRuntimeOutcome>;
@@ -226,7 +212,6 @@ class PersistentWindowsShellEngineSession {
 	private readonly lifetimeController = new AbortController();
 	private activeExec: ActiveEngineExec | null = null;
 	private disposed = false;
-
 	constructor(key: string, options: WindowsShellEngineOptions) {
 		this.key = key;
 		this.resolveRuntime = options.resolveRuntime ?? (({ acquire }) => ensurePythonRuntime({ silent: true, acquire }));
@@ -238,7 +223,6 @@ class PersistentWindowsShellEngineSession {
 			(() => (process.platform === "win32" ? getShellConfig(undefined, "powershell").shell : "powershell"));
 		this.resolveGnuToolsDir = options.resolveGnuToolsDir ?? (() => resolveGnuToolsDir(options.gnuToolsDir));
 	}
-
 	exec(
 		command: string,
 		cwd: string,
@@ -269,11 +253,9 @@ class PersistentWindowsShellEngineSession {
 			}
 		});
 	}
-
 	get terminalPromise(): Promise<void> {
 		return this.coordinator.terminalPromise;
 	}
-
 	dispose(): void {
 		if (this.disposed) return;
 		this.disposed = true;
@@ -282,7 +264,6 @@ class PersistentWindowsShellEngineSession {
 		active?.fail(new Error(`Windows shell engine session "${this.key}" is disposed`));
 		this.coordinator.dispose();
 	}
-
 	private async execNow(
 		command: string,
 		cwd: string,
@@ -290,7 +271,6 @@ class PersistentWindowsShellEngineSession {
 	): Promise<WindowsShellEngineResult> {
 		if (this.disposed) throw new Error(`Windows shell engine session "${this.key}" is disposed`);
 		if (signal?.aborted) throw new Error("aborted");
-
 		const state = this.getState(this.key);
 		const effectiveCwd = resolveEffectiveCwd(state, cwd, forceCwd);
 		const effectiveEnv = mergeEffectiveEnv(state, env ?? getShellEnv());
@@ -315,7 +295,6 @@ class PersistentWindowsShellEngineSession {
 			if (failures.length === 1) throw failures[0];
 			throw new AggregateError(failures, "Windows shell engine admission failed");
 		}
-
 		const timeoutMs = timeout !== undefined && timeout > 0 ? timeout * 1000 : undefined;
 		const requestTimeoutMs =
 			timeoutMs !== undefined ? Math.max(timeoutMs - SOFT_DEADLINE_HEADSTART_MS, 1) : undefined;
@@ -330,7 +309,6 @@ class PersistentWindowsShellEngineSession {
 			...(requestTimeoutMs !== undefined ? { timeoutMs: requestTimeoutMs } : {}),
 		};
 		const outputBarrier = Buffer.from(`\x1e${requestId}\x1e`, "latin1");
-
 		this.coordinator.setLoopRef(true);
 		try {
 			return await new Promise<WindowsShellEngineResult>((resolve, reject) => {
@@ -343,7 +321,6 @@ class PersistentWindowsShellEngineSession {
 				let controlFrame: WindowsShellEngineControlFrame | undefined;
 				let completionScheduled = false;
 				let timeoutTimer: NodeJS.Timeout | undefined;
-
 				const settle = (finish: () => void): void => {
 					if (settled) return;
 					settled = true;
@@ -352,12 +329,10 @@ class PersistentWindowsShellEngineSession {
 					if (this.activeExec === active) this.activeExec = null;
 					finish();
 				};
-
 				const capturedControl = (): string =>
 					controlOverflow
 						? `control frame exceeded ${MAX_CONTROL_FRAME_BYTES} bytes`
 						: controlBuffer.toString("utf8");
-
 				const failAndReset = (error: Error): void => {
 					if (settled || failing) return;
 					failing = true;
@@ -384,12 +359,10 @@ class PersistentWindowsShellEngineSession {
 						),
 					);
 				};
-
 				const protocolFailure = (message: string): WindowsShellEngineFailure => {
 					const capturedOutput = capturedControl();
 					return new WindowsShellEngineFailure(`${message}\n${capturedOutput}`, capturedOutput);
 				};
-
 				const maybeComplete = (): void => {
 					if (!sawOutputBarrier || !controlFrame || settled || failing || completionScheduled) return;
 					completionScheduled = true;
@@ -420,9 +393,7 @@ class PersistentWindowsShellEngineSession {
 						);
 					});
 				};
-
 				const onAbort = (): void => failAndReset(new Error("aborted"));
-
 				const active: ActiveEngineExec = {
 					onStdout: (data) => {
 						if (settled || failing) return;
@@ -489,7 +460,6 @@ class PersistentWindowsShellEngineSession {
 					},
 					fail: (error) => failAndReset(error),
 				};
-
 				this.activeExec = active;
 				if (signal) {
 					signal.addEventListener("abort", onAbort, { once: true });
@@ -501,7 +471,6 @@ class PersistentWindowsShellEngineSession {
 				if (timeoutMs !== undefined) {
 					timeoutTimer = setTimeout(() => failAndReset(new Error(`timeout:${timeout}`)), timeoutMs);
 				}
-
 				try {
 					child.stdin?.write(`${JSON.stringify(request)}\n`, "utf8", (error) => {
 						if (!error) return;
@@ -516,7 +485,6 @@ class PersistentWindowsShellEngineSession {
 			this.coordinator.setLoopRef(false);
 		}
 	}
-
 	private async ensureChild(
 		env: NodeJS.ProcessEnv,
 		acquire = true,
@@ -539,7 +507,6 @@ class PersistentWindowsShellEngineSession {
 		if (runtime.status !== "ready") throw degradationError(runtime);
 		if (this.disposed) throw new Error(`Windows shell engine session "${this.key}" is disposed`);
 		if (signal?.aborted) throw new Error("aborted");
-
 		const child = this.spawn(runtime.pythonPath, ["-B", this.engineScriptPath, "--server"], {
 			cwd: dirname(this.engineScriptPath),
 			env: {
@@ -569,14 +536,11 @@ class PersistentWindowsShellEngineSession {
 		});
 		return { child, terminal: this.coordinator.getChildTerminal(child) };
 	}
-
 	private killChild(): void {
 		this.coordinator.kill();
 	}
 }
-
 const engineSessions = new Map<string, PersistentWindowsShellEngineSession>();
-
 function acquireWindowsShellEngineSession(
 	key: string,
 	options: WindowsShellEngineOptions,
@@ -619,9 +583,7 @@ interface WindowsShellEngineLanes {
 	pool: ShellLanePool;
 	laneOptions: WindowsShellEngineOptions;
 }
-
 const engineLanePools = new Map<string, WindowsShellEngineLanes>();
-
 function acquireEngineLanes(sessionKey: string, options: WindowsShellEngineOptions): WindowsShellEngineLanes {
 	const existing = engineLanePools.get(sessionKey);
 	if (existing) return existing;
@@ -636,7 +598,6 @@ function acquireEngineLanes(sessionKey: string, options: WindowsShellEngineOptio
 	engineLanePools.set(sessionKey, lanes);
 	return lanes;
 }
-
 async function execOnEngineLane(
 	sessionKey: string,
 	options: WindowsShellEngineOptions,
@@ -658,7 +619,6 @@ async function execOnEngineLane(
 export interface WindowsShellEngineOperations extends BashOperations {
 	prewarm(env?: NodeJS.ProcessEnv): Promise<void>;
 }
-
 let detachedEngineSessionCount = 0;
 
 /**

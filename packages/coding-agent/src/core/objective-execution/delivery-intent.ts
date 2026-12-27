@@ -5,8 +5,10 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
 	type DeliveryAdmission,
 	type DeliveryInitialGitGrant,
@@ -18,15 +20,20 @@ import {
 	type GithubReleaseIntent,
 	type GitPushIntent,
 	type GitTagIntent,
+	isLocalGitEndpoint,
 	isValidBranchPushRef,
 	isValidPushEndpoint,
 	isValidRemoteName,
 	isValidTagName,
+	type LocalGitDestinationIdentity,
 	type PackagePublishIntent,
+	sanitizeDeliveryEndpoint,
+	sanitizeDeliveryErrorText,
 	validateExactBranchPushTarget,
 	validateExactTagPushTarget,
 } from "../../kernel/delivery-intent.ts";
 import { spawnProcessSync } from "../../utils/child-process.ts";
+import { redactKnownSecrets } from "../security/secret-text.ts";
 import { withoutInheritedGitLocation } from "../util/exec.ts";
 import { isRecordObject } from "../util/value-guards.ts";
 import { npmExec } from "./npm-exec.ts";
@@ -42,8 +49,156 @@ export type {
 	GithubReleaseIntent,
 	GitPushIntent,
 	GitTagIntent,
+	LocalGitDestinationIdentity,
 	PackagePublishIntent,
 };
+export { isLocalGitEndpoint, sanitizeDeliveryEndpoint, sanitizeDeliveryErrorText };
+
+export interface ResolvedPushTarget {
+	readonly endpoint: string;
+	readonly localDestination?: LocalGitDestinationIdentity;
+}
+
+export function formatDeliveryReceiptEndpoint(endpoint: string): string {
+	const sanitized = sanitizeDeliveryEndpoint(endpoint);
+	return isLocalGitEndpoint(endpoint) ? sanitized : redactKnownSecrets(sanitized);
+}
+
+export function endpointMatchesPinned(reported: string | undefined, pinned: string): boolean {
+	return reported !== undefined && (reported === pinned || reported === formatDeliveryReceiptEndpoint(pinned));
+}
+
+export function localDestinationsMatch(
+	a: LocalGitDestinationIdentity | undefined,
+	b: LocalGitDestinationIdentity | undefined,
+): boolean {
+	return (
+		a !== undefined &&
+		b !== undefined &&
+		a.canonicalPath === b.canonicalPath &&
+		a.pathId === b.pathId &&
+		a.gitDir === b.gitDir &&
+		a.gitDirId === b.gitDirId &&
+		a.commonDir === b.commonDir &&
+		a.commonDirId === b.commonDirId &&
+		a.objectsId === b.objectsId
+	);
+}
+
+function statFsId(path: string): { id: string; isDir: boolean; isFile: boolean } | undefined {
+	try {
+		const st = statSync(path, { bigint: true });
+		return { id: `${st.dev}:${st.ino}`, isDir: st.isDirectory(), isFile: st.isFile() };
+	} catch {
+		return undefined;
+	}
+}
+
+export function resolveLocalGitDestinationSync(
+	repoRoot: string,
+	endpoint: string,
+): LocalGitDestinationIdentity | undefined {
+	if (!isLocalGitEndpoint(endpoint)) return undefined;
+	try {
+		let rawPath: string;
+		if (/^file:\/\//i.test(endpoint)) {
+			const url = new URL(endpoint);
+			if (url.search || url.hash || url.username || url.password) return undefined;
+			rawPath = fileURLToPath(url);
+		} else {
+			if (endpoint === "~") rawPath = homedir();
+			else if (endpoint.startsWith("~/") || endpoint.startsWith("~\\")) rawPath = join(homedir(), endpoint.slice(2));
+			else rawPath = endpoint;
+			if (!isAbsolute(rawPath)) rawPath = resolve(repoRoot, rawPath);
+		}
+		let canonicalPath: string;
+		try {
+			canonicalPath = realpathSync.native(rawPath);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException)?.code !== "ENOENT" || rawPath.endsWith(".git")) return undefined;
+			canonicalPath = realpathSync.native(`${rawPath}.git`);
+		}
+		const pathInfo = statFsId(canonicalPath);
+		if (!pathInfo?.isDir) return undefined;
+
+		const dotGit = join(canonicalPath, ".git");
+		const dotGitEntry = lstatSync(dotGit, { throwIfNoEntry: false });
+		let gitDir: string;
+		if (dotGitEntry !== undefined) {
+			const dotGitInfo = statFsId(dotGit);
+			if (dotGitInfo?.isDir) {
+				gitDir = realpathSync.native(dotGit);
+			} else if (dotGitInfo?.isFile) {
+				const content = readFileSync(dotGit, "utf8");
+				const match = /^gitdir:\s*(.+?)\s*$/m.exec(content);
+				if (!match?.[1]) return undefined;
+				gitDir = realpathSync.native(resolve(canonicalPath, match[1]));
+			} else {
+				return undefined;
+			}
+		} else {
+			gitDir = canonicalPath;
+		}
+		const gitDirInfo = statFsId(gitDir);
+		if (!gitDirInfo?.isDir) return undefined;
+
+		const commonDirFile = join(gitDir, "commondir");
+		let commonDir: string;
+		if (lstatSync(commonDirFile, { throwIfNoEntry: false }) !== undefined) {
+			const rawCommon = readFileSync(commonDirFile, "utf8").trim();
+			if (!rawCommon) return undefined;
+			commonDir = realpathSync.native(resolve(gitDir, rawCommon));
+		} else {
+			commonDir = gitDir;
+		}
+		const commonDirInfo = statFsId(commonDir);
+		if (!commonDirInfo?.isDir) return undefined;
+		if (!statFsId(join(gitDir, "HEAD"))?.isFile) return undefined;
+		const objectsInfo = statFsId(join(commonDir, "objects"));
+		if (!objectsInfo?.isDir) return undefined;
+
+		return {
+			canonicalPath,
+			pathId: pathInfo.id,
+			gitDir,
+			gitDirId: gitDirInfo.id,
+			commonDir,
+			commonDirId: commonDirInfo.id,
+			objectsId: objectsInfo.id,
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+export function withPinnedGitUrlConfig(baseEnv: NodeJS.ProcessEnv | undefined, endpoint: string): NodeJS.ProcessEnv {
+	const env: NodeJS.ProcessEnv = { ...baseEnv };
+	const rawCount = env.GIT_CONFIG_COUNT;
+	const parsed = rawCount !== undefined && /^\d+$/.test(rawCount) ? Number.parseInt(rawCount, 10) : 0;
+	const count = Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+	env[`GIT_CONFIG_KEY_${count}`] = `url.${endpoint}.pushInsteadOf`;
+	env[`GIT_CONFIG_VALUE_${count}`] = endpoint;
+	env[`GIT_CONFIG_KEY_${count + 1}`] = `url.${endpoint}.insteadOf`;
+	env[`GIT_CONFIG_VALUE_${count + 1}`] = endpoint;
+	env.GIT_CONFIG_COUNT = String(count + 2);
+	return env;
+}
+
+export function pushEndpointCandidates(
+	endpoint: string,
+	extra?: string,
+	platform: NodeJS.Platform = process.platform,
+): string[] {
+	const seen = new Set<string>();
+	const add = (value: string | undefined) => {
+		if (!value) return;
+		seen.add(value);
+		if (platform === "win32") seen.add(value.replaceAll("\\", "/"));
+	};
+	add(endpoint);
+	add(extra);
+	return [...seen];
+}
 
 export const URL_REWRITE_CONFIG_PATTERN = "^url\\..*\\.(insteadof|pushinsteadof)$";
 const URL_REWRITE_KEY_RE = /^url\.(.*)\.(insteadof|pushinsteadof)$/i;
@@ -103,38 +258,59 @@ function gitSync(repoRoot: string, args: readonly string[]) {
 	});
 }
 
-export function resolveSinglePushEndpointSync(
+export function resolveSinglePushTargetSync(
 	repoRoot: string,
 	remote: string,
 	configuredRemotes?: readonly string[],
-): string | undefined {
+): ResolvedPushTarget | undefined {
 	if (!isValidRemoteName(remote)) return undefined;
 	const urlRes = gitSync(repoRoot, ["remote", "get-url", "--push", "--all", "--", remote]);
 	if (urlRes.error || urlRes.status !== 0) return undefined;
 	const endpoint = parseSinglePushEndpointOutput(urlRes.stdout);
 	if (!endpoint) return undefined;
+	let localDestination: LocalGitDestinationIdentity | undefined;
+	if (isLocalGitEndpoint(endpoint)) {
+		localDestination = resolveLocalGitDestinationSync(repoRoot, endpoint);
+		if (!localDestination) return undefined;
+	}
 	let remotes = configuredRemotes;
 	if (!remotes) {
 		const remotesRes = gitSync(repoRoot, ["remote"]);
 		if (remotesRes.error || remotesRes.status !== 0) return undefined;
 		remotes = remotesRes.stdout.split(/\r?\n/u).filter((name) => name.length > 0);
 	}
-	if (hasConfiguredRemoteCollision(endpoint, remotes)) return undefined;
+	const candidates = pushEndpointCandidates(endpoint, localDestination?.canonicalPath);
+	if (candidates.some((candidate) => hasConfiguredRemoteCollision(candidate, remotes))) return undefined;
 	const cfgRes = gitSync(repoRoot, ["config", "--null", "--get-regexp", URL_REWRITE_CONFIG_PATTERN]);
 	if (cfgRes.error || (cfgRes.status !== 0 && cfgRes.status !== 1)) return undefined;
-	if (cfgRes.status === 0 && !isPushEndpointFixedPoint(endpoint, cfgRes.stdout)) return undefined;
-	return endpoint;
+	if (cfgRes.status === 0 && candidates.some((candidate) => !isPushEndpointFixedPoint(candidate, cfgRes.stdout)))
+		return undefined;
+	return { endpoint, ...(localDestination ? { localDestination } : {}) };
+}
+
+export function resolveSinglePushEndpointSync(
+	repoRoot: string,
+	remote: string,
+	configuredRemotes?: readonly string[],
+): string | undefined {
+	return resolveSinglePushTargetSync(repoRoot, remote, configuredRemotes)?.endpoint;
+}
+
+export function captureRemotePushTargetsSync(repoRoot: string): Map<string, ResolvedPushTarget> {
+	const targets = new Map<string, ResolvedPushTarget>();
+	const res = gitSync(repoRoot, ["remote"]);
+	if (res.error || res.status !== 0) return targets;
+	const remotes = res.stdout.split(/\r?\n/u).filter((name) => name.length > 0);
+	for (const remote of remotes) {
+		const target = resolveSinglePushTargetSync(repoRoot, remote, remotes);
+		if (target) targets.set(remote, target);
+	}
+	return targets;
 }
 
 export function captureRemotePushEndpointsSync(repoRoot: string): Map<string, string> {
 	const endpoints = new Map<string, string>();
-	const res = gitSync(repoRoot, ["remote"]);
-	if (res.error || res.status !== 0) return endpoints;
-	const remotes = res.stdout.split(/\r?\n/u).filter((name) => name.length > 0);
-	for (const remote of remotes) {
-		const endpoint = resolveSinglePushEndpointSync(repoRoot, remote, remotes);
-		if (endpoint) endpoints.set(remote, endpoint);
-	}
+	for (const [remote, target] of captureRemotePushTargetsSync(repoRoot)) endpoints.set(remote, target.endpoint);
 	return endpoints;
 }
 
@@ -156,11 +332,16 @@ export function observeDeliveryAdmission(repoRoot: string, npmCommand?: readonly
 					!mergeRes.error && mergeRes.status === 0 ? parseSingleConfigNullValue(mergeRes.stdout) : undefined;
 				if (remote && ref && isValidRemoteName(remote) && isValidBranchPushRef(ref)) {
 					const checkRef = gitSync(repoRoot, ["check-ref-format", ref]);
-					const endpoint =
-						!checkRef.error && checkRef.status === 0
-							? resolveSinglePushEndpointSync(repoRoot, remote)
-							: undefined;
-					if (endpoint) upstream = { remote, ref, endpoint };
+					const target =
+						!checkRef.error && checkRef.status === 0 ? resolveSinglePushTargetSync(repoRoot, remote) : undefined;
+					if (target) {
+						upstream = {
+							remote,
+							ref,
+							endpoint: target.endpoint,
+							...(target.localDestination ? { localDestination: target.localDestination } : {}),
+						};
+					}
 				}
 			} catch {
 				upstream = null;
@@ -205,19 +386,37 @@ export function compileDeliveryIntent(input: {
 		input.git?.push_endpoint !== undefined ||
 		admission?.upstream?.endpoint !== undefined ||
 		admission?.repoRoot !== undefined;
-	const resolveEndpoint = (remote: string): string | undefined => {
-		if (input.git?.push_endpoint !== undefined) return input.git.push_endpoint;
-		if (admission?.upstream?.endpoint !== undefined && remote === admission.upstream.remote) {
-			return admission.upstream.endpoint;
+	const resolveTarget = (remote: string): ResolvedPushTarget | undefined => {
+		if (input.git?.push_endpoint !== undefined) {
+			const endpoint = input.git.push_endpoint;
+			if (isLocalGitEndpoint(endpoint) && admission?.repoRoot) {
+				const localDestination = resolveLocalGitDestinationSync(admission.repoRoot, endpoint);
+				if (!localDestination) return undefined;
+				return { endpoint, localDestination };
+			}
+			return { endpoint };
 		}
-		return admission?.repoRoot ? resolveSinglePushEndpointSync(admission.repoRoot, remote) : undefined;
+		if (admission?.upstream?.endpoint !== undefined && remote === admission.upstream.remote) {
+			const endpoint = admission.upstream.endpoint;
+			if (admission.upstream.localDestination) {
+				return { endpoint, localDestination: admission.upstream.localDestination };
+			}
+			if (isLocalGitEndpoint(endpoint) && admission.repoRoot) {
+				const localDestination = resolveLocalGitDestinationSync(admission.repoRoot, endpoint);
+				if (!localDestination) return undefined;
+				return { endpoint, localDestination };
+			}
+			return { endpoint };
+		}
+		return admission?.repoRoot ? resolveSinglePushTargetSync(admission.repoRoot, remote) : undefined;
 	};
 
 	let push: false | GitPushIntent = false;
 	if (input.grantPush) {
 		const remote = input.git?.push_remote ?? admission?.upstream?.remote;
 		const ref = input.git?.push_ref ?? admission?.upstream?.ref;
-		const endpoint = remote ? resolveEndpoint(remote) : undefined;
+		const target = remote ? resolveTarget(remote) : undefined;
+		const endpoint = target?.endpoint;
 		if (
 			!remote ||
 			!ref ||
@@ -227,7 +426,13 @@ export function compileDeliveryIntent(input: {
 		) {
 			unresolved.push({ action: "push", error: "push_upstream_unavailable" });
 		} else {
-			push = { exact: true, remote, ref, ...(endpoint !== undefined ? { endpoint } : {}) };
+			push = {
+				exact: true,
+				remote,
+				ref,
+				...(endpoint !== undefined ? { endpoint } : {}),
+				...(target?.localDestination ? { localDestination: target.localDestination } : {}),
+			};
 		}
 	}
 
@@ -239,7 +444,8 @@ export function compileDeliveryIntent(input: {
 		else if (!isValidTagName(tagName)) unresolved.push({ action: "tag", error: "tag_name_invalid" });
 		else if (tagPush) {
 			const remote = input.git?.push_remote ?? admission?.upstream?.remote;
-			const endpoint = remote ? resolveEndpoint(remote) : undefined;
+			const target = remote ? resolveTarget(remote) : undefined;
+			const endpoint = target?.endpoint;
 			const targetErr = remote
 				? validateExactTagPushTarget({ remote, name: tagName, endpoint })
 				: "tag_push_upstream_unavailable";
@@ -247,7 +453,14 @@ export function compileDeliveryIntent(input: {
 				unresolved.push({ action: "tag_push", error: targetErr ?? "tag_push_upstream_unavailable" });
 				tag = { exact: true, name: tagName, push: true };
 			} else {
-				tag = { exact: true, name: tagName, push: true, remote, ...(endpoint !== undefined ? { endpoint } : {}) };
+				tag = {
+					exact: true,
+					name: tagName,
+					push: true,
+					remote,
+					...(endpoint !== undefined ? { endpoint } : {}),
+					...(target?.localDestination ? { localDestination: target.localDestination } : {}),
+				};
 			}
 		} else tag = { exact: true, name: tagName, push: false };
 	}

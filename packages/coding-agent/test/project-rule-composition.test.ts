@@ -9,6 +9,7 @@ import {
 	renameSync,
 	rmSync,
 	symlinkSync,
+	unlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -26,7 +27,13 @@ import {
 	deliveryCandidateIdentityLost,
 	executeDelivery,
 } from "../src/core/objective-execution/delivery-coordinator.ts";
-import { observeDeliveryAdmission } from "../src/core/objective-execution/delivery-intent.ts";
+import {
+	formatDeliveryReceiptEndpoint,
+	observeDeliveryAdmission,
+	resolveLocalGitDestinationSync,
+	sanitizeDeliveryEndpoint,
+	sanitizeDeliveryErrorText,
+} from "../src/core/objective-execution/delivery-intent.ts";
 import {
 	CandidateChangedBeforeDispatch,
 	createRepoGitDelivery,
@@ -3827,6 +3834,33 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 	expect(compileRulesFromText(proseColonDoc, ".pi/rules/prose-colon-fence.md").map((r) => r.text)).toEqual([
 		"Active rule",
 	]);
+
+	// R21 #11: multiline quoted YAML scalars/keys scan to paths: without being terminated by embedded fences or escapes.
+	for (const header of [
+		'---\ntitle: Example\n\nrelease notes: "start\n  ~~~\n  ~~~\n  end"\npaths: src/**\n- Never use inline import\n',
+		"---\ntitle: Example\n\nrelease notes: 'start\n  ~~~\n  ~~~\n  ''still''\n  end'\npaths: src/**\n- Never use inline import\n",
+		'---\ntitle: Example\n\nrelease notes: "start \\"still\n  ~~~\n  end"\npaths: src/**\n- Never use inline import\n',
+		'---\ntitle: Example\n\nrelease notes:\n  "start\n  ~~~\n  end"\npaths: src/**\n- Never use inline import\n',
+		'---\nrelease notes: &m "start\n  ~~~\n  end"\npaths: src/**\n- Never use inline import\n',
+		'---\n"multi\n  ~~~\n  key": |-\n  ~~~\npaths: src/**\n- Never use inline import\n',
+		'---\ntitle: Example\n\nrelease notes: "unclosed\n  ~~~\npaths: src/**\n- Never use inline import\n',
+	]) {
+		expect(splitRuleFrontmatter(header).invalidScope).toBe(true);
+		expect(compileRulesFromText(header, ".pi/rules/multiline-quoted-yaml.md")).toEqual([]);
+	}
+	for (const doc of [
+		'---\nrelease notes: "done \\\\"\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n',
+		"---\nrelease notes: 'done \\'\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n",
+		'---\nrelease notes: "start\n  ~~~\n  end" # don\'t reopen "\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n',
+		'---\nrelease notes: "start\n  end"\n\nSee https://example.com.\n\npaths: src/**\n- Active rule\n',
+		"---\ntitle: It's a \"draft\n\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n",
+		"---\n# Heading\n\n'Twas the night.\n\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n",
+	]) {
+		expect(splitRuleFrontmatter(doc).invalidScope).toBeUndefined();
+		expect(compileRulesFromText(doc, ".pi/rules/multiline-quoted-active.md").map((r) => r.text)).toEqual([
+			"Active rule",
+		]);
+	}
 });
 
 it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution", () => {
@@ -3998,6 +4032,61 @@ it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution"
 	);
 	expect(r20Matched.failures.some((f) => f.id === "account_suppression_unaccounted:src/Dockerfile")).toBe(true);
 	expect(r20Matched.failures.some((f) => f.id === "account_suppression_unaccounted:other/my  Dockerfile")).toBe(false);
+
+	// R21 Later (#12): verb-like words inside spaced relative paths still reserve the full path span up to the closing verb.
+	for (const [claim, exactPath, fallbackPath, prefixPath] of [
+		[
+			"./other/my disabled widget.ts suppresses a warning",
+			"other/my disabled widget.ts",
+			"src/widget.ts",
+			"other/my",
+		],
+		["./other/my ignore list.ts suppresses a warning", "other/my ignore list.ts", "src/list.ts", "other/my"],
+		["./other/my add button.ts disables a warning", "other/my add button.ts", "src/button.ts", "other/my"],
+		[
+			"./other/my disabled Dockerfile suppresses a warning",
+			"other/my disabled Dockerfile",
+			"src/Dockerfile",
+			"other/my",
+		],
+		[
+			"./other/my legacy disabled widget.ts suppresses a warning",
+			"other/my legacy disabled widget.ts",
+			"src/widget.ts",
+			"other/my",
+		],
+	] as const) {
+		expect([...resolveClaimedPaths(claim, [fallbackPath])]).toEqual([]);
+		expect([...resolveClaimedPaths(claim, [exactPath, fallbackPath])]).toEqual([exactPath]);
+		expect([...resolveClaimedPaths(claim, [prefixPath, fallbackPath])]).toEqual([]);
+	}
+	expect([...resolveClaimedPaths("./other/my suppresses widget.ts", ["other/my", "src/widget.ts"])]).toEqual([
+		"other/my",
+		"src/widget.ts",
+	]);
+	expect([...resolveClaimedPaths("./other/my suppresses src/widget.ts", ["other/my", "src/widget.ts"])]).toEqual([
+		"other/my",
+		"src/widget.ts",
+	]);
+	expect([
+		...resolveClaimedPaths("./other/my suppresses widget.ts to avoid errors", ["other/my", "src/widget.ts"]),
+	]).toEqual(["other/my", "src/widget.ts"]);
+	expect([...resolveClaimedPaths("./other/my  Dockerfile is disabled", ["other/my", "src/Dockerfile"])]).toEqual([]);
+	expect([
+		...resolveClaimedPaths("./other/my  Dockerfile suppresses widget.ts", [
+			"other/my",
+			"src/Dockerfile",
+			"src/widget.ts",
+		]),
+	]).toEqual(["src/widget.ts"]);
+	expect([...resolveClaimedPaths("./other/my disabled\nwidget.ts suppresses a warning", ["src/widget.ts"])]).toEqual([
+		"src/widget.ts",
+	]);
+	const r21Unmatched = checkSpacedSuppressions(
+		["src/widget.ts"],
+		"./other/my disabled widget.ts suppresses a warning",
+	);
+	expect(r21Unmatched.failures.some((f) => f.id === "account_suppression_unaccounted:src/widget.ts")).toBe(true);
 });
 
 const FAKE_PGP_BEGIN = ["-----BEGIN PGP", " SIGNATURE-----"].join("");
@@ -4609,12 +4698,13 @@ it("closes R19-D #2 push.followTags suppression and mid-read beforeWrite guard i
 	}
 });
 
-it("closes R20 #1 branch ref validation, effective push endpoint pinning, rewrite/collision defenses, and drift rejection", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "pi-r20-delivery-"));
+it("closes R20 #1 and R21 #2 branch ref validation, localDestination binding, separate pushurl pinning, and endpoint sanitization (5A)", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r20-delivery-5a-"));
 	try {
 		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
 			const bareA = join(dir, "bare-a.git").replaceAll("\\", "/");
 			const bareB = join(dir, "bare-b.git").replaceAll("\\", "/");
+			const bareAUrl = pathToFileURL(bareA).href;
 			const repo = join(dir, "repo");
 			for (const bare of [bareA, bareB]) {
 				mkdirSync(bare, { recursive: true });
@@ -4636,8 +4726,6 @@ it("closes R20 #1 branch ref validation, effective push endpoint pinning, rewrit
 			runGit(repo, "add", ".");
 			runGit(repo, "commit", "-m", "next");
 			const nextSha = runGit(repo, "rev-parse", "HEAD").trim();
-			runGit(repo, "tag", "-m", "r20 tag", "v-r20-drift", nextSha);
-			const driftTagObj = runGit(repo, "rev-parse", "refs/tags/v-r20-drift").trim();
 			const unsetConfig = (key: string) => {
 				try {
 					runGit(repo, "config", "--local", "--unset-all", key);
@@ -4676,7 +4764,12 @@ it("closes R20 #1 branch ref validation, effective push endpoint pinning, rewrit
 
 			// 2. Explicit invalid/malformed push_ref values rejected across charter, coordinator, receipt, push, and proof.
 			const validAdmission = observeDeliveryAdmission(repo);
-			expect(validAdmission.upstream).toEqual({ remote: "origin", ref: "refs/heads/main", endpoint: bareA });
+			expect(validAdmission.upstream).toEqual({
+				remote: "origin",
+				ref: "refs/heads/main",
+				endpoint: bareA,
+				localDestination: expect.objectContaining({ canonicalPath: realpathSync.native(bareA) }),
+			});
 			for (const badRef of [
 				"refs/tags/release",
 				"refs/heads/",
@@ -4726,35 +4819,7 @@ it("closes R20 #1 branch ref validation, effective push endpoint pinning, rewrit
 				).rejects.toThrow("push_upstream_unavailable");
 			}
 
-			// 3. Post-admission mutation of branch.main.merge to refs/tags/release (direct and inside beforeWrite).
-			try {
-				runGit(repo, "config", "--local", "branch.main.merge", "refs/tags/release");
-				await expect(
-					repoDelivery.push({ remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint: bareA }),
-				).rejects.toThrow("push_upstream_drift");
-			} finally {
-				runGit(repo, "config", "--local", "branch.main.merge", "refs/heads/main");
-			}
-			try {
-				let calls = 0;
-				await expect(
-					repoDelivery.push(
-						{ remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint: bareA },
-						undefined,
-						() => {
-							calls += 1;
-							if (calls === 1) runGit(repo, "config", "--local", "branch.main.merge", "refs/tags/release");
-						},
-					),
-				).rejects.toThrow("push_upstream_drift");
-				expect(calls).toBe(1);
-				expect(runGit(bareA, "rev-parse", "refs/heads/main").trim()).toBe(baseSha);
-				expect(() => runGit(bareA, "rev-parse", "--verify", "refs/tags/release")).toThrow();
-			} finally {
-				runGit(repo, "config", "--local", "branch.main.merge", "refs/heads/main");
-			}
-
-			// 4. Multi-pushurl and multi-url at admission yield upstream: null and unresolved push/tag_push.
+			// 3. Multi-pushurl and multi-url at admission yield upstream: null and unresolved push/tag_push.
 			try {
 				runGit(repo, "config", "--local", "--add", "remote.origin.pushurl", bareA);
 				runGit(repo, "config", "--local", "--add", "remote.origin.pushurl", bareB);
@@ -4797,139 +4862,51 @@ it("closes R20 #1 branch ref validation, effective push endpoint pinning, rewrit
 				runGit(repo, "config", "--local", "--replace-all", "remote.origin.url", bareA);
 			}
 
-			// 5. Post-admission drift (second pushurl, single pushurl redirect, pushInsteadOf) including inside beforeWrite.
-			const assertDriftRejectsBoth = async (mutate: () => void, restore: () => void, duringBeforeWrite: boolean) => {
+			// 4. R21 #2: credential-bearing endpoint sanitization and file:// query/hash/userinfo rejection.
+			const authUrl = (user: string, secret: string, host: string, tail = "") =>
+				["https://", user, ":", secret, "@", host, tail].join("");
+			const fakePat = ["ghp", "1".repeat(36)].join("_");
+			const tokenUrl = authUrl("alice", fakePat, "github.com/org/repo.git", "?token=secret#frag");
+			const plainPassUrl = authUrl("alice", "plainpass", "git.corp/org/repo.git");
+			expect(sanitizeDeliveryEndpoint(tokenUrl)).toBe("https://github.com/org/repo.git");
+			expect(formatDeliveryReceiptEndpoint(tokenUrl)).toBe("https://github.com/org/repo.git");
+			expect(sanitizeDeliveryErrorText(`push failed for ${tokenUrl}`, [tokenUrl])).toBe(
+				"push failed for https://github.com/org/repo.git",
+			);
+			expect(sanitizeDeliveryEndpoint(plainPassUrl)).toBe("https://git.corp/org/repo.git");
+			expect(formatDeliveryReceiptEndpoint(plainPassUrl)).toBe("https://git.corp/org/repo.git");
+			expect(sanitizeDeliveryErrorText(`push failed for ${plainPassUrl}`, [plainPassUrl])).toBe(
+				"push failed for https://git.corp/org/repo.git",
+			);
+			expect(sanitizeDeliveryErrorText(`push failed for ${plainPassUrl}`)).toBe(
+				"push failed for https://git.corp/org/repo.git",
+			);
+			expect(resolveLocalGitDestinationSync(repo, bareAUrl)).toEqual(
+				expect.objectContaining({ canonicalPath: realpathSync.native(bareA) }),
+			);
+			for (const badFileUrl of [
+				`${bareAUrl}?token=secret`,
+				`${bareAUrl}#frag`,
+				bareAUrl.replace("file://", "file://alice:plainpass@"),
+			]) {
+				expect(resolveLocalGitDestinationSync(repo, badFileUrl)).toBeUndefined();
 				try {
-					if (!duringBeforeWrite) mutate();
-					let pushCalls = 0;
-					await expect(
-						repoDelivery.push(
-							{ remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint: bareA },
-							undefined,
-							duringBeforeWrite
-								? () => {
-										pushCalls += 1;
-										if (pushCalls === 1) mutate();
-									}
-								: undefined,
-						),
-					).rejects.toThrow("push_upstream_drift");
-					if (duringBeforeWrite) expect(pushCalls).toBe(1);
-					expect(runGit(bareA, "rev-parse", "refs/heads/main").trim()).toBe(baseSha);
-					expect(() => runGit(bareB, "rev-parse", "--verify", "refs/heads/main")).toThrow();
+					runGit(repo, "config", "--local", "--replace-all", "remote.origin.url", badFileUrl);
+					expect(observeDeliveryAdmission(repo).upstream).toBeNull();
 				} finally {
-					restore();
+					runGit(repo, "config", "--local", "--replace-all", "remote.origin.url", bareA);
 				}
-				try {
-					if (!duringBeforeWrite) mutate();
-					let tagCalls = 0;
-					await expect(
-						repoDelivery.pushTag(
-							{
-								remote: "origin",
-								name: "v-r20-drift",
-								expectedSha: nextSha,
-								expectedObjectSha: driftTagObj,
-								endpoint: bareA,
-							},
-							undefined,
-							duringBeforeWrite
-								? () => {
-										tagCalls += 1;
-										if (tagCalls === 1) mutate();
-									}
-								: undefined,
-						),
-					).rejects.toThrow("tag_push_upstream_drift");
-					if (duringBeforeWrite) expect(tagCalls).toBe(1);
-					expect(() => runGit(bareA, "rev-parse", "--verify", "refs/tags/v-r20-drift")).toThrow();
-					expect(() => runGit(bareB, "rev-parse", "--verify", "refs/tags/v-r20-drift")).toThrow();
-				} finally {
-					restore();
-				}
-			};
-			const driftCases: ReadonlyArray<[() => void, () => void]> = [
-				[
-					() => {
-						runGit(repo, "config", "--local", "--add", "remote.origin.pushurl", bareA);
-						runGit(repo, "config", "--local", "--add", "remote.origin.pushurl", bareB);
-					},
-					() => unsetConfig("remote.origin.pushurl"),
-				],
-				[
-					() => runGit(repo, "config", "--local", "--replace-all", "remote.origin.pushurl", bareB),
-					() => unsetConfig("remote.origin.pushurl"),
-				],
-				[
-					() => runGit(repo, "config", "--local", `url.${bareB}.pushInsteadOf`, bareA),
-					() => unsetConfig(`url.${bareB}.pushInsteadOf`),
-				],
-				// 6. Chained rewrite attack: explicit pushurl = bareA, then url.<bareB>.pushInsteadOf = bareA.
-				[
-					() => {
-						runGit(repo, "config", "--local", "--replace-all", "remote.origin.pushurl", bareA);
-						runGit(repo, "config", "--local", `url.${bareB}.pushInsteadOf`, bareA);
-					},
-					() => {
-						unsetConfig("remote.origin.pushurl");
-						unsetConfig(`url.${bareB}.pushInsteadOf`);
-					},
-				],
-				// 7. Remote-name collision attack: [remote "<bareA>"] with pushurl bareA + bareB.
-				[
-					() => {
-						runGit(repo, "config", "--local", "--add", `remote.${bareA}.pushurl`, bareA);
-						runGit(repo, "config", "--local", "--add", `remote.${bareA}.pushurl`, bareB);
-					},
-					() => unsetConfig(`remote.${bareA}.pushurl`),
-				],
-			];
-			for (let i = 0; i < driftCases.length; i += 1) {
-				const [mutate, restore] = driftCases[i]!;
-				await assertDriftRejectsBoth(mutate, restore, false);
-				if (i < 3) await assertDriftRejectsBoth(mutate, restore, true);
 			}
 
-			// 8. provePushReceipt endpoint mismatch & proveDelivery collision / insteadOf injection.
-			expect(
-				provePushReceipt(
-					{ remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint: bareA },
-					{
-						head: nextSha,
-						parent: baseSha,
-						tree: "t",
-						attributableResidue: [],
-						push: { remote: "origin", ref: "refs/heads/main", endpoint: bareB, observedSha: nextSha },
-					},
-				),
-			).toEqual({ state: "failed", error: "push_remote_mismatch" });
-			try {
-				runGit(repo, "config", "--local", `remote.${bareA}.url`, bareB);
-				await expect(
-					repoDelivery.proveDelivery({
-						candidateUntrackedPaths: [],
-						push: { remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint: bareA },
-					}),
-				).rejects.toThrow("push_upstream_drift");
-			} finally {
-				unsetConfig(`remote.${bareA}.url`);
-			}
-			try {
-				runGit(repo, "config", "--local", `url.${bareB}.insteadOf`, bareA);
-				await expect(
-					repoDelivery.proveDelivery({
-						candidateUntrackedPaths: [],
-						push: { remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint: bareA },
-					}),
-				).rejects.toThrow("push_upstream_drift");
-			} finally {
-				unsetConfig(`url.${bareB}.insteadOf`);
-			}
-
-			// 9. Separate remote.origin.url = bareA + remote.origin.pushurl = bareB pins and proves bareB only.
+			// 5. Separate remote.origin.url = bareA + remote.origin.pushurl = bareB pins and proves bareB only.
 			runGit(repo, "config", "--local", "--replace-all", "remote.origin.pushurl", bareB);
 			const sepAdmission = observeDeliveryAdmission(repo);
-			expect(sepAdmission.upstream).toEqual({ remote: "origin", ref: "refs/heads/main", endpoint: bareB });
+			expect(sepAdmission.upstream).toEqual({
+				remote: "origin",
+				ref: "refs/heads/main",
+				endpoint: bareB,
+				localDestination: expect.objectContaining({ canonicalPath: realpathSync.native(bareB) }),
+			});
 			const sepCharter = compileExecutionCharter({
 				objectiveId: "r20-separate-pushurl",
 				initialGrants: { git: { push: true, tag_name: "v-r20-sep", tag_push: true } },
@@ -4963,6 +4940,324 @@ it("closes R20 #1 branch ref validation, effective push endpoint pinning, rewrit
 			expect(runGit(bareB, "rev-parse", "refs/tags/v-r20-sep").trim()).toBe(sepTagObj);
 			expect(runGit(bareA, "rev-parse", "refs/heads/main").trim()).toBe(baseSha);
 			expect(() => runGit(bareA, "rev-parse", "--verify", "refs/tags/v-r20-sep")).toThrow();
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("closes R20 #1 and R21 #1 post-admission drift, file:// remote-name collisions, beforeWrite mutations, and local destination swaps (5B)", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r20-delivery-5b-"));
+	try {
+		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
+			const bareA = join(dir, "bare-a.git").replaceAll("\\", "/");
+			const bareB = join(dir, "bare-b.git").replaceAll("\\", "/");
+			const bareAUrl = pathToFileURL(bareA).href;
+			const bareBUrl = pathToFileURL(bareB).href;
+			const repo = join(dir, "repo");
+			for (const bare of [bareA, bareB]) {
+				mkdirSync(bare, { recursive: true });
+				runGit(bare, "init", "--bare");
+				configureRepoLocalGit(bare);
+			}
+			mkdirSync(repo, { recursive: true });
+			runGit(repo, "init");
+			configureRepoLocalGit(repo);
+			runGit(repo, "checkout", "-B", "main");
+			writeFileSync(join(repo, "file.txt"), "base\n", "utf-8");
+			runGit(repo, "add", ".");
+			runGit(repo, "commit", "-m", "base");
+			const baseSha = runGit(repo, "rev-parse", "HEAD").trim();
+			runGit(repo, "remote", "add", "origin", bareA);
+			runGit(repo, "push", "-u", "origin", "main");
+
+			writeFileSync(join(repo, "file.txt"), "next\n", "utf-8");
+			runGit(repo, "add", ".");
+			runGit(repo, "commit", "-m", "next");
+			const nextSha = runGit(repo, "rev-parse", "HEAD").trim();
+			runGit(repo, "tag", "-m", "r20 tag", "v-r20-drift", nextSha);
+			const driftTagObj = runGit(repo, "rev-parse", "refs/tags/v-r20-drift").trim();
+			const unsetConfig = (key: string) => {
+				try {
+					runGit(repo, "config", "--local", "--unset-all", key);
+				} catch {}
+			};
+			const repoDelivery = createRepoGitDelivery(repo);
+
+			// 1. Post-admission mutation of branch.main.merge to refs/tags/release (direct and inside beforeWrite).
+			try {
+				runGit(repo, "config", "--local", "branch.main.merge", "refs/tags/release");
+				await expect(
+					repoDelivery.push({ remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint: bareA }),
+				).rejects.toThrow("push_upstream_drift");
+			} finally {
+				runGit(repo, "config", "--local", "branch.main.merge", "refs/heads/main");
+			}
+			try {
+				let calls = 0;
+				await expect(
+					repoDelivery.push(
+						{ remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint: bareA },
+						undefined,
+						() => {
+							calls += 1;
+							if (calls === 1) runGit(repo, "config", "--local", "branch.main.merge", "refs/tags/release");
+						},
+					),
+				).rejects.toThrow("push_upstream_drift");
+				expect(calls).toBe(1);
+				expect(runGit(bareA, "rev-parse", "refs/heads/main").trim()).toBe(baseSha);
+				expect(() => runGit(bareA, "rev-parse", "--verify", "refs/tags/release")).toThrow();
+			} finally {
+				runGit(repo, "config", "--local", "branch.main.merge", "refs/heads/main");
+			}
+
+			// 2. Post-admission drift (pushurl add/replace, pushInsteadOf, chained pushurl+pushInsteadOf) including 1st and 2nd beforeWrite.
+			const assertDriftRejectsBoth = async (
+				delivery: ReturnType<typeof createRepoGitDelivery>,
+				endpoint: string,
+				mutate: () => void,
+				restore: () => void,
+				mutateOnCall?: 1 | 2,
+			) => {
+				try {
+					if (mutateOnCall === undefined) mutate();
+					let pushCalls = 0;
+					await expect(
+						delivery.push(
+							{ remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint },
+							undefined,
+							mutateOnCall !== undefined
+								? () => {
+										pushCalls += 1;
+										if (pushCalls === mutateOnCall) mutate();
+									}
+								: undefined,
+						),
+					).rejects.toThrow("push_upstream_drift");
+					if (mutateOnCall !== undefined) expect(pushCalls).toBe(mutateOnCall);
+					expect(runGit(bareA, "rev-parse", "refs/heads/main").trim()).toBe(baseSha);
+					expect(() => runGit(bareB, "rev-parse", "--verify", "refs/heads/main")).toThrow();
+				} finally {
+					restore();
+				}
+				try {
+					if (mutateOnCall === undefined) mutate();
+					let tagCalls = 0;
+					await expect(
+						delivery.pushTag(
+							{
+								remote: "origin",
+								name: "v-r20-drift",
+								expectedSha: nextSha,
+								expectedObjectSha: driftTagObj,
+								endpoint,
+							},
+							undefined,
+							mutateOnCall !== undefined
+								? () => {
+										tagCalls += 1;
+										if (tagCalls === mutateOnCall) mutate();
+									}
+								: undefined,
+						),
+					).rejects.toThrow("tag_push_upstream_drift");
+					if (mutateOnCall !== undefined) expect(tagCalls).toBe(mutateOnCall);
+					expect(() => runGit(bareA, "rev-parse", "--verify", "refs/tags/v-r20-drift")).toThrow();
+					expect(() => runGit(bareB, "rev-parse", "--verify", "refs/tags/v-r20-drift")).toThrow();
+				} finally {
+					restore();
+				}
+			};
+			const driftCases: ReadonlyArray<[() => void, () => void, readonly (1 | 2)[]]> = [
+				[
+					() => {
+						runGit(repo, "config", "--local", "--add", "remote.origin.pushurl", bareA);
+						runGit(repo, "config", "--local", "--add", "remote.origin.pushurl", bareB);
+					},
+					() => unsetConfig("remote.origin.pushurl"),
+					[1],
+				],
+				[
+					() => runGit(repo, "config", "--local", "--replace-all", "remote.origin.pushurl", bareB),
+					() => unsetConfig("remote.origin.pushurl"),
+					[1, 2],
+				],
+				[
+					() => runGit(repo, "config", "--local", `url.${bareB}.pushInsteadOf`, bareA),
+					() => unsetConfig(`url.${bareB}.pushInsteadOf`),
+					[1, 2],
+				],
+				// Chained rewrite attack: explicit pushurl = bareA, then url.<bareB>.pushInsteadOf = bareA.
+				[
+					() => {
+						runGit(repo, "config", "--local", "--replace-all", "remote.origin.pushurl", bareA);
+						runGit(repo, "config", "--local", `url.${bareB}.pushInsteadOf`, bareA);
+					},
+					() => {
+						unsetConfig("remote.origin.pushurl");
+						unsetConfig(`url.${bareB}.pushInsteadOf`);
+					},
+					[],
+				],
+			];
+			for (const [mutate, restore, callbacks] of driftCases) {
+				await assertDriftRejectsBoth(repoDelivery, bareA, mutate, restore);
+				for (const callIndex of callbacks) {
+					await assertDriftRejectsBoth(repoDelivery, bareA, mutate, restore, callIndex);
+				}
+			}
+
+			// 3. Remote-name collision attacks (#7 & #8) using file:// URLs so Git remote.c parses them on every OS.
+			try {
+				runGit(repo, "config", "--local", "--replace-all", "remote.origin.url", bareAUrl);
+				const fileUrlDelivery = createRepoGitDelivery(repo);
+				await assertDriftRejectsBoth(
+					fileUrlDelivery,
+					bareAUrl,
+					() => {
+						runGit(repo, "config", "--local", "--add", `remote.${bareAUrl}.pushurl`, bareAUrl);
+						runGit(repo, "config", "--local", "--add", `remote.${bareAUrl}.pushurl`, bareBUrl);
+					},
+					() => unsetConfig(`remote.${bareAUrl}.pushurl`),
+				);
+				try {
+					runGit(repo, "config", "--local", `remote.${bareAUrl}.url`, bareBUrl);
+					await expect(
+						fileUrlDelivery.proveDelivery({
+							candidateUntrackedPaths: [],
+							push: { remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint: bareAUrl },
+						}),
+					).rejects.toThrow("push_upstream_drift");
+				} finally {
+					unsetConfig(`remote.${bareAUrl}.url`);
+				}
+			} finally {
+				runGit(repo, "config", "--local", "--replace-all", "remote.origin.url", bareA);
+			}
+
+			// 4. provePushReceipt endpoint mismatch & proveDelivery insteadOf injection.
+			expect(
+				provePushReceipt(
+					{ remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint: bareA },
+					{
+						head: nextSha,
+						parent: baseSha,
+						tree: "t",
+						attributableResidue: [],
+						push: { remote: "origin", ref: "refs/heads/main", endpoint: bareB, observedSha: nextSha },
+					},
+				),
+			).toEqual({ state: "failed", error: "push_remote_mismatch" });
+			try {
+				runGit(repo, "config", "--local", `url.${bareB}.insteadOf`, bareA);
+				await expect(
+					repoDelivery.proveDelivery({
+						candidateUntrackedPaths: [],
+						push: { remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint: bareA },
+					}),
+				).rejects.toThrow("push_upstream_drift");
+			} finally {
+				unsetConfig(`url.${bareB}.insteadOf`);
+			}
+
+			// 5. R21 #1: bare-repo inode swap rejected by push, pushTag, and proveDelivery.
+			const bareAOld = join(dir, "bare-a-old.git").replaceAll("\\", "/");
+			renameSync(bareA, bareAOld);
+			renameSync(bareB, bareA);
+			try {
+				await expect(
+					repoDelivery.push({ remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint: bareA }),
+				).rejects.toThrow("push_upstream_drift");
+				await expect(
+					repoDelivery.pushTag({
+						remote: "origin",
+						name: "v-r20-drift",
+						expectedSha: nextSha,
+						expectedObjectSha: driftTagObj,
+						endpoint: bareA,
+					}),
+				).rejects.toThrow("tag_push_upstream_drift");
+				await expect(
+					repoDelivery.proveDelivery({
+						candidateUntrackedPaths: [],
+						push: { remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint: bareA },
+					}),
+				).rejects.toThrow("push_upstream_drift");
+			} finally {
+				renameSync(bareA, bareB);
+				renameSync(bareAOld, bareA);
+			}
+
+			// 6. R21 #1: local symlink destination retargeting (link -> bareA swapped to link -> bareB) before push and between push and ls-remote.
+			const link = join(dir, "bare-link").replaceAll("\\", "/");
+			const symlinkType = process.platform === "win32" ? "junction" : "dir";
+			let linked = false;
+			try {
+				symlinkSync(bareA, link, symlinkType);
+				linked = true;
+			} catch (error) {
+				const code = (error as NodeJS.ErrnoException).code;
+				if (code !== "EPERM" && code !== "EACCES") throw error;
+				console.warn(`R21 #1 symlink destination retargeting skipped (${code})`);
+			}
+			if (linked) {
+				const swapLink = (target: string) => {
+					unlinkSync(link);
+					symlinkSync(target, link, symlinkType);
+				};
+				try {
+					runGit(repo, "config", "--local", "--replace-all", "remote.origin.url", link);
+					const linkAdmission = observeDeliveryAdmission(repo);
+					const pinnedLocal = linkAdmission.upstream?.localDestination;
+					expect(linkAdmission.upstream).toEqual({
+						remote: "origin",
+						ref: "refs/heads/main",
+						endpoint: link,
+						localDestination: expect.objectContaining({ canonicalPath: realpathSync.native(bareA) }),
+					});
+					const linkDelivery = createRepoGitDelivery(repo);
+					await assertDriftRejectsBoth(
+						linkDelivery,
+						link,
+						() => swapLink(bareB),
+						() => swapLink(bareA),
+					);
+					await assertDriftRejectsBoth(
+						linkDelivery,
+						link,
+						() => swapLink(bareB),
+						() => swapLink(bareA),
+						2,
+					);
+					const pushed = await linkDelivery.push({
+						remote: "origin",
+						ref: "refs/heads/main",
+						expectedSha: nextSha,
+						endpoint: link,
+						localDestination: pinnedLocal,
+					});
+					expect(pushed).toEqual({ remote: "origin", ref: "refs/heads/main", endpoint: link });
+					swapLink(bareB);
+					await expect(
+						linkDelivery.proveDelivery({
+							candidateUntrackedPaths: [],
+							push: {
+								remote: "origin",
+								ref: "refs/heads/main",
+								expectedSha: nextSha,
+								endpoint: link,
+								localDestination: pinnedLocal,
+							},
+						}),
+					).rejects.toThrow("push_upstream_drift");
+				} finally {
+					runGit(repo, "config", "--local", "--replace-all", "remote.origin.url", bareA);
+					try {
+						unlinkSync(link);
+					} catch {}
+				}
+			}
 		});
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

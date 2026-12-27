@@ -83,7 +83,6 @@ export class ToolArgumentValidationError extends Error {
 	public readonly toolName: string;
 	public readonly signature: string;
 	declare public readonly enrichment: string;
-
 	constructor(message: string, options: { toolName: string; signature: string; enrichment: string | (() => string) }) {
 		super(message);
 		this.name = "ToolArgumentValidationError";
@@ -100,7 +99,6 @@ export class ToolArgumentValidationError extends Error {
 		});
 	}
 }
-
 function emitToolArgumentValidationTelemetry(
 	options: ToolArgumentValidationOptions | undefined,
 	event: Omit<ToolArgumentValidationTelemetryEvent, "model" | "provider" | "taught" | "executionOutcome">,
@@ -117,43 +115,35 @@ function emitToolArgumentValidationTelemetry(
 		// Telemetry is observe-only; never fail validation because a sink failed.
 	}
 }
-
 function uniqueRepairModes(modes: Iterable<ToolRepairModeName>): ToolRepairModeName[] {
 	return [...new Set(modes)];
 }
-
 function uniqueFailureModes(modes: Iterable<ToolRepairModeName>): ToolRepairFailureModeName[] {
 	const uniqueModes = uniqueRepairModes(modes);
 	return uniqueModes.length > 0 ? uniqueModes : ["other"];
 }
-
 function truncateText(text: string, maxLength: number): string {
 	return text.length <= maxLength ? text : `${text.slice(0, maxLength)}...[truncated]`;
 }
-
 function formatCompactJson(value: unknown, maxLength: number): string {
 	if (value === MISSING_VALUE) return "<missing>";
 	if (value === undefined) return "undefined";
 	return truncateText(JSON.stringify(value), maxLength);
 }
-
 function validationPathSegments(error: TLocalizedValidationError): string[] {
 	const path = formatValidationPath(error);
 	return path === "root" ? [] : path.split(".");
 }
-
 function schemaAtPath(schema: unknown, pathSegments: readonly string[]): unknown {
 	let current: unknown = schema;
 	for (const segment of pathSegments) {
 		const record = asRecord(current);
 		if (!record) return current;
-
 		const properties = asRecord(record.properties);
 		if (properties && segment in properties) {
 			current = properties[segment];
 			continue;
 		}
-
 		if (record.items !== undefined) {
 			current = record.items;
 			continue;
@@ -171,23 +161,19 @@ function schemaAtPath(schema: unknown, pathSegments: readonly string[]): unknown
 			current = resolved.length === 1 ? resolved[0] : { anyOf: resolved };
 			continue;
 		}
-
 		return current;
 	}
 	return current;
 }
-
 function schemaAtPointer(schema: unknown, pointer: string): unknown {
 	return getValueAtPath(schema, parseInstancePath(pointer.slice(1)), MISSING_VALUE);
 }
-
 function schemaAtValidationError(schema: unknown, error: TLocalizedValidationError): unknown {
 	const pointer = error.schemaPath;
 	const target = pointer.startsWith("#/") ? schemaAtPointer(schema, pointer) : MISSING_VALUE;
 	// Fall back to instance-path walk when the pointer resolves to a non-schema value (e.g. an `anyOf` array).
 	return asRecord(target) ?? schemaAtPath(schema, validationPathSegments(error));
 }
-
 function receivedTypeOf(value: unknown): string {
 	if (value === MISSING_VALUE) return "missing";
 	if (value === null) return "null";
@@ -205,7 +191,6 @@ function formatAllowedValuesTypeLabel(values: unknown[]): string {
 	const allowed = formatAllowedValueList(values);
 	return values.length === 1 ? `literal ${allowed}` : `one of ${allowed}`;
 }
-
 function expectedTypeOf(schema: unknown): string {
 	const record = asRecord(schema);
 	if (!record) return "unknown";
@@ -245,7 +230,6 @@ function requiredMissingProperties(error: TLocalizedValidationError): string[] {
 		? requiredProperties.filter((name): name is string => typeof name === "string")
 		: [];
 }
-
 function dedupeSchemas(schemas: readonly unknown[]): unknown[] {
 	const seen = new Set<string>();
 	const result: unknown[] = [];
@@ -311,7 +295,6 @@ function pushUniqueFailureShapeEntry(
 	seen.add(key);
 	shape.push(entry);
 }
-
 function formatFailureShape(
 	errors: readonly TLocalizedValidationError[],
 	args: unknown,
@@ -346,11 +329,9 @@ function formatFailureShape(
 	}
 	return shape;
 }
-
 function errorKeywords(errors: readonly TLocalizedValidationError[]): string[] {
 	return [...new Set(errors.map((error) => error.keyword))].sort();
 }
-
 function literalValues(schema: unknown, depth = 0): unknown[] | undefined {
 	if (depth > 8) return undefined;
 	const record = asRecord(schema);
@@ -383,7 +364,6 @@ export function selectUnionBranch(schema: unknown, args: unknown): Record<string
 		}
 		return undefined;
 	}
-
 	const alternatives = schemaAlternatives(root).filter(isRecord);
 	if (alternatives.length >= 2) {
 		const argKeys = Object.keys(record);
@@ -403,7 +383,6 @@ export function selectUnionBranch(schema: unknown, args: unknown): Record<string
 				hasForbidden: forbiddenMatched.length > 0,
 			};
 		});
-
 		const viable = candidates.filter((c) => c.score > 0 && !c.hasForbidden);
 		if (viable.length === 1 && viable[0]) {
 			return viable[0].alt;
@@ -413,10 +392,8 @@ export function selectUnionBranch(schema: unknown, args: unknown): Record<string
 			return sorted[0].alt;
 		}
 	}
-
 	return undefined;
 }
-
 interface UnionDiscriminator {
 	key: string;
 	/** Every alternative paired with the literal it declares for `key`, in schema order. */
@@ -450,7 +427,6 @@ function unionDiscriminators(schema: Record<string, unknown>): UnionDiscriminato
 function isSameOrNestedInstancePath(childPath: string, unionPath: string): boolean {
 	return unionPath === "" || childPath === unionPath || childPath.startsWith(`${unionPath}/`);
 }
-
 function consolidateUnionErrors(
 	errors: readonly TLocalizedValidationError[],
 	schema: unknown,
@@ -528,11 +504,9 @@ function consolidateUnionErrors(
 	}
 	return errors.flatMap((error) => rewrite.get(error) ?? [error]);
 }
-
 function compactSchemaFragment(schema: unknown): Record<string, unknown> {
 	const record = asRecord(schema);
 	if (!record) return {};
-
 	const fragment: Record<string, unknown> = {};
 	const values = literalValues(record);
 	if (values) {
@@ -544,17 +518,14 @@ function compactSchemaFragment(schema: unknown): Record<string, unknown> {
 		// Present the first branch deterministically, matching `minimalExample`.
 		return compactSchemaFragment(alternatives[0]);
 	}
-
 	for (const key of ["type", "required", "minimum", "maximum", "minLength", "maxLength", "format"] as const) {
 		if (record[key] !== undefined) fragment[key] = record[key];
 	}
-
 	const properties = asRecord(record.properties);
 	if (properties) fragment.properties = Object.keys(properties);
 	if (record.items !== undefined) fragment.items = compactSchemaFragment(record.items);
 	return fragment;
 }
-
 function minimalExample(schema: unknown): unknown {
 	const record = asRecord(schema);
 	if (!record) return undefined;
@@ -563,7 +534,6 @@ function minimalExample(schema: unknown): unknown {
 	if (values?.length) return values[0];
 	const alternatives = schemaAlternatives(record);
 	if (alternatives.length > 0) return minimalExample(alternatives[0]);
-
 	const type = Array.isArray(record.type) ? record.type[0] : record.type;
 	switch (type) {
 		case "string": {
@@ -602,19 +572,16 @@ function minimalExample(schema: unknown): unknown {
 			return undefined;
 	}
 }
-
 function valuesFromValidationError(error: TLocalizedValidationError, schema: unknown): unknown[] | undefined {
 	const params = asRecord(error.params);
 	if (params?.allowedValue !== undefined) return [params.allowedValue];
 	if (Array.isArray(params?.allowedValues)) return params.allowedValues;
 	return literalValues(schema);
 }
-
 function expectedFailureType(error: TLocalizedValidationError, schema: unknown): string {
 	const values = valuesFromValidationError(error, schema);
 	return values?.length ? formatAllowedValuesTypeLabel(values) : expectedTypeOf(schema);
 }
-
 function validationGuidance(error: TLocalizedValidationError, schema: unknown): string {
 	const values = valuesFromValidationError(error, schema);
 	if (values?.length) {
@@ -630,7 +597,6 @@ function validationGuidance(error: TLocalizedValidationError, schema: unknown): 
 	}
 	return error.message;
 }
-
 function formatFailureLine(
 	path: string,
 	pathSegments: readonly string[],
@@ -651,7 +617,6 @@ function formatFailureLine(
 		example === undefined ? "" : `; Example: ${formatCompactJson(example, RECEIVED_VALUE_MAX_LENGTH)}`;
 	return `  - ${path}: ${guidance}${noteText}; Expected schema: ${expectedFragment}${exampleText}; Received: ${received}`;
 }
-
 function formatValidationErrors(errors: readonly TLocalizedValidationError[], args: unknown, schema: unknown): string {
 	const lines: string[] = [];
 	for (const { path, schema: propertySchema } of requiredFailureEntries(errors, schema)) {
@@ -675,7 +640,6 @@ function formatValidationErrors(errors: readonly TLocalizedValidationError[], ar
 	}
 	return lines.join("\n") || "Unknown validation error";
 }
-
 function validationFailureSignature(errors: readonly TLocalizedValidationError[]): string {
 	return JSON.stringify(
 		errors.map((error) => ({
@@ -722,7 +686,6 @@ export function validateToolArguments(
 	const args = toolCall.arguments;
 	const parameters = tool.parameters;
 	const validator = getValidator(parameters);
-
 	if (validator.Check(args)) {
 		return args;
 	}
@@ -762,13 +725,11 @@ export function validateToolArguments(
 		failureShape: formatFailureShape(reportedErrors, toolCall.arguments, schema),
 		errorKeywords: errorKeywords(reportedErrors),
 	});
-
 	const errorMessage = `Validation failed for tool "${toolCall.name}":\n${formatValidationErrors(
 		reportedErrors,
 		toolCall.arguments,
 		schema,
 	)}\n\nReceived arguments:\n${truncateText(JSON.stringify(toolCall.arguments, null, 2), 2000)}`;
-
 	throw new ToolArgumentValidationError(errorMessage, {
 		toolName: toolCall.name,
 		signature: validationFailureSignature(reportedErrors),

@@ -1,9 +1,14 @@
-import { validateExactBranchPushTarget, validateExactTagPushTarget } from "../../kernel/delivery-intent.ts";
+import {
+	sanitizeDeliveryErrorText,
+	validateExactBranchPushTarget,
+	validateExactTagPushTarget,
+} from "../../kernel/delivery-intent.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import type { ExecutionCharter } from "../autonomy/execution-charter.ts";
+import { redactKnownSecrets } from "../security/secret-text.ts";
 import { ObjectiveExecutionInterruptedError } from "./current-objective-execution.ts";
 import type { CommitReceipt, DeliverySideEffects, PushReceipt, SideEffectReceipt } from "./delivery-bundle.ts";
-import { unresolvedError } from "./delivery-intent.ts";
+import { endpointMatchesPinned, formatDeliveryReceiptEndpoint, unresolvedError } from "./delivery-intent.ts";
 import {
 	type ApprovedCandidateTree,
 	CandidateChangedBeforeDispatch,
@@ -58,7 +63,7 @@ export interface DeliveryExecutionInput {
 function deliveryFailureMessage(error: unknown, prior?: DeliverySideEffects): string {
 	// The goal loop owns a superseded admission. Once work has landed, return the partial receipts.
 	if (error instanceof ObjectiveExecutionInterruptedError && prior && Object.keys(prior).length === 0) throw error;
-	return causeHeadline(error);
+	return redactKnownSecrets(sanitizeDeliveryErrorText(causeHeadline(error)));
 }
 
 function gitFailure(error: unknown, prior: DeliverySideEffects): SideEffectReceipt<never> {
@@ -125,6 +130,7 @@ async function pushCandidate(
 		ref: frozen.ref,
 		expectedSha: sha,
 		...(frozen.endpoint !== undefined ? { endpoint: frozen.endpoint } : {}),
+		...(frozen.localDestination !== undefined ? { localDestination: frozen.localDestination } : {}),
 	};
 	try {
 		assertDeliveryCurrent(input);
@@ -133,7 +139,7 @@ async function pushCandidate(
 		if (
 			pushed.ref !== frozen.ref ||
 			(pushed.remote !== undefined && pushed.remote !== frozen.remote) ||
-			(frozen.endpoint !== undefined && pushed.endpoint !== frozen.endpoint)
+			(frozen.endpoint !== undefined && !endpointMatchesPinned(pushed.endpoint, frozen.endpoint))
 		)
 			return { state: "failed", error: "push_upstream_drift" };
 		const proofEndpoint = target.endpoint ?? pushed.endpoint;
@@ -227,20 +233,23 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 						expectedSha: targetSha,
 						expectedObjectSha,
 						...(tag.endpoint !== undefined ? { endpoint: tag.endpoint } : {}),
+						...(tag.localDestination !== undefined ? { localDestination: tag.localDestination } : {}),
 					},
 					input.signal,
 					input.beforeEffect,
 				);
 				if (pushed?.tag !== tag.name || pushed.observedSha !== targetSha || pushed.remote !== tag.remote)
 					throw new Error("tag_push_sha_mismatch");
-				if (tag.endpoint !== undefined && pushed.endpoint !== tag.endpoint)
+				if (tag.endpoint !== undefined && !endpointMatchesPinned(pushed.endpoint, tag.endpoint))
 					throw new Error("tag_push_upstream_drift");
 				if (pushed.observedObjectSha !== expectedObjectSha) throw new Error("tag_push_object_mismatch");
 				sideEffects.tag_push = {
 					state: "proven",
 					detail: {
 						remote: pushed.remote,
-						...(pushed.endpoint !== undefined ? { endpoint: pushed.endpoint } : {}),
+						...(pushed.endpoint !== undefined
+							? { endpoint: formatDeliveryReceiptEndpoint(pushed.endpoint) }
+							: {}),
 						tag: pushed.tag,
 						observedSha: pushed.observedSha,
 						observedObjectSha: pushed.observedObjectSha,

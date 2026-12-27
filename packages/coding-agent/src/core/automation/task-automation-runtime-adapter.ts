@@ -23,7 +23,6 @@ import { TaskAutomationController } from "./task-automation-controller.ts";
 export const TASK_AUTOMATION_CONTEXT_CUSTOM_TYPE = "task_automation_context";
 export const TASK_AUTOMATION_CONTEXT_CLEARED =
 	"<task_automation_context>\nNo task automations currently registered for the active task scope.\n</task_automation_context>";
-
 const MAX_TASK_AUTOMATION_CONTEXT_BYTES = 4 * 1024;
 const CONTEXT_WRAPPER_OPEN = "<task_automation_context>\n";
 const CONTEXT_WRAPPER_CLOSE = "\n</task_automation_context>";
@@ -44,16 +43,13 @@ export interface TaskAutomationProvenance {
 	readonly generation: number;
 	readonly verifiedAt?: string;
 }
-
 function provenanceOf(script: ToolkitScript): TaskAutomationProvenance | undefined {
 	return (script as { [TASK_AUTOMATION_PROVENANCE]?: TaskAutomationProvenance })[TASK_AUTOMATION_PROVENANCE];
 }
-
 function scriptPathKey(cwd: string, file: string): string {
 	const resolved = path.resolve(cwd, file);
 	return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
-
 function matchingAutomation(
 	automations: readonly TaskAutomationDefinition[],
 	cwd: string,
@@ -68,7 +64,6 @@ function matchingAutomation(
 		return scriptPathKey(registeredCwd, entry.path) === scriptPath;
 	});
 }
-
 function rejectedScript(stderr: string): ScriptExecution {
 	return { exitCode: 1, stdout: "", stderr, durationMs: 0, timedOut: false };
 }
@@ -84,9 +79,7 @@ export interface TaskAutomationRuntimeAdapterDeps {
 	authorize?: ToolkitScriptAuthorizer;
 	executor?: ScriptExecutor;
 }
-
 const PLAIN_WRAPPERS = new Set(["nohup", "exec", "time", "builtin", "unbuffer", "caffeinate", "sudo"]);
-
 function stripWrappers(argv: readonly string[]): string[] {
 	let args = [...argv];
 	while (args.length > 0 && PLAIN_WRAPPERS.has(args[0].toLowerCase())) {
@@ -94,7 +87,6 @@ function stripWrappers(argv: readonly string[]): string[] {
 	}
 	return args;
 }
-
 const SHELL_INTERPRETER_BASENAMES = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
 const PYTHON_INTERPRETER_BASENAMES = new Set(["python", "python3", "py"]);
 const POWERSHELL_INTERPRETER_BASENAMES = new Set(["powershell", "pwsh"]);
@@ -103,7 +95,6 @@ const POWERSHELL_INTERPRETER_BASENAMES = new Set(["powershell", "pwsh"]);
 function extractInvocationScriptCandidates(argv: readonly string[]): string[] {
 	const cleaned = stripWrappers(stripShellInvocationPrefixes([...argv]));
 	if (cleaned.length === 0) return [];
-
 	const rawProg = cleaned[0];
 	const baseProg = path
 		.basename(rawProg)
@@ -111,7 +102,6 @@ function extractInvocationScriptCandidates(argv: readonly string[]): string[] {
 		.replace(/\.(exe|cmd|bat)$/, "");
 	const rest = cleaned.slice(1);
 	const candidates: string[] = [];
-
 	if (SHELL_INTERPRETER_BASENAMES.has(baseProg)) {
 		for (let i = 0; i < rest.length; i++) {
 			const arg = rest[i];
@@ -176,7 +166,6 @@ function extractInvocationScriptCandidates(argv: readonly string[]): string[] {
 	) {
 		candidates.push(rawProg);
 	}
-
 	return candidates;
 }
 
@@ -184,11 +173,9 @@ function extractInvocationScriptCandidates(argv: readonly string[]): string[] {
 export class TaskAutomationRuntimeAdapter {
 	private readonly deps: TaskAutomationRuntimeAdapterDeps;
 	private _controller: TaskAutomationController | undefined;
-
 	constructor(deps: TaskAutomationRuntimeAdapterDeps) {
 		this.deps = deps;
 	}
-
 	getController(): TaskAutomationController {
 		this._controller ??= new TaskAutomationController(this.deps);
 		return this._controller;
@@ -202,7 +189,6 @@ export class TaskAutomationRuntimeAdapter {
 				input.action === "run" || input.action === "validate" ? requestedBackgroundForms(input) : undefined,
 		};
 	}
-
 	private scriptScope() {
 		return { cwd: this.deps.getCwd(), sessionId: this.deps.getSessionManager().getSessionId() };
 	}
@@ -221,9 +207,7 @@ export class TaskAutomationRuntimeAdapter {
 			});
 			return { ...script, [TASK_AUTOMATION_PROVENANCE]: provenance };
 		});
-
 		if (stampedDynamic.length === 0) return [...staticScripts];
-
 		const staticNames = new Set<string>();
 		for (const s of staticScripts) {
 			staticNames.add(s.name.toLowerCase());
@@ -231,7 +215,6 @@ export class TaskAutomationRuntimeAdapter {
 				staticNames.add(alias.toLowerCase());
 			}
 		}
-
 		for (const d of stampedDynamic) {
 			if (staticNames.has(d.name.toLowerCase())) {
 				throw new Error(
@@ -239,7 +222,6 @@ export class TaskAutomationRuntimeAdapter {
 				);
 			}
 		}
-
 		return [...staticScripts, ...stampedDynamic];
 	}
 
@@ -254,33 +236,28 @@ export class TaskAutomationRuntimeAdapter {
 		const { cwd: currentCwd, sessionId: currentSessionId } = this.scriptScope();
 		const scriptCanonical = scriptPathKey(currentCwd, script.path);
 		const provenance = provenanceOf(script);
-
 		if (provenance) {
 			if (provenance.sessionId !== currentSessionId) {
 				return rejectedScript(
 					`Task automation "${provenance.automationName}" execution rejected: dynamic script provenance belongs to session "${provenance.sessionId}", not current session "${currentSessionId}". Scope switch invalidates pending execution.`,
 				);
 			}
-
 			if (provenance.cwd !== currentCwd) {
 				return rejectedScript(
 					`Task automation "${provenance.automationName}" execution rejected: dynamic script provenance belongs to workspace "${provenance.cwd}", not current workspace "${currentCwd}". Scope switch invalidates pending execution.`,
 				);
 			}
-
 			const matched = automations.find((a) => a.name.toLowerCase() === provenance.automationName.toLowerCase());
 			if (!matched) {
 				return rejectedScript(
 					`Task automation "${provenance.automationName}" is no longer active in the current task scope. Execution rejected.`,
 				);
 			}
-
 			if (matched.name.toLowerCase() !== script.name.toLowerCase()) {
 				return rejectedScript(
 					`Task automation "${provenance.automationName}" name drift detected (requested: ${script.name}, registered: ${matched.name}). Execution rejected.`,
 				);
 			}
-
 			if (
 				scriptPathKey(currentCwd, matched.path) !== scriptCanonical ||
 				scriptPathKey(currentCwd, provenance.scriptPath) !== scriptCanonical
@@ -289,39 +266,33 @@ export class TaskAutomationRuntimeAdapter {
 					`Task automation "${matched.name}" path drift detected (registered: ${matched.path}, requested: ${script.path}, provenance: ${provenance.scriptPath}). Execution rejected.`,
 				);
 			}
-
 			if (matched.runner !== script.runner || matched.runner !== provenance.runner) {
 				return rejectedScript(
 					`Task automation "${matched.name}" runner drift detected (registered: ${matched.runner}, requested: ${script.runner}, provenance: ${provenance.runner}). Execution rejected.`,
 				);
 			}
-
 			const currentGeneration = matched.generation ?? 1;
 			if (currentGeneration !== provenance.generation) {
 				return rejectedScript(
 					`Task automation "${matched.name}" generation mismatch (provenance generation: ${provenance.generation}, current: ${currentGeneration}). Automation was re-authored or modified since selection. Execution rejected.`,
 				);
 			}
-
 			const currentHash = matched.evidence?.scriptHash ?? "";
 			if (!provenance.scriptHash || provenance.scriptHash !== currentHash) {
 				return rejectedScript(
 					`Task automation "${matched.name}" hash mismatch (provenance hash: ${provenance.scriptHash || "none"}, current evidence hash: ${currentHash || "none"}). Execution rejected.`,
 				);
 			}
-
 			if (provenance.verifiedAt !== matched.evidence?.verifiedAt) {
 				return rejectedScript(
 					`Task automation "${matched.name}" was re-validated since selection (provenance verifiedAt: ${provenance.verifiedAt}, current: ${matched.evidence?.verifiedAt}). Execution rejected.`,
 				);
 			}
-
 			if (matched.state !== "ready") {
 				return rejectedScript(
 					`Task automation "${matched.name}" is not in ready state (current: ${matched.state}). Execution rejected.`,
 				);
 			}
-
 			return controller.executeAdmittedScript(matched.name, scriptArgs, signal);
 		}
 
@@ -336,10 +307,8 @@ export class TaskAutomationRuntimeAdapter {
 					`Task automation "${matchedAutomation.name}" metadata drift detected (runner: expected ${matchedAutomation.runner}, got ${script.runner}; path: expected ${matchedAutomation.path}, got ${script.path}). Execution rejected.`,
 				);
 			}
-
 			return controller.executeAdmittedScript(matchedAutomation.name, scriptArgs, signal);
 		}
-
 		return executeToolkitScript({
 			script,
 			scriptArgs,
@@ -375,7 +344,6 @@ export class TaskAutomationRuntimeAdapter {
 				reason: `Script "${request.script.name}" matches task automation "${matched.name}" but lacks dynamic provenance. Discover a fresh script from the registry before authorizing.`,
 			};
 		}
-
 		return staticAuthorizer(request, signal);
 	}
 
@@ -383,7 +351,6 @@ export class TaskAutomationRuntimeAdapter {
 	assertTaskStepsTransition(previous: readonly TaskStepLike[] | undefined, next: readonly TaskStepLike[]): void {
 		this.getController().assertTaskStepsTransition(previous, next);
 	}
-
 	private checkDirectInvocations(
 		kind: "shell" | "process",
 		invocations: readonly (readonly string[])[],
@@ -409,10 +376,8 @@ export class TaskAutomationRuntimeAdapter {
 	checkDirectScriptExecution(command: string, cwd?: string): { block: true; reason: string } | undefined {
 		const trimmed = command.trim();
 		if (!trimmed) return undefined;
-
 		const automations = this.getController().getAutomations();
 		if (automations.length === 0) return undefined;
-
 		const parsed = parseShellCommandSequence(command, { redirects: "drop" });
 		return parsed ? this.checkDirectInvocations("shell", parsed.invocations, automations, cwd) : undefined;
 	}
@@ -425,7 +390,6 @@ export class TaskAutomationRuntimeAdapter {
 	): { block: true; reason: string } | undefined {
 		const automations = this.getController().getAutomations();
 		if (automations.length === 0) return undefined;
-
 		return this.checkDirectInvocations("process", [[executable, ...args]], automations, cwd);
 	}
 
@@ -436,11 +400,9 @@ export class TaskAutomationRuntimeAdapter {
 		const latestEntry = session.getLatestCustomEntryOnBranch(TASK_AUTOMATION_STATE_CUSTOM_TYPE);
 		const entryId = latestEntry?.id;
 		const cwd = this.deps.getCwd();
-
 		const controller = this.getController();
 		const formatted = controller.formatContext(INNER_CONTEXT_MAX_BYTES);
 		const content = formatted ? `${CONTEXT_WRAPPER_OPEN}${formatted}${CONTEXT_WRAPPER_CLOSE}` : undefined;
-
 		return {
 			content,
 			isCurrent: () => {

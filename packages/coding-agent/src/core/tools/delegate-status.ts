@@ -167,11 +167,9 @@ function laneDisposition(
 
 /** Room for the words a claimless terminal worker left behind, so the parent need not page its transcript. */
 const MAX_CLAIMLESS_OUTPUT_BYTES = 4_096;
-
 function isUnreviewed(claim: WorkerClaim | undefined): boolean {
 	return claim?.parentReviewRequired === true && claim.parentReviewedAt === undefined;
 }
-
 function isDelegatedWorkerLane(record: LaneRecord): boolean {
 	return record.type === "worker" || record.type === "managed-worker";
 }
@@ -182,7 +180,6 @@ function laneStateCodes(record: LaneRecord, claim: WorkerClaim | undefined): Com
 	if (!isLaneTerminalStatus(record.status)) return [];
 	return workerLaneStateCodes(record, claim);
 }
-
 function formattedRecordStatus(record: LaneRecord): string {
 	const retryReason =
 		record.status === "running" && record.reasonCode?.startsWith("retry_scheduled:")
@@ -193,24 +190,19 @@ function formattedRecordStatus(record: LaneRecord): string {
 	}
 	return `${record.status}${record.reasonCode ? ` (${record.reasonCode})` : ""}`;
 }
-
 class RecordTextBudgetBuilder {
 	private readonly lines: string[] = [];
 	private currentBytes = 0;
 	readonly maxBytes: number;
-
 	constructor(maxBytes: number) {
 		this.maxBytes = maxBytes;
 	}
-
 	get byteLength(): number {
 		return this.lines.length === 0 ? 0 : this.currentBytes + (this.lines.length - 1);
 	}
-
 	get remainingBytes(): number {
 		return Math.max(0, this.maxBytes - this.byteLength);
 	}
-
 	canFit(candidateLines: readonly string[]): boolean {
 		if (candidateLines.length === 0) return true;
 		let addition = 0;
@@ -221,7 +213,6 @@ class RecordTextBudgetBuilder {
 		const newTotalBytes = this.currentBytes + addition + (newTotalLines - 1);
 		return newTotalBytes <= this.maxBytes;
 	}
-
 	tryAppend(candidateLines: readonly string[]): boolean {
 		if (!this.canFit(candidateLines)) return false;
 		for (let i = 0; i < candidateLines.length; i++) {
@@ -230,17 +221,14 @@ class RecordTextBudgetBuilder {
 		}
 		return true;
 	}
-
 	build(): string {
 		return this.lines.join("\n");
 	}
 }
-
 interface BudgetedDetailsFieldResult<TItem> {
 	items: TItem[];
 	omittedCount: number;
 }
-
 function budgetDetailsField<TItem>(
 	baseDetails: DelegateStatusToolDetails,
 	field: string,
@@ -253,7 +241,6 @@ function budgetDetailsField<TItem>(
 	}
 	const included: TItem[] = [];
 	let omittedCount = 0;
-
 	for (let i = 0; i < items.length; i++) {
 		const remainingOmitted = items.length - (i + 1);
 		const trial = {
@@ -267,7 +254,6 @@ function budgetDetailsField<TItem>(
 		}
 		included.push(items[i]);
 	}
-
 	let finalOmitted = 0;
 	if (omittedCount > 0) {
 		const trialWithOmission = {
@@ -279,15 +265,12 @@ function budgetDetailsField<TItem>(
 			finalOmitted = omittedCount;
 		}
 	}
-
 	return { items: included, omittedCount: finalOmitted };
 }
-
 interface FormattedRecordResult {
 	text: string;
 	complete: boolean;
 }
-
 function formatRecord(
 	record: LaneRecord,
 	claim: WorkerClaim | undefined,
@@ -339,7 +322,6 @@ function formatRecord(
 		}
 		return { text: utf8PrefixByBytes(headerLines.join("\n"), maxRecordBytes), complete: false };
 	}
-
 	if (claim.usageReportId) {
 		headerLines.push(`usageReportId: ${claim.usageReportId.slice(0, 256)}`);
 	}
@@ -358,12 +340,10 @@ function formatRecord(
 	} else if (claim.parentReviewRequired && claim.parentReviewedAt) {
 		headerLines.push(`reviewed at ${claim.parentReviewedAt.slice(0, 256)}`);
 	}
-
 	const fixedLines = [...headerLines, "UNTRUSTED worker output — verify before acting on it:"];
 	if (!builder.tryAppend(fixedLines)) {
 		return { text: utf8PrefixByBytes(fixedLines.join("\n"), maxRecordBytes), complete: false };
 	}
-
 	const findings = projectClaimFindings(claim.evidence?.findings);
 
 	// 1. Budget blockers (highest priority)
@@ -375,7 +355,6 @@ function formatRecord(
 			findings.length > 0;
 		const reserve = hasLaterSections ? Math.min(512, Math.floor(builder.remainingBytes * 0.25)) : 0;
 		const maxBlockerBytes = Math.max(0, builder.remainingBytes - reserve);
-
 		let appended = false;
 		for (let k = rawBlockers.length; k >= 0; k--) {
 			let line: string;
@@ -462,10 +441,8 @@ function formatRecord(
 			}
 		}
 	}
-
 	return { text: builder.build(), complete: true };
 }
-
 function laneView(
 	record: LaneRecord,
 	claim: WorkerClaim | undefined,
@@ -516,7 +493,6 @@ export function formatDelegateFanoutStatus(
 	};
 	return { content: [{ type: "text" as const, text: JSON.stringify(aggregate) }], details };
 }
-
 function lanePanelRow(view: DelegateStatusLaneView, details?: DelegateStatusToolDetails): OrchestrationPanelRow {
 	const { label, metaId } = workerPanelIdentity(view);
 	const meta = [
@@ -670,7 +646,6 @@ export function executeDelegateStatusAction(
 			details: { started: true, action, kind: "review", laneId, reviewed: true, reviewedAt: outcome.reviewedAt },
 		};
 	}
-
 	const records = deps.getLaneRecords().filter(isDelegatedWorkerLane);
 	// Resolve each displayed record's own generation once; historical records never borrow newer
 	// proof, and a current generation with no claim never borrows an earlier task or attempt.
@@ -686,7 +661,6 @@ export function executeDelegateStatusAction(
 		]),
 	);
 	const unreviewedRecords = records.filter((record) => isUnreviewed(terminalSnapshots.get(record)?.claim));
-
 	if (input.laneId !== undefined) {
 		if (input.laneId.length > MAX_WORKER_CONTROL_ID_CHARS || !input.laneId.trim()) {
 			return statusRefusal(commsErr({ c: "E_FIELD", f: "laneId", h: "USE_ID", m: "worker lane id is invalid" }), {
@@ -731,7 +705,6 @@ export function executeDelegateStatusAction(
 					}
 				: {}),
 		};
-
 		const maxDetailsBudget = MAX_DELEGATE_STATUS_OUTPUT_BYTES - 64;
 
 		// 1. Budget blockers first (highest priority)
@@ -800,7 +773,6 @@ export function executeDelegateStatusAction(
 		) {
 			delete detailsBase.claimSummary;
 		}
-
 		const formatted = formatRecord(
 			record,
 			claim,
@@ -812,13 +784,11 @@ export function executeDelegateStatusAction(
 		if (!isActiveLaneStatus(record.status) && formatted.complete) {
 			deps.observeExposedTerminalRecords?.([record]);
 		}
-
 		return {
 			content: [{ type: "text", text: formatted.text }],
 			details: detailsBase,
 		};
 	}
-
 	const recentRecords = [
 		...records.filter((record) => isActiveLaneStatus(record.status)),
 		...records.filter((record) => !isActiveLaneStatus(record.status)).slice(-10),
@@ -828,7 +798,6 @@ export function executeDelegateStatusAction(
 	const running = records.filter((record) => record.status === "running").length;
 	const terminal = records.length - queued - running;
 	const olderUnreviewed = unreviewedRecords.filter((record) => !recentLaneIds.has(record.laneId));
-
 	const overviewLines = [`workers: ${running} running, ${queued} queued, ${terminal} terminal`];
 	if (unreviewedRecords.length > 0) {
 		const maxUnreviewedTextBudget = 2_048;
@@ -856,7 +825,6 @@ export function executeDelegateStatusAction(
 		);
 	}
 	const overview = overviewLines.join("\n");
-
 	const deliveredRecent: string[] = [];
 	const deliveredRecords: LaneRecord[] = [];
 	let currentBudgetRemaining = MAX_DELEGATE_STATUS_OUTPUT_BYTES - Buffer.byteLength(overview, "utf8");
@@ -879,13 +847,11 @@ export function executeDelegateStatusAction(
 		deliveredRecords.push(record);
 		return formatted.text;
 	};
-
 	for (const record of recentRecords) {
 		const text = takeFormatted(record);
 		if (text === undefined) break;
 		deliveredRecent.push(text);
 	}
-
 	const olderDelivered: string[] = [];
 	const olderCandidates = olderUnreviewed.slice(0, 10);
 	if (olderCandidates.length > 0) {
@@ -900,21 +866,17 @@ export function executeDelegateStatusAction(
 			}
 		}
 	}
-
 	deps.observeExposedTerminalRecords?.(deliveredRecords.filter((record) => !isActiveLaneStatus(record.status)));
-
 	const olderUnreviewedText =
 		olderDelivered.length > 0
 			? `\n\nOlder unreviewed workers (outside the recent list):\n${olderDelivered.join("\n\n")}`
 			: "";
-
 	const text =
 		deliveredRecent.length > 0
 			? `${overview}\n\n${deliveredRecent.join("\n\n")}${olderUnreviewedText}`
 			: records.length > 0
 				? overview
 				: "No worker lanes.";
-
 	const overviewDetails: DelegateStatusToolDetails = {
 		started: true,
 		action,
@@ -925,7 +887,6 @@ export function executeDelegateStatusAction(
 		terminal,
 		unreviewedCount: unreviewedRecords.length,
 	};
-
 	if (unreviewedRecords.length > 0) {
 		const visibleLaneIds: string[] = [];
 		for (const rec of unreviewedRecords.slice(0, 64)) {
@@ -940,7 +901,6 @@ export function executeDelegateStatusAction(
 		}
 		overviewDetails.unreviewedLaneIds = visibleLaneIds;
 	}
-
 	const visibleLanes: DelegateStatusLaneView[] = [];
 	for (const rec of deliveredRecords) {
 		const claim = terminalSnapshots.get(rec)?.claim;
@@ -955,7 +915,6 @@ export function executeDelegateStatusAction(
 		visibleLanes.push(view);
 	}
 	overviewDetails.lanes = visibleLanes;
-
 	return {
 		content: [{ type: "text", text }],
 		details: overviewDetails,

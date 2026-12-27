@@ -959,7 +959,7 @@ function stepCaseWord(word, state) {
 
 function stepCaseWordBounded(src, idx, wEnd, start, limit, state) {
 	const leftOk = idx === start || /[\s;|&()]/.test(src[idx - 1]);
-	const rightOk = wEnd === limit || /[\s;|&()]/.test(src[wEnd]);
+	const rightOk = wEnd === limit || /[\s;|&()<>]/.test(src[wEnd]);
 	if (leftOk && rightOk) stepCaseWord(src.slice(idx, wEnd), state);
 	else markCaseWord(state);
 }
@@ -1178,9 +1178,11 @@ function splitSubstSegments(text, baseOffset, budget = null) {
 			markCaseWord(caseState);
 			continue;
 		}
-		const isDoubleSep = (ch === "&" && next === "&") || (ch === "|" && next === "|") || (ch === "|" && next === "&");
-		const isSingleBg = ch === "&" && next !== "&" && next !== ">" && text[i - 1] !== ">" && text[i - 1] !== "<";
-		if (ch === ";" || ch === "\n" || ch === "\r" || ch === "|" || isDoubleSep || isSingleBg) {
+		const prev = i > 0 ? text[i - 1] : "";
+		const isPipe = ch === "|" && prev !== ">";
+		const isDoubleSep = (ch === "&" && next === "&") || (isPipe && (next === "|" || next === "&"));
+		const isSingleBg = ch === "&" && next !== "&" && next !== ">" && prev !== ">" && prev !== "<";
+		if (ch === ";" || ch === "\n" || ch === "\r" || isPipe || isDoubleSep || isSingleBg) {
 			if (i > segStart) segments.push({ text: text.slice(segStart, i), start: baseOffset + segStart });
 			if (isDoubleSep) i++;
 			segStart = i + 1;
@@ -1341,7 +1343,12 @@ function findSubstClose(command, bodyStart, end, isBacktick, nest = 0, budget = 
 			markCaseWord(caseState);
 			continue;
 		}
-		if (/[;\n|&]/.test(ch)) {
+		const prevCh = j > bodyStart ? command[j - 1] : "";
+		const isPipe = ch === "|" && prevCh !== ">";
+		const isDoubleSep = (ch === "&" && nextCh === "&") || (isPipe && (nextCh === "|" || nextCh === "&"));
+		const isSingleBg = ch === "&" && nextCh !== "&" && nextCh !== ">" && prevCh !== ">" && prevCh !== "<";
+		if (ch === ";" || ch === "\n" || isPipe || isDoubleSep || isSingleBg) {
+			if (isDoubleSep) j++;
 			resetCaseCmdStart(caseState);
 			continue;
 		}
@@ -1549,12 +1556,12 @@ function findSuspiciousScriptMatches(command) {
 				appendMasked(ch);
 				continue;
 			}
-			const isPipe = ch === "|" && nextCh !== "|";
+			const prevCh = i > start ? command[i - 1] : "";
+			const isPipe = ch === "|" && prevCh !== ">" && nextCh !== "|";
 			const isPipeStderr = isPipe && nextCh === "&";
-			const isLogicalOr = ch === "|" && nextCh === "|";
+			const isLogicalOr = ch === "|" && prevCh !== ">" && nextCh === "|";
 			const isLogicalAnd = ch === "&" && nextCh === "&";
-			const isBackground =
-				ch === "&" && nextCh !== "&" && nextCh !== ">" && command[i - 1] !== ">" && command[i - 1] !== "<";
+			const isBackground = ch === "&" && nextCh !== "&" && nextCh !== ">" && prevCh !== ">" && prevCh !== "<";
 			const isSep =
 				ch === ";" || ch === "\n" || ch === "\r" || isPipe || isLogicalOr || isLogicalAnd || isBackground;
 			if (!isSep) {
@@ -1770,13 +1777,16 @@ function findQuotedOutputSpans(command) {
 				segHeadStart = i + 1;
 				segIsOutputCmd = null;
 				segUnquoted = "";
-			} else if ((ch === "&" && command[i + 1] === "&") || (ch === "|" && command[i + 1] === "|")) {
+			} else if (
+				(ch === "&" && command[i + 1] === "&") ||
+				(ch === "|" && (i === 0 || command[i - 1] !== ">") && command[i + 1] === "|")
+			) {
 				flushSeg(false);
 				segHeadStart = i + 2;
 				segIsOutputCmd = null;
 				segUnquoted = "";
 				i++;
-			} else if (ch === "|") {
+			} else if (ch === "|" && (i === 0 || command[i - 1] !== ">")) {
 				const isPipeStderr = command[i + 1] === "&";
 				flushSeg(isPipedToShellAt(command, i, isPipeStderr, segUnquoted));
 				if (isPipeStderr) i++;

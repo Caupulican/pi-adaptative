@@ -42,6 +42,16 @@ import {
 import { thirdPartyProtectedWritePaths } from "./lane-private-paths.ts";
 import type { LocalTestPermission, WorkerTestCaller } from "./local-test-permission.ts";
 import {
+	applyShellDeclBuiltin,
+	assignShellWalkState,
+	cloneShellWalkState,
+	initInlineShellState,
+	mergeNamerefs,
+	mergeShellWalkStates,
+	poisonShellWalkState,
+	type ShellWalkState,
+} from "./repo-tier-shell-decl.ts";
+import {
 	applyDirectoryChange,
 	applySetOptions,
 	applyShellAssignment,
@@ -56,23 +66,17 @@ import {
 	isDriveRelativePath,
 	isFullyAbsolutePath,
 	isTempOrScratchPath,
-	mergeShellVarMaps,
 	peelEnvPrefix,
 	peelInProcessBuiltinWrappers,
 	posixShellInlineScript,
 	quotePosixArg,
 	type ReadonlyShellVarMap,
 	resolveEnvDir,
-	SHELL_PREFIX_ASSIGN_RE,
-	SHELL_VAR_ASSIGN_RE,
-	type ShellVarMap,
-	setBinding,
+	resolveNamerefTarget,
 	splitShellPrefixTokens,
-	stripPosixLineContinuations,
 	toExpandedArg,
 	UNKNOWN_CWD,
 	unknownBinding,
-	unsetBinding,
 } from "./repo-tier-shell-vars.ts";
 import { createLocalTestExecutionChecker } from "./test-execution-guard.ts";
 
@@ -285,7 +289,9 @@ function detectGitHookBypass(
 					: arg.startsWith("--config-env=")
 						? arg.slice(13)
 						: undefined;
-		if (!cfg && GIT_GLOBAL_SKIP_OPTS.has(arg)) i++;
+		if (!cfg && GIT_GLOBAL_SKIP_OPTS.has(arg)) {
+			if (args[++i]?.maySplit) return `passes splitting argument to ${arg}`;
+		}
 		if (cfg && GIT_HOOKS_PATH_CFG_RE.test(cfg.trim())) return "overrides core.hooksPath via git config flag";
 	}
 	const envBypass = detectGitEnvHookBypass(shellVars, envCleared);
@@ -535,13 +541,6 @@ function classifyShellArgv(
 	}
 	return ops;
 }
-type ShellWalkState = {
-	cwd: string;
-	readonly vars: ShellVarMap;
-	physical?: boolean | "unknown";
-	envCleared?: boolean;
-	allexport?: boolean | "unknown";
-};
 function resolveGitShellAliasCwd(argv: readonly string[], curCwd: string, vars: ReadonlyShellVarMap): string {
 	if (vars.has("GIT_DIR") || vars.has("GIT_WORK_TREE")) return UNKNOWN_CWD;
 	let effDir = curCwd;
@@ -550,14 +549,23 @@ function resolveGitShellAliasCwd(argv: readonly string[], curCwd: string, vars: 
 		if (a === "-C") effDir = resolveEnvDir(effDir, argv[++i]);
 		else if (a.startsWith("-C") && a.length > 2) effDir = resolveEnvDir(effDir, a.slice(2));
 		else if (/^--(?:git-dir|work-tree)(?:=|$)/.test(a)) return UNKNOWN_CWD;
-		else if (a === "-c" || a === "--config-env" || a === "--namespace") i++;
+		else if (
+			a === "-c" ||
+			a === "--config-env" ||
+			a === "--namespace" ||
+			a === "--exec-path" ||
+			a === "--attr-source"
+		)
+			i++;
 	}
 	return effDir === UNKNOWN_CWD ? UNKNOWN_CWD : (findRepositoryGitDirectory(effDir, "readable")?.root ?? effDir);
 }
 const SINGLE_CHILD_WRAPPER_RE =
 	/^(?:command|sudo|doas|nice|nohup|timeout|stdbuf|time|exec|ionice|chrt|taskset|setsid|strace|ltrace|xargs)$/;
-const withQuotedTail = (body: string, tail: readonly string[]): string =>
-	tail.length > 0 ? `${body} ${tail.map(quotePosixArg).join(" ")}` : body;
+const withQuotedTail = (body: string, tail: readonly ExpandedShellArg[]): string =>
+	tail.length > 0
+		? `${body} ${tail.map((a) => (a.unresolved ? (a.maySplit ? "$?" : '"$?"') : quotePosixArg(a.value))).join(" ")}`
+		: body;
 function classifyEffectiveCommand(
 	seg: readonly (ExpandedShellArg | string)[],
 	cwd: string,
@@ -576,8 +584,14 @@ function classifyEffectiveCommand(
 	const curStrs = () => cur.map((a) => a.value);
 	const failUnclassified = (reason = "nested command could not be classified", op = curStrs().join(" ")) =>
 		ops.push({ class: "settings.authority", operation: op, reason: `${reason} (Tier 1)` });
-	const evalInline = (s: string, inlineCwd = curCwd, inlineVars = curVars, inlineCleared = curCleared) => {
-		const st: ShellWalkState = { cwd: inlineCwd, vars: new Map(inlineVars), envCleared: inlineCleared };
+	const evalInline = (
+		s: string,
+		inlineCwd = curCwd,
+		inlineVars = curVars,
+		inlineCleared = curCleared,
+		shell = "sh",
+	) => {
+		const st = initInlineShellState(inlineCwd, inlineVars, inlineCleared, shell);
 		const parsed = classifyPosixCommand(s, st, ctx, depth + 1);
 		if (parsed !== undefined) return parsed;
 		const lexed = depth + 1 > MAX_SHELL_COMPOUND_DEPTH ? undefined : lexShellCommand(s);
@@ -606,7 +620,7 @@ function classifyEffectiveCommand(
 		}
 		const sub = posixShellInlineScript(cur);
 		if (sub) {
-			if ("script" in sub) ops.push(...evalInline(sub.script));
+			if ("script" in sub) ops.push(...evalInline(sub.script, curCwd, curVars, curCleared, sub.shell));
 			if (sub.unresolved) failUnclassified("runs shell inline script with unresolved expansion");
 			break;
 		}
@@ -623,7 +637,10 @@ function classifyEffectiveCommand(
 					failUnclassified("git shell alias with positional parameter expansion");
 				else
 					ops.push(
-						...evalInline(withQuotedTail(alias.body, alias.rest), resolveGitShellAliasCwd(argv, curCwd, curVars)),
+						...evalInline(
+							withQuotedTail(alias.body, cur.slice(cur.length - alias.rest.length)),
+							resolveGitShellAliasCwd(argv, curCwd, curVars),
+						),
 					);
 				break;
 			}
@@ -632,7 +649,12 @@ function classifyEffectiveCommand(
 				break;
 			}
 			if (alias?.kind === "git") {
-				cur = ["git", ...alias.globals, ...alias.words, ...alias.rest].map(toExpandedArg);
+				cur = [
+					cur[0]!,
+					...cur.slice(1, 1 + alias.globals.length),
+					...alias.words.map(toExpandedArg),
+					...cur.slice(2 + alias.globals.length),
+				];
 				if (!seen.has(`${curCwd}\0${curStrs().join("\0")}`)) continue;
 				failUnclassified("cyclic git alias");
 			}
@@ -672,7 +694,13 @@ function classifyEffectiveCommand(
 				skipCounts.set(rawKey, skipped - 1);
 				continue;
 			}
-			const invArgs = inv.map(toExpandedArg);
+			const off = cur.length - inv.length;
+			const match = sameHead && off > 0 && inv.every((a, idx) => a === cur[off + idx]?.value);
+			if (match && cur.slice(0, off).some((a) => a.maySplit)) {
+				failUnclassified("wrapper option may split into executable arguments", inv.join(" "));
+				continue;
+			}
+			const invArgs = match ? cur.slice(off) : inv.map(toExpandedArg);
 			const ep = peelEnvPrefix(invArgs, curVars, curCwd, curCleared);
 			if (ep && "unreadable" in ep) {
 				skipChildren(argvExecutions(inv).invocations.slice(1));
@@ -690,7 +718,8 @@ function classifyEffectiveCommand(
 			const recurse = Boolean(ep) || effTool === "git" || SINGLE_CHILD_WRAPPER_RE.test(effTool);
 			if (childSub) {
 				skipChildren(argvExecutions(inv).invocations.slice(1));
-				if ("script" in childSub) ops.push(...evalInline(childSub.script, effCwd, effVars, effCleared));
+				if ("script" in childSub)
+					ops.push(...evalInline(childSub.script, effCwd, effVars, effCleared, childSub.shell));
 				if (childSub.unresolved)
 					failUnclassified("runs shell inline script with unresolved expansion", inv.join(" "));
 			} else if (recurse) {
@@ -715,18 +744,11 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 	const tokens = tokenizeShellCommand(stripped.text, "posix", { compound: true });
 	if (!tokens) return undefined;
 	const ops: EdgeOperation[] = [];
-	const clone = (c: ShellWalkState): ShellWalkState => ({
-		cwd: c.cwd,
-		vars: new Map(c.vars),
-		physical: c.physical,
-		envCleared: c.envCleared,
-		allexport: c.allexport,
-	});
 	const inspectToken = (token: ShellToken | undefined, localState: ShellWalkState): void => {
 		if (!token?.expansions?.length) return;
 		for (const script of extractNestedExpansionScripts(token.expansions).scripts) {
 			if (budget.visits > MAX_COMPOUND_VISITS) return;
-			const ns = clone(localState);
+			const ns = cloneShellWalkState(localState);
 			const nestedOps = classifyPosixCommand(script, ns, ctx, d + 1);
 			if (nestedOps) ops.push(...nestedOps);
 			else {
@@ -751,15 +773,10 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 			for (const p of prefix) applyShellAssignment(p.name, p.value, ts, scratchDirs, touched, p.rawValue, p.append);
 			return;
 		}
-		const poisonAll = () => {
-			ts.vars.set("*", unknownBinding("unknown"));
-			for (const k of ts.vars.keys()) [ts.vars.set(k, unknownBinding("unknown")), touched?.add(k)];
-			touched?.add("*");
-		};
 		const peeled = peelInProcessBuiltinWrappers(expandedSeg);
 		if (peeled.kind === "noop") return;
 		if (peeled.kind === "unresolved") {
-			poisonAll();
+			poisonShellWalkState(ts, touched);
 			ops.push({
 				class: "settings.authority",
 				operation: expandedSeg.map((a) => a.value).join(" "),
@@ -770,106 +787,20 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 		const args = peeled.args;
 		const cmdName = commandBasename(args[0]!.value);
 		if (cmdName === "eval" || cmdName === "." || cmdName === "source") {
-			poisonAll();
+			poisonShellWalkState(ts, touched);
 			[ts.cwd, ts.physical, ts.allexport] = [UNKNOWN_CWD, "unknown", "unknown"];
 		}
-		let [sawF, sawV, sawN, sawP, readVar, declExport, declTransform] = [
-			false,
-			false,
-			false,
-			false,
-			false,
-			undefined as boolean | undefined,
-			false,
-		];
-		const drop = (arg: ExpandedShellArg, flagLen = 0) => {
-			if (cmdName === "read") readVar = true;
-			if (arg.unresolved) return poisonAll();
-			const resolved = flagLen > 0 ? arg.value.slice(flagLen) : arg.value;
-			if (!/^[A-Za-z_]\w*(?:\[[^\]]*\])?$/u.test(resolved)) {
-				if (arg.expanded) poisonAll();
-				return;
-			}
-			const name = resolved.replace(/\[.*$/u, "");
-			if (cmdName !== "unset" || resolved.includes("["))
-				ts.vars.set(name, unknownBinding(ts.vars.get(name)?.exported ?? "unknown"));
-			else ts.vars.set(name, unsetBinding(false));
-			touched?.add(name);
-		};
-		const markExport = (name: string, exported: boolean) => {
-			const prev = ts.vars.get(name);
-			if (prev?.kind === "set") ts.vars.set(name, setBinding(prev.value, exported));
-			else if (prev?.kind === "unset") ts.vars.set(name, unsetBinding(exported));
-			else ts.vars.set(name, unknownBinding(exported));
-			touched?.add(name);
-		};
-		const assignDecl = (name: string, val: string, raw: string | undefined, append: boolean, exp?: boolean) =>
-			applyShellAssignment(name, val, ts, scratchDirs, touched, raw, append, ts.vars, exp);
-		const isDecl = /^(?:export|declare|typeset|local|readonly)$/u.test(cmdName);
-		if (isDecl || cmdName === "unset" || cmdName === "read" || cmdName === "printf") {
-			const redecl = /^(?:declare|local|typeset)$/u.test(cmdName);
-			if (cmdName === "export") declExport = true;
-			for (let j = 1, end = false; j < args.length; j++) {
-				const arg = args[j]!;
-				const a = arg.value;
-				const pv = cmdName === "printf" && !end && a.startsWith("-v");
-				if (!end && a === "--") end = true;
-				else if (pv && a.length === 2 && args[j + 1]) drop(args[++j]!);
-				else if (pv && a.length > 2) drop(arg, 2);
-				else if (cmdName === "printf") {
-					if (end) break;
-				} else if (!end && cmdName === "read" && a.startsWith("-") && a.length > 1) {
-					if (arg.unresolved) poisonAll();
-					for (let k = 1; k < a.length; k++) {
-						const ch = a[k]!;
-						if (ch === "a" || "dinNptu".includes(ch)) {
-							if (ch === "a" && a.slice(k + 1)) drop(arg, k + 1);
-							else if (ch === "a" && args[j + 1]) drop(args[++j]!);
-							else if (ch !== "a" && k + 1 === a.length) j++;
-							break;
-						}
-					}
-				} else if (!end && isDecl && /^[+-][A-Za-z]+$/.test(a) && !arg.unresolved) {
-					if (cmdName === "export")
-						[sawN, sawF, sawP] = [sawN || a.includes("n"), sawF || a.includes("f"), sawP || a.includes("p")];
-					if (redecl && a.includes("x")) declExport = a[0] === "-";
-					if (redecl && a.includes("n")) poisonAll();
-					if (/[ilunAa]/.test(a)) declTransform = true;
-				} else if (!end && a.startsWith("-")) {
-					if (arg.unresolved) poisonAll();
-					else if (cmdName === "unset") [sawF, sawV] = [sawF || a.includes("f"), sawV || a.includes("v")];
-				} else if (isDecl) {
-					if (cmdName === "export" && (sawF || sawP)) continue;
-					const effExport = cmdName === "export" ? !sawN : declExport;
-					const rawAssign =
-						arg.raw !== undefined ? SHELL_PREFIX_ASSIGN_RE.exec(stripPosixLineContinuations(arg.raw)) : null;
-					if (arg.unresolved) {
-						if (rawAssign && !arg.maySplit && allowUnset) {
-							if (rawAssign[2] === "+") drop({ ...arg, value: rawAssign[1]!, unresolved: false });
-							else assignDecl(rawAssign[1]!, rawAssign[3]!, rawAssign[3], false, effExport);
-						} else poisonAll();
-						continue;
-					}
-					const m = SHELL_VAR_ASSIGN_RE.exec(a);
-					if (m && allowUnset && !declTransform && (!arg.expanded || rawAssign)) {
-						if (rawAssign && rawAssign[2] === "+") assignDecl(m[1]!, m[2]!, rawAssign[3], true, effExport);
-						else if (arg.raw !== undefined && !rawAssign) drop({ ...arg, value: m[1]! });
-						else assignDecl(m[1]!, m[2]!, rawAssign?.[3], false, effExport);
-					} else if (m || /^[A-Za-z_]\w*\+=/u.test(a)) {
-						const target = a.replace(/\+?=.*/su, "");
-						if (/^[A-Za-z_]\w*(?:\[[^\]]*\])?$/u.test(target)) drop({ ...arg, value: target });
-						else if (arg.expanded) poisonAll();
-					} else if (/^[A-Za-z_]\w*$/u.test(a)) {
-						if (effExport !== undefined && !declTransform) markExport(a, effExport);
-						else if (redecl || (cmdName === "export" && a === "CDPATH")) drop(arg);
-					}
-				} else if (cmdName !== "unset" || (!(sawF && sawV) && !sawF)) drop(arg);
-			}
-			if (cmdName === "read" && !readVar) drop(toExpandedArg("REPLY"));
+		if (/^(?:export|declare|typeset|local|readonly|unset|read|printf)$/u.test(cmdName)) {
+			applyShellDeclBuiltin(cmdName, args, ts, scratchDirs, touched, allowUnset);
 			return;
 		}
 		if (applySetOptions(args, ts)) return;
-		const envOpts = (exportedOnly: boolean) => ({ exportedOnly, envCleared: ts.envCleared });
+		const envOpts = (exportedOnly: boolean) => ({
+			exportedOnly,
+			envCleared: ts.envCleared,
+			namerefs: ts.namerefs,
+			transformed: ts.transformed,
+		});
 		const inProcVars = buildCommandEnvVars(prefix, ts.cwd, ts.vars, scratchDirs, envOpts(false));
 		const nextDir = applyDirectoryChange(args, ts.cwd, inProcVars, ts.physical ?? false, ts.envCleared);
 		if (nextDir !== undefined) ts.cwd = nextDir;
@@ -886,20 +817,13 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 		}
 		const lexed = lexShellCommand(cmd);
 		if (!lexed.ok) return ops.length > 0 ? ops : undefined;
-		const fb = clone(st);
+		const fb = cloneShellWalkState(st);
 		for (const rawSeg of lexed.segments) {
 			if (!spendBudget(budget, ops)) break;
 			handleSimple(rawSeg, fb, undefined, false);
 		}
 		return ops;
 	}
-	const mergeStates = (a: ShellWalkState, b: ShellWalkState, touched?: Set<string>): ShellWalkState => ({
-		cwd: a.cwd === b.cwd ? a.cwd : UNKNOWN_CWD,
-		physical: a.physical === b.physical ? a.physical : "unknown",
-		envCleared: a.envCleared === b.envCleared ? a.envCleared : false,
-		allexport: a.allexport === b.allexport ? a.allexport : "unknown",
-		vars: mergeShellVarMaps(a.vars, b.vars, touched),
-	});
 	const execNode = (node: ShellCompoundNode, cur: ShellWalkState, touched?: Set<string>): boolean => {
 		if (!spendBudget(budget, ops)) {
 			[cur.cwd, cur.physical, cur.allexport] = [UNKNOWN_CWD, "unknown", "unknown"];
@@ -910,19 +834,32 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 			for (const w of node.words) inspectToken(w, cur);
 			handleSimple(node.words, cur, touched, true);
 		} else if (node.kind === "group") {
-			walkNodes(node.body, node.subshell ? clone(cur) : cur, node.subshell ? undefined : touched);
+			walkNodes(node.body, node.subshell ? cloneShellWalkState(cur) : cur, node.subshell ? undefined : touched);
 		} else if (node.kind === "if" || node.kind === "case" || node.kind === "loop") {
 			const bt = new Set<string>(node.kind === "loop" && node.variable ? [node.variable.value] : []);
 			let [nextCwd, nextPhysical, nextAllexport] = [cur.cwd, cur.physical, cur.allexport];
+			let nextNamerefs = new Map(cur.namerefs);
+			const nextTransformed = new Set(cur.transformed);
 			const dropVars = (s: ShellWalkState) => {
-				for (const n of bt) s.vars.set(n, unknownBinding("unknown"));
+				if (bt.has("*")) return poisonShellWalkState(s);
+				for (const n of [...bt]) {
+					const ref = resolveNamerefTarget(s.namerefs, n);
+					if (ref.poisonAll) return poisonShellWalkState(s);
+					s.vars.set(n, unknownBinding("unknown"));
+					if (ref.isRef) {
+						s.vars.set(ref.target, unknownBinding("unknown"));
+						bt.add(ref.target);
+					}
+				}
 			};
 			const run = (list: readonly ShellCompoundNode[], base: ShellWalkState) => {
-				const st = clone(base);
+				const st = cloneShellWalkState(base);
 				walkNodes(list, st, bt);
 				if (st.cwd !== cur.cwd) nextCwd = UNKNOWN_CWD;
 				if (st.physical !== cur.physical) nextPhysical = "unknown";
 				if (st.allexport !== cur.allexport) nextAllexport = "unknown";
+				nextNamerefs = mergeNamerefs(nextNamerefs, st.namerefs);
+				for (const k of st.transformed) nextTransformed.add(k);
 				return st;
 			};
 			if (node.kind === "if")
@@ -932,12 +869,24 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 				}
 			else if (node.kind === "loop") {
 				run(node.body, run(node.condition, cur));
-				const changed = nextCwd !== cur.cwd || nextPhysical !== cur.physical || nextAllexport !== cur.allexport;
-				const newTaint = changed || [...bt].some((n) => cur.vars.get(n)?.kind !== "unknown");
+				const namerefChanged =
+					nextNamerefs.size !== cur.namerefs.size || [...nextNamerefs].some(([k, v]) => cur.namerefs.get(k) !== v);
+				const transformChanged =
+					nextTransformed.size !== cur.transformed.size ||
+					[...nextTransformed].some((k) => !cur.transformed.has(k));
+				const changed =
+					nextCwd !== cur.cwd ||
+					nextPhysical !== cur.physical ||
+					nextAllexport !== cur.allexport ||
+					namerefChanged ||
+					transformChanged;
+				const newTaint = changed || [...bt].some((n) => n === "*" || cur.vars.get(n)?.kind !== "unknown");
 				if (budget.visits <= MAX_COMPOUND_VISITS && newTaint) {
 					const it: ShellWalkState = {
 						cwd: nextCwd,
 						vars: new Map(cur.vars),
+						namerefs: new Map(nextNamerefs),
+						transformed: new Set(nextTransformed),
 						physical: nextPhysical,
 						envCleared: cur.envCleared,
 						allexport: nextAllexport,
@@ -947,24 +896,22 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 				}
 			} else for (const list of node.lists) run(list, cur);
 			[cur.cwd, cur.physical, cur.allexport] = [nextCwd, nextPhysical, nextAllexport];
+			cur.namerefs.clear();
+			for (const [k, v] of nextNamerefs) cur.namerefs.set(k, v);
+			for (const k of nextTransformed) cur.transformed.add(k);
 			dropVars(cur);
 			for (const name of bt) touched?.add(name);
 		}
 		return true;
 	};
-	const assignState = (dst: ShellWalkState, src: ShellWalkState) => {
-		[dst.cwd, dst.physical, dst.envCleared, dst.allexport] = [src.cwd, src.physical, src.envCleared, src.allexport];
-		dst.vars.clear();
-		for (const [k, v] of src.vars) dst.vars.set(k, v);
-	};
 	const execPipeline = (stages: readonly ShellCompoundNode[], target: ShellWalkState, touched?: Set<string>) => {
 		if (stages.length === 1) return execNode(stages[0]!, target, touched);
 		let last = target;
 		for (const s of stages) {
-			last = clone(target);
+			last = cloneShellWalkState(target);
 			if (!execNode(s, last)) return false;
 		}
-		assignState(target, mergeStates(target, last, touched));
+		assignShellWalkState(target, mergeShellWalkStates(target, last, touched));
 		return true;
 	};
 	const walkNodes = (nodes: readonly ShellCompoundNode[], cur: ShellWalkState, touched?: Set<string>): void => {
@@ -976,28 +923,28 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 		let [andSt, orSt] = [undefined as ShellWalkState | undefined, undefined as ShellWalkState | undefined];
 		const flush = () => {
 			if (!andSt || !orSt) return;
-			assignState(cur, mergeStates(andSt, orSt, touched));
+			assignShellWalkState(cur, mergeShellWalkStates(andSt, orSt, touched));
 			[andSt, orSt] = [undefined, undefined];
 		};
 		for (let i = 0; i < pipes.length; i++) {
 			const pipe = pipes[i]!;
 			if (pipe.listOp === "&&" || pipe.listOp === "||") {
-				andSt ??= clone(cur);
-				orSt ??= clone(cur);
+				andSt ??= cloneShellWalkState(cur);
+				orSt ??= cloneShellWalkState(cur);
 				const isAnd = pipe.listOp === "&&";
 				const target = isAnd ? andSt : orSt;
-				const skipped = clone(target);
+				const skipped = cloneShellWalkState(target);
 				if (!execPipeline(pipe.stages, target, touched)) {
 					[cur.cwd, cur.physical] = [UNKNOWN_CWD, "unknown"];
 					return;
 				}
-				const joined = mergeStates(skipped, target, touched);
-				if (isAnd) orSt = mergeStates(orSt, joined, touched);
-				else andSt = mergeStates(andSt, joined, touched);
+				const joined = mergeShellWalkStates(skipped, target, touched);
+				if (isAnd) orSt = mergeShellWalkStates(orSt, joined, touched);
+				else andSt = mergeShellWalkStates(andSt, joined, touched);
 			} else {
 				flush();
 				if (!execPipeline(pipe.stages, cur, touched)) return;
-				if (pipes[i + 1]?.listOp) [andSt, orSt] = [clone(cur), clone(cur)];
+				if (pipes[i + 1]?.listOp) [andSt, orSt] = [cloneShellWalkState(cur), cloneShellWalkState(cur)];
 			}
 		}
 		flush();
@@ -1007,13 +954,7 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 }
 function applySimpleLexedSegments(segs: readonly (readonly string[])[], st: ShellWalkState, ctx: WalkCtx, depth = 0) {
 	const ops: EdgeOperation[] = [];
-	const lexState: ShellWalkState = {
-		cwd: st.cwd,
-		vars: new Map(st.vars),
-		physical: st.physical,
-		envCleared: st.envCleared,
-		allexport: st.allexport,
-	};
+	const lexState = cloneShellWalkState(st);
 	for (const rawSeg of segs) {
 		if (!spendBudget(ctx.budget, ops)) break;
 		const { prefix, seg: rawTail } = splitShellPrefixTokens(rawSeg);
@@ -1037,11 +978,16 @@ function applySimpleLexedSegments(segs: readonly (readonly string[])[], st: Shel
 		const args = peeled.args;
 		const cmdName = commandBasename(args[0]!.value);
 		if (cmdName === "eval" || cmdName === "." || cmdName === "source") {
-			lexState.vars.set("*", unknownBinding("unknown"));
+			poisonShellWalkState(lexState);
 			[lexState.cwd, lexState.physical, lexState.allexport] = [UNKNOWN_CWD, "unknown", "unknown"];
 		}
 		if (applySetOptions(args, lexState)) continue;
-		const envOpts = (exportedOnly: boolean) => ({ exportedOnly, envCleared: lexState.envCleared });
+		const envOpts = (exportedOnly: boolean) => ({
+			exportedOnly,
+			envCleared: lexState.envCleared,
+			namerefs: lexState.namerefs,
+			transformed: lexState.transformed,
+		});
 		const inProcVars = buildCommandEnvVars(prefix, lexState.cwd, lexState.vars, ctx.scratchDirs, envOpts(false));
 		const nextDir = applyDirectoryChange(
 			args,
@@ -1086,7 +1032,7 @@ export function classifyTier1BoundaryOperations(input: {
 	const scratchDirs = input.scratchDirs ?? [];
 	const ctx: WalkCtx = { scopeCwd: input.scopeCwd, repoTier: input.repoTier, scratchDirs, budget: { visits: 0 } };
 	const cmd = typeof args.command === "string" ? args.command : undefined;
-	const init: ShellWalkState = { cwd: input.cwd, vars: new Map() };
+	const init: ShellWalkState = { cwd: input.cwd, vars: new Map(), namerefs: new Map(), transformed: new Set() };
 	if ((name === "bash" || name === "shell") && cmd !== undefined) {
 		const compoundOps = classifyPosixCommand(cmd, init, ctx, 0);
 		if (compoundOps !== undefined) return compoundOps;

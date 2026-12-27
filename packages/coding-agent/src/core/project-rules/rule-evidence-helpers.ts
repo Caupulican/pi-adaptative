@@ -674,78 +674,72 @@ export const filterDiffForScope = (
 	return matching.map((s) => s.lines.join("\n")).join("\n");
 };
 
-const YAML_HEADER_LINE_RE = /^(?:[ \t]*(?:#|-|\?|[\]{},:]|"|')|[ \t]+|["']?[A-Za-z0-9_.-]+["']?[ \t]*:)/;
+const YAML_HEADER_LINE_RE = /^(?:[ \t]*(?:#|-|\?|[\]{},:])|[ \t]+|["']?[A-Za-z0-9_.-]+["']?[ \t]*:)/;
 const YAML_PROP = "(?:&[^\\s,[\\]{}]+|!<[^>\\s]+>|![^<\\s,[\\]{}][^\\s,[\\]{}]*|!)";
 const YAML_BLOCK_SCALAR_HEAD = "[|>](?:[+-]?\\d*|\\d+[+-]?)(?:[ \\t]+#.*|[ \\t]*)$";
-const YAML_LEADING_PROP_RE = new RegExp(`^${YAML_PROP}[ \\t]+`);
+const YAML_SKIP_PREFIX_RE = new RegExp(`^[ \\t]*(?:${YAML_PROP}[ \\t]+)*`);
 const YAML_BLOCK_SCALAR_TAIL_RE = new RegExp(`^[ \\t]*(?:${YAML_PROP}[ \\t]+)*${YAML_BLOCK_SCALAR_HEAD}`);
 const YAML_PENDING_TAIL_RE = new RegExp(
 	`^(?:[ \\t]*${YAML_PROP}(?:[ \\t]+${YAML_PROP})*(?:[ \\t]+#.*|[ \\t]*)|[ \\t]+#.*|[ \\t]*)$`,
 );
 const UNTERMINATED_FENCE_RE = /^ {0,3}(?:```|~~~)/;
 const UNTERMINATED_SCOPE_KEY_RE = /(?:^|[{,\s])["']?(?:paths|globs)["']?[ \t]*:/im;
-
-function yamlHeaderValueKind(line: string): "block" | "pending" | "value" | undefined {
-	let i = 0;
-	const skipWs = () => {
-		while (i < line.length && (line[i] === " " || line[i] === "\t")) i++;
-	};
-	skipWs();
-	if (i >= line.length || line[i] === "#") return undefined;
-	if ((line[i] === "-" || line[i] === "?") && (i + 1 === line.length || line[i + 1] === " " || line[i + 1] === "\t")) {
-		i++;
-		const tail = line.slice(i);
-		if (YAML_BLOCK_SCALAR_TAIL_RE.test(tail)) return "block";
-		if (YAML_PENDING_TAIL_RE.test(tail)) return "pending";
-		skipWs();
-	}
-	while (true) {
-		const prop = YAML_LEADING_PROP_RE.exec(line.slice(i));
-		if (!prop) break;
-		i += prop[0].length;
-	}
-	if (i >= line.length || line[i] === "#") return undefined;
-	let colon = -1;
-	const ch = line[i];
-	if (ch === ":" && (i + 1 === line.length || line[i + 1] === " " || line[i + 1] === "\t")) {
-		colon = i;
-	} else if (ch === '"') {
-		for (i++; i < line.length; i++) {
-			if (line[i] === "\\") i++;
-			else if (line[i] === '"') {
-				i++;
-				break;
-			}
-		}
-		skipWs();
-		if (line[i] === ":" && (i + 1 === line.length || line[i + 1] === " " || line[i + 1] === "\t")) colon = i;
-	} else if (ch === "'") {
-		for (i++; i < line.length; i++) {
-			if (line[i] === "'") {
-				if (line[i + 1] === "'") i++;
-				else {
-					i++;
-					break;
-				}
-			}
-		}
-		skipWs();
-		if (line[i] === ":" && (i + 1 === line.length || line[i + 1] === " " || line[i + 1] === "\t")) colon = i;
-	} else {
-		for (; i < line.length; i++) {
-			const c = line[i];
-			if (c === ":" && (i + 1 === line.length || line[i + 1] === " " || line[i + 1] === "\t")) {
-				colon = i;
-				break;
-			}
-			if (c === "#" && i > 0 && (line[i - 1] === " " || line[i - 1] === "\t")) break;
+type YamlTailKind = "block" | "pending" | "value" | '"' | "'";
+const isYamlEnd = (c: string | undefined) => !c || c === " " || c === "\t";
+const isYamlColon = (s: string, i: number) => s[i] === ":" && isYamlEnd(s[i + 1]);
+const skipYamlWs = (s: string, i: number) => i + /^[ \t]*/.exec(s.slice(i))![0].length;
+const skipYamlProps = (s: string, i: number) => i + YAML_SKIP_PREFIX_RE.exec(s.slice(i))![0].length;
+function scanYamlQuoted(line: string, start: number, quote: '"' | "'"): number {
+	for (let i = start; i < line.length; i++) {
+		const c = line[i];
+		if (c === "\\" && quote === '"') i++;
+		else if (c === quote) {
+			if (quote === "'" && line[i + 1] === "'") i++;
+			else return i + 1;
 		}
 	}
-	if (colon === -1) return undefined;
-	const tail = line.slice(colon + 1);
-	return YAML_BLOCK_SCALAR_TAIL_RE.test(tail) ? "block" : YAML_PENDING_TAIL_RE.test(tail) ? "pending" : "value";
+	return -1;
 }
-
+function yamlTailKind(tail: string): YamlTailKind {
+	if (YAML_BLOCK_SCALAR_TAIL_RE.test(tail)) return "block";
+	if (YAML_PENDING_TAIL_RE.test(tail)) return "pending";
+	const i = skipYamlProps(tail, 0);
+	const ch = tail[i];
+	return ch === '"' || ch === "'" ? (scanYamlQuoted(tail, i + 1, ch) === -1 ? ch : "value") : "value";
+}
+function closesYamlQuotedKey(lines: readonly string[], from: number, limit: number, quote: '"' | "'"): boolean {
+	for (let j = from; j < limit; j++) {
+		const c = scanYamlQuoted(lines[j]!, 0, quote);
+		if (c !== -1) return isYamlColon(lines[j]!, skipYamlWs(lines[j]!, c));
+	}
+	return false;
+}
+function yamlHeaderValueKind(lines: readonly string[], idx: number, limit: number) {
+	const line = lines[idx]!;
+	let i = skipYamlWs(line, 0);
+	if (i >= line.length || line[i] === "#") return undefined;
+	const isSeq = (line[i] === "-" || line[i] === "?") && isYamlEnd(line[i + 1]);
+	if (isSeq) {
+		const tail = line.slice(i + 1);
+		if (YAML_BLOCK_SCALAR_TAIL_RE.test(tail) || YAML_PENDING_TAIL_RE.test(tail)) return yamlTailKind(tail);
+		i = skipYamlWs(line, i + 1);
+	}
+	i = skipYamlProps(line, i);
+	if (i >= line.length || line[i] === "#") return undefined;
+	const ch = line[i];
+	if (isYamlColon(line, i)) return yamlTailKind(line.slice(i + 1));
+	if (ch === '"' || ch === "'") {
+		const c = scanYamlQuoted(line, i + 1, ch);
+		if (c === -1) return closesYamlQuotedKey(lines, idx + 1, limit, ch) ? `k${ch}` : isSeq ? ch : undefined;
+		const after = skipYamlWs(line, c);
+		return isYamlColon(line, after) ? yamlTailKind(line.slice(after + 1)) : isSeq ? "value" : undefined;
+	}
+	for (; i < line.length; i++) {
+		if (isYamlColon(line, i)) return yamlTailKind(line.slice(i + 1));
+		if (line[i] === "#" && (line[i - 1] === " " || line[i - 1] === "\t")) break;
+	}
+	return undefined;
+}
 function unterminatedHeaderSlice(body: string): { slice: string; exhausted: boolean } {
 	const charTruncated = body.length > 8192;
 	const lines = body.slice(0, 8192).split("\n");
@@ -754,50 +748,58 @@ function unterminatedHeaderSlice(body: string): { slice: string; exhausted: bool
 	let bounded = false;
 	let blockScalarIndent: number | undefined;
 	let pendingValueIndent: number | undefined;
+	let openQuote: '"' | "'" | undefined;
+	let openQuoteKeyIndent: number | undefined;
 	const kept: string[] = [];
 	for (let i = 0; i < limit; i++) {
 		const line = lines[i]!;
-		const isClippedLastLine = charTruncated && i === lines.length - 1;
+		const clipped = charTruncated && i === lines.length - 1;
 		const isBlank = line.trim().length === 0;
 		const leadingSpaces = /^ */.exec(line)![0].length;
-		if (blockScalarIndent !== undefined) {
-			if (isBlank || leadingSpaces > blockScalarIndent) {
-				sawBlank = isBlank;
-				kept.push(line);
-				continue;
+		if (openQuote !== undefined) {
+			const close = scanYamlQuoted(line, 0, openQuote);
+			if (close !== -1) {
+				const keyIndent = openQuoteKeyIndent;
+				const after = keyIndent === undefined ? -1 : skipYamlWs(line, close);
+				openQuote = openQuoteKeyIndent = undefined;
+				if (keyIndent !== undefined && isYamlColon(line, after)) {
+					const tk = yamlTailKind(line.slice(after + 1));
+					if (tk === "block") blockScalarIndent = keyIndent;
+					else if (tk === "pending") pendingValueIndent = keyIndent;
+					else if (tk === '"' || tk === "'") openQuote = tk;
+				}
 			}
+		} else if (
+			(blockScalarIndent !== undefined && (isBlank || leadingSpaces > blockScalarIndent)) ||
+			(pendingValueIndent !== undefined && (isBlank || line.trimStart().startsWith("#")))
+		) {
+			// Inside an indented block scalar, or blank/comment before a pending YAML value.
+		} else {
 			blockScalarIndent = undefined;
-		}
-		if (pendingValueIndent !== undefined) {
-			if (isBlank || line.trimStart().startsWith("#")) {
-				sawBlank = isBlank;
-				kept.push(line);
-				continue;
-			}
-			if (!isClippedLastLine && leadingSpaces > pendingValueIndent) {
-				if (YAML_BLOCK_SCALAR_TAIL_RE.test(line)) {
-					blockScalarIndent = pendingValueIndent;
-					pendingValueIndent = undefined;
-					sawBlank = false;
-					kept.push(line);
-					continue;
-				}
-				if (YAML_PENDING_TAIL_RE.test(line)) {
+			if (pendingValueIndent !== undefined) {
+				const pk = !clipped && leadingSpaces > pendingValueIndent ? yamlTailKind(line) : "value";
+				if (pk === "block") blockScalarIndent = pendingValueIndent;
+				else if (pk === '"' || pk === "'") openQuote = pk;
+				if (pk !== "pending") pendingValueIndent = undefined;
+				if (pk !== "value") {
 					sawBlank = false;
 					kept.push(line);
 					continue;
 				}
 			}
-			pendingValueIndent = undefined;
+			const kind = !clipped && !isBlank ? yamlHeaderValueKind(lines, i, limit) : undefined;
+			const isProse = sawBlank && !isBlank && !/^[ \t]/.test(line) && !kind && !YAML_HEADER_LINE_RE.test(line);
+			if (!clipped && (UNTERMINATED_FENCE_RE.test(line) || isProse)) {
+				bounded = true;
+				break;
+			}
+			if (kind === "block") blockScalarIndent = leadingSpaces;
+			else if (kind === "pending") pendingValueIndent = leadingSpaces;
+			else if (kind === '"' || kind === "'" || kind === 'k"' || kind === "k'") {
+				openQuote = kind.at(-1) as '"' | "'";
+				openQuoteKeyIndent = kind.startsWith("k") ? leadingSpaces : undefined;
+			}
 		}
-		const kind = !isClippedLastLine && !isBlank ? yamlHeaderValueKind(line) : undefined;
-		const isProse = sawBlank && !isBlank && !/^[ \t]/.test(line) && !kind && !YAML_HEADER_LINE_RE.test(line);
-		if (!isClippedLastLine && (UNTERMINATED_FENCE_RE.test(line) || isProse)) {
-			bounded = true;
-			break;
-		}
-		if (kind === "block") blockScalarIndent = leadingSpaces;
-		else if (kind === "pending") pendingValueIndent = leadingSpaces;
 		sawBlank = isBlank;
 		kept.push(line);
 	}

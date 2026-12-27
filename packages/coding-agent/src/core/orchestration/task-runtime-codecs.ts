@@ -211,7 +211,6 @@ export function projectionFromSnapshot(projection: JsonObject, throughOrdinal: n
 	projectionSerializedBytes(normalized);
 	return normalized;
 }
-
 function dispatchTurnOrigin(value: unknown, label: string): TurnOriginRecord {
 	const origin = parseTurnOriginRecord(value);
 	if (!origin) throw new DurableTaskRuntimeError(`${label}.turnOrigin is invalid.`);
@@ -227,7 +226,6 @@ export function admittedTurnOriginFromValue(value: unknown, label: string): Turn
 
 /** A filesystem path in a dispatch record (a worktree lane's directory); longer than an identifier. */
 const MAX_DISPATCH_PATH_LENGTH = 4_096;
-
 function optionalDispatchIdentifier(value: unknown, label: string, maxLength?: number): string | undefined {
 	return value === undefined ? undefined : dispatchIdentifier(value, label, maxLength);
 }
@@ -245,7 +243,6 @@ function optionalIdentifiers<K extends string>(
 	}
 	return fields;
 }
-
 function dispatchInstructions(value: unknown, label: string): string {
 	try {
 		return string(decodeWorkerBrief(value, MAX_ORCHESTRATION_DISPATCH_INSTRUCTIONS_LENGTH), label);
@@ -253,7 +250,6 @@ function dispatchInstructions(value: unknown, label: string): string {
 		throw new DurableTaskRuntimeError(`${label}: ${error instanceof Error ? error.message : String(error)}`);
 	}
 }
-
 function retainedDescription(value: unknown, label: string, maximum = MAX_ORCHESTRATION_DESCRIPTION_LENGTH): string {
 	const description = string(value, label).trim();
 	if (!description) throw new DurableTaskRuntimeError(`${label} is required.`);
@@ -262,7 +258,6 @@ function retainedDescription(value: unknown, label: string, maximum = MAX_ORCHES
 	}
 	return description;
 }
-
 function retainedWorkerResultSummary(value: unknown, label: string): string {
 	const summary = string(value, label).trim();
 	if (!summary) throw new DurableTaskRuntimeError(`${label} is required.`);
@@ -286,7 +281,6 @@ export function validateTaskDependencyIds(
 	assertTaskDependencies(tasks, objectiveId, dependencyIds);
 	return dependencyIds;
 }
-
 function assertTaskDependencies(
 	tasks: TaskRuntimeProjection["tasks"],
 	objectiveId: string,
@@ -304,7 +298,6 @@ function assertTaskDependencies(
 		}
 	}
 }
-
 function dispatchAttachments(dispatch: Record<string, unknown>, label: string) {
 	try {
 		const subscriptions =
@@ -423,12 +416,10 @@ export function objectiveFromPayload(payload: JsonObject): ObjectiveContract {
 export function evidenceFromPayload(payload: JsonObject): EvidenceContract {
 	return evidenceFromValue(payload.evidence, "evidence");
 }
-
 function readSchemaVersion(value: unknown, label: string): typeof ORCHESTRATION_SCHEMA_VERSION {
 	if (value !== ORCHESTRATION_SCHEMA_VERSION) throw new DurableTaskRuntimeError(`${label}.schemaVersion is invalid.`);
 	return value;
 }
-
 function objectiveFromValue(value: unknown, label: string): ObjectiveContract {
 	const objective = exactRecord(value, label, [
 		"schemaVersion",
@@ -484,11 +475,9 @@ function objectiveFromValue(value: unknown, label: string): ObjectiveContract {
 		updatedAt: isoDate(objective.updatedAt, `${label}.updatedAt`),
 	};
 }
-
 function metadataField(value: unknown, label: string): { metadata?: JsonObject } {
 	return value === undefined ? {} : { metadata: structuredClone(record(value, `${label}.metadata`)) as JsonObject };
 }
-
 function evidenceFromValue(value: unknown, label: string): EvidenceContract {
 	const evidence = exactRecord(value, label, [
 		"evidenceId",
@@ -512,7 +501,6 @@ function evidenceFromValue(value: unknown, label: string): EvidenceContract {
 		...metadataField(evidence.metadata, label),
 	};
 }
-
 function objectiveRuntimeStateFromValue(value: unknown, label: string): ObjectiveRuntimeState {
 	const state = exactRecord(value, label, ["objective", "taskIds", "evidence", "goalSource"]);
 	const objective = objectiveFromValue(state.objective, `${label}.objective`);
@@ -542,7 +530,6 @@ function objectiveRuntimeStateFromValue(value: unknown, label: string): Objectiv
 		evidence,
 	};
 }
-
 function capabilityArray(value: unknown, label: string) {
 	const capabilities = dispatchIdentifierArray(value, label);
 	if (!capabilities.every(isHarnessCapability))
@@ -610,7 +597,6 @@ export function verificationFromValue(value: unknown, label: string) {
 		completedAt: isoDate(entry.completedAt, `${label}.completedAt`),
 	};
 }
-
 function taskRuntimeStateFromValue(value: unknown, label: string): TaskRuntimeState {
 	const state = exactRecord(value, label, ["task", "attemptIds", "verification", "outcome", "escalations"]);
 	return {
@@ -625,13 +611,11 @@ function taskRuntimeStateFromValue(value: unknown, label: string): TaskRuntimeSt
 			: { escalations: taskEscalationsFromValue(state.escalations, `${label}.escalations`) }),
 	};
 }
-
 function resourcePath(value: unknown, label: string): string {
 	const path = dispatchIdentifier(value, label, MAX_WORKER_RESOURCE_PATH_LENGTH);
 	if (!path.trim()) throw new DurableTaskRuntimeError(`${label} exceeds its durable size bound.`);
 	return path;
 }
-
 function resourcePointerFromValue(value: unknown, label: string): ResourcePointer {
 	const pointer = exactRecord(value, label, ["id", "kind", "uri", "readOnly", "digest", "metadata"]);
 	const kind = oneOf(pointer.kind, RESOURCE_POINTER_KINDS, `${label}.kind`);
@@ -645,7 +629,6 @@ function resourcePointerFromValue(value: unknown, label: string): ResourcePointe
 		...metadataField(pointer.metadata, label),
 	};
 }
-
 function resourcePointersFromValue(value: unknown, label: string): ResourcePointer[] {
 	if (!Array.isArray(value) || value.length > MAX_WORKER_RESOURCE_POINTERS) {
 		throw new DurableTaskRuntimeError(`${label} exceeds its retained collection limit.`);
@@ -766,7 +749,6 @@ export function managedLaneLifetimeFromValue(value: unknown, label: string): Man
 	if (value === undefined) return undefined;
 	return oneOf(value, MANAGED_LANE_LIFETIMES, label);
 }
-
 function attemptRuntimeStateFromValue(value: unknown, label: string): AttemptRuntimeState {
 	const attempt = exactRecord(value, label, [
 		"attemptId",
@@ -882,14 +864,12 @@ function attemptRuntimeStateFromValue(value: unknown, label: string): AttemptRun
 export function leaseFromPayload(payload: JsonObject): AttemptLease {
 	return leaseFromValue(payload.lease, "lease");
 }
-
 function expiryAfter(value: unknown, issuedAt: string, label: string): string {
 	const expiresAt = isoDate(value, `${label}.expiresAt`);
 	if (Date.parse(expiresAt) <= Date.parse(issuedAt))
 		throw new DurableTaskRuntimeError(`${label}.expiresAt must be after issuedAt.`);
 	return expiresAt;
 }
-
 function leaseFromValue(value: unknown, label: string): AttemptLease {
 	const lease = exactRecord(value, label, [
 		"leaseId",
@@ -954,7 +934,6 @@ export function usageFromPayload(value: unknown, label: string): AttemptUsageSna
 		throw new DurableTaskRuntimeError(error instanceof Error ? error.message : String(error));
 	}
 }
-
 function parentWriteJson(value: unknown, label: string): JsonObject {
 	try {
 		return toJsonObject(value);
@@ -987,7 +966,6 @@ export function attemptParentWriteBodyFromValue(value: unknown, label: string): 
 	}
 	throw new DurableTaskRuntimeError(`${label}.kind is invalid.`);
 }
-
 function attemptParentWritesFromValue(value: unknown, label: string): Readonly<Record<string, AttemptParentWrite>> {
 	const entries = record(value, label);
 	if (Object.keys(entries).length > MAX_ORCHESTRATION_ATTEMPT_PARENT_WRITES)
@@ -1007,7 +985,6 @@ function attemptParentWritesFromValue(value: unknown, label: string): Readonly<R
 	}
 	return writes;
 }
-
 function usageReceiptsFromValue(value: unknown, label: string): Readonly<Record<string, AttemptUsageReceipt>> {
 	const entries = record(value, label);
 	const receipts: Record<string, AttemptUsageReceipt> = Object.create(null);
@@ -1039,7 +1016,6 @@ function usageReceiptsFromValue(value: unknown, label: string): Readonly<Record<
 	}
 	return receipts;
 }
-
 function usageAccountingFromValue(value: unknown, label: string): AttemptUsageAccounting {
 	const accounting = exactRecord(value, label, ["total", "generations", "legacyMetered"]);
 	const generations: Record<string, AttemptUsageGeneration> = Object.create(null);
@@ -1220,12 +1196,10 @@ export function resultFromValue(value: unknown, label: string): WorkerResultCont
 		...(progress === undefined ? {} : { progress }),
 	};
 }
-
 const CARRY_READERS = {
 	dispatch: dispatchFromValue,
 	conversationTurnOrigin: admittedTurnOriginFromValue,
 };
-
 function normalizeAgentBinding(value: unknown, label: string, carriesTurns: boolean): AgentBindingContract {
 	const agent = exactRecord(value, label, [
 		"schemaVersion",
@@ -1326,7 +1300,6 @@ export function agentFromPayload(payload: JsonObject): AgentBindingContract {
 export function approvalFromPayload(payload: JsonObject): ApprovalRequestContract {
 	return approvalFromValue(payload.approval, "approval");
 }
-
 function approvalFromValue(value: unknown, label: string): ApprovalRequestContract {
 	const approval = exactRecord(value, label, [
 		"schemaVersion",
@@ -1383,7 +1356,6 @@ export function approvalResolutionFromValue(value: unknown, label: string): Appr
 		resolvedAt: isoDate(resolution.resolvedAt, `${label}.resolvedAt`),
 	};
 }
-
 function approvalRuntimeStateFromValue(value: unknown, label: string): ApprovalRuntimeState {
 	const state = exactRecord(value, label, ["request", "status", "resolution"]);
 	const request = approvalFromValue(state.request, `${label}.request`);
@@ -1418,7 +1390,6 @@ export function assertNotificationTarget(
 		throw new DurableTaskRuntimeError(`Notification attempt '${attemptId}' does not belong to its objective.`);
 	}
 }
-
 function notificationRuntimeStateFromValue(value: unknown, label: string): NotificationRuntimeState {
 	const notification = exactRecord(value, label, [
 		"notificationId",
@@ -1449,7 +1420,6 @@ function notificationRuntimeStateFromValue(value: unknown, label: string): Notif
 		...(deliveredAt ? { deliveredAt } : {}),
 	};
 }
-
 function taskDependencyReaches(
 	tasks: TaskRuntimeProjection["tasks"],
 	startTaskId: string,
@@ -1477,7 +1447,6 @@ export function validateTaskContractForState(state: TaskRuntimeProjection, task:
 	assertTaskReferences(state, task, objective, label);
 	return objective;
 }
-
 function assertTaskReferences(
 	state: TaskRuntimeProjection,
 	task: TaskContract,
@@ -1508,7 +1477,6 @@ function assertTaskReferences(
 		}
 	}
 }
-
 function validateSnapshotTaskGraph(state: TaskRuntimeProjection): void {
 	const label = "Orchestration projection snapshot";
 	const owners = {
@@ -1547,7 +1515,6 @@ function validateSnapshotTaskGraph(state: TaskRuntimeProjection): void {
 		}
 		indexChildren("task", objectiveId, objectiveState.taskIds);
 	}
-
 	for (const [taskId, taskState] of Object.entries(state.tasks)) {
 		if (taskState.task.taskId !== taskId) {
 			throw new DurableTaskRuntimeError(`${label} task '${taskId}' has a mismatched id.`);
@@ -1564,7 +1531,6 @@ function validateSnapshotTaskGraph(state: TaskRuntimeProjection): void {
 		}
 		assertTaskReferences(state, taskState.task, objectiveState, `${label} task '${taskId}'`);
 	}
-
 	for (const [taskId, taskState] of Object.entries(state.tasks))
 		indexChildren("attempt", taskId, taskState.attemptIds);
 	for (const [attemptId, attempt] of Object.entries(state.attempts)) {
@@ -1677,7 +1643,6 @@ function validateSnapshotTaskGraph(state: TaskRuntimeProjection): void {
 			throw new DurableTaskRuntimeError(`${label} terminal attempt '${attemptId}' lacks its result.`);
 		}
 	}
-
 	for (const [taskId, task] of Object.entries(state.tasks)) {
 		const liveAttempts = task.attemptIds
 			.map((attemptId) => state.attempts[attemptId]!)
@@ -1696,7 +1661,6 @@ function validateSnapshotTaskGraph(state: TaskRuntimeProjection): void {
 			throw new DurableTaskRuntimeError(`${label} running task '${taskId}' has no live attempt.`);
 		}
 	}
-
 	for (const [attemptId, attempt] of Object.entries(state.attempts)) {
 		indexChildren("checkpoint", attemptId, attempt.checkpointIds);
 	}
@@ -1713,7 +1677,6 @@ function validateSnapshotTaskGraph(state: TaskRuntimeProjection): void {
 			throw new DurableTaskRuntimeError(`${label} checkpoint '${checkpointId}' has invalid ownership.`);
 		}
 	}
-
 	for (const [agentId, agent] of Object.entries(state.agents)) {
 		if (agent.agentId !== agentId)
 			throw new DurableTaskRuntimeError(`${label} agent '${agentId}' has a mismatched id.`);
@@ -1766,7 +1729,6 @@ function validateSnapshotTaskGraph(state: TaskRuntimeProjection): void {
 			);
 		}
 	}
-
 	for (const [approvalId, approval] of Object.entries(state.approvals)) {
 		const request = approval.request;
 		if (request.approvalId !== approvalId || !state.objectives[request.objectiveId]) {
@@ -1783,14 +1745,12 @@ function validateSnapshotTaskGraph(state: TaskRuntimeProjection): void {
 			throw new DurableTaskRuntimeError(`${label} approval '${approvalId}' lacks its notification.`);
 		}
 	}
-
 	for (const [notificationId, notification] of Object.entries(state.notifications)) {
 		if (notification.notificationId !== notificationId) {
 			throw new DurableTaskRuntimeError(`${label} notification '${notificationId}' has invalid ownership.`);
 		}
 		assertNotificationTarget(state, notification.objectiveId, notification.attemptId);
 	}
-
 	for (const [taskId, subject] of Object.entries(state.tasks)) {
 		if (subject.verification) assertVerificationRecord(state, taskId, subject.verification);
 	}

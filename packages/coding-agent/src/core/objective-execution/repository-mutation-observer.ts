@@ -100,7 +100,6 @@ export interface RepositoryWorkEvidenceJournal {
 
 export class RepositoryWorkEvidenceUnavailableError extends Error {
 	readonly reason: string;
-
 	constructor(reason: string, cause?: unknown) {
 		const causeDetail =
 			cause instanceof Error
@@ -118,12 +117,10 @@ export class RepositoryWorkEvidenceUnavailableError extends Error {
 		this.reason = reason;
 	}
 }
-
 interface Waiter {
 	readonly objectiveId: string;
 	readonly wake: () => void;
 }
-
 interface PendingObservationTerminal {
 	readonly kind: "change" | "close";
 	readonly observationId: string;
@@ -136,13 +133,11 @@ interface PendingObservationTerminal {
 	readonly branchAnchor?: string;
 	readonly baseline?: WorkBaseline;
 }
-
 interface TypedObservationReport {
 	readonly changedPaths: readonly string[];
 	readonly declaredPaths: readonly string[];
 	readonly operationSucceeded: boolean;
 }
-
 interface TypedObservationGroup {
 	readonly objectiveId: string;
 	repositoryRoot: string;
@@ -155,10 +150,8 @@ interface TypedObservationGroup {
 	readonly observedByConcurrentShellPaths: Set<string>;
 	readonly successfulDeclaredPaths: Set<string>;
 }
-
 const REPOSITORY_OBSERVATION_TIMEOUT_MS = 60_000;
 const RECOVERABLE_FINGERPRINT_GAPS = new Set(["repository_fingerprint_unavailable", "repository_fingerprint_unstable"]);
-
 function observationOptions(signal?: AbortSignal): WorkEvidenceOperationOptions {
 	return {
 		...(signal ? { signal } : {}),
@@ -179,16 +172,13 @@ export class RepositoryMutationObserver {
 	private readonly pendingBaselineFences = new Map<string, Promise<void>>();
 	private readonly typedObservationGroups = new Map<string, TypedObservationGroup>();
 	private readonly typedObservationGroupById = new Map<string, TypedObservationGroup>();
-
 	constructor(ledger: ObjectiveMutationLedger, hooks?: FingerprintHooks) {
 		this.ledger = ledger;
 		this.hooks = hooks;
 	}
-
 	setWorkEvidenceJournal(journal: RepositoryWorkEvidenceJournal | undefined): void {
 		this.workEvidenceJournal = journal;
 	}
-
 	getWorkEvidence(objectiveId: string): readonly RepositoryWorkEvidenceScope[] {
 		this.discardStaleVolatileEvidence(objectiveId);
 		let durable: readonly RepositoryWorkEvidenceScope[] = [];
@@ -227,7 +217,6 @@ export class RepositoryMutationObserver {
 		}
 		return [...merged.values(), ...(journalUnavailable ? [journalUnavailable] : [])];
 	}
-
 	async begin(
 		input: {
 			readonly callId: string;
@@ -284,7 +273,6 @@ export class RepositoryMutationObserver {
 		}
 		return token;
 	}
-
 	private async captureWorkBaseline(
 		token: RepositoryObservationToken,
 		options: WorkEvidenceOperationOptions,
@@ -328,7 +316,6 @@ export class RepositoryMutationObserver {
 			}
 			return;
 		}
-
 		let releaseFence!: () => void;
 		const fence = new Promise<void>((resolve) => {
 			releaseFence = resolve;
@@ -361,7 +348,6 @@ export class RepositoryMutationObserver {
 			releaseFence();
 		}
 	}
-
 	async finish(input: {
 		readonly token: RepositoryObservationToken;
 		readonly declaredOwnedPaths?: readonly string[];
@@ -454,7 +440,6 @@ export class RepositoryMutationObserver {
 			if (tracked) this.retireObservation(token, typedReport);
 		}
 	}
-
 	private normalizeDeclaredPaths(repositoryRoot: string, declaredPaths: readonly string[] | undefined): string[] {
 		return [
 			...new Set(
@@ -464,7 +449,6 @@ export class RepositoryMutationObserver {
 			),
 		];
 	}
-
 	private advanceInflightObservationsForTypedWrite(
 		token: RepositoryObservationToken,
 		repositoryRoot: string,
@@ -485,11 +469,9 @@ export class RepositoryMutationObserver {
 			}
 		}
 	}
-
 	private isGroupBranchCurrent(group: TypedObservationGroup): boolean {
 		return group.branchAnchor === undefined ? true : this.isCurrentBranchAnchor(group.branchAnchor);
 	}
-
 	private findActiveTypedObservationGroup(
 		objectiveId: string,
 		repositoryRoot: string,
@@ -510,7 +492,6 @@ export class RepositoryMutationObserver {
 		}
 		return undefined;
 	}
-
 	private recordConcurrentShellObservation(
 		objectiveId: string,
 		repositoryRoot: string,
@@ -524,7 +505,6 @@ export class RepositoryMutationObserver {
 		}
 		return true;
 	}
-
 	private evictTypedObservationGroup(group: TypedObservationGroup): void {
 		for (const observationId of group.activeObservationIds) {
 			if (this.typedObservationGroupById.get(observationId) === group)
@@ -533,7 +513,6 @@ export class RepositoryMutationObserver {
 		const groupKey = JSON.stringify([group.objectiveId, group.repositoryRoot]);
 		if (this.typedObservationGroups.get(groupKey) === group) this.typedObservationGroups.delete(groupKey);
 	}
-
 	private openTypedObservationGroup(token: RepositoryObservationToken): void {
 		const repositoryRoot = token.repositoryRoot ?? token.cwd;
 		if (!repositoryRoot || (token.branchAnchor !== undefined && !this.isCurrentBranch(token))) return;
@@ -560,7 +539,6 @@ export class RepositoryMutationObserver {
 		group.activeObservationIds.add(token.observationId);
 		this.typedObservationGroupById.set(token.observationId, group);
 	}
-
 	private recordTypedGroupBaseline(token: RepositoryObservationToken): void {
 		const group = this.typedObservationGroupById.get(token.observationId);
 		if (!group) return;
@@ -570,7 +548,6 @@ export class RepositoryMutationObserver {
 			token.before = group.before;
 		}
 	}
-
 	private syncTypedObservationGroup(token: RepositoryObservationToken): void {
 		if (!this.isCurrentBranch(token)) {
 			this.completeTypedObservation(token, undefined);
@@ -615,7 +592,6 @@ export class RepositoryMutationObserver {
 			token.before = group.before;
 		}
 	}
-
 	private completeTypedObservation(
 		token: RepositoryObservationToken,
 		report: TypedObservationReport | undefined,
@@ -653,7 +629,6 @@ export class RepositoryMutationObserver {
 				this.ledger.recordOwnedWrite(group.objectiveId, group.repositoryRoot, filePath);
 		}
 	}
-
 	private async recordObservedChange(
 		token: RepositoryObservationToken,
 		repositoryRoot: string,
@@ -709,7 +684,6 @@ export class RepositoryMutationObserver {
 			this.volatileEvidence.set(token.objectiveId, pending);
 		}
 	}
-
 	private async closeObservationToken(token: RepositoryObservationToken): Promise<void> {
 		const journal = this.workEvidenceJournal;
 		const repositoryRoot = token.repositoryRoot;
@@ -733,18 +707,15 @@ export class RepositoryMutationObserver {
 			this.volatileEvidence.set(token.objectiveId, pending);
 		}
 	}
-
 	private clearPendingObservation(objectiveId: string, observationId: string): void {
 		const pending = this.volatileEvidence.get(objectiveId);
 		if (!pending) return;
 		pending.delete(observationId);
 		if (pending.size === 0) this.volatileEvidence.delete(objectiveId);
 	}
-
 	private isCurrentBranch(token: RepositoryObservationToken): boolean {
 		return this.isCurrentBranchAnchor(token.branchAnchor);
 	}
-
 	private isCurrentBranchAnchor(branchAnchor: string | undefined): boolean {
 		if (!this.workEvidenceJournal) return true;
 		try {
@@ -753,7 +724,6 @@ export class RepositoryMutationObserver {
 			return false;
 		}
 	}
-
 	private discardStaleVolatileEvidence(objectiveId: string): void {
 		const pending = this.volatileEvidence.get(objectiveId);
 		if (!pending) return;
@@ -768,7 +738,6 @@ export class RepositoryMutationObserver {
 		}
 		if (pending.size === 0) this.volatileEvidence.delete(objectiveId);
 	}
-
 	private async replayPendingEvidence(objectiveId: string): Promise<void> {
 		const journal = this.workEvidenceJournal;
 		const pending = this.volatileEvidence.get(objectiveId);
@@ -801,7 +770,6 @@ export class RepositoryMutationObserver {
 		}
 		if (pending.size === 0) this.volatileEvidence.delete(objectiveId);
 	}
-
 	async recoverWorkEvidence(
 		objectiveId: string,
 		options: WorkEvidenceOperationOptions = observationOptions(),
@@ -836,26 +804,22 @@ export class RepositoryMutationObserver {
 			}
 		}
 	}
-
 	async abort(token: RepositoryObservationToken): Promise<void> {
 		if (this.inflight.get(token.callId) !== token) return;
 		await this.closeObservationToken(token);
 		this.retireObservation(token);
 	}
-
 	private retireObservation(token: RepositoryObservationToken, report?: TypedObservationReport): void {
 		if (token.effect === "typed_owned_write") this.completeTypedObservation(token, report);
 		if (this.inflight.get(token.callId) === token) this.inflight.delete(token.callId);
 		this.notify(token.objectiveId);
 	}
-
 	hasInFlight(objectiveId: string): boolean {
 		for (const token of this.inflight.values()) {
 			if (token.objectiveId === objectiveId) return true;
 		}
 		return false;
 	}
-
 	waitForQuiescence(objectiveId: string, signal?: AbortSignal): Promise<void> {
 		if (!this.hasInFlight(objectiveId)) return Promise.resolve();
 		return new Promise((resolve, reject) => {
@@ -883,7 +847,6 @@ export class RepositoryMutationObserver {
 			signal?.addEventListener("abort", onAbort, { once: true });
 		});
 	}
-
 	hasCoverageGap(objectiveId: string, options?: { readonly recoveredRoots?: ReadonlySet<string> }): boolean {
 		if (this.hasInFlight(objectiveId)) return true;
 		this.discardStaleVolatileEvidence(objectiveId);
@@ -898,14 +861,12 @@ export class RepositoryMutationObserver {
 		}
 		return false;
 	}
-
 	deliveryBlockReason(objectiveId: string): string | undefined {
 		if (this.hasInFlight(objectiveId)) return "repository_mutation_in_flight";
 		this.discardStaleVolatileEvidence(objectiveId);
 		if (this.volatileEvidence.has(objectiveId)) return "work_evidence_persistence_failed";
 		return this.reasons.get(objectiveId) ?? this.ledger.deliveryBlockReason(objectiveId);
 	}
-
 	private mark(objectiveId: string, reason: string, recoverableRoot?: string): void {
 		if (!this.reasons.has(objectiveId)) this.reasons.set(objectiveId, reason);
 		if (reason !== "shell_mutation_unattributed") {
@@ -921,14 +882,12 @@ export class RepositoryMutationObserver {
 		}
 		this.ledger.markShellUnsafe(objectiveId);
 	}
-
 	private notify(objectiveId: string): void {
 		for (const waiter of this.waiters) {
 			if (waiter.objectiveId === objectiveId) waiter.wake();
 		}
 	}
 }
-
 function changedPaths(before: ReadonlyMap<string, string>, after: ReadonlyMap<string, string>): string[] {
 	const paths = new Set<string>([...before.keys(), ...after.keys()]);
 	const changed: string[] = [];

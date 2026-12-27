@@ -205,6 +205,7 @@ export class ExtensionBindingController {
 	private extensionErrorUnsubscriber?: () => void;
 	private reloadProviderTx: symbol | undefined;
 	private retiringProviderRunner: ExtensionRunner | undefined;
+	private sessionRetiring = false;
 
 	constructor(deps: ExtensionBindingControllerDeps) {
 		this.deps = deps;
@@ -216,6 +217,14 @@ export class ExtensionBindingController {
 
 	setRetiringProviderRunner(runner: ExtensionRunner | undefined): void {
 		this.retiringProviderRunner = runner;
+	}
+
+	markSessionRetiring(): void {
+		this.sessionRetiring = true;
+	}
+
+	private isProviderRunnerRetiring(runner: ExtensionRunner): boolean {
+		return this.sessionRetiring || this.retiringProviderRunner === runner;
 	}
 
 	/** Host-only provider cleanup for an unloading extension generation. */
@@ -293,6 +302,7 @@ export class ExtensionBindingController {
 				ownedMemory: ReadonlySet<MemoryProvider>,
 				ownedContextMemory: ReadonlySet<ContextMemoryProvider>,
 			): void;
+			onRollbackComplete?(): void;
 		},
 	): Promise<void> {
 		const registry = this.deps.getModelRegistry();
@@ -312,6 +322,7 @@ export class ExtensionBindingController {
 		let newRunner: ExtensionRunner | undefined;
 		let offErrors: (() => void) | undefined;
 		let committed = false;
+		let retiringDisplaced = false;
 		this.setReloadProviderTransaction(tx);
 		try {
 			loaded = await hooks.importExtension();
@@ -325,6 +336,7 @@ export class ExtensionBindingController {
 			offErrors = undefined;
 			if (errors.length > 0) throw new Error(`Extension load failed: ${errors.slice(0, 6).join("; ")}`);
 			for (const oldExt of loaded.displaced) {
+				retiringDisplaced = true;
 				await this.retireLoadedExtension(previousRunner, runtime, oldExt, writer, {
 					tx,
 					ownedMemoryProviders: savedMem.get(oldExt.path),
@@ -333,31 +345,38 @@ export class ExtensionBindingController {
 				});
 			}
 			this.setReloadProviderTransaction(undefined);
+			if (this.sessionRetiring) throw new Error("Runtime mutation aborted: session disposal began.");
 			registry.commitProviderTransaction(tx);
 			committed = true;
 		} catch (error) {
 			offErrors?.();
 			this.setReloadProviderTransaction(undefined);
-			if (!committed) registry.rollbackProviderTransaction(tx);
-			runtime.providerRegistrations.clear();
-			for (const [k, v] of savedProviders) runtime.providerRegistrations.set(k, v);
-			restoreSets(runtime.memoryProvidersByExtension, savedMem);
-			restoreSets(runtime.contextMemoryProvidersByExtension, savedCtxMem);
-			const activeRunner = newRunner ?? this.deps.getExtensionRunner();
-			if (activeRunner && activeRunner !== previousRunner) activeRunner.retire();
-			if (loaded) {
-				this.setRetiringProviderRunner(activeRunner ?? previousRunner);
-				try {
-					await writer.runCandidateCallback(activeRunner ?? previousRunner, () =>
-						disposeExtensionEventSubscriptions([loaded!.extension]),
-					);
-				} finally {
-					this.setRetiringProviderRunner(undefined);
+			let rollbackFailed = false;
+			try {
+				if (!committed) registry.rollbackProviderTransaction(tx);
+				runtime.providerRegistrations.clear();
+				for (const [k, v] of savedProviders) runtime.providerRegistrations.set(k, v);
+				restoreSets(runtime.memoryProvidersByExtension, savedMem);
+				restoreSets(runtime.contextMemoryProvidersByExtension, savedCtxMem);
+				const activeRunner = newRunner ?? this.deps.getExtensionRunner();
+				if (activeRunner && activeRunner !== previousRunner) activeRunner.retire();
+				if (loaded) {
+					this.setRetiringProviderRunner(activeRunner ?? previousRunner);
+					try {
+						await writer.runCandidateCallback(activeRunner ?? previousRunner, () =>
+							disposeExtensionEventSubscriptions([loaded!.extension]),
+						);
+					} finally {
+						this.setRetiringProviderRunner(undefined);
+					}
+					loader.restoreDisplacedExtensions?.(loaded.extension, loaded.displaced);
 				}
-				loader.restoreDisplacedExtensions?.(loaded.extension, loaded.displaced);
+				hooks.restoreSnapshot();
+				writer.runCandidateConstruction(previousRunner, () => this.bindExtensionCore(previousRunner));
+			} catch {
+				rollbackFailed = true;
 			}
-			hooks.restoreSnapshot();
-			writer.runCandidateConstruction(previousRunner, () => this.bindExtensionCore(previousRunner));
+			if (!committed && !retiringDisplaced && !rollbackFailed) hooks.onRollbackComplete?.();
 			throw error;
 		}
 	}
@@ -619,7 +638,7 @@ export class ExtensionBindingController {
 			{
 				registerProvider: (name, config) => {
 					assertResourceMutation();
-					if (this.retiringProviderRunner === runner) {
+					if (this.isProviderRunnerRetiring(runner)) {
 						throw new Error("Retiring extension cannot register providers during shutdown.");
 					}
 					const registry = this.deps.getModelRegistry();
@@ -629,7 +648,7 @@ export class ExtensionBindingController {
 				},
 				unregisterProvider: (name) => {
 					assertResourceMutation();
-					if (this.retiringProviderRunner === runner) return false;
+					if (this.isProviderRunnerRetiring(runner)) return false;
 					const registry = this.deps.getModelRegistry();
 					if (this.reloadProviderTx)
 						registry.unregisterProvidersIfGenerationMatches(
@@ -642,7 +661,7 @@ export class ExtensionBindingController {
 				},
 				unregisterProviderIfGenerationMatches: (name, generation) => {
 					assertResourceMutation();
-					if (this.retiringProviderRunner === runner) return false;
+					if (this.isProviderRunnerRetiring(runner)) return false;
 					this.deps
 						.getModelRegistry()
 						.unregisterProvidersIfGenerationMatches([{ name, generation }], this.reloadProviderTx);
@@ -651,7 +670,7 @@ export class ExtensionBindingController {
 				},
 				setProviderModelScope: (provider, modelIds) => {
 					assertResourceMutation();
-					if (this.retiringProviderRunner === runner) {
+					if (this.isProviderRunnerRetiring(runner)) {
 						throw new Error("Retiring extension cannot modify provider model scopes during shutdown.");
 					}
 					const registry = this.deps.getModelRegistry();

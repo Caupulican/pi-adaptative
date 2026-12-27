@@ -10,7 +10,10 @@ import {
 	deliveryCandidateIdentityLost,
 	executeDelivery,
 } from "../src/core/objective-execution/delivery-coordinator.ts";
-import { readPackageIdentity } from "../src/core/objective-execution/delivery-intent.ts";
+import {
+	type LocalGitDestinationIdentity,
+	readPackageIdentity,
+} from "../src/core/objective-execution/delivery-intent.ts";
 import {
 	candidateTreeDigest,
 	createRepoGitDelivery,
@@ -372,4 +375,123 @@ it("rejects refs/tags/release as a branch push target and enforces endpoint pari
 			observedObjectSha: `tag-obj-${local.head}`,
 		},
 	});
+});
+
+it("strips credential-bearing push URLs from receipts and errors and forwards localDestination (R21 #1/#2)", async () => {
+	const authUrl = (user: string, secret: string, host: string, tail = "") =>
+		["https://", user, ":", secret, "@", host, tail].join("");
+	const fakePat = ["ghp", "1".repeat(36)].join("_");
+	const cases = [
+		{
+			raw: authUrl("alice", fakePat, "github.com/org/repo.git", "?token=secret#frag"),
+			clean: "https://github.com/org/repo.git",
+		},
+		{
+			raw: authUrl("alice", "plainpass", "git.corp/org/repo.git"),
+			clean: "https://git.corp/org/repo.git",
+		},
+	] as const;
+	for (const { raw, clean } of cases) {
+		const { input, git, local } = fixture(false);
+		const pinnedUpstream = { ...upstream, endpoint: raw };
+		const pushCharter = compileExecutionCharter({
+			objectiveId: "r21-redact-push",
+			initialGrants: { git: { push: true } },
+			admission: { upstream: pinnedUpstream, baselineDirty: false, detached: false },
+		});
+		git.push.mockResolvedValueOnce(pinnedUpstream);
+		git.proveDelivery.mockResolvedValueOnce({
+			...local,
+			push: { ...pinnedUpstream, observedSha: local.head },
+		});
+		expect((await executeDelivery({ ...input, charter: pushCharter })).push).toEqual({
+			state: "proven",
+			detail: { ...upstream, endpoint: clean, observedSha: local.head },
+		});
+
+		git.push.mockRejectedValueOnce(new Error(`fatal: unable to access '${raw}': denied`));
+		expect((await executeDelivery({ ...input, charter: pushCharter })).push).toEqual({
+			state: "failed",
+			error: `fatal: unable to access '${clean}': denied`,
+		});
+
+		const tagCharter = compileExecutionCharter({
+			objectiveId: "r21-redact-tag-push",
+			initialGrants: { git: { tag_name: "v1", tag_push: true } },
+			admission: { upstream: pinnedUpstream, baselineDirty: false, detached: false },
+		});
+		git.pushTag.mockResolvedValueOnce({
+			remote: upstream.remote,
+			endpoint: raw,
+			tag: "v1",
+			observedSha: local.head,
+			observedObjectSha: `tag-obj-${local.head}`,
+		});
+		expect((await executeDelivery({ ...input, charter: tagCharter })).tag_push).toEqual({
+			state: "proven",
+			detail: {
+				remote: upstream.remote,
+				endpoint: clean,
+				tag: "v1",
+				observedSha: local.head,
+				observedObjectSha: `tag-obj-${local.head}`,
+			},
+		});
+
+		git.pushTag.mockRejectedValueOnce(new Error(`fatal: push to ${raw} failed`));
+		expect((await executeDelivery({ ...input, charter: tagCharter })).tag_push).toEqual({
+			state: "failed",
+			error: `fatal: push to ${clean} failed`,
+		});
+	}
+
+	const localDestination: LocalGitDestinationIdentity = {
+		canonicalPath: "/tmp/bare-a.git",
+		pathId: "1:10",
+		gitDir: "/tmp/bare-a.git",
+		gitDirId: "1:10",
+		commonDir: "/tmp/bare-a.git",
+		commonDirId: "1:10",
+		objectsId: "1:11",
+	};
+	const { input, git, local } = fixture(false);
+	const localUpstream = { ...upstream, endpoint: "/tmp/bare-link", localDestination };
+	const localCharter = compileExecutionCharter({
+		objectiveId: "r21-local-destination",
+		initialGrants: { git: { push: true, tag_name: "v1", tag_push: true } },
+		admission: { upstream: localUpstream, baselineDirty: false, detached: false },
+	});
+	git.pushTag.mockResolvedValueOnce({
+		remote: upstream.remote,
+		endpoint: localUpstream.endpoint,
+		tag: "v1",
+		observedSha: local.head,
+		observedObjectSha: `tag-obj-${local.head}`,
+	});
+	git.push.mockResolvedValueOnce(localUpstream);
+	git.proveDelivery.mockResolvedValueOnce({
+		...local,
+		push: { ...localUpstream, observedSha: local.head },
+	});
+	const result = await executeDelivery({ ...input, charter: localCharter });
+	expect(result.tag_push?.state).toBe("proven");
+	expect(result.push?.state).toBe("proven");
+	const expectedBranchTarget = { ...localUpstream, expectedSha: local.head };
+	expect(git.push).toHaveBeenCalledExactlyOnceWith(expectedBranchTarget, undefined, undefined);
+	expect(git.proveDelivery).toHaveBeenLastCalledWith(
+		{ candidateUntrackedPaths: [], push: expectedBranchTarget },
+		undefined,
+	);
+	expect(git.pushTag).toHaveBeenCalledExactlyOnceWith(
+		{
+			remote: upstream.remote,
+			name: "v1",
+			expectedSha: local.head,
+			expectedObjectSha: `tag-obj-${local.head}`,
+			endpoint: localUpstream.endpoint,
+			localDestination,
+		},
+		undefined,
+		undefined,
+	);
 });

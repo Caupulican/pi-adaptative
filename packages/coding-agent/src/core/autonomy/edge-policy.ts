@@ -100,7 +100,9 @@ export interface ProtectedWritePaths {
 	readonly sessions: readonly string[];
 }
 
-const GIT_GLOBAL_VALUE_OPTIONS = new Set("-C -c --config-env --git-dir --work-tree --namespace --exec-path".split(" "));
+const GIT_GLOBAL_VALUE_OPTIONS = new Set(
+	"-C -c --config-env --git-dir --work-tree --namespace --exec-path --attr-source".split(" "),
+);
 const POWERSHELL_REMOVE = new Set(["remove-item", "ri", "rm", "del", "erase", "rd", "rmdir"]);
 /** A find expression with one of these deletes matches, not the search root. */
 const FIND_NARROWING = new Set([

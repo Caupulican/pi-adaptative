@@ -34,7 +34,6 @@ const PICKER_AUTO_VALUE = "__peer_picker_auto__";
 const PICKER_OFF_VALUE = "__peer_picker_off__";
 const PICKER_CLEAR_VALUE = "__peer_picker_clear__";
 const EFFORT_AGENT_CHOOSES_VALUE = "__peer_effort_auto__";
-
 const PREFERRED_EFFORT_ORDER: readonly ThinkingLevel[] = [
 	"low",
 	"medium",
@@ -82,7 +81,6 @@ export function clearAdvisorOverride(
 	);
 	return effective;
 }
-
 const PEER_SCOPES: Record<string, SettingsScope> = {
 	global: "global",
 	project: "project",
@@ -90,11 +88,9 @@ const PEER_SCOPES: Record<string, SettingsScope> = {
 	directory: "directoryProfile",
 	directoryprofile: "directoryProfile",
 };
-
 function parsePeerScope(token: string): SettingsScope | undefined {
 	return PEER_SCOPES[token.toLowerCase()];
 }
-
 function parsePeerCommandArgs(argsText: string): { scope?: SettingsScope; actionTokens: string[] } {
 	const tokens = argsText
 		.trim()
@@ -107,12 +103,10 @@ function parsePeerCommandArgs(argsText: string): { scope?: SettingsScope; action
 	const lastScope = tokens.length > 1 ? parsePeerScope(tokens[tokens.length - 1]!) : undefined;
 	return lastScope ? { scope: lastScope, actionTokens: tokens.slice(0, -1) } : { actionTokens: tokens };
 }
-
 function formatAdvisorValue(settings: AdvisorSettings | undefined): string {
 	if (!settings) return "(unset)";
 	return formatAdvisorSummary(settings);
 }
-
 function readScopeOverrides(
 	settingsManager: PeerCommandSettingsSource,
 ): { scope: SettingsScope; settings: AdvisorSettings }[] {
@@ -123,7 +117,6 @@ function readScopeOverrides(
 	];
 	return layers.flatMap(({ scope, raw }) => (raw.advisor ? [{ scope, settings: raw.advisor }] : []));
 }
-
 function findProviderLimit(host: Pick<PeerCommandHost, "session">, provider: string) {
 	const now = Date.now();
 	return host.session
@@ -148,7 +141,6 @@ export function reportLiveConfiguration(
 		host.showWarning(text.statuses.peerError(effective.error));
 		return effective;
 	}
-
 	const selection =
 		effective.enabled === false
 			? text.statuses.peerSelectionDisabled
@@ -156,17 +148,14 @@ export function reportLiveConfiguration(
 					effective.model ?? text.values.agentChoosesLower,
 					effective.thinkingLevel ?? text.values.agentChoosesEffort,
 				);
-
 	if (activeScope && activeScope !== targetScope) {
 		host.showWarning(text.statuses.peerOtherScope(scopeLabel(targetScope), scopeLabel(activeScope), selection));
 		return effective;
 	}
-
 	if (effective.enabled === false) {
 		host.showStatus(`${text.statuses.peerDisabled} (${scopeLabel(targetScope)})`);
 		return effective;
 	}
-
 	if (selectedModel) {
 		const canonicalRef = formatModelRef(selectedModel);
 		if (!host.session.modelRegistry.hasConfiguredAuth(selectedModel)) {
@@ -183,7 +172,6 @@ export function reportLiveConfiguration(
 			return effective;
 		}
 	}
-
 	const controller = host.session.getPeerReviewController();
 	const options = controller?.options();
 	if (!options || options.reason || options.peers.length === 0) {
@@ -195,7 +183,6 @@ export function reportLiveConfiguration(
 		host.showWarning(text.statuses.peerSaved(scopeLabel(targetScope), reason));
 		return effective;
 	}
-
 	const eligibleHint = effective.model
 		? `eligible (${options.peers.length} matching)`
 		: `${options.peers.length} eligible peer(s)`;
@@ -209,7 +196,6 @@ export function reportLiveConfiguration(
 	);
 	return effective;
 }
-
 function showPeerStatus(host: PeerCommandHost): void {
 	const effective = host.settingsManager.getAdvisorSettings();
 	const activeScope = host.settingsManager.getAdvisorSettingsScope();
@@ -218,7 +204,6 @@ function showPeerStatus(host: PeerCommandHost): void {
 	const controller = host.session.getPeerReviewController();
 	const options = controller?.options();
 	const status = controller?.status();
-
 	const lines: string[] = [
 		`Peer / Advisor: ${formatAdvisorValue(effective)}`,
 		`Active scope: ${activeScope ? scopeLabel(activeScope) : "default (global)"}`,
@@ -229,7 +214,6 @@ function showPeerStatus(host: PeerCommandHost): void {
 		}`,
 		`Lead model: ${lead ? `${formatModelRef(lead)} (${host.session.thinkingLevel})` : "none"}`,
 	];
-
 	if (effective.error) lines.push(`Configuration error: ${effective.error}`);
 	if (!controller || !options)
 		lines.push("Eligible peers: unavailable (peer review controller inactive in this session)");
@@ -248,7 +232,6 @@ function showPeerStatus(host: PeerCommandHost): void {
 				: `Consult uses ${consult.ref} (${consult.thinkingLevel}) with a redacted excerpt of active work. New calls incur usage.`,
 		);
 	}
-
 	if (status) {
 		const words = screenText().statuses;
 		const saved = status.reviews.findLast((review) => review.attemptState === "registration_pending");
@@ -277,10 +260,8 @@ function showPeerStatus(host: PeerCommandHost): void {
 	} else {
 		lines.push("Journal reviews: 0");
 	}
-
 	presentInspectionReport(host.session, host.ui, "/peer", lines.join("\n"), (body) => host.showStatus(body));
 }
-
 function reasoningLevelsForModel(model: Model<Api>): ThinkingLevel[] {
 	const supported = getSupportedThinkingLevels(model);
 	return [...supported].sort((a, b) => {
@@ -289,12 +270,10 @@ function reasoningLevelsForModel(model: Model<Api>): ThinkingLevel[] {
 		return (aIndex === -1 ? 99 : aIndex) - (bIndex === -1 ? 99 : bIndex);
 	});
 }
-
 function isReasoningPeerModel(model: Model<Api>): boolean {
 	const supported = getSupportedThinkingLevels(model);
 	return Boolean(model.reasoning) || supported.some((level) => level !== "off");
 }
-
 function buildPickerOptions(
 	host: PeerCommandHost,
 	targetScope: SettingsScope,
@@ -316,7 +295,6 @@ function buildPickerOptions(
 			description: `${effective.enabled === false ? "✓ active · " : ""}Disable independent peer review`,
 		},
 	];
-
 	if (hasOverride)
 		items.push({
 			value: PICKER_CLEAR_VALUE,
@@ -326,7 +304,6 @@ function buildPickerOptions(
 	const catalog = modelPickerOptions(host.session.modelRegistry, host.session.model, effective);
 	return { items: items.concat(catalog.items), modelsByRef: catalog.modelsByRef };
 }
-
 function savePeerSelection(
 	host: PeerCommandHost,
 	scope: SettingsScope,
@@ -344,7 +321,6 @@ function savePeerSelection(
 	done?.();
 	reportLiveConfiguration(host, scope, model);
 }
-
 class PeerModelPickerComponent extends Container implements Focusable {
 	private readonly host: PeerCommandHost;
 	private readonly targetScope: SettingsScope;
@@ -354,25 +330,20 @@ class PeerModelPickerComponent extends Container implements Focusable {
 	private readonly modelsByRef: Map<string, Model<Api>>;
 	private effortStep: { container: Container; menu: SelectSubmenu } | null = null;
 	private _focused = false;
-
 	get focused(): boolean {
 		return this._focused;
 	}
-
 	set focused(value: boolean) {
 		this._focused = value;
 		this.searchInput.focused = value && !this.effortStep;
 	}
-
 	constructor(host: PeerCommandHost, targetScope: SettingsScope, done: () => void) {
 		super();
 		this.host = host;
 		this.targetScope = targetScope;
 		this.done = done;
-
 		const { items, modelsByRef } = buildPickerOptions(host, targetScope);
 		this.modelsByRef = modelsByRef;
-
 		const effective = host.settingsManager.getAdvisorSettings();
 		const lead = host.session.model;
 		const summaryParts = [
@@ -380,7 +351,6 @@ class PeerModelPickerComponent extends Container implements Focusable {
 			`Current: ${formatAdvisorValue(effective)}`,
 			...(lead ? [`Lead: ${formatModelRef(lead)}`] : []),
 		];
-
 		this.addChild(new DynamicBorder());
 		this.modelList = createSelectorList({
 			items,
@@ -392,12 +362,10 @@ class PeerModelPickerComponent extends Container implements Focusable {
 		this.searchInput = mountModelSearch(this, "Peer / Advisor Model", summaryParts.join(" · "), this.modelList);
 		this.addChild(new DynamicBorder());
 	}
-
 	private cancel(): void {
 		this.done();
 		this.host.ui.requestRender();
 	}
-
 	private handleModelSelect(value: string): void {
 		if (value === PICKER_AUTO_VALUE || value === PICKER_OFF_VALUE) {
 			const selection = value === PICKER_AUTO_VALUE ? "auto" : "off";
@@ -409,7 +377,6 @@ class PeerModelPickerComponent extends Container implements Focusable {
 			clearAdvisorOverride(this.host.settingsManager, this.targetScope, (message) => this.host.showStatus(message));
 			return;
 		}
-
 		const model = this.modelsByRef.get(value);
 		if (!model) {
 			this.done();
@@ -419,7 +386,6 @@ class PeerModelPickerComponent extends Container implements Focusable {
 			return void savePeerSelection(this.host, this.targetScope, model, undefined, this.done);
 		this.openEffortStep(model);
 	}
-
 	private openEffortStep(model: Model<Api>): void {
 		const ref = formatModelRef(model);
 		const effective = this.host.settingsManager.getAdvisorSettings();
@@ -432,7 +398,6 @@ class PeerModelPickerComponent extends Container implements Focusable {
 			},
 			...supportedLevels.map(thinkingLevelOption),
 		];
-
 		const menu = new SelectSubmenu(
 			`Peer Thinking Effort · ${ref}`,
 			"Choose effort or let the agent decide",
@@ -453,13 +418,11 @@ class PeerModelPickerComponent extends Container implements Focusable {
 		container.addChild(new DynamicBorder());
 		container.addChild(menu);
 		container.addChild(new DynamicBorder());
-
 		this.effortStep = { container, menu };
 		this.searchInput.focused = false;
 		this.invalidate();
 		this.host.ui.requestRender();
 	}
-
 	handleInput(data: string): void {
 		if (this.effortStep) {
 			this.effortStep.menu.handleInput(data);
@@ -469,11 +432,9 @@ class PeerModelPickerComponent extends Container implements Focusable {
 		if (kb.matches(data, "app.interrupt") || kb.matches(data, "app.clear")) this.cancel();
 		else handleSelectorFilterInput(data, this.searchInput, this.modelList, kb);
 	}
-
 	render(width: number): string[] {
 		return this.effortStep ? this.effortStep.container.render(width) : super.render(width);
 	}
-
 	invalidate(): void {
 		super.invalidate();
 		this.effortStep?.container.invalidate();
@@ -483,7 +444,6 @@ class PeerModelPickerComponent extends Container implements Focusable {
 export async function handlePeerCommand(host: PeerCommandHost, argsText: string): Promise<void> {
 	const { scope, actionTokens } = parsePeerCommandArgs(argsText);
 	const targetScope: SettingsScope = scope ?? host.settingsManager.getAdvisorSettingsScope() ?? "global";
-
 	if (actionTokens.length === 0)
 		return void host.showSelector((done) => {
 			const picker = new PeerModelPickerComponent(host, targetScope, done);

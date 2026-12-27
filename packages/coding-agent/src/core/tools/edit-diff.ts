@@ -22,7 +22,6 @@ export function normalizeToLF(text: string): string {
 export function normalizeForFuzzyMatch(text: string): string {
 	return normalizeFuzzyCharacters(text).replace(/[^\S\n]+(?=\n|$)/gu, "");
 }
-
 function normalizeFuzzyCharacters(text: string): string {
 	return (
 		text
@@ -53,7 +52,6 @@ export interface EditRange {
 	startLine: number;
 	endLine: number;
 }
-
 interface PlannedEdit {
 	editIndex: number;
 	matchIndex: number;
@@ -95,7 +93,6 @@ function collapseLeadingIndent(text: string): { collapsed: string; indexMap: num
 	}
 	return { collapsed, indexMap };
 }
-
 function countExactOccurrences(content: string, oldText: string): number {
 	if (oldText.length === 0) return 0;
 	let count = 0;
@@ -108,7 +105,6 @@ function countExactOccurrences(content: string, oldText: string): number {
 	}
 	return count;
 }
-
 function getLineStarts(content: string): number[] {
 	const starts = [0];
 	for (let i = 0; i < content.length; i++) {
@@ -116,7 +112,6 @@ function getLineStarts(content: string): number[] {
 	}
 	return starts;
 }
-
 function lineColumnAt(lineStarts: number[], index: number): { lineIndex: number; column: number } {
 	let low = 0;
 	let high = lineStarts.length - 1;
@@ -128,14 +123,12 @@ function lineColumnAt(lineStarts: number[], index: number): { lineIndex: number;
 	const lineIndex = Math.max(0, high);
 	return { lineIndex, column: index - lineStarts[lineIndex] };
 }
-
 function lineTextAt(content: string, lineStarts: number[], lineIndex: number): string {
 	const start = lineStarts[lineIndex];
 	const nextStart = lineStarts[lineIndex + 1] ?? content.length;
 	const end = nextStart > start && content[nextStart - 1] === "\n" ? nextStart - 1 : nextStart;
 	return content.slice(start, end);
 }
-
 function normalizedColumnToOriginalColumn(line: string, normalizedColumn: number): number {
 	if (normalizedColumn <= 0) return 0;
 	const boundaries = [0];
@@ -144,7 +137,6 @@ function normalizedColumnToOriginalColumn(line: string, normalizedColumn: number
 		index += codePoint !== undefined && codePoint > 0xffff ? 2 : 1;
 		boundaries.push(index);
 	}
-
 	let low = 1;
 	let high = boundaries.length - 1;
 	while (low < high) {
@@ -154,7 +146,6 @@ function normalizedColumnToOriginalColumn(line: string, normalizedColumn: number
 	}
 	return boundaries[low] ?? line.length;
 }
-
 function mapFuzzySpanToOriginal(
 	originalContent: string,
 	originalLineStarts: number[],
@@ -171,10 +162,8 @@ function mapFuzzySpanToOriginal(
 	const originalEnd = originalLineStarts[end.lineIndex] + normalizedColumnToOriginalColumn(endLine, end.column);
 	return { index: originalStart, length: originalEnd - originalStart };
 }
-
 const EDIT_FAILURE_CONTEXT_LINES = 10;
 const EDIT_FAILURE_CONTEXT_CHARS = 1_000;
-
 function findEditFailureAnchorLine(contentLines: string[], oldText: string, range?: EditRange): number | undefined {
 	if (range) return Math.min(contentLines.length - 1, range.startLine - 1);
 	const oldLines = oldText
@@ -192,7 +181,6 @@ function findEditFailureAnchorLine(contentLines: string[], oldText: string, rang
 	}
 	return undefined;
 }
-
 function formatEditFailureContext(content: string, oldText: string, range?: EditRange): string {
 	const contentLines = content.split("\n");
 	const anchorLine = findEditFailureAnchorLine(contentLines, oldText, range);
@@ -205,7 +193,6 @@ function formatEditFailureContext(content: string, oldText: string, range?: Edit
 	if (context.length <= EDIT_FAILURE_CONTEXT_CHARS) return context;
 	return `${context.slice(0, EDIT_FAILURE_CONTEXT_CHARS - 2)}\n…`;
 }
-
 function getNotFoundError(
 	path: string,
 	editIndex: number,
@@ -224,7 +211,6 @@ function getNotFoundError(
 		`${mismatch} The edit batch is atomic. No replacements were written.${currentContext ? `\n${currentContext}` : " Re-read the narrow target range before retrying."}`,
 	);
 }
-
 function getDuplicateError(path: string, editIndex: number, totalEdits: number, occurrences: number): Error {
 	if (totalEdits === 1) {
 		return new Error(
@@ -235,14 +221,12 @@ function getDuplicateError(path: string, editIndex: number, totalEdits: number, 
 		`Found ${occurrences} occurrences of edits[${editIndex}] in ${path}. Each oldText must be unique. Please provide more context to make it unique.`,
 	);
 }
-
 function getEmptyOldTextError(path: string, editIndex: number, totalEdits: number): Error {
 	if (totalEdits === 1) {
 		return new Error(`oldText must not be empty in ${path}.`);
 	}
 	return new Error(`edits[${editIndex}].oldText must not be empty in ${path}.`);
 }
-
 function getNoChangeError(path: string, totalEdits: number): Error {
 	if (totalEdits === 1) {
 		return new Error(
@@ -251,12 +235,10 @@ function getNoChangeError(path: string, totalEdits: number): Error {
 	}
 	return new Error(`No changes made to ${path}. The replacements produced identical content.`);
 }
-
 interface MatchWindow {
 	start: number;
 	end: number;
 }
-
 function validateRange(
 	range: EditRange | undefined,
 	lineStarts: number[] | undefined,
@@ -283,7 +265,6 @@ function validateRange(
 		end: lineStarts[range.endLine] ?? contentLength,
 	};
 }
-
 function collapsedWindow(indexMap: readonly number[], original: MatchWindow, collapsedLength: number): MatchWindow {
 	let start = 0;
 	while (start < indexMap.length && indexMap[start]! < original.start) start++;
@@ -291,19 +272,16 @@ function collapsedWindow(indexMap: readonly number[], original: MatchWindow, col
 	while (end < indexMap.length && indexMap[end]! < original.end) end++;
 	return { start, end: Math.min(end, collapsedLength) };
 }
-
 function includeLeadingIndent(content: string, start: number): number {
 	let index = start;
 	while (index > 0 && (content[index - 1] === " " || content[index - 1] === "\t")) index--;
 	return index;
 }
-
 function findWithin(content: string, oldText: string, window: MatchWindow): number {
 	if (oldText.length === 0 || oldText.length > window.end - window.start) return -1;
 	const index = content.indexOf(oldText, window.start);
 	return index !== -1 && index + oldText.length <= window.end ? index : -1;
 }
-
 function rangesOverlap(previous: PlannedEdit, current: PlannedEdit): boolean {
 	return previous.matchIndex + previous.matchLength > current.matchIndex;
 }
@@ -321,7 +299,6 @@ export function planEditsToNormalizedContent(normalizedContent: string, edits: E
 	let fuzzyLineStarts: number[] | undefined;
 	const needsLineStarts = edits.some((edit) => edit.range !== undefined);
 	if (needsLineStarts) originalLineStarts = getLineStarts(normalizedContent);
-
 	const matchedEdits: PlannedEdit[] = [];
 	for (let i = 0; i < edits.length; i++) {
 		const sourceEdit = edits[i];
@@ -333,7 +310,6 @@ export function planEditsToNormalizedContent(normalizedContent: string, edits: E
 			);
 		}
 		if (oldText.length === 0) throw getEmptyOldTextError(path, i, edits.length);
-
 		const exactWindow = validateRange(
 			sourceEdit.range,
 			originalLineStarts,
@@ -345,7 +321,6 @@ export function planEditsToNormalizedContent(normalizedContent: string, edits: E
 		let matchIndex = findWithin(normalizedContent, oldText, exactWindow);
 		let matchLength = oldText.length;
 		let occurrences: number;
-
 		if (matchIndex !== -1) {
 			occurrences = countExactOccurrences(normalizedContent, oldText);
 		} else {
@@ -398,11 +373,9 @@ export function planEditsToNormalizedContent(normalizedContent: string, edits: E
 				matchLength = replacementSpan.length;
 			}
 		}
-
 		if (occurrences > 1) {
 			throw getDuplicateError(path, i, edits.length, occurrences);
 		}
-
 		matchedEdits.push({
 			editIndex: i,
 			matchIndex,
@@ -411,7 +384,6 @@ export function planEditsToNormalizedContent(normalizedContent: string, edits: E
 			expectedText: normalizedContent.slice(matchIndex, matchIndex + matchLength),
 		});
 	}
-
 	matchedEdits.sort((a, b) => a.matchIndex - b.matchIndex);
 	for (let i = 1; i < matchedEdits.length; i++) {
 		const previous = matchedEdits[i - 1];
@@ -422,7 +394,6 @@ export function planEditsToNormalizedContent(normalizedContent: string, edits: E
 			);
 		}
 	}
-
 	return { baseLength: normalizedContent.length, editCount: edits.length, edits: matchedEdits };
 }
 
@@ -431,7 +402,6 @@ export function applyEditMatchPlan(normalizedContent: string, plan: EditMatchPla
 	if (normalizedContent.length !== plan.baseLength) {
 		throw new Error(`The validated edit plan for ${path} is stale because the source length changed.`);
 	}
-
 	const parts: string[] = [];
 	let sourceIndex = 0;
 	for (const edit of plan.edits) {
@@ -443,7 +413,6 @@ export function applyEditMatchPlan(normalizedContent: string, plan: EditMatchPla
 	}
 	parts.push(normalizedContent.slice(sourceIndex));
 	const newContent = parts.join("");
-
 	if (normalizedContent === newContent) throw getNoChangeError(path, plan.editCount);
 	return { baseContent: normalizedContent, newContent };
 }
@@ -512,7 +481,6 @@ export function editEndingNotice(before: string, after: string): string {
 	if (current === previous) return "";
 	return `\nFile ending now has ${current} consecutive line breaks (previously ${previous}). Exact edits preserve the line breaks outside oldText.`;
 }
-
 const MODEL_DIFF_MAX_LINES = 48;
 const MODEL_DIFF_MAX_CHARS = 4000;
 
@@ -546,17 +514,14 @@ export function generateDiffString(
 ): { diff: string; firstChangedLine: number | undefined } {
 	const parts = Diff.diffLines(oldContent, newContent);
 	const output: string[] = [];
-
 	const oldLines = oldContent.split("\n");
 	const newLines = newContent.split("\n");
 	const maxLineNum = Math.max(oldLines.length, newLines.length);
 	const lineNumWidth = String(maxLineNum).length;
-
 	let oldLineNum = 1;
 	let newLineNum = 1;
 	let lastWasChange = false;
 	let firstChangedLine: number | undefined;
-
 	const emit = (prefix: string, number: number | "", line: string) => {
 		output.push(`${prefix}${String(number).padStart(lineNumWidth, " ")} ${line}`);
 	};
@@ -569,12 +534,10 @@ export function generateDiffString(
 		oldLineNum += count;
 		newLineNum += count;
 	};
-
 	for (let i = 0; i < parts.length; i++) {
 		const part = parts[i];
 		const raw = part.value.split("\n");
 		if (raw.at(-1) === "") raw.pop();
-
 		if (part.added || part.removed) {
 			firstChangedLine ??= newLineNum;
 			for (const line of raw) {
@@ -584,7 +547,6 @@ export function generateDiffString(
 			lastWasChange = true;
 			continue;
 		}
-
 		const next = parts[i + 1];
 		const beforeChange = next?.added || next?.removed;
 		if (lastWasChange && beforeChange) {
@@ -610,7 +572,6 @@ export function generateDiffString(
 		}
 		lastWasChange = false;
 	}
-
 	return { diff: output.join("\n"), firstChangedLine };
 }
 
@@ -653,7 +614,6 @@ export async function computeEditsPlannedDiff(
 			const errorMessage = error instanceof Error && "code" in error ? `Error code: ${error.code}` : String(error);
 			return { error: `Could not edit file: ${path}. ${errorMessage}.` };
 		}
-
 		const normalizedContent = normalizeToLF(document.text);
 		const plan = planEditsToNormalizedContent(normalizedContent, edits, path);
 		const recovered = document.recovery && applyEditMatchPlanToSource(document.text, plan, path);

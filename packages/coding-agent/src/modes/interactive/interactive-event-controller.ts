@@ -134,13 +134,10 @@ export interface InteractiveEventPort {
 	rebuildChatFromMessages(options?: { checkpointWhenDeferred?: boolean }): Promise<boolean>;
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 }
-
 const STREAMING_UI_UPDATE_INTERVAL_MS = 32;
 const TOOL_PROGRESS_INTERVAL_MS = 16;
 const LANE_REFRESH_TOOLS: ReadonlySet<string> = new Set(["task_steps", "goal", "delegate", "assign", "plan", "peer"]);
-
 type ToolProgress = Extract<AgentSessionEvent, { type: "tool_execution_update" }>;
-
 interface StreamingReply {
 	component: AssistantMessageComponent;
 	message: AssistantMessage;
@@ -148,9 +145,7 @@ interface StreamingReply {
 		| { phase: "painted" | "hidden"; at: number }
 		| { phase: "scheduled"; at: number; timer: ReturnType<typeof setTimeout> };
 }
-
 type StreamingUpdatePhase = "start" | "boundary" | "progress" | "end";
-
 function trackRunningTool(
 	workbench: WorkbenchController,
 	id: string,
@@ -179,19 +174,15 @@ export class InteractiveEventController {
 		timer: ReturnType<typeof setTimeout>;
 	};
 	private retryCountdown: CountdownTimer | undefined;
-
 	constructor(port: InteractiveEventPort) {
 		this.port = port;
 	}
-
 	getStreamingComponent(): AssistantMessageComponent | undefined {
 		return this.streaming?.component;
 	}
-
 	getStreamingMessage(): AssistantMessage | undefined {
 		return this.streaming?.message;
 	}
-
 	refreshThinkingVisibility(hidden: boolean): void {
 		const reply = this.streaming;
 		if (!reply) return;
@@ -199,7 +190,6 @@ export class InteractiveEventController {
 		else this.port.runtimeStatus.updateRuntimeStatus(reply.message);
 		if (!this.port.chatContainer.children.includes(reply.component)) reply.component.setHideThinkingBlock(hidden);
 	}
-
 	dispose(): void {
 		this.discardStreaming();
 		this.discardToolProgress();
@@ -212,12 +202,10 @@ export class InteractiveEventController {
 		this.streamingAliases.clear();
 		this.streaming = undefined;
 	}
-
 	discardToolProgress(): void {
 		if (this.toolProgress) clearTimeout(this.toolProgress.timer);
 		this.toolProgress = undefined;
 	}
-
 	private queueToolProgress(component: ToolExecutionState, event: ToolProgress): void {
 		if (this.toolProgress) {
 			this.toolProgress.updates.set(event.toolCallId, { component, event });
@@ -240,7 +228,6 @@ export class InteractiveEventController {
 		}, TOOL_PROGRESS_INTERVAL_MS);
 		this.toolProgress = { timer, updates };
 	}
-
 	private takeToolProgress(id: string, component: ToolExecutionState | undefined): ToolProgress | undefined {
 		const pending = this.toolProgress?.updates.get(id);
 		if (!pending || !this.toolProgress) return undefined;
@@ -253,7 +240,6 @@ export class InteractiveEventController {
 	private get loadingAnimation(): Loader | undefined {
 		return this.port.runtimeStatus.loadingAnimation;
 	}
-
 	private clearRetryCountdown(): void {
 		this.retryCountdown?.dispose();
 		this.retryCountdown = undefined;
@@ -281,7 +267,6 @@ export class InteractiveEventController {
 			}
 		}
 	}
-
 	private paintStreamingReply(reply: StreamingReply, phase: StreamingUpdatePhase): void {
 		if (this.streaming !== reply) return;
 		if (reply.paint.phase === "scheduled") clearTimeout(reply.paint.timer);
@@ -292,7 +277,6 @@ export class InteractiveEventController {
 		reply.paint = { phase: "painted", at: performance.now() };
 		if (phase !== "end") this.port.ui.requestRender();
 	}
-
 	private applyStreamingMessageUpdate(message: AssistantMessage, phase: StreamingUpdatePhase): void {
 		const reply = this.streaming;
 		if (!reply) return;
@@ -316,14 +300,12 @@ export class InteractiveEventController {
 			),
 		};
 	}
-
 	async handle(event: AgentSessionEvent): Promise<void> {
 		if (!this.port.isInitialized()) await this.port.init();
 		// Progress changes the live component only. Message boundaries and usage events own footer accounting.
 		if (event.type !== "message_update" && event.type !== "tool_execution_update") this.port.footer.invalidate();
 		const text = interfaceText();
 		const notices = text.notices;
-
 		switch (event.type) {
 			case "routing_start":
 				if (
@@ -343,7 +325,6 @@ export class InteractiveEventController {
 					this.port.ui.requestRender();
 				}
 				break;
-
 			case "routing_end":
 				this.port.activityLane?.remove("runtime:routing");
 				if (
@@ -354,7 +335,6 @@ export class InteractiveEventController {
 					this.port.runtimeStatus.stopWorkingLoader();
 				this.port.ui.requestRender();
 				break;
-
 			case "agent_start": {
 				const activity = this.port.getSession().getSessionWorkState();
 				if (activity.foregroundBusy && activity.epoch !== undefined) {
@@ -369,31 +349,25 @@ export class InteractiveEventController {
 				this.port.ui.requestRender();
 				break;
 			}
-
 			case "queue_update":
 				this.port.updatePendingMessagesDisplay();
 				this.port.ui.requestRender();
 				break;
-
 			case "user_message_withdrawn":
 				this.port.removeUserMessageFromChat(event.message);
 				this.port.ui.requestRender();
 				break;
-
 			case "usage_updated":
 				this.port.ui.requestRender();
 				break;
-
 			case "session_info_changed":
 				this.port.updateTerminalTitle();
 				this.port.refreshActivityLane();
 				this.port.ui.requestRender();
 				break;
-
 			case "thinking_level_changed":
 				this.port.updateEditorBorderColor();
 				break;
-
 			case "warning":
 				if (event.scope === "all") {
 					this.port.showError(event.message);
@@ -406,17 +380,14 @@ export class InteractiveEventController {
 					});
 				}
 				break;
-
 			case "delegate_workers":
 				this.port.footerDataProvider.setExtensionStatus("delegate", undefined);
 				this.port.refreshActivityLane();
 				break;
-
 			case "goal_state_changed":
 				this.port.refreshActivityLane();
 				this.port.ui.requestRender();
 				break;
-
 			case "background_tools":
 				for (const task of event.tasks) {
 					if (task.toolCallId) this.port.activityLane?.remove(`tool:${task.toolCallId}`);
@@ -438,7 +409,6 @@ export class InteractiveEventController {
 				this.port.getWorkbench()?.refreshExecution();
 				this.port.ui.requestRender();
 				break;
-
 			case "message_start":
 				if (event.message.role === "custom") {
 					this.port.getWorkbench()?.recordBackground(event.message);
@@ -463,7 +433,6 @@ export class InteractiveEventController {
 					this.applyStreamingMessageUpdate(event.message, "start");
 				}
 				break;
-
 			case "message_update": {
 				if (event.message.role !== "assistant") break;
 				const update = event.assistantMessageEvent;
@@ -492,7 +461,6 @@ export class InteractiveEventController {
 				);
 				break;
 			}
-
 			case "message_end":
 				if (event.message.role === "user") {
 					// Session persistence occurs after listener delivery. Reconcile in the next microtask so a
@@ -533,7 +501,6 @@ export class InteractiveEventController {
 				}
 				this.port.ui.requestRender();
 				break;
-
 			case "tool_execution_start": {
 				const workbench = this.port.getWorkbench();
 				workbench?.beforeTool(event.toolName, this.port.getSessionManager().getCwd(), event.toolCallId);
@@ -567,13 +534,11 @@ export class InteractiveEventController {
 				this.port.ui.requestRender();
 				break;
 			}
-
 			case "tool_execution_update": {
 				const component = this.port.activeToolCalls.getActive(event.toolCallId);
 				if (component) this.queueToolProgress(component, event);
 				break;
 			}
-
 			case "tool_execution_end": {
 				const toolActivityId = `tool:${event.toolCallId}`;
 				if (this.port.activityLane) {
@@ -624,7 +589,6 @@ export class InteractiveEventController {
 				void workbench?.afterTool(event.toolName, event.result.details, event.toolCallId);
 				break;
 			}
-
 			case "agent_end": {
 				if (!event.willRetry) this.port.getWorkbench()?.complete();
 				// The run's receipts are all in the transcript now; the inspector (plan, team, checks) follows them.
@@ -658,7 +622,6 @@ export class InteractiveEventController {
 				this.port.ui.requestRender();
 				break;
 			}
-
 			case "compaction_start": {
 				if (this.port.getSettings().getShowTerminalProgress()) this.port.ui.terminal.setProgress(true);
 				if (!this.loadingAnimation) this.port.runtimeStatus.stopWorkingLoader();
@@ -673,7 +636,6 @@ export class InteractiveEventController {
 				this.port.ui.requestRender();
 				break;
 			}
-
 			case "compaction_end": {
 				if (this.port.getSettings().getShowTerminalProgress()) this.port.ui.terminal.setProgress(false);
 				if (event.aborted) {
@@ -721,7 +683,6 @@ export class InteractiveEventController {
 				this.port.ui.requestRender();
 				break;
 			}
-
 			case "auto_retry_start": {
 				this.clearRetryCountdown();
 				const retryMessage = (seconds: number) =>
@@ -751,7 +712,6 @@ export class InteractiveEventController {
 				this.port.ui.requestRender();
 				break;
 			}
-
 			case "provider_admission_wait": {
 				const id = `runtime:admission:${event.lane}:${event.provider}${event.account ? `#${event.account}` : ""}`;
 				if (event.phase === "start") {

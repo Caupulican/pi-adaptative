@@ -139,7 +139,7 @@ import type { ProfileFilterController, ProfileFilterReloadSnapshot } from "./pro
 import { buildGoalProofSheet } from "./proof/goal-proof-sheet.ts";
 import { proofSheetsAwaitingReview } from "./proof/review-gauge.ts";
 import type { ModelFitnessReport } from "./research/model-fitness.ts";
-import type { ReconcilableExtensionCandidate, ResourceLoader } from "./resource-loader.ts";
+import { extensionDenial, type ReconcilableExtensionCandidate, type ResourceLoader } from "./resource-loader.ts";
 import type { SystemOneUsageSink } from "./review/system-one-review-port.ts";
 import { TypeSafeEvidenceMaterializer } from "./review/typesafe-evidence-materializer.ts";
 import { TypeSafeEvidenceStore } from "./review/typesafe-evidence-store.ts";
@@ -2213,7 +2213,7 @@ export class RuntimeBuilder {
 				} catch (error) {
 					finalError = error;
 				}
-			} while (this._reloadRequested);
+			} while (this._reloadRequested && !this._mutationAdmissionClosed);
 			if (finalError !== undefined) throw finalError;
 		} finally {
 			this._reloadPromise = undefined;
@@ -2269,11 +2269,10 @@ export class RuntimeBuilder {
 			let previousShutdownStarted = false;
 			try {
 				await deps.getSettingsManager().reload();
-				// Re-derive the tool filter from the freshly reloaded settings generation.
-				deps.setToolProfileFilter(deps.profileFilter().deriveToolProfileFilter());
-				// Consume the same settings generation during resource discovery.
+				// Reuse the reloaded settings generation; derive tool filter after embedded profiles are discovered.
 				const reloadOpts = { failOnExtensionErrors: true, deferExtensionDispose: true, skipSettingsReload: true };
 				await writer.runCandidateCallback(previousRunner, () => loader.reload(reloadOpts));
+				deps.setToolProfileFilter(deps.profileFilter().deriveToolProfileFilter());
 				// A live-load call is an exact session-owned grant. Resource discovery deliberately cannot
 				// recreate it without a profile, so restore only those approved paths into the new runtime
 				// generation before binding it.
@@ -2284,10 +2283,10 @@ export class RuntimeBuilder {
 						if (required) this._assertExtensionLoadAllowed(extPath, "explicit", deps.getCwd());
 						continue;
 					}
-					if (!(loader.isExtensionPathAdmitted?.(extPath, loaded?.sourceInfo.scope) ?? true)) {
+					const denial = extensionDenial(loader, extPath, loaded?.sourceInfo.scope);
+					if (denial !== undefined) {
 						if (!required) continue;
-						await this._importExtension(extPath, writer);
-						throw new Error(`Extension path is not admitted: ${extPath}`);
+						throw new Error(denial);
 					}
 					if (!loaded) await this._importExtension(extPath, writer);
 				}
@@ -2351,6 +2350,7 @@ export class RuntimeBuilder {
 				} finally {
 					binding.setRetiringProviderRunner(undefined);
 				}
+				if (this._mutationAdmissionClosed) throw new Error("Runtime mutation aborted: session disposal began.");
 				registry.commitProviderTransaction(reloadTx);
 			} catch (error) {
 				candidateAttempt.discard();
@@ -2441,12 +2441,15 @@ export class RuntimeBuilder {
 	/** One recovery/release path for live mutations after their import authority has been validated. */
 	private async _settleLiveExtensionMutation(
 		writer: RuntimeMutationLease,
-		mutate: () => Promise<void>,
+		mutate: (markRolledBack: () => void) => Promise<void>,
 	): Promise<void> {
+		let rolledBack = false;
 		try {
-			await mutate();
+			await mutate(() => {
+				rolledBack = true;
+			});
 		} catch (error) {
-			await this._recoverLiveExtensionFailure(writer);
+			if (!rolledBack) await this._recoverLiveExtensionFailure(writer);
 			throw error;
 		} finally {
 			writer.release();
@@ -2487,8 +2490,8 @@ export class RuntimeBuilder {
 			writer.release();
 			throw error;
 		}
-		return this._settleLiveExtensionMutation(writer, () =>
-			this._changeExtensionLive(resolvedPath, "explicit", true, writer),
+		return this._settleLiveExtensionMutation(writer, (markRolledBack) =>
+			this._changeExtensionLive(resolvedPath, "explicit", true, writer, undefined, markRolledBack),
 		);
 	}
 	/** A profile deactivation unloads the extension without revoking an explicit grant. */
@@ -2498,6 +2501,7 @@ export class RuntimeBuilder {
 		notify: boolean,
 		writer: RuntimeMutationLease,
 		metadata?: PathMetadata,
+		onRollbackComplete?: () => void,
 	): Promise<void> {
 		writer.assertCurrent();
 		const unloading = action === "unload" || action === "deactivate";
@@ -2538,6 +2542,7 @@ export class RuntimeBuilder {
 					buildCandidate: (_ext, onError) => this.buildRuntime({ ...rebuild, onError }),
 					restoreSnapshot: () => this._restoreReloadRuntimeSnapshot(snapshot, { skipProviders: true }),
 					pruneMemory,
+					onRollbackComplete,
 				});
 			}
 			await writer.runCandidateCallback(this.deps.getExtensionRunner(), () => this.deps.memory.initialize());
@@ -2557,10 +2562,13 @@ export class RuntimeBuilder {
 		writer: RuntimeMutationLease,
 		metadata?: PathMetadata,
 	): Promise<{ extension: Extension; displaced: Extension[] }> {
+		const loader = this.deps.getResourceLoader();
+		const denial = extensionDenial(loader, extensionPath, metadata?.scope);
+		if (denial !== undefined) throw new Error(denial);
 		const baseDir = this.deps.getCwd();
 		const meta: PathMetadata = metadata ?? { source: "local", scope: "temporary", origin: "top-level", baseDir };
 		const { extension, error, displaced } = await writer.runCandidateCallback(this.deps.getExtensionRunner(), () =>
-			this.deps.getResourceLoader().loadSingleExtension(extensionPath, { exact: true, metadata: meta }),
+			loader.loadSingleExtension(extensionPath, { exact: true, metadata: meta }),
 		);
 		if (error || !extension) throw new Error(error || `Failed to load extension: ${extensionPath}`);
 		return { extension, displaced: displaced ?? [] };
@@ -2584,7 +2592,7 @@ export class RuntimeBuilder {
 	 */
 	async reconcileLoadedExtensions(options?: RuntimeReloadOptions): Promise<void> {
 		const writer = this._beginMutation("reconcile extensions", options);
-		return this._settleLiveExtensionMutation(writer, async () => {
+		return this._settleLiveExtensionMutation(writer, async (markRolledBack) => {
 			const loader = this.deps.getResourceLoader();
 			const cwd = this.deps.getCwd();
 			const map = (path: string): ReconcilableExtensionCandidate => ({ path, authority: "profile", baseDir: cwd });
@@ -2614,7 +2622,8 @@ export class RuntimeBuilder {
 				for (const [path, plan] of plans) {
 					if (plan.authority === "loaded" || loader.getLoadedExtension(path)) continue;
 					this._assertExtensionLoadAllowed(path, plan.authority, plan.baseDir);
-					await this._changeExtensionLive(path, plan.authority, false, writer, plan.metadata);
+					const onRollback = rebuilt ? undefined : markRolledBack;
+					await this._changeExtensionLive(path, plan.authority, false, writer, plan.metadata, onRollback);
 					rebuilt = true;
 				}
 				const activeChanged = prev.size !== plans.size || [...prev].some((p) => !plans.has(p));

@@ -274,7 +274,6 @@ export interface BackgroundToolTaskControllerDeps {
 	/** Owner of provider-local call ids within the shared mutation scope. */
 	getMutationAnnouncer?(): string;
 }
-
 interface BackgroundToolTaskState {
 	record: BackgroundToolTaskRecord;
 	cancel: () => void;
@@ -332,7 +331,6 @@ function projectTerminalOutputs(
 		return { statusLine, outputBytes, inlineOutput: output };
 	});
 }
-
 function terminalOutputProjectionsFor(records: readonly BackgroundToolTaskRecord[], wakeParent: boolean) {
 	const included = records.slice(0, MAX_TERMINAL_HANDOFF_RECORDS);
 	const omitted = records.length - included.length;
@@ -353,7 +351,6 @@ export function backgroundToolTerminalDeliveredTaskIds(
 	const { projections } = terminalOutputProjectionsFor(records, options?.wakeParent ?? true);
 	return deliveredBackgroundToolTerminals(records, projections).map((record) => record.taskId);
 }
-
 function deliveredBackgroundToolTerminals(
 	records: readonly BackgroundToolTaskRecord[],
 	projections: readonly TerminalOutputProjection[],
@@ -423,7 +420,6 @@ export function createBackgroundToolTerminalMessage(
 ): BackgroundToolTerminalMessage {
 	return projectBackgroundToolTerminalDelivery(records, options).message;
 }
-
 function renderCompletionOutput(completion: BackgroundToolCallCompletion): string {
 	let imageIndex = 0;
 	const blocks = completion.result.content.map((block) =>
@@ -444,7 +440,6 @@ function failureSummary(failure: ToolFailureTelemetry): string | undefined {
 	const parts = fields.flatMap(([field, value]) => (value?.trim() ? [`${field}=${oneLine(value)}`] : []));
 	return parts.length > 0 ? parts.join(" ") : undefined;
 }
-
 function summaryFor(
 	status: BackgroundToolTaskStatus,
 	toolName: string,
@@ -457,7 +452,6 @@ function summaryFor(
 	const remaining = Math.max(0, MAX_SUMMARY_CHARS - prefix.length - 2);
 	return `${prefix}: ${firstLine.slice(0, remaining)}`;
 }
-
 function cloneUsage(value: unknown): Usage | undefined {
 	if (!isPlainRecord(value)) return undefined;
 	const cost = value.cost;
@@ -520,11 +514,9 @@ export function backgroundToolInvocationObservations(
 function retainedToolVerification(details: unknown): VerificationRecord | undefined {
 	return retainedVerificationDetails(details)?.piVerification;
 }
-
 function permitsPassingBackgroundVerification(status: unknown, invocation: ToolInvocationReceipt | undefined): boolean {
 	return status === "completed" && (!invocation?.executionScope || invocationSucceeded(invocation));
 }
-
 function retainedBackgroundToolVerification(details: unknown, taskId: string): BackgroundToolVerification | undefined {
 	const verification = retainedToolVerification(details);
 	if (!verification || !isRecordObject(details)) return undefined;
@@ -537,7 +529,6 @@ function retainedBackgroundToolVerification(details: unknown, taskId: string): B
 		return undefined;
 	return { ...verification, originTaskId: taskId };
 }
-
 function decodeRecord(value: unknown, sessionIds: ReadonlySet<string>): BackgroundToolTaskRecord | undefined {
 	if (!isPlainRecord(value) || !hasOnlyKeys(value, RECORD_KEYS)) return undefined;
 	if (
@@ -625,7 +616,6 @@ function decodeRecord(value: unknown, sessionIds: ReadonlySet<string>): Backgrou
 		...(executeMarker ? { executeMarker } : {}),
 	};
 }
-
 function runningHandoff(
 	context: BackgroundToolCallContext,
 	sessionId: string,
@@ -668,7 +658,6 @@ export class BackgroundToolTaskController {
 	private disposed = false;
 	/** True once shutdown() has finished or timed out, fencing any late post-disposal settlement writes. */
 	private shutdownSettled = false;
-
 	constructor(deps: BackgroundToolTaskControllerDeps) {
 		this.deps = deps;
 		this.persistence = new BackgroundToolTaskPersistence(
@@ -688,11 +677,9 @@ export class BackgroundToolTaskController {
 		}
 		this.restorePersistedTasks();
 	}
-
 	get timers(): TimerPort {
 		return this.deps.timers;
 	}
-
 	handoff(context: BackgroundToolCallContext): BackgroundToolCallHandoff | undefined {
 		if (
 			this.disposed ||
@@ -788,10 +775,8 @@ export class BackgroundToolTaskController {
 		// background never takes the barrier at all; a clock or manual handoff releases it here, which
 		// is the only reason a 30-minute job used to park every sibling bash/python behind it.
 		releaseExclusiveHold(context.toolCall.id, mutationScope, mutationAnnouncer);
-
 		return runningHandoff(context, sessionId, taskId, remainingRuntimeMs);
 	}
-
 	list(): BackgroundToolTaskRecord[] {
 		return [...this.tasks.values()].map((state) => ({ ...state.record }));
 	}
@@ -809,7 +794,6 @@ export class BackgroundToolTaskController {
 		return this.executions.size > 0 || (!this.notificationsParked && this.activeNotificationRecords.size > 0);
 	}
 	readonly getRunningTaskCount = () => runningBackgroundToolTaskCount(this.tasks.values());
-
 	async readImage(taskId: string, imageIndex: number): Promise<BackgroundToolImageRead> {
 		const record = this.tasks.get(taskId)?.record ?? this.loadRetiredTerminalRecord(taskId);
 		if (!record?.images) return { found: false, reason: "No retained images for this task." };
@@ -817,7 +801,6 @@ export class BackgroundToolTaskController {
 		if (!store) return { found: false, reason: "Image artifact storage is unavailable." };
 		return readBackgroundToolImage(store, record.images, imageIndex);
 	}
-
 	getResourceSnapshot(): BackgroundToolTaskResourceSnapshot {
 		const states = [...this.tasks.values()];
 		return {
@@ -920,7 +903,6 @@ export class BackgroundToolTaskController {
 		if (!Number.isFinite(startedAt)) return record.elapsedBeforeHandoffMs;
 		return Math.max(0, this.deps.timers.now() - startedAt);
 	}
-
 	cancel(taskId: string): boolean {
 		const state = this.tasks.get(taskId);
 		if (state?.record.status !== "running") return false;
@@ -930,7 +912,6 @@ export class BackgroundToolTaskController {
 		);
 		return true;
 	}
-
 	subscribeHandoffRequest(toolCallId: string, request: () => void): () => void {
 		if (this.disposed) return () => {};
 		const requests = this.handoffRequests.get(toolCallId) ?? new Set<() => void>();
@@ -941,7 +922,6 @@ export class BackgroundToolTaskController {
 			if (requests.size === 0) this.handoffRequests.delete(toolCallId);
 		};
 	}
-
 	requestHandoff(toolCallId?: string): number {
 		if (this.disposed) return 0;
 		const requested = toolCallId
@@ -950,7 +930,6 @@ export class BackgroundToolTaskController {
 		for (const request of requested) request();
 		return requested.length;
 	}
-
 	async waitForNotifications(): Promise<void> {
 		// A just-resolved tool completion settles through its promise continuation before it can enqueue
 		// the notification drain. Yield once so this event-driven barrier observes that enqueue.
@@ -978,7 +957,6 @@ export class BackgroundToolTaskController {
 	async settleExecutions(): Promise<void> {
 		await Promise.allSettled(this.executions.values());
 	}
-
 	async shutdown(): Promise<void> {
 		if (!this.disposed) {
 			this.disposed = true;
@@ -1037,7 +1015,6 @@ export class BackgroundToolTaskController {
 			throw new AggregateError(failures, `Background tool execution settlement failed (${failureCount} failure(s))`);
 		}
 	}
-
 	private settle(state: BackgroundToolTaskState, completion: BackgroundToolCallCompletion): void {
 		if (this.shutdownSettled) return;
 		const invocation =
@@ -1100,7 +1077,6 @@ export class BackgroundToolTaskController {
 			return `${settlement} after the earlier terminal notice; its status remains unchanged.\n${detail}`;
 		return `${state.record.output}\n${settlement} after the terminal recorded above; its status remains unchanged.\n${detail}`;
 	}
-
 	private settleRejected(state: BackgroundToolTaskState, error: unknown): void {
 		if (this.shutdownSettled) return;
 		// Operation failures are fulfilled tool results with isError. A rejected physical completion
@@ -1113,7 +1089,6 @@ export class BackgroundToolTaskController {
 		const output = late ? this.lateRevisionOutput(state, "Physical execution failed to finalize", detail) : detail;
 		this.finishState(state, status, output, undefined);
 	}
-
 	private restorePersistedTasks(): void {
 		const load = this.deps.loadPersistedRecordsNewestFirst;
 		if (!load) return;
@@ -1192,7 +1167,6 @@ export class BackgroundToolTaskController {
 		}
 		return undefined;
 	}
-
 	private createState(record: BackgroundToolTaskRecord, cancel: () => void): BackgroundToolTaskState {
 		let resolveTerminal: ((terminalRecord: BackgroundToolTaskRecord) => void) | undefined;
 		const terminal = new Promise<BackgroundToolTaskRecord>((resolve) => {
@@ -1208,7 +1182,6 @@ export class BackgroundToolTaskController {
 			artifactHolderId: `background-tool-task:${record.sessionId}:${record.taskId}`,
 		};
 	}
-
 	private requestCancellation(state: BackgroundToolTaskState, unsettledOutput: string): void {
 		if (state.record.status !== "running" || state.cancellationRequested) return;
 		state.cancellationRequested = true;
@@ -1229,7 +1202,6 @@ export class BackgroundToolTaskController {
 			});
 		});
 	}
-
 	private armTerminalWatchdog(state: BackgroundToolTaskState, delayMs: number, onElapsed: () => void): void {
 		if (state.terminalWatchdog !== undefined) this.deps.timers.clearTimeout(state.terminalWatchdog);
 		state.terminalWatchdog = this.deps.timers.setTimeout(() => {
@@ -1237,7 +1209,6 @@ export class BackgroundToolTaskController {
 			onElapsed();
 		}, delayMs);
 	}
-
 	private finishState(
 		state: BackgroundToolTaskState,
 		status: Exclude<BackgroundToolTaskStatus, "running">,
@@ -1376,7 +1347,6 @@ export class BackgroundToolTaskController {
 		this.emitLiveTasks();
 		this.pruneTerminalTasks();
 	}
-
 	private notify(record: BackgroundToolTaskRecord, wakeParent: boolean): void {
 		// A disposed controller leaves the persisted pending delivery for session resume.
 		if (this.disposed) return;
@@ -1389,7 +1359,6 @@ export class BackgroundToolTaskController {
 		this.resumeParkedNotifications();
 		this.scheduleNotificationDrain();
 	}
-
 	private markNotificationDelivered(record: BackgroundToolTaskRecord): void {
 		if (record.terminalDelivery !== "pending") return;
 		const delivered = { ...record, terminalDelivery: "delivered" as const };
@@ -1398,7 +1367,6 @@ export class BackgroundToolTaskController {
 			if (state && sameBackgroundToolTerminal(state.record, record)) state.record = delivered;
 		}
 	}
-
 	private observeState(state: BackgroundToolTaskState): void {
 		if (state.record.status === "running" || state.record.observedAt) return;
 		const observedAt = this.now().toISOString();
@@ -1426,7 +1394,6 @@ export class BackgroundToolTaskController {
 		this.lastReportedNotificationFailure = undefined;
 		this.scheduleNotificationDrain();
 	}
-
 	private scheduleNotificationDrain(): void {
 		if (
 			this.disposed ||
@@ -1442,7 +1409,6 @@ export class BackgroundToolTaskController {
 				this.scheduleNotificationDrain();
 		});
 	}
-
 	private scheduleNotificationRetry(): void {
 		if (this.disposed || this.notificationRetryTimer !== undefined) return;
 		const delayMs = Math.min(100 * 2 ** Math.min(this.notificationRetryCount, 5), 5_000);
@@ -1459,7 +1425,6 @@ export class BackgroundToolTaskController {
 			this.scheduleNotificationDrain();
 		}, delayMs);
 	}
-
 	private cancelNotificationRetry(): void {
 		if (this.notificationRetryTimer !== undefined) this.deps.timers.clearTimeout(this.notificationRetryTimer);
 		this.notificationRetryTimer = undefined;
@@ -1468,7 +1433,6 @@ export class BackgroundToolTaskController {
 		this.notificationRetryCompletion = undefined;
 		resolve?.();
 	}
-
 	private async drainNotifications(): Promise<void> {
 		// Allow completions released by the same event to reach this queue before forming the batch.
 		await Promise.resolve();
@@ -1536,7 +1500,6 @@ export class BackgroundToolTaskController {
 			}
 		}
 	}
-
 	private emitLiveTasks(): void {
 		try {
 			notifyActivity(this.deps.onActivityChanged, this.reportError);
@@ -1556,7 +1519,6 @@ export class BackgroundToolTaskController {
 			this.tasks.delete(state.record.taskId);
 		}
 	}
-
 	private retainExecutionFailure(error: unknown): void {
 		this.executionFailureCount++;
 		if (this.executionFailures.length >= MAX_RETAINED_TERMINAL_TASKS) return;
@@ -1579,7 +1541,6 @@ export class BackgroundToolTaskController {
 		}
 		this.executionFailures.push(messages.join(" | ").slice(0, 1024));
 	}
-
 	private readonly reportError = (message: string, error: unknown): void => {
 		try {
 			this.deps.onError?.(message, error);
@@ -1587,7 +1548,6 @@ export class BackgroundToolTaskController {
 			// Diagnostics must not strand an admitted task, its waiter or its parent notification.
 		}
 	};
-
 	private now(): Date {
 		return new Date(this.deps.timers.now());
 	}
