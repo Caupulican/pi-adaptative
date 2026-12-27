@@ -4106,10 +4106,20 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 	for (const header of [
 		'---\n{ "unfinished\nend": 1,\n  other: foo\n\nbar\n  , paths: src/** }\n- Never use inline import\n',
 		'---\n[ "unfinished\nend",\n  other: foo\n\nbar\n  , paths: src/** ]\n- Never use inline import\n',
+		'---\n  { label: "unfinished\nend",\n  other: foo\n\nbar\n  , paths: src/** }\n- Never use inline import\n',
+		'---\n  [ "unfinished\nend",\n  other: foo\n\nbar\n  , globs: src/** ]\n- Never use inline import\n',
+		'---\nouter:\n  a: 1\n  { k: "v"\n  }: |\n  paths: src/**\n- Never use inline import\n',
+		'---\n  { k: "v"\n  }: |\n  paths: src/**\n- Never use inline import\n',
 	]) {
 		expect(splitRuleFrontmatter(header).invalidScope).toBe(true);
 		expect(compileRulesFromText(header, ".pi/rules/yaml-root-flow.md")).toEqual([]);
 	}
+	const indentedAfterHeader =
+		'---\ntitle: Example\n  { "unfinished\nend",\n  other: 1\n```yaml\npaths: src/**\n```\n- Active rule\n';
+	expect(splitRuleFrontmatter(indentedAfterHeader).invalidScope).toBeUndefined();
+	expect(
+		compileRulesFromText(indentedAfterHeader, ".pi/rules/yaml-indented-after-header.md").map((r) => r.text),
+	).toContain("Active rule");
 	const r36SplitColonBenign = '---\nitems: [ "unfinished\nend", paths\n- Never use inline import\n';
 	expect(splitRuleFrontmatter(r36SplitColonBenign).invalidScope).toBeUndefined();
 	expect(
@@ -8637,6 +8647,37 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				admission,
 			});
 			expect(quotedJoin.delivery.git.tag).toMatchObject({ exact: true, name: "and/or", push: false });
+			for (const name of ["push", "commit", "publish", "deploy", "build"]) {
+				const ambiguous = compileExecutionCharter({
+					objectiveId: "r40-action-name",
+					prompt: `create tag ${name}`,
+					admission,
+				});
+				expect(ambiguous.git).toMatchObject({ commit: false, push: false, create_tag: false });
+				expect(ambiguous.release.package_publish).toBe(false);
+				expect(ambiguous.acquisition.shell_execution).toBe(false);
+				const quoted = compileExecutionCharter({
+					objectiveId: "r40-quoted-action",
+					prompt: `create tag "${name}"`,
+					admission,
+				});
+				expect(quoted.delivery.git.tag).toMatchObject({ exact: true, name, push: false });
+				expect(quoted.git.push).toBe(false);
+			}
+			for (const prompt of [
+				"tag and push origin feature/publish",
+				"tag and push origin _feature/publish",
+				"tag and push origin feature+commit",
+				"tag and push origin feature(commit)",
+				"tag and push origin commit",
+				"tag and push origin\u00a0main",
+				"tag and push release/commit now",
+				"create tag deploy to staging",
+			]) {
+				const result = compileExecutionCharter({ objectiveId: "r40-ambiguous-target", prompt, admission });
+				expect(result.git).toMatchObject({ commit: false, push: false, create_tag: false });
+				expect(result.release).toMatchObject({ package_publish: false, deploy_targets: [] });
+			}
 
 			const nbspPushTag = compileExecutionCharter({
 				objectiveId: "r29-tag-nbsp",
@@ -8974,6 +9015,12 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				["r39-deny-tag-onto", "push, but do not tag and/or push onto main or deploy to staging"],
 				["r39-deny-tag-article", "push, but do not tag and/or push this branch or deploy to staging"],
 				["r39-deny-tag-remote-ref", "push, but do not tag and/or push origin main or deploy to staging"],
+				["r40-deny-tag-line-break", "push, but do not tag and/or push origin\nmain or deploy to staging"],
+				["r40-deny-tag-punct-remote", "push, but do not tag and/or push origin+ main or deploy to staging"],
+				["r40-deny-tag-adjacent-or", "push, but do not tag and/or push origin main,or deploy to staging"],
+				["r40-deny-tag-article-ref", "push, but do not tag and/or push origin new or deploy to staging"],
+				["r40-deny-tag-verb-ref", "push, but do not tag and/or push origin commit or deploy to staging"],
+				["r40-deny-tag-slash-ref", "push, but do not tag and/or push origin/main or deploy to staging"],
 				["r39-deny-tag-without", "push, but do not tag and/or push without approval"],
 				["r38-deny-push-then-deny-tag-and-or-push", "push, but do not tag and/or push"],
 				["r38-deny-tag-dest", "do not push tag/v1 or deploy to staging"],
@@ -9015,6 +9062,39 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 					admission: { upstream: { remote: "origin", ref: "main" }, baselineDirty: false, detached: false },
 				}).delivery.git.tag,
 			).toMatchObject({ exact: true, name: "v1", push: true });
+			for (const prompt of [
+				"push, but do not tag and/or push origin/main,or npm publish",
+				"push, but do not tag and/or push origin/main,or create branch",
+				"push, but do not tag and/or push origin/main,or deploy to staging",
+				"push, but do not tag and/or push origin/main /npm publish",
+				"push, but do not tag and/or push origin/main /create branch",
+			]) {
+				const denied = compileExecutionCharter({ objectiveId: "r40-sep-bypass", prompt });
+				expect(denied.git).toMatchObject({ push: false, create_tag: false, create_branch: false });
+				expect(denied.release).toMatchObject({ package_publish: false, deploy_targets: [] });
+			}
+			for (const [prompt, check] of [
+				[
+					"tag and push v1\ncommit",
+					(c: ReturnType<typeof compileExecutionCharter>) => expect(c.git.commit).toBe(true),
+				],
+				[
+					"tag and push v1\ndeploy to staging",
+					(c: ReturnType<typeof compileExecutionCharter>) => expect(c.release.deploy_targets).toEqual(["staging"]),
+				],
+				[
+					"tag and push v1\nnpm publish",
+					(c: ReturnType<typeof compileExecutionCharter>) => expect(c.release.package_publish).toBe(true),
+				],
+			] as const) {
+				const allowed = compileExecutionCharter({
+					objectiveId: "r40-multiline-allow",
+					prompt,
+					admission: { upstream: { remote: "origin", ref: "main" }, baselineDirty: false, detached: false },
+				});
+				expect(allowed.delivery.git.tag).toMatchObject({ exact: true, name: "v1", push: true });
+				check(allowed);
+			}
 
 			// R35 #1: long comma-separated negated push list without a conjunction completes without catastrophic backtracking.
 			const longNegatedPushPrompt = `do not ${Array.from({ length: 30 }, () => "push the branch").join(", ")}`;

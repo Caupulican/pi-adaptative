@@ -704,8 +704,8 @@ function yamlHeaderValueKind(lines: readonly string[], idx: number, limit: numbe
 			return { kind: `q${ch}` as const, indent: qIndent, quoteBuf: line.slice(i) };
 		if (isYamlScopeName(line.slice(i))) return { kind: "qscope" as const, indent: qIndent };
 	}
-	const at = (k: YamlKind | undefined, bi?: number, hs?: boolean, qb?: string, ind = nodeStart) =>
-		k || hs ? { kind: k, indent: ind, blockIndent: bi, hasScope: hs, quoteBuf: qb } : undefined;
+	const at = (k: YamlKind | undefined, bi?: number, hs?: boolean, qb?: string, ind = nodeStart, root?: boolean) =>
+		k || hs ? { kind: k, indent: ind, blockIndent: bi, hasScope: hs, quoteBuf: qb, root } : undefined;
 	const atTail = (from: number, hasScope?: boolean) => {
 		const tail = line.slice(from);
 		return at(yamlTailKind(tail, anchors), yamlBlockIndent(tail), hasScope);
@@ -713,7 +713,7 @@ function yamlHeaderValueKind(lines: readonly string[], idx: number, limit: numbe
 	if (isYamlColon(line, i)) return atTail(i + 1);
 	if (ch === "[" || ch === "{") {
 		const flow = scanYamlFlow(line, i, 0, true, false, false, anchors);
-		if (flow.depth > 0) return at(flow, undefined, false, undefined, isSeq ? indent : nodeStart || -1);
+		if (flow.depth > 0) return at(flow, undefined, false, undefined, isSeq ? indent : nodeStart, !isSeq);
 		const after = flow.close !== undefined ? skipYamlWs(line, flow.close) : -1;
 		if (after !== -1 && isYamlColon(line, after)) return atTail(after + 1, flow.hasScope);
 		return isSeq || flow.hasScope ? at("value", undefined, flow.hasScope) : undefined;
@@ -754,47 +754,48 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 		scopeKeyIndent: number | undefined;
 	const rewind = (fallback = limit) => {
 		noFenceUntil = Math.max(noFenceUntil, rewLine >= 0 ? rewLine : fallback);
-		[idx, q, flowDepth, uStart, sawBlank, rewLine] = [uStart!, undefined, 0, undefined, false, -1];
+		[idx, q, flowDepth, uStart, sawBlank, rewLine, flowRoot] = [uStart!, undefined, 0, undefined, false, -1, false];
 		return false as const;
 	};
 	const anchors = new Set<string>();
 	const scanFlow = (s: string, i: number, d: number, ns: boolean, aq = false, ps = false) =>
 		scanYamlFlow(s, i, d, ns, aq, ps, anchors);
-	let [flowNodeStart, flowAfterScope, flowAfterQ, pendingQ, qBlock] = [false, false, false, false, 0 as 0 | 1 | 2];
+	let [flowNodeStart, flowAfterScope, flowAfterQ, pendingQ] = [false, false, false, false];
+	let [flowRoot, sawHeader, qBlock] = [false, false, 0 as 0 | 1 | 2];
 	let blockScalarIndent: number | undefined, blockContentIndent: number | undefined, pendingIndent: number | undefined;
 	let q: { ch: '"' | "'"; indent: number; mode?: "k" | "q"; buf: string } | undefined;
-	const applyFlow = (flow: YamlFlow, line: string, keyIndent: number, fromDedent = false) => {
+	const applyFlow = (flow: YamlFlow, line: string, keyIndent: number, fromDedent = false, root = flowRoot) => {
 		if (flow.hasScope) rewLine = -1;
 		else if (rewLine >= 0 && !flow.depth) return rewind();
 		else if (fromDedent) rewLine = idx;
 		hasScope ||= !!flow.hasScope;
 		if (flow.depth > 0) {
 			uStart ??= idx;
-			[flowDepth, flowNodeStart, flowKeyIndent] = [flow.depth, flow.nodeStart, keyIndent];
+			[flowDepth, flowNodeStart, flowKeyIndent, flowRoot] = [flow.depth, flow.nodeStart, keyIndent, root];
 			[flowAfterScope, flowAfterQ] = [flow.afterScope ?? false, flow.afterQ ?? false];
-			q = flow.quote ? { ch: flow.quote, indent: keyIndent, buf: flow.quoteBuf ?? "" } : undefined;
+			q = flow.quote ? { ch: flow.quote, indent: root ? -1 : keyIndent, buf: flow.quoteBuf ?? "" } : undefined;
 			return;
 		}
 		[flowDepth, flowNodeStart, flowAfterScope, flowAfterQ, flowKeyIndent] = [0, false, false, false, 0];
-		uStart = undefined;
+		[flowRoot, uStart] = [false, undefined];
 		if (flow.close !== undefined) {
 			const after = skipYamlWs(line, flow.close);
-			if (isYamlColon(line, after)) applyTail(line.slice(after + 1), line, Math.max(0, keyIndent));
+			if (isYamlColon(line, after)) applyTail(line.slice(after + 1), line, keyIndent);
 		}
 	};
 	const applyTail = (tail: string, line: string, keyIndent: number) =>
 		applyKind(yamlTailKind(tail, anchors), line, keyIndent, yamlBlockIndent(tail));
-	const applyKind = (kind: YamlKind | undefined, line: string, ki: number, bi?: number, buf = "") => {
-		if (kind === "block" || kind === "qblock") {
-			[blockScalarIndent, qBlock] = [ki, kind === "qblock" ? 1 : 0];
+	const applyKind = (k: YamlKind | undefined, line: string, ki: number, bi?: number, buf = "", root = false) => {
+		if (k === "block" || k === "qblock") {
+			[blockScalarIndent, qBlock] = [ki, k === "qblock" ? 1 : 0];
 			blockContentIndent = bi !== undefined ? ki + bi : undefined;
-		} else if (kind === "pending" || kind === "qpending") [pendingIndent, pendingQ] = [ki, kind === "qpending"];
-		else if (kind === "qscope") scopeKeyIndent = ki;
-		else if (typeof kind === "string" && (kind.endsWith('"') || kind.endsWith("'"))) {
-			const mode = kind.length === 2 ? (kind[0] as "k" | "q") : undefined;
-			q = { ch: kind.at(-1) as '"' | "'", indent: ki, mode, buf };
+		} else if (k === "pending" || k === "qpending") [pendingIndent, pendingQ] = [ki, k === "qpending"];
+		else if (k === "qscope") scopeKeyIndent = ki;
+		else if (typeof k === "string" && (k.endsWith('"') || k.endsWith("'"))) {
+			const mode = k.length === 2 ? (k[0] as "k" | "q") : undefined;
+			q = { ch: k.at(-1) as '"' | "'", indent: ki, mode, buf };
 			uStart = idx;
-		} else if (kind && typeof kind === "object") applyFlow(kind, line, ki);
+		} else if (k && typeof k === "object") applyFlow(k, line, ki, false, root);
 	};
 	for (; idx < limit; idx++) {
 		const [line, isBlank, leadingSpaces] = [lines[idx]!, !lines[idx]!.trim(), /^ */.exec(lines[idx]!)![0].length];
@@ -878,7 +879,9 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 				break;
 			}
 			hasScope ||= Boolean(kind && "hasScope" in kind && kind.hasScope);
-			applyKind(kind?.kind, line, kind?.indent ?? leadingSpaces, kind?.blockIndent, kind?.quoteBuf);
+			const r = !sawHeader && Boolean(kind && "root" in kind && kind.root);
+			applyKind(kind?.kind, line, kind?.indent ?? leadingSpaces, kind?.blockIndent, kind?.quoteBuf, r);
+			if (!isBlank && !line.trimStart().startsWith("#")) sawHeader = true;
 		}
 		sawBlank = isBlank;
 		if (idx + 1 === limit && !hasScope && uStart !== undefined && uStart < idx) rewind();

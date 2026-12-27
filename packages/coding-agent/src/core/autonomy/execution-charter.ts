@@ -122,7 +122,7 @@ export interface CompileExecutionCharterInput {
 }
 const TAG_MOD_SRC = "(?:(?:the|a|an|this|that|new)\\s+)?(?:git\\s+)?";
 const TAG_TOKEN_SEP_SRC = "(?:[ \\t\\r\\n]+|[^\\S \\t\\r\\n]+[ \\t\\r\\n]*)";
-const TAG_TOKEN_SRC = "((?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|`[^`\\r\\n]*`)(?=[.,;)]?(?:\\s|$))|[^ \\t\\r\\n]+)";
+const TAG_TOKEN_SRC = "((?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|`[^`\\r\\n]*`)(?=[.,;)]?(?:\\s|$))|[^ \\t\\r\\n,;&]+[,;]?)";
 const TAG_JOIN_SRC = "and/or|and|or|&";
 const TAG_AND_PUSH_SRC = `tag(?:ging)?\\s+(${TAG_JOIN_SRC})\\s+push(?:ing)?`;
 const COMPOUND_TAG_VERB_SRC = `(?:creat(?:e|ing)(?:\\s*,\\s*|\\s+(?:${TAG_JOIN_SRC})\\s+))?tag(?:ging)?\\s+(?:${TAG_JOIN_SRC})\\s+push(?:ing)?`;
@@ -141,12 +141,21 @@ const TAG_ACTION_PLACEHOLDER = "__pi_tag_action__";
 const DEPLOY_TARGET_WORD_SRC = "(?!(?:when|after|if|only|and|or|to)(?![a-z0-9_-]))[a-z0-9_-]+";
 const DEPLOY_TARGET_RE = new RegExp(`\\bdeploy(?:ing)?\\s+(?:to\\s+)?(${DEPLOY_TARGET_WORD_SRC})\\b`, "gi");
 const ARTICLES = new Set(["the", "a", "an", "this", "that", "new"]);
-const DEST_STOP_WORDS = new Set(
-	"and or nor to onto when after before if only unless until while then but yet please never no not without do don't dont commit committing push pushing tag tagging deploy deploying publish publishing release releasing create creating build building".split(
+const DEST_VERBS = new Set(
+	"commit committing push pushing tag tagging deploy deploying publish publishing release releasing create creating build building".split(
 		" ",
 	),
 );
-const TAG_STOPWORDS = new Set([...TAG_JOIN_SRC.split("|"), ...ARTICLES, ...DEST_STOP_WORDS]);
+const DEST_BOUNDARIES = new Set([
+	...TAG_JOIN_SRC.split("|"),
+	"/",
+	..."nor to onto when after before if only unless until while then but yet please never no not without do don't dont".split(
+		" ",
+	),
+]);
+const DEST_STOP_WORDS = new Set([...DEST_BOUNDARIES, ...DEST_VERBS]);
+const NEWLINE_ACTIONS = new Set([...DEST_VERBS, "npm", "package", "github"]);
+const NEXT_DEST_RE = /(\s+)([^\s,;&()/][^\s,;&]*)/y;
 const DEPLOY_STOP_WORDS = new Set(["when", "after", "if", "only", "and", "or", "to"]);
 const COMMIT_OBJECTS = new Set(["changes", "code", "file", "files", "it", "this", "anything"]);
 const PUBLISH_OBJECTS = new Set(["package", "it", "this"]);
@@ -374,11 +383,8 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 
 	// Pass 1: collect non-stopword tag directive spans without swallowing trailing punctuation or negation prefixes.
 	const directives: {
-		start: number;
-		end: number;
 		verb: string;
 		isPush: boolean;
-		conj: string | undefined;
 		parsed: ReturnType<typeof normalizePromptTagToken>;
 		mappedStart: number;
 		mappedEnd: number;
@@ -390,7 +396,9 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 	let denyTagCreate = false;
 	let denyTagPush = false;
 	let parenDepth = 0,
-		parenCursor = 0;
+		parenCursor = 0,
+		cursor = 0;
+	let negScopePrompt = "";
 	TAG_DIRECTIVE_RE.lastIndex = 0;
 	for (let match = TAG_DIRECTIVE_RE.exec(rawPrompt); match !== null; match = TAG_DIRECTIVE_RE.exec(rawPrompt)) {
 		const verb = (match[1] ?? match[4] ?? "").toLowerCase();
@@ -400,36 +408,35 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 			else if (rawPrompt[parenCursor] === ")" && parenDepth > 0) parenDepth--;
 		}
 		const parsed = normalizePromptTagToken(rawToken, parenDepth > 0);
-		if (!parsed.quoted && TAG_STOPWORDS.has(parsed.token.toLowerCase())) continue;
-		const nextDest =
-			match[3] && !parsed.quoted && !parsed.trailingLength
-				? /^[ \t]+([a-z0-9][a-z0-9_/-]*(?:[.:][a-z0-9_/-]+)*)(?=$|[\s.,;)&])/i.exec(
-						rawPrompt.slice(match.index + match[0].length),
-					)?.[1]
-				: undefined;
-		if (nextDest && !TAG_STOPWORDS.has(nextDest.toLowerCase())) continue;
+		const bare = parsed.quoted ? "" : parsed.token.toLowerCase();
+		const nounless = match[3] && !parsed.quoted;
+		if (DEST_BOUNDARIES.has(bare) || (!nounless && ARTICLES.has(bare))) continue;
+		let end = TAG_DIRECTIVE_RE.lastIndex - parsed.trailingLength;
+		let ambiguous =
+			DEST_VERBS.has(bare) || (nounless && (ARTICLES.has(bare) || /\bor\b/.test(verb) || /\S\s+\S/.test(bare)));
+		if (nounless && !parsed.trailingLength) {
+			NEXT_DEST_RE.lastIndex = end;
+			const next = NEXT_DEST_RE.exec(rawPrompt);
+			if (next) {
+				const ref = normalizePromptTagToken(next[2]!, parenDepth > 0);
+				const low = ref.token.toLowerCase();
+				if (ref.quoted || (!DEST_BOUNDARIES.has(low) && !(/[\r\n]/.test(next[1]!) && NEWLINE_ACTIONS.has(low)))) {
+					ambiguous = true;
+					end = NEXT_DEST_RE.lastIndex - ref.trailingLength;
+				}
+			}
+		}
+		if (ambiguous) {
+			negScopePrompt += rawPrompt.slice(cursor, TAG_DIRECTIVE_RE.lastIndex - rawToken.length);
+			TAG_DIRECTIVE_RE.lastIndex = cursor = end;
+			continue;
+		}
 		const conj = TAG_JOIN_RE.exec(verb)?.[1];
-		directives.push({
-			start: match.index,
-			end: match.index + match[0].length - parsed.trailingLength,
-			verb,
-			isPush: verb.includes("push"),
-			conj,
-			parsed,
-			mappedStart: 0,
-			mappedEnd: 0,
-		});
-	}
-	let negScopePrompt = "";
-	let cursor = 0;
-	for (const d of directives) {
-		negScopePrompt += rawPrompt.slice(cursor, d.start);
-		d.mappedStart = negScopePrompt.length;
-		negScopePrompt += d.conj
-			? `${TAG_ACTION_PLACEHOLDER} ${d.conj} ${TAG_ACTION_PLACEHOLDER}`
-			: TAG_ACTION_PLACEHOLDER;
-		d.mappedEnd = negScopePrompt.length;
-		cursor = d.end;
+		negScopePrompt += rawPrompt.slice(cursor, match.index);
+		const mappedStart = negScopePrompt.length;
+		negScopePrompt += conj ? `${TAG_ACTION_PLACEHOLDER} ${conj} ${TAG_ACTION_PLACEHOLDER}` : TAG_ACTION_PLACEHOLDER;
+		directives.push({ verb, isPush: verb.includes("push"), parsed, mappedStart, mappedEnd: negScopePrompt.length });
+		cursor = end;
 	}
 	negScopePrompt += rawPrompt.slice(cursor);
 
