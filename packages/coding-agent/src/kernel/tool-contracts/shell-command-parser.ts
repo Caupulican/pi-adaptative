@@ -27,6 +27,8 @@ export interface ShellToken {
 	quoted?: boolean;
 	/** With `compound` on POSIX: the word contains `$'...'` or `$"..."`. */
 	dollarQuoted?: true;
+	/** With `compound` on POSIX: raw source slice of the argument token. */
+	raw?: string;
 }
 interface TokenizeOptions {
 	operators: boolean;
@@ -200,18 +202,17 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 	if (input.includes("\0")) return null;
 	const posix = options.dialect === "posix";
 	const tokens: ShellToken[] = [];
-	let current = "";
-	let argumentStarted = false;
-	let quote: "'" | '"' | undefined;
-	let escaped = false;
-	let expansions: ShellExpansion[] = [];
-	let groups: ShellGroup[] = [];
-	let literal = false;
-	let quotedWord = false;
-	let unquotedDollar = false;
-	let dollarQuotedWord = false;
+	let [current, argumentStarted, quote, escaped, tokenStart] = [
+		"",
+		false,
+		undefined as "'" | '"' | undefined,
+		false,
+		-1,
+	];
+	let [expansions, groups] = [[] as ShellExpansion[], [] as ShellGroup[]];
+	let [literal, quotedWord, unquotedDollar, dollarQuotedWord] = [false, false, false, false];
 	const compound = posix && options.compound === true;
-	const pushArgument = () => {
+	const pushArgument = (end = input.length) => {
 		if (argumentStarted || current.length > 0) {
 			const token: ShellToken = { kind: "arg", value: current };
 			if (expansions.length > 0) token.expansions = expansions;
@@ -219,16 +220,11 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 			if (literal) token.literal = true;
 			if (posix && quotedWord) token.quoted = true;
 			if (compound && dollarQuotedWord) token.dollarQuoted = true;
+			if (compound && tokenStart >= 0) token.raw = input.slice(tokenStart, end);
 			tokens.push(token);
 		}
-		current = "";
-		argumentStarted = false;
-		expansions = [];
-		groups = [];
-		literal = false;
-		quotedWord = false;
-		unquotedDollar = false;
-		dollarQuotedWord = false;
+		[current, argumentStarted, expansions, groups, tokenStart] = ["", false, [], [], -1];
+		[literal, quotedWord, unquotedDollar, dollarQuotedWord] = [false, false, false, false];
 	};
 	/** Copies the construct at `index` into the word: the new index, `index` itself when none starts there, -1 when it never closes. */
 	const takeConstruct = (index: number): number => {
@@ -270,6 +266,7 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 				continue;
 			}
 			if (current === "" && next === "\\") {
+				if (tokenStart < 0) tokenStart = index;
 				current = "\\\\";
 				quotedWord = true;
 				index++;
@@ -279,6 +276,7 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 				current += char;
 				continue;
 			}
+			if (tokenStart < 0) tokenStart = index;
 			escaped = true;
 			quotedWord = true;
 			unquotedDollar = false;
@@ -301,6 +299,7 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 			continue;
 		}
 		if (char === "'" || char === '"') {
+			if (tokenStart < 0) tokenStart = index;
 			if (posix && unquotedDollar) dollarQuotedWord = true;
 			unquotedDollar = false;
 			if (current === "" && !argumentStarted) literal = true;
@@ -324,6 +323,7 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 		const constructEnd = takeConstruct(index);
 		if (constructEnd < 0) return null;
 		if (constructEnd !== index) {
+			if (tokenStart < 0) tokenStart = index;
 			unquotedDollar = false;
 			index = constructEnd;
 			continue;
@@ -331,7 +331,7 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 
 		const after = (p: number) => nextPosixCharIndex(input, p, posix && quote !== "'" ? "posix" : "powershell");
 		if (compound && (char === "(" || char === ")")) {
-			pushArgument();
+			pushArgument(index);
 			const n1 = after(index + 1);
 			const doubled = char === "(" && input[n1] === "(";
 			tokens.push({ kind: "operator", value: doubled ? "((" : char });
@@ -341,7 +341,7 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 		if (compound && char === ";") {
 			const n1 = after(index + 1);
 			if (input[n1] === ";" || input[n1] === "&") {
-				pushArgument();
+				pushArgument(index);
 				const n2 = after(n1 + 1);
 				const doubled = input[n1] === ";" && input[n2] === "&";
 				tokens.push({ kind: "operator", value: doubled ? ";;&" : `;${input[n1]}` });
@@ -352,7 +352,7 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 		if (options.operators && posix && char === "&") {
 			const n1 = after(index + 1);
 			if (input[n1] === ">") {
-				pushArgument();
+				pushArgument(index);
 				const n2 = after(n1 + 1);
 				const append = input[n2] === ">";
 				tokens.push({ kind: "redirect", value: append ? "&>>" : "&>" });
@@ -361,7 +361,7 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 			}
 		}
 		if (options.operators && (char === "|" || char === "&" || char === ";" || char === "\n" || char === "\r")) {
-			pushArgument();
+			pushArgument(index);
 			const n1 = after(index + 1);
 			if (char === "|" && input[n1] === "&") {
 				tokens.push({ kind: "pipe", value: "|&" });
@@ -377,10 +377,8 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 			let fileDescriptor = "";
 			if (!argumentStarted && (posix ? /^\d+$/u : /^(?:\d+|\*)$/u).test(current)) {
 				fileDescriptor = current;
-				current = "";
-				expansions = [];
-				groups = [];
-			} else pushArgument();
+				[current, expansions, groups, tokenStart] = ["", [], [], -1];
+			} else pushArgument(index);
 			let value = `${fileDescriptor}${char}`;
 			const nextPos = after(index + 1);
 			const pairChar = char === "<" ? ">" : "|";
@@ -413,15 +411,16 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 		}
 
 		if (/\s/u.test(char)) {
-			pushArgument();
+			pushArgument(index);
 			continue;
 		}
+		if (tokenStart < 0) tokenStart = index;
 		current += char;
 		unquotedDollar = posix && char === "$";
 	}
 
 	if (quote || escaped) return null;
-	pushArgument();
+	pushArgument(input.length);
 	return tokens;
 }
 

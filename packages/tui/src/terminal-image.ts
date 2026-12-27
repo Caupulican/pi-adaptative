@@ -2,23 +2,19 @@ import { execSync } from "node:child_process";
 import { libraryText } from "./library-text.ts";
 
 export type ImageProtocol = "kitty" | "iterm2" | null;
-
 export interface TerminalCapabilities {
 	images: ImageProtocol;
 	trueColor: boolean;
 	hyperlinks: boolean;
 }
-
 export interface CellDimensions {
 	widthPx: number;
 	heightPx: number;
 }
-
 export interface ImageDimensions {
 	widthPx: number;
 	heightPx: number;
 }
-
 export interface ImageRenderOptions {
 	maxWidthCells?: number;
 	maxHeightCells?: number;
@@ -28,20 +24,15 @@ export interface ImageRenderOptions {
 	/** Whether Kitty should apply its default cursor movement after placement. */
 	moveCursor?: boolean;
 }
-
 let cachedCapabilities: TerminalCapabilities | null = null;
-
 // Default cell dimensions - updated by TUI when terminal responds to query
 let cellDimensions: CellDimensions = { widthPx: 9, heightPx: 18 };
-
 export function getCellDimensions(): CellDimensions {
 	return cellDimensions;
 }
-
 export function setCellDimensions(dims: CellDimensions): void {
 	cellDimensions = dims;
 }
-
 /**
  * Checks whether the attached tmux client forwards OSC 8 hyperlinks to the
  * outer terminal. tmux only re-emits them when its `client_termfeatures` lists
@@ -62,13 +53,11 @@ function probeTmuxHyperlinks(): boolean {
 		return false;
 	}
 }
-
 export interface TerminalCapabilityOverrides {
 	images?: ImageProtocol | "none";
 	trueColor?: boolean;
 	hyperlinks?: boolean;
 }
-
 function parseBooleanEnv(val: string | undefined): boolean | undefined {
 	if (val === undefined) return undefined;
 	const lower = val.trim().toLowerCase();
@@ -76,7 +65,6 @@ function parseBooleanEnv(val: string | undefined): boolean | undefined {
 	if (lower === "false" || lower === "0") return false;
 	return undefined;
 }
-
 function parseImageProtocolEnv(val: string | undefined): ImageProtocol | undefined {
 	if (val === undefined) return undefined;
 	const lower = val.trim().toLowerCase();
@@ -85,7 +73,6 @@ function parseImageProtocolEnv(val: string | undefined): ImageProtocol | undefin
 	if (lower === "none" || lower === "false" || lower === "0" || lower === "null") return null;
 	return undefined;
 }
-
 export function detectCapabilities(
 	tmuxForwardsHyperlink: () => boolean = probeTmuxHyperlinks,
 	overrides?: TerminalCapabilityOverrides,
@@ -95,9 +82,7 @@ export function detectCapabilities(
 	const term = process.env.TERM?.toLowerCase() || "";
 	const colorTerm = process.env.COLORTERM?.toLowerCase() || "";
 	const hasTrueColorHint = colorTerm === "truecolor" || colorTerm === "24bit";
-
 	let detected: TerminalCapabilities;
-
 	// Emit OSC 8 hyperlinks only when tmux confirms it forwards.
 	// Image protocols are unreliable under tmux, so leave `images: null`.
 	if (process.env.TMUX || term.startsWith("tmux")) {
@@ -128,19 +113,16 @@ export function detectCapabilities(
 		// have positively identified a hyperlink-capable terminal above.
 		detected = { images: null, trueColor: hasTrueColorHint, hyperlinks: false };
 	}
-
 	// Settings overrides (highest precedence -- terminal.hyperlinks/images/trueColor, P1g)
 	const settingsHyperlinks = overrides?.hyperlinks;
 	const settingsImages = overrides?.images === "none" ? null : overrides?.images;
 	const settingsTrueColor = overrides?.trueColor;
-
 	// Environment overrides (second precedence: PI_HYPERLINKS, PI_IMAGE_PROTOCOL, PI_TRUE_COLOR).
 	// Below settings so a persisted user choice cannot be silently shadowed by an inherited/ambient
 	// env var, e.g. one set by a wrapper script or a parent pi process.
 	const envHyperlinks = parseBooleanEnv(process.env.PI_HYPERLINKS);
 	const envImages = parseImageProtocolEnv(process.env.PI_IMAGE_PROTOCOL);
 	const envTrueColor = parseBooleanEnv(process.env.PI_TRUE_COLOR);
-
 	return {
 		images: settingsImages !== undefined ? settingsImages : envImages !== undefined ? envImages : detected.images,
 		trueColor:
@@ -157,29 +139,24 @@ export function detectCapabilities(
 					: detected.hyperlinks,
 	};
 }
-
 export function applyTerminalSettings(settings?: TerminalCapabilityOverrides): TerminalCapabilities {
 	const caps = detectCapabilities(undefined, settings);
 	setCapabilities(caps);
 	return caps;
 }
-
 export function getCapabilities(): TerminalCapabilities {
 	if (!cachedCapabilities) {
 		cachedCapabilities = detectCapabilities();
 	}
 	return cachedCapabilities;
 }
-
 export function resetCapabilitiesCache(): void {
 	cachedCapabilities = null;
 }
-
 /** Override the cached capabilities. Useful in tests to exercise both code paths. */
 export function setCapabilities(caps: TerminalCapabilities): void {
 	cachedCapabilities = caps;
 }
-
 const KITTY_PREFIX = "\x1b_G";
 const ITERM2_PREFIX = "\x1b]1337;File=";
 const IMAGE_LINE_UNSAFE_REGEX = /[\x00-\x06\x08-\x1a\x1c-\x1f\x7f-\x9f\u2028\u2029]/;
@@ -191,19 +168,16 @@ const VALID_ITERM2_INLINE_REGEX =
 	/^(?:\x1b\[\d+A)?\x1b\]1337;File=inline=[01](?:;[A-Za-z0-9=._+/;-]+)*:[A-Za-z0-9+/=]*\x07$/;
 const trustedRowTables = new WeakMap<readonly string[], Map<number, string>>();
 const clippedFallbackSpans = new WeakMap<readonly string[], { readonly top: number; readonly bottom: number }[]>();
-
 function imagePlacementCore(line: string): string | undefined {
 	if (!line.includes(KITTY_PREFIX) && !line.includes(ITERM2_PREFIX)) return undefined;
 	if (IMAGE_LINE_UNSAFE_REGEX.test(line)) return undefined;
 	const core = line.replace(OUTER_PADDING_OR_SGR_PREFIX, "").replace(OUTER_PADDING_OR_SGR_SUFFIX, "");
 	return VALID_KITTY_TRANSMIT_REGEX.test(core) || VALID_ITERM2_INLINE_REGEX.test(core) ? core : undefined;
 }
-
 /** Validates image placement syntax (transmit Kitty or inline iTerm2, with optional outer spaces/SGR). */
 export function isImageLine(line: string): boolean {
 	return imagePlacementCore(line) !== undefined;
 }
-
 /** Records a producer-owned image row on `rows` at `index`. */
 export function markTrustedImageRow(rows: readonly string[], index: number, line: string): void {
 	if (!isImageLine(line)) return;
@@ -214,14 +188,12 @@ export function markTrustedImageRow(rows: readonly string[], index: number, line
 	}
 	table.set(index, line);
 }
-
 /** Copies producer image row metadata when cloning `source` into `target`. */
 export function copyTrustedImageRows(source: readonly string[], target: readonly string[]): void {
 	const table = trustedRowTables.get(source);
 	if (!table || table.size === 0) return;
 	trustedRowTables.set(target, new Map(table));
 }
-
 /** Propagates producer trust across frame transforms (`Box` padding, `ContainerRenderCache` flattening). */
 export function propagateTrustedImageRow(
 	source: readonly string[],
@@ -234,18 +206,15 @@ export function propagateTrustedImageRow(
 	if (srcCore !== undefined && srcCore === imagePlacementCore(targetLine))
 		markTrustedImageRow(target, targetIndex, targetLine);
 }
-
 function trustedImageCore(rows: readonly string[], index: number, line = rows[index]): string | undefined {
 	return typeof line === "string" && trustedRowTables.get(rows)?.get(index) === line
 		? imagePlacementCore(line)
 		: undefined;
 }
-
 /** Whether `(rows, index)` carries valid producer-owned image placement metadata for `line`. */
 export function isTrustedImageRow(rows: readonly string[], index: number, line = rows[index]): boolean {
 	return trustedImageCore(rows, index, line) !== undefined;
 }
-
 /** Upward cursor row offset for a trusted multi-row placement, or undefined if not a trusted image row. */
 export function trustedImageRowOffset(rows: readonly string[], index: number, line = rows[index]): number | undefined {
 	const core = trustedImageCore(rows, index, line);
@@ -253,21 +222,18 @@ export function trustedImageRowOffset(rows: readonly string[], index: number, li
 	const match = /^\x1b\[(\d+)A/.exec(core);
 	return match ? Number.parseInt(match[1]!, 10) : 0;
 }
-
 /** Vertical row span (`top <= bottom`) occupied by a trusted multi-row image placement anchored at `anchor`. */
 export interface TrustedImageSpan {
 	readonly anchor: number;
 	readonly top: number;
 	readonly bottom: number;
 }
-
 function unmarkTrustedImageRow(rows: readonly string[], index: number): void {
 	const table = trustedRowTables.get(rows);
 	if (!table) return;
 	table.delete(index);
 	if (table.size === 0) trustedRowTables.delete(rows);
 }
-
 /** Collects vertical footprints for all trusted image placements in `lines`. */
 export function collectTrustedImageSpans(lines: readonly string[]): TrustedImageSpan[] {
 	const table = trustedRowTables.get(lines);
@@ -280,12 +246,10 @@ export function collectTrustedImageSpans(lines: readonly string[]): TrustedImage
 	}
 	return spans;
 }
-
 /** Explicit fallback label when an overlay or eclipsed image cannot safely be placed at its coordinates. */
 export function overlayImageFallbackText(): string {
 	return libraryText().imageFallback("overlay");
 }
-
 /**
  * Slices overlay rows to `[topCropRows .. topCropRows + maxVisibleRows)` while preserving unclipped image metadata
  * and placing an explicit fallback on a surviving row whenever any image span is top- or bottom-clipped.
@@ -328,7 +292,6 @@ export function sliceOverlayRowsPreservingImageMeta(
 	if (clipped.length > 0) clippedFallbackSpans.set(sliced, clipped);
 	return sliced;
 }
-
 function popIntersectingSpans<T extends TrustedImageSpan>(
 	result: string[],
 	activeSpans: T[],
@@ -347,7 +310,6 @@ function popIntersectingSpans<T extends TrustedImageSpan>(
 	}
 	return removed;
 }
-
 /**
  * Whether an overlay image placement at `(idx, col, w)` fits inside viewport bounds without horizontal clipping or
  * overlapping any surviving lower-layer image span.
@@ -368,7 +330,6 @@ export function canCompositeOverlayImage(
 	if (top < viewportStart || idx >= resultLength) return false;
 	return !activeSpans.some((span) => span.top <= idx && span.bottom >= top);
 }
-
 /**
  * Composites pre-sliced overlay layers into `result`, tracking all demoted lower-layer image spans across stacked
  * overlays and placing each demoted span's fallback on its first still-visible, uncovered row.
@@ -394,13 +355,11 @@ export function compositeOverlayLayers(
 		placement?: { readonly col: number; readonly w: number };
 	}[] = [];
 	const overlayRanges: { top: number; bottom: number; col: number; w: number }[] = [];
-
 	for (let layerIndex = 0; layerIndex < layers.length; layerIndex++) {
 		const { overlayLines, row, col, w } = layers[layerIndex]!;
 		const overlayTop = viewportStart + row;
 		const overlayBottom = overlayTop + overlayLines.length - 1;
 		overlayRanges.push({ top: overlayTop, bottom: overlayBottom, col, w });
-
 		for (const span of popIntersectingSpans(result, activeSpans, overlayTop, overlayBottom)) {
 			demotedSpans.push({ top: span.top, bottom: span.bottom, coveredFromLayer: span.coveredFromLayer });
 		}
@@ -414,7 +373,6 @@ export function compositeOverlayLayers(
 				placement: { col, w },
 			});
 		}
-
 		for (let i = 0; i < overlayLines.length; i++) {
 			const idx = overlayTop + i;
 			if (idx < 0 || idx >= result.length) continue;
@@ -442,7 +400,6 @@ export function compositeOverlayLayers(
 			result[idx] = compositeTextRow(result[idx]!, rowText, col, w);
 		}
 	}
-
 	for (const span of demotedSpans) {
 		const visibleStart = Math.max(viewportStart, span.top);
 		const visibleEnd = Math.min(result.length - 1, span.bottom);
@@ -467,7 +424,6 @@ export function compositeOverlayLayers(
 		}
 	}
 }
-
 /** Normalizes non-image rendered rows while preserving trusted image placement rows and their metadata. */
 export function normalizeRenderedRows(
 	lines: readonly string[],
@@ -485,7 +441,6 @@ export function normalizeRenderedRows(
 	}
 	return result;
 }
-
 /**
  * Generate a random image ID for Kitty graphics protocol.
  * Uses random IDs to avoid collisions between different module instances
@@ -495,7 +450,6 @@ export function allocateImageId(): number {
 	// Use random ID in range [1, 0xffffffff] to avoid collisions
 	return Math.floor(Math.random() * 0xfffffffe) + 1;
 }
-
 export function encodeKitty(
 	base64Data: string,
 	options: {
@@ -507,26 +461,20 @@ export function encodeKitty(
 	} = {},
 ): string {
 	const CHUNK_SIZE = 4096;
-
 	const params: string[] = ["a=T", "f=100", "q=2"];
-
 	if (options.moveCursor === false) params.push("C=1");
 	if (options.columns) params.push(`c=${options.columns}`);
 	if (options.rows) params.push(`r=${options.rows}`);
 	if (options.imageId) params.push(`i=${options.imageId}`);
-
 	if (base64Data.length <= CHUNK_SIZE) {
 		return `\x1b_G${params.join(",")};${base64Data}\x1b\\`;
 	}
-
 	const chunks: string[] = [];
 	let offset = 0;
 	let isFirst = true;
-
 	while (offset < base64Data.length) {
 		const chunk = base64Data.slice(offset, offset + CHUNK_SIZE);
 		const isLast = offset + CHUNK_SIZE >= base64Data.length;
-
 		if (isFirst) {
 			chunks.push(`\x1b_G${params.join(",")},m=1;${chunk}\x1b\\`);
 			isFirst = false;
@@ -535,13 +483,10 @@ export function encodeKitty(
 		} else {
 			chunks.push(`\x1b_Gm=1;${chunk}\x1b\\`);
 		}
-
 		offset += CHUNK_SIZE;
 	}
-
 	return chunks.join("");
 }
-
 /**
  * Delete a Kitty graphics image by ID.
  * Uses uppercase 'I' to also free the image data.
@@ -549,7 +494,6 @@ export function encodeKitty(
 export function deleteKittyImage(imageId: number): string {
 	return `\x1b_Ga=d,d=I,i=${imageId},q=2\x1b\\`;
 }
-
 /**
  * Delete all visible Kitty graphics images.
  * Uses uppercase 'A' to also free the image data.
@@ -557,7 +501,6 @@ export function deleteKittyImage(imageId: number): string {
 export function deleteAllKittyImages(): string {
 	return "\x1b_Ga=d,d=A,q=2\x1b\\";
 }
-
 export function encodeITerm2(
 	base64Data: string,
 	options: {
@@ -569,7 +512,6 @@ export function encodeITerm2(
 	} = {},
 ): string {
 	const params: string[] = [`inline=${options.inline !== false ? 1 : 0}`];
-
 	if (options.width !== undefined) params.push(`width=${options.width}`);
 	if (options.height !== undefined) params.push(`height=${options.height}`);
 	if (options.name) {
@@ -579,15 +521,12 @@ export function encodeITerm2(
 	if (options.preserveAspectRatio === false) {
 		params.push("preserveAspectRatio=0");
 	}
-
 	return `\x1b]1337;File=${params.join(";")}:${base64Data}\x07`;
 }
-
 export interface ImageCellSize {
 	columns: number;
 	rows: number;
 }
-
 export function calculateImageCellSize(
 	imageDimensions: ImageDimensions,
 	maxWidthCells: number,
@@ -598,22 +537,18 @@ export function calculateImageCellSize(
 	const maxHeight = maxHeightCells === undefined ? undefined : Math.max(1, Math.floor(maxHeightCells));
 	const imageWidth = Math.max(1, imageDimensions.widthPx);
 	const imageHeight = Math.max(1, imageDimensions.heightPx);
-
 	const widthScale = (maxWidth * cellDimensions.widthPx) / imageWidth;
 	const heightScale = maxHeight === undefined ? widthScale : (maxHeight * cellDimensions.heightPx) / imageHeight;
 	const scale = Math.min(widthScale, heightScale);
-
 	const scaledWidthPx = imageWidth * scale;
 	const scaledHeightPx = imageHeight * scale;
 	const columns = Math.ceil(scaledWidthPx / cellDimensions.widthPx);
 	const rows = Math.ceil(scaledHeightPx / cellDimensions.heightPx);
-
 	return {
 		columns: Math.max(1, Math.min(maxWidth, columns)),
 		rows: Math.max(1, maxHeight === undefined ? rows : Math.min(maxHeight, rows)),
 	};
 }
-
 export function calculateImageRows(
 	imageDimensions: ImageDimensions,
 	targetWidthCells: number,
@@ -621,55 +556,43 @@ export function calculateImageRows(
 ): number {
 	return calculateImageCellSize(imageDimensions, targetWidthCells, undefined, cellDimensions).rows;
 }
-
 export function getPngDimensions(base64Data: string): ImageDimensions | null {
 	try {
 		const buffer = Buffer.from(base64Data, "base64");
-
 		if (buffer.length < 24) {
 			return null;
 		}
-
 		if (buffer[0] !== 0x89 || buffer[1] !== 0x50 || buffer[2] !== 0x4e || buffer[3] !== 0x47) {
 			return null;
 		}
-
 		const width = buffer.readUInt32BE(16);
 		const height = buffer.readUInt32BE(20);
-
 		return { widthPx: width, heightPx: height };
 	} catch {
 		return null;
 	}
 }
-
 export function getJpegDimensions(base64Data: string): ImageDimensions | null {
 	try {
 		const buffer = Buffer.from(base64Data, "base64");
-
 		if (buffer.length < 2) {
 			return null;
 		}
-
 		if (buffer[0] !== 0xff || buffer[1] !== 0xd8) {
 			return null;
 		}
-
 		let offset = 2;
 		while (offset < buffer.length - 9) {
 			if (buffer[offset] !== 0xff) {
 				offset++;
 				continue;
 			}
-
 			const marker = buffer[offset + 1];
-
 			if (marker >= 0xc0 && marker <= 0xc2) {
 				const height = buffer.readUInt16BE(offset + 5);
 				const width = buffer.readUInt16BE(offset + 7);
 				return { widthPx: width, heightPx: height };
 			}
-
 			if (offset + 3 >= buffer.length) {
 				return null;
 			}
@@ -679,49 +602,39 @@ export function getJpegDimensions(base64Data: string): ImageDimensions | null {
 			}
 			offset += 2 + length;
 		}
-
 		return null;
 	} catch {
 		return null;
 	}
 }
-
 export function getGifDimensions(base64Data: string): ImageDimensions | null {
 	try {
 		const buffer = Buffer.from(base64Data, "base64");
-
 		if (buffer.length < 10) {
 			return null;
 		}
-
 		const sig = buffer.slice(0, 6).toString("ascii");
 		if (sig !== "GIF87a" && sig !== "GIF89a") {
 			return null;
 		}
-
 		const width = buffer.readUInt16LE(6);
 		const height = buffer.readUInt16LE(8);
-
 		return { widthPx: width, heightPx: height };
 	} catch {
 		return null;
 	}
 }
-
 export function getWebpDimensions(base64Data: string): ImageDimensions | null {
 	try {
 		const buffer = Buffer.from(base64Data, "base64");
-
 		if (buffer.length < 30) {
 			return null;
 		}
-
 		const riff = buffer.slice(0, 4).toString("ascii");
 		const webp = buffer.slice(8, 12).toString("ascii");
 		if (riff !== "RIFF" || webp !== "WEBP") {
 			return null;
 		}
-
 		const chunk = buffer.slice(12, 16).toString("ascii");
 		if (chunk === "VP8 ") {
 			if (buffer.length < 30) return null;
@@ -740,13 +653,11 @@ export function getWebpDimensions(base64Data: string): ImageDimensions | null {
 			const height = (buffer[27] | (buffer[28] << 8) | (buffer[29] << 16)) + 1;
 			return { widthPx: width, heightPx: height };
 		}
-
 		return null;
 	} catch {
 		return null;
 	}
 }
-
 export function getImageDimensions(base64Data: string, mimeType: string): ImageDimensions | null {
 	if (mimeType === "image/png") {
 		return getPngDimensions(base64Data);
@@ -762,21 +673,17 @@ export function getImageDimensions(base64Data: string, mimeType: string): ImageD
 	}
 	return null;
 }
-
 export function renderImage(
 	base64Data: string,
 	imageDimensions: ImageDimensions,
 	options: ImageRenderOptions = {},
 ): { sequence: string; rows: number; imageId?: number } | null {
 	const caps = getCapabilities();
-
 	if (!caps.images) {
 		return null;
 	}
-
 	const maxWidth = options.maxWidthCells ?? 80;
 	const size = calculateImageCellSize(imageDimensions, maxWidth, options.maxHeightCells, getCellDimensions());
-
 	if (caps.images === "kitty") {
 		const sequence = encodeKitty(base64Data, {
 			columns: size.columns,
@@ -786,7 +693,6 @@ export function renderImage(
 		});
 		return { sequence, rows: size.rows, imageId: options.imageId };
 	}
-
 	if (caps.images === "iterm2") {
 		const sequence = encodeITerm2(base64Data, {
 			width: size.columns,
@@ -795,10 +701,8 @@ export function renderImage(
 		});
 		return { sequence, rows: size.rows };
 	}
-
 	return null;
 }
-
 /**
  * Wrap text in an OSC 8 hyperlink sequence.
  * The text is rendered as a clickable hyperlink in terminals that support OSC 8
@@ -812,7 +716,6 @@ export function renderImage(
 export function hyperlink(text: string, url: string): string {
 	return `\x1b]8;;${url}\x1b\\${text}\x1b]8;;\x1b\\`;
 }
-
 export function imageFallback(mimeType: string, dimensions?: ImageDimensions, filename?: string): string {
 	const parts: string[] = [];
 	if (filename) parts.push(filename);

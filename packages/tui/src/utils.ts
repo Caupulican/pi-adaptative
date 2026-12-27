@@ -13,21 +13,18 @@ export { extractAnsiCode, normalizeTerminalOutput, sanitizeTerminalLine };
 // segmenters (shared instance)
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const wordSegmenter = new Intl.Segmenter(undefined, { granularity: "word" });
-
 /**
  * Get the shared grapheme segmenter instance.
  */
 export function getGraphemeSegmenter(): Intl.Segmenter {
 	return graphemeSegmenter;
 }
-
 /**
  * Get the shared word segmenter instance.
  */
 export function getWordSegmenter(): Intl.Segmenter {
 	return wordSegmenter;
 }
-
 /**
  * Check if a grapheme cluster (after segmentation) could possibly be an RGI emoji.
  * This is a fast heuristic to avoid the expensive rgiEmojiRegex test.
@@ -45,16 +42,13 @@ function couldBeEmoji(segment: string): boolean {
 		segment.length > 2 // Multi-codepoint sequences (ZWJ, skin tones, etc.)
 	);
 }
-
 // Regexes for character classification (same as string-width library)
 const zeroWidthRegex = /^(?:\p{Default_Ignorable_Code_Point}|\p{Control}|\p{Mark}|\p{Surrogate})+$/v;
 const leadingNonPrintingRegex = /^[\p{Default_Ignorable_Code_Point}\p{Control}\p{Format}\p{Mark}\p{Surrogate}]+/v;
 const rgiEmojiRegex = /^\p{RGI_Emoji}$/v;
-
 // Cache for non-ASCII strings
 const WIDTH_CACHE_SIZE = 4096;
 const widthCache = new Map<string, number>();
-
 // East Asian ambiguous characters (·, …, ●, box drawing, ...) occupy one column on most
 // terminals but two columns on CJK-context terminals (e.g. a Windows console with a CJK
 // codepage/font). The mode must match the terminal's actual rendering: differential
@@ -62,18 +56,15 @@ const widthCache = new Map<string, number>();
 // and every cursor move after it lands one row short, leaving stale frames on screen.
 // Detected at runtime via a cursor-position probe (see TUI.queryAmbiguousWidth).
 let ambiguousAsWide = false;
-
 /** Set how East Asian ambiguous characters are counted. Invalidates cached widths. */
 export function setAmbiguousWidthMode(wide: boolean): void {
 	if (ambiguousAsWide === wide) return;
 	ambiguousAsWide = wide;
 	widthCache.clear();
 }
-
 export function getAmbiguousWidthMode(): boolean {
 	return ambiguousAsWide;
 }
-
 function isPrintableAscii(str: string): boolean {
 	for (let i = 0; i < str.length; i++) {
 		const code = str.charCodeAt(i);
@@ -83,26 +74,22 @@ function isPrintableAscii(str: string): boolean {
 	}
 	return true;
 }
-
 function movePendingParts(target: string[], pending: string[]): void {
 	for (const part of pending) target.push(part);
 	pending.length = 0;
 }
-
 interface PrefixScanResult {
 	text: string;
 	width: number;
 	totalWidth: number;
 	overflowed: boolean;
 }
-
 function tryScanAnsiAsciiPrefix(text: string, keepWidth: number, stopAfterWidth: number): PrefixScanResult | null {
 	let width = 0;
 	let totalWidth = 0;
 	let keepEnd = 0;
 	let keeping = true;
 	let i = 0;
-
 	while (i < text.length) {
 		const code = text.charCodeAt(i);
 		if (code >= 0x20 && code <= 0x7e) {
@@ -141,14 +128,11 @@ function tryScanAnsiAsciiPrefix(text: string, keepWidth: number, stopAfterWidth:
 		}
 		return null;
 	}
-
 	return { text: text.slice(0, keepEnd), width, totalWidth, overflowed: false };
 }
-
 function scanTerminalPrefix(text: string, keepWidth: number, stopAfterWidth: number): PrefixScanResult {
 	const asciiFast = tryScanAnsiAsciiPrefix(text, keepWidth, stopAfterWidth);
 	if (asciiFast) return asciiFast;
-
 	const parts: string[] = [];
 	let width = 0;
 	let totalWidth = 0;
@@ -173,21 +157,17 @@ function scanTerminalPrefix(text: string, keepWidth: number, stopAfterWidth: num
 	);
 	return { text: parts.join(""), width, totalWidth, overflowed: totalWidth > stopAfterWidth };
 }
-
 function truncateFragmentToWidth(text: string, maxWidth: number): { text: string; width: number } {
 	if (maxWidth <= 0 || text.length === 0) {
 		return { text: "", width: 0 };
 	}
-
 	if (isPrintableAscii(text)) {
 		const clipped = text.slice(0, maxWidth);
 		return { text: clipped, width: clipped.length };
 	}
-
 	const result = scanTerminalPrefix(text, maxWidth, maxWidth);
 	return { text: result.text, width: result.width };
 }
-
 function finalizeTruncatedResult(
 	prefix: string,
 	prefixWidth: number,
@@ -199,16 +179,13 @@ function finalizeTruncatedResult(
 	const reset = "\x1b[0m";
 	const visibleWidth = prefixWidth + ellipsisWidth;
 	let result: string;
-
 	if (ellipsis.length > 0) {
 		result = `${prefix}${reset}${ellipsis}${reset}`;
 	} else {
 		result = `${prefix}${reset}`;
 	}
-
 	return pad ? result + " ".repeat(Math.max(0, maxWidth - visibleWidth)) : result;
 }
-
 /**
  * Calculate the terminal width of a single grapheme cluster.
  * Based on code from the string-width library, but includes a possible-emoji
@@ -218,33 +195,27 @@ function graphemeWidth(segment: string): number {
 	if (segment === "\t") {
 		return 3;
 	}
-
 	// Zero-width clusters
 	if (zeroWidthRegex.test(segment)) {
 		return 0;
 	}
-
 	// Emoji check with pre-filter
 	if (couldBeEmoji(segment) && rgiEmojiRegex.test(segment)) {
 		return 2;
 	}
-
 	// Get base visible codepoint
 	const base = segment.replace(leadingNonPrintingRegex, "");
 	const cp = base.codePointAt(0);
 	if (cp === undefined) {
 		return 0;
 	}
-
 	// Regional indicator symbols (U+1F1E6..U+1F1FF) are often rendered as
 	// full-width emoji in terminals, even when isolated during streaming.
 	// Keep width conservative (2) to avoid terminal auto-wrap drift artifacts.
 	if (cp >= 0x1f1e6 && cp <= 0x1f1ff) {
 		return 2;
 	}
-
 	let width = eastAsianWidth(cp, { ambiguousAsWide });
-
 	// Trailing halfwidth/fullwidth forms and AM vowels that segment with a base.
 	if (segment.length > 1) {
 		for (const char of segment.slice(1)) {
@@ -256,10 +227,8 @@ function graphemeWidth(segment: string): number {
 			}
 		}
 	}
-
 	return width;
 }
-
 /**
  * Calculate the visible width of a string in terminal columns.
  */
@@ -267,12 +236,10 @@ export function visibleWidth(str: string): number {
 	if (str.length === 0) {
 		return 0;
 	}
-
 	const asciiWidth = tryAnsiAsciiWidth(str);
 	if (asciiWidth !== -1) {
 		return asciiWidth;
 	}
-
 	const cached = widthCache.get(str);
 	if (cached !== undefined) {
 		widthCache.delete(str);
@@ -302,13 +269,11 @@ export function visibleWidth(str: string): number {
 		}
 		clean = strippedParts.join("");
 	}
-
 	// Calculate width
 	let width = 0;
 	for (const { segment } of graphemeSegmenter.segment(clean)) {
 		width += graphemeWidth(segment);
 	}
-
 	// Cache result
 	if (widthCache.size >= WIDTH_CACHE_SIZE) {
 		const firstKey = widthCache.keys().next().value;
@@ -317,10 +282,8 @@ export function visibleWidth(str: string): number {
 		}
 	}
 	widthCache.set(str, width);
-
 	return width;
 }
-
 /**
  * Split text into words while keeping ANSI codes attached.
  */
@@ -330,7 +293,6 @@ function splitIntoTokensWithAnsi(text: string): string[] {
 	const pendingAnsi: string[] = []; // ANSI codes waiting to be attached to next visible content
 	let inWhitespace = false;
 	let i = 0;
-
 	while (i < text.length) {
 		const ansiResult = extractAnsiCode(text, i);
 		if (ansiResult) {
@@ -339,19 +301,15 @@ function splitIntoTokensWithAnsi(text: string): string[] {
 			i += ansiResult.length;
 			continue;
 		}
-
 		const char = text[i];
 		const charIsSpace = char === " ";
-
 		if (charIsSpace !== inWhitespace && currentParts.length > 0) {
 			// Switching between whitespace and non-whitespace, push current token
 			tokens.push(currentParts.join(""));
 			currentParts = [];
 		}
-
 		// Attach any pending ANSI codes to this visible character
 		movePendingParts(currentParts, pendingAnsi);
-
 		inWhitespace = charIsSpace;
 		let runEnd = i + 1;
 		while (runEnd < text.length && text[runEnd] !== "\x1b" && (text[runEnd] === " ") === charIsSpace) {
@@ -360,14 +318,11 @@ function splitIntoTokensWithAnsi(text: string): string[] {
 		currentParts.push(text.slice(i, runEnd));
 		i = runEnd;
 	}
-
 	// Handle any remaining pending ANSI codes (attach to last token)
 	movePendingParts(currentParts, pendingAnsi);
 	if (currentParts.length > 0) tokens.push(currentParts.join(""));
-
 	return tokens;
 }
-
 /**
  * Wrap text with ANSI codes preserved.
  *
@@ -381,12 +336,10 @@ function splitIntoTokensWithAnsi(text: string): string[] {
  */
 const pooledWrapTracker = new AnsiCodeTracker();
 let pooledWrapTrackerBusy = false;
-
 export function wrapTextWithAnsi(text: string, width: number): string[] {
 	if (!text) {
 		return [""];
 	}
-
 	// Handle newlines by processing each line separately
 	// Track ANSI state across lines so styles carry over after literal newlines
 	const inputLines = text.split(/\r\n|\r|\n/);
@@ -397,7 +350,6 @@ export function wrapTextWithAnsi(text: string, width: number): string[] {
 		pooledWrapTrackerBusy = true;
 		tracker.clear();
 	}
-
 	try {
 		for (const inputLine of inputLines) {
 			// Prepend active ANSI codes from previous lines (except for first line)
@@ -415,10 +367,8 @@ export function wrapTextWithAnsi(text: string, width: number): string[] {
 			pooledWrapTrackerBusy = false;
 		}
 	}
-
 	return result.length > 0 ? result : [""];
 }
-
 function breakPlainAsciiWord(word: string, width: number, activeCodes = "", lineEndReset = ""): string[] {
 	const lines: string[] = [];
 	for (let start = 0; start < word.length; start += width) {
@@ -427,31 +377,24 @@ function breakPlainAsciiWord(word: string, width: number, activeCodes = "", line
 	}
 	return lines;
 }
-
 function wrapSingleLine(line: string, width: number, tracker: AnsiCodeTracker): string[] {
 	if (!line) {
 		return [""];
 	}
-
 	if (width > 0 && line.length > width * 4 && !line.includes(" ") && isPrintableAscii(line)) {
 		return breakPlainAsciiWord(line, width);
 	}
-
 	if (visibleWidth(line) <= width) {
 		updateTrackerFromText(line, tracker);
 		return [line];
 	}
-
 	const wrapped: string[] = [];
 	const tokens = splitIntoTokensWithAnsi(line);
-
 	const currentParts: string[] = [];
 	let currentVisibleLength = 0;
-
 	for (const token of tokens) {
 		const tokenVisibleLength = visibleWidth(token);
 		const isWhitespace = token.trim() === "";
-
 		// Token itself is too long - break it character by character
 		if (tokenVisibleLength > width && !isWhitespace) {
 			if (currentParts.length > 0) {
@@ -462,7 +405,6 @@ function wrapSingleLine(line: string, width: number, tracker: AnsiCodeTracker): 
 				currentParts.length = 0;
 				currentVisibleLength = 0;
 			}
-
 			// Break long token - breakLongWord handles its own resets
 			const broken = breakLongWord(token, width, tracker);
 			for (let i = 0; i < broken.length - 1; i++) {
@@ -473,10 +415,8 @@ function wrapSingleLine(line: string, width: number, tracker: AnsiCodeTracker): 
 			currentVisibleLength = visibleWidth(finalBrokenLine);
 			continue;
 		}
-
 		// Check if adding this token would exceed width
 		const totalNeeded = currentVisibleLength + tokenVisibleLength;
-
 		if (totalNeeded > width && currentVisibleLength > 0) {
 			// Trim trailing whitespace, then add underline reset (not full reset, to preserve background)
 			let lineToWrap = currentParts.join("").trimEnd();
@@ -495,20 +435,16 @@ function wrapSingleLine(line: string, width: number, tracker: AnsiCodeTracker): 
 			currentParts.push(token);
 			currentVisibleLength += tokenVisibleLength;
 		}
-
 		updateTrackerFromText(token, tracker);
 	}
-
 	const currentLine = currentParts.join("");
 	if (currentLine) {
 		// No reset at end of final line - let caller handle it
 		wrapped.push(currentLine);
 	}
-
 	// Trailing whitespace can cause lines to exceed the requested width
 	return wrapped.length > 0 ? wrapped.map((line) => line.trimEnd()) : [""];
 }
-
 export const PUNCTUATION_REGEX = /[(){}[\]<>.,;:'"!?+\-=*/\\|&%^$#@~`]/;
 
 /**

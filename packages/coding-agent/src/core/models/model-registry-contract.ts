@@ -56,8 +56,8 @@ export interface ModelRegistryReloadSnapshot {
 }
 
 /**
- * The model registry as the extension API and other contracts see it: every public member of
- * `ModelRegistry`, which implements it, so the contract cannot drift from the class.
+ * The model registry as the extension API and other contracts see it. `ModelRegistry` implements
+ * this interface; host-only reload snapshot and transaction methods stay on the concrete class.
  */
 export interface ModelRegistryContract extends ModelResolverModelSource {
 	readonly authStorage: AuthStorage;
@@ -90,10 +90,76 @@ export interface ModelRegistryContract extends ModelResolverModelSource {
 	isUsingOAuth(model: Model<Api>): boolean;
 	isUsingSubscription(model: Model<Api>): boolean;
 	registerProvider(providerName: string, config: ProviderConfigInput): void;
-	createReloadSnapshot(): ModelRegistryReloadSnapshot;
-	restoreReloadSnapshot(snapshot: ModelRegistryReloadSnapshot): void;
 	unregisterProvider(providerName: string): void;
 	unregisterProviders(providerNames: Iterable<string>): void;
+}
+
+export function createBoundModelRegistryView(
+	registry: ModelRegistryContract,
+	assertActive: () => void,
+	writers: Pick<ModelRegistryContract, "registerProvider" | "unregisterProvider" | "unregisterProviders">,
+): ModelRegistryContract {
+	const wrap =
+		<T extends object, A extends unknown[], R>(target: T, fn: (this: T, ...args: A) => R) =>
+		(...args: A): R => {
+			assertActive();
+			return fn.apply(target, args);
+		};
+	const view: ModelRegistryContract = {
+		find: wrap(registry, registry.find),
+		getAll: wrap(registry, registry.getAll),
+		getAvailable: wrap(registry, registry.getAvailable),
+		hasConfiguredAuth: wrap(registry, registry.hasConfiguredAuth),
+		...(registry.isModelInProviderScope
+			? { isModelInProviderScope: wrap(registry, registry.isModelInProviderScope) }
+			: {}),
+		get authStorage() {
+			assertActive();
+			return registry.authStorage;
+		},
+		refresh: wrap(registry, registry.refresh),
+		refreshForDiscovery: wrap(registry, registry.refreshForDiscovery),
+		...(registry.watchModelCatalog ? { watchModelCatalog: wrap(registry, registry.watchModelCatalog) } : {}),
+		...(registry.refreshModelCatalog ? { refreshModelCatalog: wrap(registry, registry.refreshModelCatalog) } : {}),
+		...(registry.subscribeRefresh ? { subscribeRefresh: wrap(registry, registry.subscribeRefresh) } : {}),
+		runtimeKeyModelSource: (provider) => {
+			assertActive();
+			const source = registry.runtimeKeyModelSource(provider);
+			const wrapped: ReturnType<ModelRegistryContract["runtimeKeyModelSource"]> = {
+				find: wrap(source, source.find),
+				getAll: wrap(source, source.getAll),
+				getAvailable: wrap(source, source.getAvailable),
+				hasConfiguredAuth: wrap(source, source.hasConfiguredAuth),
+				...(source.isModelInProviderScope
+					? { isModelInProviderScope: wrap(source, source.isModelInProviderScope) }
+					: {}),
+				getError: wrap(source, source.getError),
+			};
+			return Object.freeze(wrapped);
+		},
+		resolveRuntimeKeyModel: wrap(registry, registry.resolveRuntimeKeyModel),
+		resolveSelectionModel: wrap(registry, registry.resolveSelectionModel),
+		getError: wrap(registry, registry.getError),
+		getKnownCredentialValues: wrap(registry, registry.getKnownCredentialValues),
+		setProviderModelScope: wrap(registry, registry.setProviderModelScope),
+		getProviderModelScope: wrap(registry, registry.getProviderModelScope),
+		getAuthenticatedProviders: wrap(registry, registry.getAuthenticatedProviders),
+		canUseResolvedRequestAuth: (model, auth): auth is Extract<ResolvedRequestAuth, { ok: true }> => {
+			assertActive();
+			return registry.canUseResolvedRequestAuth(model, auth);
+		},
+		getApiKeyAndHeaders: wrap(registry, registry.getApiKeyAndHeaders),
+		recoverRejectedOAuthApiKey: wrap(registry, registry.recoverRejectedOAuthApiKey),
+		getProviderAuthStatus: wrap(registry, registry.getProviderAuthStatus),
+		getProviderDisplayName: wrap(registry, registry.getProviderDisplayName),
+		getApiKeyForProvider: wrap(registry, registry.getApiKeyForProvider),
+		isUsingOAuth: wrap(registry, registry.isUsingOAuth),
+		isUsingSubscription: wrap(registry, registry.isUsingSubscription),
+		registerProvider: wrap(writers, writers.registerProvider),
+		unregisterProvider: wrap(writers, writers.unregisterProvider),
+		unregisterProviders: wrap(writers, writers.unregisterProviders),
+	};
+	return Object.freeze(view);
 }
 
 export async function requestAuthOrThrow(

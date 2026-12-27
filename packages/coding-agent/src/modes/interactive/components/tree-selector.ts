@@ -33,7 +33,6 @@ import { DynamicBorder } from "./dynamic-border.ts";
 import { finishHistorySelector, getCenteredVisibleRange, historyChoicePrefix } from "./selector-list.ts";
 
 type FlatNode = FlatSessionTreeNode<SessionTreeNode>;
-
 function shortenTreePath(path: string): string {
 	const home = process.env.HOME || process.env.USERPROFILE || "";
 	return home && path.startsWith(home) ? `~${path.slice(home.length)}` : path;
@@ -48,7 +47,6 @@ const FILTER_KEYS = {
 	"labeled-only": "app.tree.filter.labeledOnly",
 	all: "app.tree.filter.all",
 } as const;
-
 /**
  * Tree list component with selection and ASCII art visualization
  */
@@ -57,7 +55,6 @@ interface ToolCallInfo {
 	name: string;
 	arguments: Record<string, unknown>;
 }
-
 class TreeList implements Component {
 	private flatNodes: FlatNode[] = [];
 	private filteredNodes: FlatNode[] = [];
@@ -75,11 +72,9 @@ class TreeList implements Component {
 	private visibleChildrenMap: Map<string | null, string[]> = new Map();
 	private lastSelectedId: string | null = null;
 	private foldedNodes: Set<string> = new Set();
-
 	public onSelect?: (entryId: string) => void;
 	public onCancel?: () => void;
 	public onLabelEdit?: (entryId: string, currentLabel: string | undefined) => void;
-
 	constructor(
 		tree: SessionTreeNode[],
 		currentLeafId: string | null,
@@ -96,29 +91,24 @@ class TreeList implements Component {
 		this.indexMessages(isProactiveEntry);
 		this.buildActivePath();
 		this.applyFilter();
-
 		// Start with initialSelectedId if provided, otherwise current leaf
 		const targetId = initialSelectedId ?? currentLeafId;
 		this.selectedIndex = this.findNearestVisibleIndex(targetId);
 		this.lastSelectedId = this.filteredNodes[this.selectedIndex]?.node.entry.id ?? null;
 	}
-
 	/**
 	 * Find the index of the nearest visible entry, walking up the parent chain if needed.
 	 * Returns the index in filteredNodes, or the last index as fallback.
 	 */
 	private findNearestVisibleIndex(entryId: string | null): number {
 		if (this.filteredNodes.length === 0) return 0;
-
 		// Build a map for parent lookup
 		const entryMap = new Map<string, FlatNode>();
 		for (const flatNode of this.flatNodes) {
 			entryMap.set(flatNode.node.entry.id, flatNode);
 		}
-
 		// Build a map of visible entry IDs to their indices in filteredNodes
 		const visibleIdToIndex = new Map<string, number>(this.filteredNodes.map((node, i) => [node.node.entry.id, i]));
-
 		// Walk from entryId up to root, looking for a visible entry
 		let currentId = entryId;
 		while (currentId !== null) {
@@ -128,11 +118,9 @@ class TreeList implements Component {
 			if (!node) break;
 			currentId = node.node.entry.parentId ?? null;
 		}
-
 		// Fallback: last visible entry
 		return this.filteredNodes.length - 1;
 	}
-
 	/** Build the set of entry IDs on the path from root to current leaf */
 	private buildActivePath(): void {
 		const entryById = new Map<string, SessionTreeNode["entry"]>();
@@ -141,7 +129,6 @@ class TreeList implements Component {
 		}
 		this.activePathIds = this.currentLeafId ? buildActivePathIds(entryById, this.currentLeafId) : new Set();
 	}
-
 	private indexMessages(isProactiveEntry?: (entryId: string) => boolean): void {
 		this.toolCallMap.clear();
 		for (const flatNode of this.flatNodes) {
@@ -161,21 +148,17 @@ class TreeList implements Component {
 			}
 		}
 	}
-
 	private applyFilter(): void {
 		// Update lastSelectedId only when we have a valid selection (non-empty list)
 		// This preserves the selection when switching through empty filter results
 		if (this.filteredNodes.length > 0) {
 			this.lastSelectedId = this.filteredNodes[this.selectedIndex]?.node.entry.id ?? this.lastSelectedId;
 		}
-
 		const searchTokens = this.searchQuery.toLowerCase().split(/\s+/).filter(Boolean);
-
 		this.filteredNodes = this.flatNodes.filter((flatNode) => {
 			const entry = flatNode.node.entry;
 			if (isInternalParentPrompt(entry) || this.internalReplies.has(entry.id)) return false;
 			const isCurrentLeaf = entry.id === this.currentLeafId;
-
 			// Skip assistant messages with only tool calls (no text) unless error/aborted
 			// Always show current leaf so active position is visible
 			if (entry.type === "message" && entry.message.role === "assistant" && !isCurrentLeaf) {
@@ -187,7 +170,6 @@ class TreeList implements Component {
 					return false;
 				}
 			}
-
 			// Apply filter mode
 			let passesFilter = true;
 			// Entry types hidden in default view (settings/bookkeeping)
@@ -199,7 +181,6 @@ class TreeList implements Component {
 				entry.type === "thinking_level_change" ||
 				entry.type === "session_info" ||
 				isLifecycleEntry;
-
 			switch (this.filterMode) {
 				case "user-only":
 					// Just user messages
@@ -222,18 +203,14 @@ class TreeList implements Component {
 					passesFilter = !isSettingsEntry;
 					break;
 			}
-
 			if (!passesFilter) return false;
-
 			// Apply search filter
 			if (searchTokens.length > 0) {
 				const nodeText = this.getSearchableText(flatNode.node).toLowerCase();
 				return searchTokens.every((token) => nodeText.includes(token));
 			}
-
 			return true;
 		});
-
 		// Filter out descendants of folded nodes.
 		if (this.foldedNodes.size > 0) {
 			const skipSet = new Set<string>();
@@ -245,12 +222,10 @@ class TreeList implements Component {
 			}
 			this.filteredNodes = this.filteredNodes.filter((flatNode) => !skipSet.has(flatNode.node.entry.id));
 		}
-
 		// Recalculate visual structure (indent, connectors, gutters) based on visible tree
 		const layout = recalculateVisibleTreeLayout(this.filteredNodes, this.flatNodes);
 		this.visibleParentMap = layout.visibleParent;
 		this.visibleChildrenMap = layout.visibleChildren;
-
 		// Try to preserve cursor on the same node, or find nearest visible ancestor
 		if (this.lastSelectedId) {
 			this.selectedIndex = this.findNearestVisibleIndex(this.lastSelectedId);
@@ -258,23 +233,19 @@ class TreeList implements Component {
 			// Clamp index if out of bounds
 			this.selectedIndex = Math.max(0, this.filteredNodes.length - 1);
 		}
-
 		// Update lastSelectedId to the actual selection (may have changed due to parent walk)
 		if (this.filteredNodes.length > 0) {
 			this.lastSelectedId = this.filteredNodes[this.selectedIndex]?.node.entry.id ?? this.lastSelectedId;
 		}
 	}
-
 	/** Get searchable text content from a node */
 	private getSearchableText(node: SessionTreeNode): string {
 		const entry = node.entry;
 		const words = interfaceText().selectors.tree;
 		const parts: string[] = [];
-
 		if (node.label) {
 			parts.push(node.label);
 		}
-
 		switch (entry.type) {
 			case "message": {
 				const msg = entry.message;
@@ -320,25 +291,19 @@ class TreeList implements Component {
 				parts.push(words.label, entry.label ?? "");
 				break;
 		}
-
 		return parts.join(" ");
 	}
-
 	invalidate(): void {}
-
 	getSearchQuery(): string {
 		return this.searchQuery;
 	}
-
 	getSelectedNode(): SessionTreeNode | undefined {
 		return this.filteredNodes[this.selectedIndex]?.node;
 	}
-
 	/** Full (untruncated) copyable text for the highlighted entry, or undefined when it has none. */
 	getSelectedCopyText(): string | undefined {
 		const entry = this.getSelectedNode()?.entry;
 		if (!entry) return undefined;
-
 		let text: string | undefined;
 		switch (entry.type) {
 			case "message": {
@@ -353,11 +318,9 @@ class TreeList implements Component {
 				text = entry.summary;
 				break;
 		}
-
 		text = text?.trim();
 		return text ? text : undefined;
 	}
-
 	updateNodeLabel(entryId: string, label: string | undefined, labelTimestamp?: string): void {
 		for (const flatNode of this.flatNodes) {
 			if (flatNode.node.entry.id === entryId) {
@@ -367,7 +330,6 @@ class TreeList implements Component {
 			}
 		}
 	}
-
 	private getStatusLabels(): string {
 		const words = interfaceText().selectors.tree;
 		let labels = "";
@@ -390,12 +352,10 @@ class TreeList implements Component {
 		}
 		return labels;
 	}
-
 	render(width: number, height?: number): string[] {
 		const lines: string[] = [];
 		const showStatus = height === undefined || height >= 3;
 		this.pageRows = height === undefined ? this.maxVisibleLines : Math.max(1, height - Number(showStatus));
-
 		if (this.filteredNodes.length === 0) {
 			const words = interfaceText().selectors.tree;
 			const clearSearchKey = keyText("tui.editor.deleteCharBackward");
@@ -406,45 +366,37 @@ class TreeList implements Component {
 			);
 			return lines.slice(0, height);
 		}
-
 		const { startIndex, endIndex } = getCenteredVisibleRange(
 			this.selectedIndex,
 			this.filteredNodes.length,
 			this.pageRows,
 		);
-
 		for (let i = startIndex; i < endIndex; i++) {
 			const flatNode = this.filteredNodes[i];
 			const entry = flatNode.node.entry;
 			const isSelected = i === this.selectedIndex;
-
 			// Build line: cursor + prefix + path marker + label + content
 			const isFolded = this.foldedNodes.has(entry.id);
 			const branchMiddle = isFolded ? "⊞" : this.isFoldable(entry.id) ? "⊟" : "─";
 			const prefix = historyChoicePrefix(isSelected, width, buildTreePrefix(flatNode, branchMiddle));
-
 			// Fold marker for nodes without connectors (roots)
 			const showsFoldInConnector = flatNode.showConnector && !flatNode.isVirtualRootChild;
 			const foldMarker = isFolded && !showsFoldInConnector ? theme.fg("accent", "⊞ ") : "";
-
 			// Active path marker - shown right before the entry text
 			const isOnActivePath = this.activePathIds.has(entry.id);
 			const pathMarker = isOnActivePath ? theme.fg("accent", "• ") : "";
-
 			const label = flatNode.node.label ? theme.fg("warning", `[${flatNode.node.label}] `) : "";
 			const labelTimestamp =
 				this.showLabelTimestamps && flatNode.node.label && flatNode.node.labelTimestamp
 					? theme.fg("muted", `${this.formatLabelTimestamp(flatNode.node.labelTimestamp)} `)
 					: "";
 			const content = this.getEntryDisplayText(flatNode.node, isSelected);
-
 			let line = prefix + foldMarker + pathMarker + label + labelTimestamp + content;
 			if (isSelected) {
 				line = theme.bg("selectedBg", line);
 			}
 			lines.push(truncateToWidth(line, width));
 		}
-
 		if (showStatus)
 			lines.push(
 				truncateToWidth(
@@ -452,17 +404,13 @@ class TreeList implements Component {
 					width,
 				),
 			);
-
 		return lines;
 	}
-
 	private getEntryDisplayText(node: SessionTreeNode, isSelected: boolean): string {
 		const entry = node.entry;
 		const words = interfaceText().selectors.tree;
 		let result: string;
-
 		const normalize = (s: string) => s.replace(/[\n\t]/g, " ").trim();
-
 		switch (entry.type) {
 			case "message": {
 				const msg = entry.message;
@@ -564,17 +512,14 @@ class TreeList implements Component {
 			default:
 				result = "";
 		}
-
 		return isSelected ? theme.bold(result) : result;
 	}
-
 	private formatLabelTimestamp(timestamp: string): string {
 		const date = new Date(timestamp);
 		const now = new Date();
 		const hours = date.getHours().toString().padStart(2, "0");
 		const minutes = date.getMinutes().toString().padStart(2, "0");
 		const time = `${hours}:${minutes}`;
-
 		if (
 			date.getFullYear() === now.getFullYear() &&
 			date.getMonth() === now.getMonth() &&
@@ -582,17 +527,14 @@ class TreeList implements Component {
 		) {
 			return time;
 		}
-
 		const month = date.getMonth() + 1;
 		const day = date.getDate();
 		if (date.getFullYear() === now.getFullYear()) {
 			return `${month}/${day} ${time}`;
 		}
-
 		const year = date.getFullYear().toString().slice(-2);
 		return `${year}/${month}/${day} ${time}`;
 	}
-
 	private selectFilter(kb: ReturnType<typeof getKeybindings>, keyData: string): boolean {
 		for (const mode of TREE_FILTER_MODES) {
 			if (!kb.matches(keyData, FILTER_KEYS[mode])) continue;
@@ -609,7 +551,6 @@ class TreeList implements Component {
 		this.filterMode = TREE_FILTER_MODES[(index + step + TREE_FILTER_MODES.length) % TREE_FILTER_MODES.length];
 		return true;
 	}
-
 	handleInput(keyData: string): void {
 		const kb = getKeybindings();
 		const next = listNavigationIndex(keyData, this.selectedIndex, this.filteredNodes.length, this.pageRows, kb);
@@ -670,7 +611,6 @@ class TreeList implements Component {
 			this.applyFilter();
 		}
 	}
-
 	/**
 	 * Whether a node can be folded. A node is foldable if it has visible children
 	 * and is either a root (no visible parent) or a segment start (visible parent
@@ -684,7 +624,6 @@ class TreeList implements Component {
 		const siblings = this.visibleChildrenMap.get(parentId);
 		return siblings !== undefined && siblings.length > 1;
 	}
-
 	/**
 	 * Find the index of the next branch segment start in the given direction.
 	 * A segment start is the first child of a branch point.
@@ -695,7 +634,6 @@ class TreeList implements Component {
 	private findBranchSegmentStart(direction: "up" | "down"): number {
 		const selectedId = this.filteredNodes[this.selectedIndex]?.node.entry.id;
 		if (!selectedId) return this.selectedIndex;
-
 		const indexByEntryId = new Map(this.filteredNodes.map((node, i) => [node.node.entry.id, i]));
 		let currentId: string = selectedId;
 		if (direction === "down") {
@@ -706,7 +644,6 @@ class TreeList implements Component {
 				currentId = children[0];
 			}
 		}
-
 		// direction === "up"
 		while (true) {
 			const parentId: string | null = this.visibleParentMap.get(currentId) ?? null;
@@ -722,17 +659,13 @@ class TreeList implements Component {
 		}
 	}
 }
-
 /** Component that displays the current search query */
 class SearchLine implements Component {
 	private treeList: TreeList;
-
 	constructor(treeList: TreeList) {
 		this.treeList = treeList;
 	}
-
 	invalidate(): void {}
-
 	render(width: number): string[] {
 		const query = this.treeList.getSearchQuery();
 		const prompt = interfaceText().selectors.tree.search;
@@ -741,17 +674,14 @@ class SearchLine implements Component {
 		}
 		return [truncateToWidth(`  ${theme.fg("muted", prompt)}`, width)];
 	}
-
 	handleInput(_keyData: string): void {}
 }
-
 /** Label input component shown when editing a label */
 class LabelInput implements Component, Focusable {
 	private input: Input;
 	private entryId: string;
 	public onSubmit?: (entryId: string, label: string | undefined) => void;
 	public onCancel?: () => void;
-
 	// Focusable implementation - propagate to input for IME cursor positioning
 	private _focused = false;
 	get focused(): boolean {
@@ -761,7 +691,6 @@ class LabelInput implements Component, Focusable {
 		this._focused = value;
 		this.input.focused = value;
 	}
-
 	constructor(entryId: string, currentLabel: string | undefined) {
 		this.entryId = entryId;
 		this.input = new Input();
@@ -769,9 +698,7 @@ class LabelInput implements Component, Focusable {
 			this.input.setValue(currentLabel);
 		}
 	}
-
 	invalidate(): void {}
-
 	render(width: number, height = 3): string[] {
 		const lines: string[] = [];
 		const indent = width >= 5 ? "  " : "";
@@ -792,7 +719,6 @@ class LabelInput implements Component, Focusable {
 			);
 		return lines;
 	}
-
 	handleInput(keyData: string): void {
 		const kb = getKeybindings();
 		if (kb.matches(keyData, "tui.select.confirm")) {
@@ -805,7 +731,6 @@ class LabelInput implements Component, Focusable {
 		}
 	}
 }
-
 /**
  * Component that renders a session tree selector for navigation
  */
@@ -816,7 +741,6 @@ export class TreeSelectorComponent extends Container implements Focusable {
 	private labelInputContainer: Container;
 	private treeContainer: Container;
 	private onLabelChangeCallback?: (entryId: string, label: string | undefined) => void;
-
 	// Focusable implementation - propagate to labelInput when active for IME cursor positioning
 	private _focused = false;
 	get focused(): boolean {
@@ -829,7 +753,6 @@ export class TreeSelectorComponent extends Container implements Focusable {
 			this.labelInput.focused = value;
 		}
 	}
-
 	constructor(
 		tree: SessionTreeNode[],
 		currentLeafId: string | null,

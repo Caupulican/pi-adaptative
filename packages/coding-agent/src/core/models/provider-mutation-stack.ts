@@ -1,5 +1,6 @@
 /** Tracks overlapping transactional provider writes and restores shadowed SourceRegistry layer positions. */
 import { isDeepStrictEqual } from "node:util";
+import { reserveApiProviderOrder } from "@caupulican/pi-ai/api-registry";
 import type { Api, Model, OpenAICompletionsCompat } from "@caupulican/pi-ai/types";
 import { warnDeprecation } from "../../utils/deprecation.ts";
 import { isLegacyEnvVarNameConfigValue } from "../util/resolve-config-value.ts";
@@ -130,13 +131,21 @@ export class ProviderMutationStack {
 			if (prevReplay.apiOwner) prevReplay.apiOwner.apiPositions = new Map(priorPositions.apiPositions);
 			if (prevReplay.oauthOwner) prevReplay.oauthOwner.oauthPositions = new Map(priorPositions.oauthPositions);
 		}
+		const reserveApi =
+			stack.some((entry) => !entry.committed) &&
+			entryConfig?.api !== undefined &&
+			entryConfig.streamSimple === undefined &&
+			(priorConfig?.streamSimple === undefined || entryConfig.api === priorConfig.api);
+		const apiPositions = reserveApi
+			? new Map<string, number>([[entryConfig.api!, reserveApiProviderOrder()]])
+			: new Map<string, number>();
 		stack.push({
 			entryId: ++this.nextEntryId,
 			token,
 			config: entryConfig,
 			generation: appliedGen,
 			reset,
-			apiPositions: new Map(),
+			apiPositions,
 			oauthPositions: new Map(),
 			...(committed ? { committed: true } : {}),
 		});
@@ -232,7 +241,9 @@ export class ProviderMutationStack {
 					});
 				return;
 			}
-			if (wasTop || !isDeepStrictEqual(before.config, after.config)) {
+			const apiOwnerChanged = before.apiOwnerId !== after.apiOwnerId || before.config?.api !== after.config?.api;
+			const oauthOwnerChanged = before.oauthOwnerId !== after.oauthOwnerId;
+			if (wasTop || apiOwnerChanged || oauthOwnerChanged || !isDeepStrictEqual(before.config, after.config)) {
 				restores.push({
 					name,
 					restore: {

@@ -331,7 +331,24 @@ async function assertDirectTagRef(repoRoot: string, ref: string, signal?: AbortS
 
 async function assertDirectTagRefAbsent(repoRoot: string, ref: string, signal?: AbortSignal): Promise<void> {
 	await assertDirectTagRef(repoRoot, ref, signal);
-	await assertTagRefQueryAbsent(repoRoot, ["rev-parse", "--verify", "-q", ref], "tag_already_exists", signal);
+	await assertTagRefQueryAbsent(
+		repoRoot,
+		["show-ref", "--verify", "--quiet", "--", ref],
+		"tag_already_exists",
+		signal,
+	);
+}
+
+async function readDirectTagRef(
+	repoRoot: string,
+	ref: string,
+	signal?: AbortSignal,
+): Promise<{ objectSha: string; commitSha: string }> {
+	await assertDirectTagRef(repoRoot, ref, signal);
+	const objectSha = await gitText(repoRoot, ["show-ref", "--verify", "--hash", "--", ref], { signal });
+	if (!/^[0-9a-f]{40,64}$/iu.test(objectSha)) throw new Error("tag_object_invalid");
+	const commitSha = await gitText(repoRoot, ["rev-parse", `${objectSha}^{}`], { signal });
+	return { objectSha, commitSha };
 }
 
 async function shouldSignAnnotatedTag(repoRoot: string, signal?: AbortSignal): Promise<boolean> {
@@ -369,12 +386,12 @@ function formatAlternateObjectsDir(objectsDir: string): string {
 		: entry;
 }
 
-async function createSignedTagObject(
+async function prepareSignedTagObject(
 	deliveryRoot: string,
 	tagName: string,
 	sha: string,
 	signal?: AbortSignal,
-): Promise<string> {
+): Promise<{ objectSha: string; rawTag: string }> {
 	const tmpDir = createProcessScratchDirectory("pi-signed-tag-");
 	try {
 		const objectFormat = await gitText(deliveryRoot, ["rev-parse", "--show-object-format"], { signal });
@@ -382,9 +399,13 @@ async function createSignedTagObject(
 			deliveryRoot,
 			await gitText(deliveryRoot, ["rev-parse", "--git-path", "objects"], { signal }),
 		);
-		const cfgResult = await gitExec(deliveryRoot, ["config", "--null", "--get-regexp", "^(user|gpg|tag|i18n)\\."], {
-			signal,
-		});
+		const cfgResult = await gitExec(
+			deliveryRoot,
+			["config", "--null", "--get-regexp", "^(user|committer|gpg|tag|i18n)\\."],
+			{
+				signal,
+			},
+		);
 		throwIfGitResultAbnormal(cfgResult);
 		if (cfgResult.code !== 0 && cfgResult.code !== 1) {
 			const detail = String(cfgResult.stderr || "git failed")
@@ -405,17 +426,19 @@ async function createSignedTagObject(
 				env,
 			},
 		);
-		const signedObjSha = await gitText(deliveryRoot, ["--git-dir", tmpDir, "rev-parse", `refs/tags/${tagName}`], {
-			signal,
-			env,
-		});
+		const signedObjSha = await gitText(
+			deliveryRoot,
+			["--git-dir", tmpDir, "show-ref", "--verify", "--hash", "--", `refs/tags/${tagName}`],
+			{
+				signal,
+				env,
+			},
+		);
 		const rawTag = await gitRawOutput(deliveryRoot, ["--git-dir", tmpDir, "cat-file", "tag", signedObjSha], {
 			signal,
 			env,
 		});
-		const importedSha = await gitTextWithInput(deliveryRoot, ["mktag"], rawTag, { signal });
-		if (importedSha !== signedObjSha) throw new Error("tag_object_invalid");
-		return importedSha;
+		return { objectSha: signedObjSha, rawTag };
 	} finally {
 		removeProcessScratchDirectory(tmpDir);
 	}
@@ -833,22 +856,34 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			await requireCleanHead(sha, signal);
 			await assertDirectTagRefAbsent(deliveryRoot, ref, signal);
 			const mustSign = await shouldSignAnnotatedTag(deliveryRoot, signal);
-			const objectSha = mustSign
-				? await createSignedTagObject(deliveryRoot, tagName, sha, signal)
-				: await (async () => {
-						const ident = await gitText(deliveryRoot, ["var", "GIT_COMMITTER_IDENT"], { signal });
-						return gitTextWithInput(
-							deliveryRoot,
-							["mktag"],
-							`object ${sha}\ntype commit\ntag ${tagName}\ntagger ${ident}\n\n${tagName}\n`,
-							{ signal },
-						);
-					})();
+			let objectSha: string;
+			if (mustSign) {
+				const prepared = await prepareSignedTagObject(deliveryRoot, tagName, sha, signal);
+				signal?.throwIfAborted();
+				beforeWrite?.();
+				assertVerifiedWorktree();
+				objectSha = await gitTextWithInput(deliveryRoot, ["mktag"], prepared.rawTag, { signal });
+				if (objectSha !== prepared.objectSha) throw new Error("tag_object_invalid");
+			} else {
+				const ident = await gitText(deliveryRoot, ["var", "GIT_COMMITTER_IDENT"], { signal });
+				objectSha = await gitTextWithInput(
+					deliveryRoot,
+					["mktag"],
+					`object ${sha}\ntype commit\ntag ${tagName}\ntagger ${ident}\n\n${tagName}\n`,
+					{ signal },
+				);
+			}
 			if (!/^[0-9a-f]{40,64}$/iu.test(objectSha)) throw new Error("tag_object_invalid");
 			const commitSha = await gitText(deliveryRoot, ["rev-parse", `${objectSha}^{}`], { signal });
 			if (commitSha !== sha) throw new Error("tag_commit_mismatch");
+			signal?.throwIfAborted();
+			beforeWrite?.();
 			assertVerifiedWorktree();
+			await requireCleanHead(sha, signal);
 			await assertDirectTagRefAbsent(deliveryRoot, ref, signal);
+			signal?.throwIfAborted();
+			beforeWrite?.();
+			assertVerifiedWorktree();
 			await gitText(deliveryRoot, ["update-ref", "--no-deref", ref, objectSha, "0".repeat(objectSha.length)], {
 				signal,
 			});
@@ -864,16 +899,12 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			if (!name) throw new Error("tag_name_required");
 			if (!remote) throw new Error("tag_push_upstream_unavailable");
 			const ref = `refs/tags/${name}`;
-			await assertDirectTagRef(deliveryRoot, ref, signal);
-			const object = await gitText(deliveryRoot, ["rev-parse", ref], { signal });
-			const commit = await gitText(deliveryRoot, ["rev-parse", `${object}^{}`], { signal });
+			const { objectSha: object, commitSha: commit } = await readDirectTagRef(deliveryRoot, ref, signal);
 			if (expectedObject && object !== expectedObject) throw new Error("tag_object_mismatch");
 			if (commit !== expectedSha) throw new Error("tag_commit_mismatch");
 			beforeWrite?.();
 			assertVerifiedWorktree();
-			await assertDirectTagRef(deliveryRoot, ref, signal);
-			const objectNow = await gitText(deliveryRoot, ["rev-parse", ref], { signal });
-			const commitNow = await gitText(deliveryRoot, ["rev-parse", `${objectNow}^{}`], { signal });
+			const { objectSha: objectNow, commitSha: commitNow } = await readDirectTagRef(deliveryRoot, ref, signal);
 			if (objectNow !== (expectedObject ?? object)) throw new CandidateChangedBeforeDispatch("tag_object_mismatch");
 			if (commitNow !== expectedSha) throw new CandidateChangedBeforeDispatch("tag_commit_mismatch");
 			assertVerifiedWorktree();
@@ -922,9 +953,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 		async proveTag(tag, signal) {
 			assertVerifiedWorktree();
 			const ref = `refs/tags/${tag}`;
-			await assertDirectTagRef(deliveryRoot, ref, signal);
-			const objectSha = await gitText(deliveryRoot, ["rev-parse", ref], { signal });
-			const commitSha = await gitText(deliveryRoot, ["rev-parse", `${objectSha}^{}`], { signal });
+			const { objectSha, commitSha } = await readDirectTagRef(deliveryRoot, ref, signal);
 			return { tag, commitSha, objectSha };
 		},
 	};

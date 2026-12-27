@@ -547,7 +547,11 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 		const initialTrimmed = initialRaw.replace(TRAILING_SENTENCE_PUNCT, "");
 		if (!initialTrimmed) continue;
 		let end = start + initialTrimmed.length;
-		if (normalizeRelativeMention(initialTrimmed, byNormalized) === null && !HAS_FILE_EXTENSION.test(initialTrimmed)) {
+		if (
+			initialTrimmed.length === initialRaw.length &&
+			!initialTrimmed.endsWith("/") &&
+			!HAS_FILE_EXTENSION.test(initialTrimmed)
+		) {
 			let cursor = start + initialRaw.length;
 			for (let count = 0; count < 6; count++) {
 				if (target[cursor] !== " ") break;
@@ -564,6 +568,7 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 					end = tokEnd;
 					break;
 				}
+				if (nextTrimmed.length < nextRaw.length) break;
 				cursor = nextStart + nextRaw.length;
 			}
 		}

@@ -123,20 +123,27 @@ export function compileRulesFromText(text: string, sourcePath: string): Semantic
 			}
 		}
 		if (raw.trim().length > 0) popContainersAbove(leadingIndentCols(raw));
-		const listMatch = /^([ \t]*)((?:[-*+]|\d+[.)])[ \t]+)(.*)$/.exec(raw);
-		const prevIndent = containerIndent();
-		const listIndentCols = listMatch ? advanceIndentCols(listMatch[1]!) : 0;
-		if (listMatch && listIndentCols <= prevIndent + 3) {
-			containerIndents.push(advanceIndentCols(listMatch[2]!, listIndentCols));
+		let col = 0;
+		let rest = raw;
+		for (;;) {
+			const listMatch = /^([ \t]*)([-*+]|\d{1,9}[.)])(?:([ \t]+)|$)/.exec(rest);
+			if (!listMatch) break;
+			const markerStartCol = advanceIndentCols(listMatch[1]!, col);
+			if (markerStartCol > containerIndent() + 3) break;
+			const markerEndCol = advanceIndentCols(listMatch[2]!, markerStartCol);
+			const afterWsCol = advanceIndentCols(listMatch[3] ?? "", markerEndCol);
+			const wsCols = afterWsCol - markerEndCol;
+			const afterAll = rest.slice(listMatch[0].length);
+			const itemIndent = afterAll.trim().length === 0 || wsCols >= 5 ? markerEndCol + 1 : afterWsCol;
+			containerIndents.push(itemIndent);
+			col = afterWsCol;
+			rest = afterAll;
+			if (wsCols >= 5) break;
 		}
-		const fenceTarget = listMatch ? listMatch[3]! : raw;
-		const openMatch = /^([ \t]*)(`{3,}|~{3,})/.exec(fenceTarget);
-		if (
-			openMatch &&
-			(listMatch ? listIndentCols <= prevIndent + 3 : advanceIndentCols(openMatch[1]!) <= containerIndent() + 3)
-		) {
+		const openMatch = /^([ \t]*)(`{3,}|~{3,})/.exec(rest);
+		if (openMatch && advanceIndentCols(openMatch[1]!, col) <= containerIndent() + 3) {
 			const markerText = openMatch[2]!;
-			const info = fenceTarget.slice(openMatch[0].length);
+			const info = rest.slice(openMatch[0].length);
 			if (markerText[0] !== "`" || !info.includes("`")) {
 				openFence = {
 					char: markerText[0]!,

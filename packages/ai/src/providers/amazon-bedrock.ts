@@ -80,7 +80,6 @@ import {
 import { transformMessages } from "./transform-messages.ts";
 
 export type BedrockThinkingDisplay = "summarized" | "omitted";
-
 export interface BedrockOptions extends StreamOptions {
 	region?: string;
 	profile?: string;
@@ -114,11 +113,8 @@ export interface BedrockOptions extends StreamOptions {
 	 * @see https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonbedrock.html */
 	bearerToken?: string;
 }
-
 type Block = (TextContent | ThinkingContent | ToolCall) & { index?: number; partialJson?: string };
-
 const EMPTY_TEXT_PLACEHOLDER = "<empty>";
-
 export const streamBedrock: StreamFunction<"bedrock-converse-stream", BedrockOptions> = (
 	model: Model<"bedrock-converse-stream">,
 	context: Context,
@@ -126,13 +122,10 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream", BedrockOpt
 ): AssistantMessageEventStream => {
 	markProviderTransportPreWire(options);
 	const stream = new AssistantMessageEventStream();
-
 	(async () => {
 		const toolNameMap = createToolNameMap(context.tools ?? []);
 		const output = createAssistantMessage(model);
-
 		const blocks = output.content as Block[];
-
 		const configuredRegion = getConfiguredBedrockRegion(options);
 		const configuredProfile = getConfiguredBedrockProfile(options);
 		const config: BedrockRuntimeClientConfig = {
@@ -146,17 +139,14 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream", BedrockOpt
 			configuredRegion,
 			hasConfiguredProfile,
 		);
-
 		// Only pin standard AWS Bedrock runtime endpoints when no region/profile is configured.
 		// This preserves custom endpoints (VPC/proxy) from #3402 without forcing built-in
 		// catalog defaults such as us-east-1 to override AWS_REGION/AWS_PROFILE.
 		if (useExplicitEndpoint) config.endpoint = model.baseUrl;
-
 		// Resolve bearer token for Bedrock API key auth.
 		const bearerToken =
 			options.bearerToken || (hasConfiguredProfile ? undefined : process.env.AWS_BEARER_TOKEN_BEDROCK) || undefined;
 		const useBearerToken = bearerToken !== undefined && process.env.AWS_BEDROCK_SKIP_AUTH !== "1";
-
 		// in Node.js/Bun environment only
 		if (typeof process !== "undefined" && (process.versions?.node || process.versions?.bun)) {
 			// Region resolution: explicit option > env vars > SDK default chain.
@@ -169,7 +159,6 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream", BedrockOpt
 			} else if (!hasConfiguredProfile) {
 				config.region = "us-east-1";
 			}
-
 			// Support proxies that don't need authentication
 			if (process.env.AWS_BEDROCK_SKIP_AUTH === "1") {
 				config.credentials = {
@@ -177,7 +166,6 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream", BedrockOpt
 					secretAccessKey: "dummy-secret-key",
 				};
 			}
-
 			const proxyAgents = createHttpProxyAgentsForTarget(model.baseUrl);
 			if (proxyAgents) config.requestHandler = new NodeHttpHandler(proxyAgents);
 			else if (process.env.AWS_BEDROCK_FORCE_HTTP1 === "1") config.requestHandler = new NodeHttpHandler();
@@ -187,12 +175,10 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream", BedrockOpt
 			config.region =
 				configuredRegion || (endpointRegion && useExplicitEndpoint ? endpointRegion : undefined) || "us-east-1";
 		}
-
 		if (useBearerToken) {
 			config.token = { token: bearerToken };
 			config.authSchemePreference = ["httpBearerAuth"];
 		}
-
 		try {
 			const cacheRetention = resolveCacheRetention(options.cacheRetention);
 			const inferenceMaxTokens = options.maxTokens ?? (isAnthropicClaudeModel(model) ? model.maxTokens : undefined);
@@ -234,7 +220,6 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream", BedrockOpt
 							model,
 						);
 					}
-
 					if (!response.stream) throw new Error("Bedrock returned a response without a stream");
 					for await (const item of response.stream) {
 						if (item.messageStart) {
@@ -267,11 +252,9 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream", BedrockOpt
 							throw item.serviceUnavailableException;
 						}
 					}
-
 					if (output.stopReason === "error" || output.stopReason === "aborted") {
 						throw new Error(output.errorMessage || "An unknown error occurred");
 					}
-
 					completeAssistantStream(stream, output);
 					break;
 				} catch (error) {
@@ -311,10 +294,8 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream", BedrockOpt
 			});
 		}
 	})();
-
 	return stream;
 };
-
 /**
  * Human-readable prefixes for Bedrock SDK exception names.
  * The downstream retry logic in agent-session matches patterns like
@@ -328,7 +309,6 @@ const BEDROCK_ERROR_PREFIXES: Record<string, string> = {
 	ThrottlingException: "Throttling error",
 	ServiceUnavailableException: "Service unavailable",
 };
-
 /**
  * Format a Bedrock error with a human-readable prefix.
  * AWS SDK exceptions (both from `client.send()` and from stream event items)
@@ -348,7 +328,6 @@ function formatBedrockError(error: unknown): string {
 	}
 	return core;
 }
-
 /**
  * Header keys that must never be overwritten by caller-supplied headers.
  * `host` and `x-amz-*` participate in the SigV4 canonical request; `authorization`
@@ -356,12 +335,10 @@ function formatBedrockError(error: unknown): string {
  * Compared case-insensitively (caller key is lower-cased before lookup).
  */
 const RESERVED_HEADER_EXACT = new Set(["authorization", "host"]);
-
 function isReservedHeader(key: string): boolean {
 	const lower = key.toLowerCase();
 	return lower.startsWith("x-amz-") || RESERVED_HEADER_EXACT.has(lower);
 }
-
 /**
  * Attach caller-supplied headers to the outgoing Bedrock request via a Smithy
  * `build`-step middleware. The `build` step runs after request serialisation but
@@ -380,7 +357,6 @@ function addCustomHeadersMiddleware(client: BedrockRuntimeClient, headers: Recor
 	};
 	client.middlewareStack.add(middleware, { step: "build", name: "pi-ai-custom-headers", priority: "low" });
 }
-
 export const streamSimpleBedrock: StreamFunction<"bedrock-converse-stream", SimpleStreamOptions> = (
 	model: Model<"bedrock-converse-stream">,
 	context: Context,
@@ -413,7 +389,6 @@ export const streamSimpleBedrock: StreamFunction<"bedrock-converse-stream", Simp
 	}
 	return streamBedrock(model, context, propagateProviderTransportGuard(options, bedrockOptions));
 };
-
 function handleContentBlockStart(
 	event: ContentBlockStartEvent,
 	blocks: Block[],
@@ -423,7 +398,6 @@ function handleContentBlockStart(
 ): void {
 	const index = event.contentBlockIndex!;
 	const start = event.start;
-
 	if (start?.toolUse) {
 		const block: Block = {
 			type: "toolCall",
@@ -437,7 +411,6 @@ function handleContentBlockStart(
 		stream.push({ type: "toolcall_start", contentIndex: blocks.length - 1, partial: output });
 	}
 }
-
 function handleContentBlockDelta(
 	event: ContentBlockDeltaEvent,
 	blocks: Block[],
@@ -448,7 +421,6 @@ function handleContentBlockDelta(
 	const delta = event.delta;
 	let index = blocks.findIndex((b) => b.index === contentBlockIndex);
 	let block = blocks[index];
-
 	if (delta?.text !== undefined) {
 		// If no text block exists yet, create one, as `handleContentBlockStart` is not sent for text blocks
 		if (!block) {
@@ -469,7 +441,6 @@ function handleContentBlockDelta(
 	} else if (delta?.reasoningContent) {
 		let thinkingBlock = block;
 		let thinkingIndex = index;
-
 		if (!thinkingBlock) {
 			const newBlock: Block = { type: "thinking", thinking: "", thinkingSignature: "", index: contentBlockIndex };
 			output.content.push(newBlock);
@@ -477,7 +448,6 @@ function handleContentBlockDelta(
 			thinkingBlock = blocks[thinkingIndex];
 			stream.push({ type: "thinking_start", contentIndex: thinkingIndex, partial: output });
 		}
-
 		if (thinkingBlock?.type === "thinking") {
 			if (delta.reasoningContent.text) {
 				appendTextOrThinkingDelta(stream, output, thinkingBlock, thinkingIndex, delta.reasoningContent.text);
@@ -496,7 +466,6 @@ function handleContentBlockDelta(
 		}
 	}
 }
-
 function handleMetadata(
 	event: ConverseStreamMetadataEvent,
 	model: Model<"bedrock-converse-stream">,
@@ -511,7 +480,6 @@ function handleMetadata(
 		calculateCost(model, output.usage);
 	}
 }
-
 function handleContentBlockStop(
 	event: ContentBlockStopEvent,
 	blocks: Block[],
@@ -528,7 +496,6 @@ function handleContentBlockStop(
 	}
 	finishContentBlock(stream, output, block, index);
 }
-
 /**
  * Build normalized model identifiers for capability matching.
  * Checks both model ID and model name to support application inference profiles
@@ -541,13 +508,11 @@ function getModelMatchCandidates(modelId: string, modelName?: string): string[] 
 		return [lower, lower.replace(/[\s_.:]+/g, "-")];
 	});
 }
-
 function supportsNativeXhighEffort(model: Model<"bedrock-converse-stream">): boolean {
 	return getModelMatchCandidates(model.id, model.name).some(
 		(s) => /opus-4-[78]|opus-5|sonnet-5|fable-5/.test(s) || isAnthropicHaiku55(s),
 	);
 }
-
 function mapThinkingLevelToEffort(
 	model: Model<"bedrock-converse-stream">,
 	level: SimpleStreamOptions["reasoning"],
@@ -555,7 +520,6 @@ function mapThinkingLevelToEffort(
 	if (level === "xhigh" && supportsNativeXhighEffort(model)) return "xhigh";
 	return mapAnthropicThinkingEffort(model, level);
 }
-
 /**
  * Check if the model supports prompt caching.
  * Supports the Claude families recognized below, including Claude Haiku 5.5.
@@ -570,7 +534,6 @@ function mapThinkingLevelToEffort(
  */
 function supportsPromptCaching(model: Model<"bedrock-converse-stream">): boolean {
 	const candidates = getModelMatchCandidates(model.id, model.name);
-
 	const hasClaudeRef = candidates.some((s) => s.includes("claude"));
 	if (!hasClaudeRef) {
 		// Application inference profiles don't contain the model name in the ARN.
@@ -588,7 +551,6 @@ function supportsPromptCaching(model: Model<"bedrock-converse-stream">): boolean
 	if (candidates.some((s) => s.includes("claude-3-5-haiku"))) return true;
 	return false;
 }
-
 /**
  * Check if the model supports thinking signatures in reasoningContent.
  * Only Anthropic Claude models support the signature field.
@@ -600,40 +562,32 @@ function supportsPromptCaching(model: Model<"bedrock-converse-stream">): boolean
 function supportsThinkingSignature(model: Model<"bedrock-converse-stream">): boolean {
 	return isAnthropicClaudeModel(model);
 }
-
 function buildSystemPrompt(
 	systemPrompt: string | undefined,
 	model: Model<"bedrock-converse-stream">,
 	cacheRetention: CacheRetention,
 ): SystemContentBlock[] | undefined {
 	if (!systemPrompt) return undefined;
-
 	const blocks: SystemContentBlock[] = [{ text: sanitizeSurrogates(systemPrompt) }];
-
 	// Add cache point for supported Claude models when caching is enabled
 	if (cacheRetention !== "none" && supportsPromptCaching(model)) {
 		blocks.push({
 			cachePoint: { type: CachePointType.DEFAULT, ...(cacheRetention === "long" ? { ttl: CacheTTL.ONE_HOUR } : {}) },
 		});
 	}
-
 	return blocks;
 }
-
 function normalizeToolCallId(id: string): string {
 	const sanitized = id.replace(/[^a-zA-Z0-9_-]/g, "_");
 	return sanitized.length > 64 ? sanitized.slice(0, 64) : sanitized;
 }
-
 function createNonBlankTextBlock(text: string): ContentBlock.TextMember | undefined {
 	const sanitized = sanitizeSurrogates(text);
 	return sanitized.trim().length === 0 ? undefined : { text: sanitized };
 }
-
 function createRequiredTextBlock(text: string): ContentBlock.TextMember {
 	return createNonBlankTextBlock(text) ?? { text: EMPTY_TEXT_PLACEHOLDER };
 }
-
 function sanitizeBedrockDocument(value: DocumentType): DocumentType {
 	if (Array.isArray(value)) {
 		return value.map(sanitizeBedrockDocument);
@@ -647,7 +601,6 @@ function sanitizeBedrockDocument(value: DocumentType): DocumentType {
 	}
 	return value;
 }
-
 const BEDROCK_ROOT_SCHEMA_COMBINATORS = ["anyOf", "oneOf", "allOf"] as const;
 const BEDROCK_TOOL_PROPERTY_NAME_PATTERN = /^[a-zA-Z0-9_.-]{1,64}$/;
 const BEDROCK_OBJECT_SCHEMA_KEYS = new Set([
@@ -661,17 +614,14 @@ const BEDROCK_OBJECT_SCHEMA_KEYS = new Set([
 	"required",
 	"unevaluatedProperties",
 ]);
-
 interface BedrockObjectSchemaProjection {
 	properties: Record<string, unknown>;
 	required: Set<string>;
 }
-
 interface NormalizedBedrockToolInputSchema {
 	schema: unknown;
 	constraintDescription?: string;
 }
-
 function cloneBedrockSchemaValue(value: unknown, seen = new WeakMap<object, unknown>()): unknown {
 	if (Array.isArray(value)) {
 		const existing = seen.get(value);
@@ -682,7 +632,6 @@ function cloneBedrockSchemaValue(value: unknown, seen = new WeakMap<object, unkn
 		return clone;
 	}
 	if (!isRecord(value)) return value;
-
 	const existing = seen.get(value);
 	if (existing !== undefined) return existing;
 	const clone: Record<string, unknown> = {};
@@ -692,7 +641,6 @@ function cloneBedrockSchemaValue(value: unknown, seen = new WeakMap<object, unkn
 	}
 	return clone;
 }
-
 function resolveBedrockLocalSchemaRef(root: Record<string, unknown>, reference: string): unknown {
 	const match = reference.match(/^#\/(\$defs|definitions)\/(.+)$/);
 	if (!match) return undefined;
@@ -704,7 +652,6 @@ function resolveBedrockLocalSchemaRef(root: Record<string, unknown>, reference: 
 	}
 	return current;
 }
-
 function bedrockSchemaRequired(schema: Record<string, unknown>): string[] {
 	return Array.isArray(schema.required)
 		? schema.required.filter(
@@ -712,7 +659,6 @@ function bedrockSchemaRequired(schema: Record<string, unknown>): string[] {
 			)
 		: [];
 }
-
 function bedrockSchemaProperties(schema: Record<string, unknown>): Record<string, unknown> {
 	if (!isRecord(schema.properties)) return {};
 	return Object.fromEntries(
@@ -721,13 +667,11 @@ function bedrockSchemaProperties(schema: Record<string, unknown>): Record<string
 		),
 	);
 }
-
 function mergeMissingBedrockSchemaProperties(target: Record<string, unknown>, source: Record<string, unknown>): void {
 	for (const [key, value] of Object.entries(source)) {
 		if (!(key in target)) target[key] = value;
 	}
 }
-
 function intersectBedrockRequiredSets(projections: readonly BedrockObjectSchemaProjection[]): Set<string> {
 	const common = new Set(projections[0]?.required ?? []);
 	for (const projection of projections.slice(1)) {
@@ -735,18 +679,15 @@ function intersectBedrockRequiredSets(projections: readonly BedrockObjectSchemaP
 	}
 	return common;
 }
-
 function projectBedrockObjectSchema(
 	schema: Record<string, unknown>,
 	root: Record<string, unknown>,
 	visitedRefs = new Set<string>(),
 ): BedrockObjectSchemaProjection | undefined {
 	if (schema.type !== undefined && schema.type !== "object") return undefined;
-
 	let objectShapeProven = schema.type === "object" || [...BEDROCK_OBJECT_SCHEMA_KEYS].some((key) => key in schema);
 	const properties = bedrockSchemaProperties(schema);
 	const required = new Set(bedrockSchemaRequired(schema));
-
 	if (typeof schema.$ref === "string") {
 		if (visitedRefs.has(schema.$ref)) return undefined;
 		const target = resolveBedrockLocalSchemaRef(root, schema.$ref);
@@ -759,7 +700,6 @@ function projectBedrockObjectSchema(
 		mergeMissingBedrockSchemaProperties(properties, targetProjection.properties);
 		for (const key of targetProjection.required) required.add(key);
 	}
-
 	for (const combinator of BEDROCK_ROOT_SCHEMA_COMBINATORS) {
 		const branches = schema[combinator];
 		if (branches === undefined) continue;
@@ -781,10 +721,8 @@ function projectBedrockObjectSchema(
 				: intersectBedrockRequiredSets(branchProjections);
 		for (const key of combinatorRequired) required.add(key);
 	}
-
 	return objectShapeProven ? { properties, required } : undefined;
 }
-
 /**
  * Bedrock requires an object root and Anthropic models on Bedrock reject root oneOf/anyOf/allOf
  * tool schemas. TypeBox unions used by tools such as write/edit therefore need a provider-only
@@ -796,7 +734,6 @@ function normalizeBedrockToolInputSchema(schema: unknown): NormalizedBedrockTool
 	if (!isRecord(detachedSchema)) return { schema: detachedSchema };
 	// Never let a root combinator override an explicit non-object root type.
 	if (detachedSchema.type !== undefined && detachedSchema.type !== "object") return { schema: detachedSchema };
-
 	const combinators = BEDROCK_ROOT_SCHEMA_COMBINATORS.filter((key) => key in detachedSchema);
 	// Collapsing multiple independent compositions into one object would describe neither schema.
 	if (combinators.length > 1) return { schema: detachedSchema };
@@ -813,7 +750,6 @@ function normalizeBedrockToolInputSchema(schema: unknown): NormalizedBedrockTool
 		}
 		return { schema: normalized };
 	}
-
 	const projection = projectBedrockObjectSchema(detachedSchema, detachedSchema);
 	if (!projection) return { schema: detachedSchema };
 	const required = [...projection.required].filter((key) => Object.hasOwn(projection.properties, key));
@@ -824,13 +760,11 @@ function normalizeBedrockToolInputSchema(schema: unknown): NormalizedBedrockTool
 		required,
 	};
 	for (const combinator of BEDROCK_ROOT_SCHEMA_COMBINATORS) delete normalized[combinator];
-
 	return {
 		schema: normalized,
 		constraintDescription: describeBedrockRootSchemaConstraint(detachedSchema, combinators),
 	};
 }
-
 function isBedrockToolInputSchema(value: unknown): value is Record<string, unknown> {
 	return (
 		isRecord(value) &&
@@ -838,7 +772,6 @@ function isBedrockToolInputSchema(value: unknown): value is Record<string, unkno
 		BEDROCK_ROOT_SCHEMA_COMBINATORS.every((combinator) => !(combinator in value))
 	);
 }
-
 function describeBedrockRootSchemaConstraint(
 	root: Record<string, unknown>,
 	combinators: readonly (typeof BEDROCK_ROOT_SCHEMA_COMBINATORS)[number][],
@@ -847,7 +780,6 @@ function describeBedrockRootSchemaConstraint(
 	if (preferred === "allOf") {
 		return "Input constraint: all listed parameters apply together (flattened from a JSON Schema allOf).";
 	}
-
 	const branches = root[preferred];
 	const groups = Array.isArray(branches)
 		? branches.flatMap((branch) => {
@@ -862,7 +794,6 @@ function describeBedrockRootSchemaConstraint(
 	const alternatives = groups.length > 0 ? `: ${groups.join(" or ")}` : "";
 	return `Input constraint: provide parameters for ${choice} of the documented alternatives${alternatives}.`;
 }
-
 function convertToolResultContent(content: (TextContent | ImageContent)[]): ToolResultContentBlock[] {
 	const result: ToolResultContentBlock[] = [];
 	for (const c of content) {
@@ -876,7 +807,6 @@ function convertToolResultContent(content: (TextContent | ImageContent)[]): Tool
 	if (result.length === 0) result.push({ text: EMPTY_TEXT_PLACEHOLDER });
 	return result;
 }
-
 function convertMessages(
 	context: Context,
 	model: Model<"bedrock-converse-stream">,
@@ -885,10 +815,8 @@ function convertMessages(
 ): Message[] {
 	const result: Message[] = [];
 	const transformedMessages = transformMessages(context.messages, model, normalizeToolCallId);
-
 	for (let i = 0; i < transformedMessages.length; i++) {
 		const m = transformedMessages[i];
-
 		switch (m.role) {
 			case "user": {
 				const content: ContentBlock[] = [];
@@ -953,7 +881,6 @@ function convertMessages(
 								}
 								break;
 							}
-
 							// Bedrock Anthropic validates every replayed signed thinking block
 							// byte-for-byte. Keep its opaque text unchanged across all history.
 							if (
@@ -971,7 +898,6 @@ function convertMessages(
 								});
 								break;
 							}
-
 							// Skip empty thinking blocks
 							const thinking = sanitizeSurrogates(c.thinking);
 							if (thinking.trim().length === 0) continue;
@@ -1021,7 +947,6 @@ function convertMessages(
 				// Collect all consecutive toolResult messages into a single user message
 				// Bedrock requires all tool results to be in one message
 				const toolResults: ContentBlock.ToolResultMember[] = [];
-
 				// Add current tool result with all content blocks combined
 				toolResults.push({
 					toolResult: {
@@ -1030,7 +955,6 @@ function convertMessages(
 						status: m.isError ? ToolResultStatus.ERROR : ToolResultStatus.SUCCESS,
 					},
 				});
-
 				// Look ahead for consecutive toolResult messages
 				let j = i + 1;
 				while (j < transformedMessages.length && transformedMessages[j].role === "toolResult") {
@@ -1044,10 +968,8 @@ function convertMessages(
 					});
 					j++;
 				}
-
 				// Skip the messages we've already processed
 				i = j - 1;
-
 				result.push({
 					role: ConversationRole.USER,
 					content: toolResults,
@@ -1058,7 +980,6 @@ function convertMessages(
 				continue;
 		}
 	}
-
 	// Add cache point to the last user message for supported Claude models when caching is enabled
 	if (cacheRetention !== "none" && supportsPromptCaching(model) && result.length > 0) {
 		const lastMessage = result[result.length - 1];
@@ -1071,17 +992,14 @@ function convertMessages(
 			});
 		}
 	}
-
 	return result;
 }
-
 function convertToolConfig(
 	tools: Tool[] | undefined,
 	toolChoice: BedrockOptions["toolChoice"],
 	toolNameMap: ToolNameMap,
 ): ToolConfiguration | undefined {
 	if (!tools?.length || toolChoice === "none") return undefined;
-
 	const bedrockTools: BedrockTool[] = [];
 	for (const tool of tools) {
 		const normalizedInput = normalizeBedrockToolInputSchema(tool.parameters);
@@ -1115,10 +1033,8 @@ function convertToolConfig(
 				bedrockToolChoice = { tool: { name } };
 			}
 	}
-
 	return { tools: bedrockTools, toolChoice: bedrockToolChoice };
 }
-
 function mapStopReason(reason: string | undefined): { stopReason: StopReason; errorMessage?: string } {
 	switch (reason) {
 		case BedrockStopReason.END_TURN:
@@ -1133,28 +1049,22 @@ function mapStopReason(reason: string | undefined): { stopReason: StopReason; er
 			return reason ? { stopReason: "error", errorMessage: reason } : { stopReason: "error" };
 	}
 }
-
 function getConfiguredBedrockRegion(options: BedrockOptions): string | undefined {
 	if (typeof process === "undefined") {
 		return options.region;
 	}
-
 	return options.region || process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || undefined;
 }
-
 function getConfiguredBedrockProfile(options: BedrockOptions): string | undefined {
 	if (typeof process === "undefined") {
 		return options.profile?.trim() || undefined;
 	}
-
 	return options.profile?.trim() || process.env.AWS_PROFILE?.trim() || undefined;
 }
-
 function getStandardBedrockEndpointRegion(baseUrl: string | undefined): string | undefined {
 	if (!baseUrl) {
 		return undefined;
 	}
-
 	try {
 		const { hostname } = new URL(baseUrl);
 		const match = hostname.toLowerCase().match(/^bedrock-runtime(?:-fips)?\.([a-z0-9-]+)\.amazonaws\.com(?:\.cn)?$/);
@@ -1163,7 +1073,6 @@ function getStandardBedrockEndpointRegion(baseUrl: string | undefined): string |
 		return undefined;
 	}
 }
-
 function shouldUseExplicitBedrockEndpoint(
 	baseUrl: string,
 	configuredRegion: string | undefined,
@@ -1173,20 +1082,16 @@ function shouldUseExplicitBedrockEndpoint(
 	if (!endpointRegion) {
 		return true;
 	}
-
 	return !configuredRegion && !hasConfiguredProfile;
 }
-
 function isGovCloudBedrockTarget(model: Model<"bedrock-converse-stream">, options: BedrockOptions): boolean {
 	const region = getConfiguredBedrockRegion(options);
 	if (region?.toLowerCase().startsWith("us-gov-")) {
 		return true;
 	}
-
 	const modelId = model.id.toLowerCase();
 	return modelId.startsWith("us-gov.") || modelId.startsWith("arn:aws-us-gov:");
 }
-
 function buildAdditionalModelRequestFields(
 	model: Model<"bedrock-converse-stream">,
 	options: BedrockOptions,
@@ -1194,7 +1099,6 @@ function buildAdditionalModelRequestFields(
 	if (!options.reasoning || !model.reasoning) {
 		return undefined;
 	}
-
 	if (isAnthropicClaudeModel(model)) {
 		// GovCloud Converse rejects Claude’s thinking.display field.
 		const display = isGovCloudBedrockTarget(model, options) ? undefined : (options.thinkingDisplay ?? "summarized");
@@ -1210,17 +1114,13 @@ function buildAdditionalModelRequestFields(
 						...(display !== undefined ? { display } : {}),
 					},
 				};
-
 		if (!isAnthropicAdaptiveThinkingModel(model.id, model.name) && (options.interleavedThinking ?? true)) {
 			result.anthropic_beta = ["interleaved-thinking-2025-05-14"];
 		}
-
 		return result;
 	}
-
 	return undefined;
 }
-
 function bytesToBase64(bytes: Uint8Array): string {
 	let binary = "";
 	for (const byte of bytes) {
@@ -1228,7 +1128,6 @@ function bytesToBase64(bytes: Uint8Array): string {
 	}
 	return btoa(binary);
 }
-
 function base64ToBytes(data: string): Uint8Array {
 	const binaryString = atob(data);
 	const bytes = new Uint8Array(binaryString.length);
@@ -1237,17 +1136,14 @@ function base64ToBytes(data: string): Uint8Array {
 	}
 	return bytes;
 }
-
 function appendBase64Bytes(existingBase64: string | undefined, bytes: Uint8Array): string {
 	if (!existingBase64) return bytesToBase64(bytes);
-
 	const existing = base64ToBytes(existingBase64);
 	const merged = new Uint8Array(existing.length + bytes.length);
 	merged.set(existing);
 	merged.set(bytes, existing.length);
 	return bytesToBase64(merged);
 }
-
 function createImageBlock(mimeType: string, data: string) {
 	let format: ImageFormat;
 	switch (mimeType) {
@@ -1267,10 +1163,8 @@ function createImageBlock(mimeType: string, data: string) {
 		default:
 			throw new Error(`Unknown image type: ${mimeType}`);
 	}
-
 	return { source: { bytes: base64ToBytes(data) }, format };
 }
-
 function wrapBedrockWireSendHandler(client: BedrockRuntimeClient, options: StreamOptions | undefined): void {
 	const config = client.config as { requestHandler?: object };
 	if (isNonNullObject(config.requestHandler)) {

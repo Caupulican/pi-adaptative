@@ -119,7 +119,7 @@ export interface PackageManager {
 	listConfiguredPackages(): ConfiguredPackage[];
 	resolveExtensionSources(
 		sources: string[],
-		options?: { local?: boolean; temporary?: boolean },
+		options?: { local?: boolean; temporary?: boolean; exact?: boolean },
 	): Promise<ResolvedPaths>;
 	addSourceToSettings(source: string, options?: { local?: boolean }): boolean;
 	removeSourceFromSettings(source: string, options?: { local?: boolean }): boolean;
@@ -387,8 +387,8 @@ export class DefaultPackageManager implements PackageManager {
 					: this.getGitInstallPath(parsed, scope);
 		return { path, installed: existsSync(path) };
 	}
-	private localPackagePath(parsed: LocalSource, scope?: SourceScope): string {
-		return this.resolvePathFromBase(parsed.path, scope ? this.getBaseDirForScope(scope) : this.cwd);
+	private localPackagePath(parsed: LocalSource, scope?: SourceScope, exact = false): string {
+		return this.resolvePathFromBase(parsed.path, scope ? this.getBaseDirForScope(scope) : this.cwd, exact);
 	}
 	private emitProgress(event: ProgressEvent): void {
 		this.progressCallback?.(event);
@@ -463,12 +463,12 @@ export class DefaultPackageManager implements PackageManager {
 	}
 	async resolveExtensionSources(
 		sources: string[],
-		options?: { local?: boolean; temporary?: boolean },
+		options?: { local?: boolean; temporary?: boolean; exact?: boolean },
 	): Promise<ResolvedPaths> {
 		const accumulator = this.createAccumulator();
 		const scope: SourceScope = options?.temporary ? "temporary" : options?.local ? "project" : "user";
 		const packageSources = sources.map((source) => ({ pkg: source as PackageSource, scope }));
-		await this.resolvePackageSources(packageSources, accumulator);
+		await this.resolvePackageSources(packageSources, accumulator, undefined, { exactLocalPaths: options?.exact });
 		return this.toResolvedPaths(accumulator);
 	}
 	private configuredSources(
@@ -634,7 +634,11 @@ export class DefaultPackageManager implements PackageManager {
 		sources: Array<{ pkg: PackageSource; scope: SourceScope; parsed?: ParsedSource }>,
 		accumulator: ResourceAccumulator,
 		onMissing?: (source: string) => Promise<MissingSourceAction>,
-		options?: { includeProjectInstructionResources?: boolean; resourceTypes?: readonly ResourceType[] },
+		options?: {
+			includeProjectInstructionResources?: boolean;
+			resourceTypes?: readonly ResourceType[];
+			exactLocalPaths?: boolean;
+		},
 	): Promise<void> {
 		for (const { pkg, scope, parsed = this.parseSource(pkg) } of sources) {
 			const resourceTypes =
@@ -646,7 +650,7 @@ export class DefaultPackageManager implements PackageManager {
 			const filter = typeof pkg === "object" ? pkg : undefined;
 			const metadata: PathMetadata = { source: sourceStr, scope, origin: "package" };
 			if (parsed.type === "local") {
-				const path = this.localPackagePath(parsed, scope);
+				const path = this.localPackagePath(parsed, scope, options?.exactLocalPaths);
 				this.resolveLocalExtensionSource(path, accumulator, filter, metadata, resourceTypes);
 				continue;
 			}
@@ -1269,9 +1273,11 @@ export class DefaultPackageManager implements PackageManager {
 		}
 		return this.cwd;
 	}
-	private resolvePathFromBase(input: string, baseDir: string): string {
-		const exact = resolvePath(input, baseDir, { homeDir: getHomeDir() });
-		return existsSync(exact) ? exact : resolvePath(input, baseDir, { homeDir: getHomeDir(), trim: true });
+	private resolvePathFromBase(input: string, baseDir: string, exact = false): string {
+		const resolved = resolvePath(input, baseDir, { homeDir: getHomeDir() });
+		return exact || existsSync(resolved)
+			? resolved
+			: resolvePath(input, baseDir, { homeDir: getHomeDir(), trim: true });
 	}
 	private collectPackageResources(
 		packageRoot: string,
@@ -1337,11 +1343,13 @@ export class DefaultPackageManager implements PackageManager {
 		const { plain, patterns } = splitPatterns(entries);
 		const resolvedPlain = plain.map((p) => this.resolvePathFromBase(p, baseDir));
 		const allFiles = this.collectFilesFromPaths(resolvedPlain, resourceType);
+		const resolvedBaseDir = resolve(baseDir);
+		const entryMetadata = metadata.baseDir ? metadata : { ...metadata, baseDir: resolvedBaseDir };
 		// Determine which files are enabled based on patterns
-		const enabledPaths = selectResourcePaths(allFiles, patterns, resolve(baseDir));
+		const enabledPaths = selectResourcePaths(allFiles, patterns, resolvedBaseDir);
 		// Add all files with their enabled state
 		for (const f of allFiles) {
-			this.addResource(target, f, metadata, enabledPaths.has(f));
+			this.addResource(target, f, entryMetadata, enabledPaths.has(f));
 		}
 	}
 	private addAutoDiscoveredResources(

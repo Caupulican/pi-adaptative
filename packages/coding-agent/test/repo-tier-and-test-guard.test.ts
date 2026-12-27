@@ -1114,6 +1114,17 @@ describe("repo-tier base-directory rules and owner grants", () => {
 				`X=${extHost.replace(/\\/g, "/")}; false && unset -v X; rm -f "\${X:-/tmp/safe}"`,
 				`X=${extHost.replace(/\\/g, "/")}; false && unset -v X || rm -f "\${X:-/tmp/safe}"`,
 				`X=${extHost.replace(/\\/g, "/")}; true || unset -v X; rm -f "\${X:-/tmp/safe}"`,
+				`X=${extHost.replace(/\\/g, "/")}; dest=Y; dest=X unset -v "$dest"; rm -f "\${X:-/tmp/safe}"`,
+				`X=${extHost.replace(/\\/g, "/")}; dest=X; unset -v '$dest'; rm -f "\${X:-/tmp/safe}"`,
+				`X=${extHost.replace(/\\/g, "/")}; dest=X; unset -v \\$dest; rm -f "\${X:-/tmp/safe}"`,
+				`X=${extHost.replace(/\\/g, "/")}; unset -v "\${HOME:-X}"; rm -f "\${X:-/tmp/safe}"`,
+				`X=${extHost.replace(/\\/g, "/")}; true && unset -v X | cat && rm -f "\${X:-/tmp/safe}"`,
+				`X=${extHost.replace(/\\/g, "/")}; unset -v X | cat; rm -f "\${X:-/tmp/safe}"`,
+				`X=${extHost.replace(/\\/g, "/")}; true && { unset -v X; } | cat && rm -f "\${X:-/tmp/safe}"`,
+				`X=${extHost.replace(/\\/g, "/")}; X=/tmp/safe rm -f "$X"`,
+				'read -ra "$unknown"; cd sub && rm foo',
+				'read -ra "$unknown"; cd && rm foo',
+				'read -ra "$unknown"; f=$(mktemp); rm -f "$f"',
 				"X=/tmp/safe; unset 'X[1]'; rm -f \"$X\"",
 				'REPLY=/tmp/safe; read -r; rm -f "$REPLY"',
 				`X=${extHost.replace(/\\/g, "/")}; unset -f X; rm -f "\${X:-/tmp/safe}"`,
@@ -1133,6 +1144,9 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			expect(classify(`X=${extHost.replace(/\\/g, "/")}; unset -v X; rm -f "\${X:-/tmp/safe}"`, repoCwd)).toEqual(
 				[],
 			);
+			expect(
+				classify(`X=${extHost.replace(/\\/g, "/")}; dest=X; unset -v "$dest"; rm -f "\${X:-/tmp/safe}"`, repoCwd),
+			).toEqual([]);
 			if (trySymlink(extSub, repoLink, "dir")) {
 				for (const linkCmd of [
 					`rm ${repoLink.replace(/\\/g, "/")}/foo`,

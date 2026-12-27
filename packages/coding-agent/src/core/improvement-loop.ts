@@ -23,7 +23,6 @@ export type ImprovementDecisionReason =
 	| "below_confidence";
 export type ConfidenceMode = "none" | "mad";
 export type LowConfidenceAction = "retry" | "discard";
-
 export interface MetricComparison {
 	current: number;
 	best: number | null;
@@ -32,14 +31,12 @@ export interface MetricComparison {
 	relativeDelta: number | null;
 	improved: boolean;
 }
-
 export interface ConfidenceResult {
 	mode: ConfidenceMode;
 	value: number | null;
 	noiseFloor: number | null;
 	sampleCount: number;
 }
-
 export interface ImprovementDecisionInput {
 	currentMetric: number | null | undefined;
 	bestMetric?: number | null;
@@ -53,14 +50,12 @@ export interface ImprovementDecisionInput {
 	lowConfidenceAction?: LowConfidenceAction;
 	noiseMetrics?: number[];
 }
-
 export interface ImprovementDecisionResult {
 	decision: ImprovementDecision;
 	reason: ImprovementDecisionReason;
 	comparison: MetricComparison | null;
 	confidence: ConfidenceResult;
 }
-
 export interface ImprovementRunRecord {
 	runId: string | number;
 	objective?: string;
@@ -79,21 +74,18 @@ export interface ImprovementRunRecord {
 	nextHint?: string;
 	timestamp: number;
 }
-
 export interface GitStatusEntry {
 	index: string;
 	workingTree: string;
 	path: string;
 	origPath?: string;
 }
-
 export interface OwnedDiscardPlanInput {
 	beforeStatus: string | GitStatusEntry[];
 	afterStatus: string | GitStatusEntry[];
 	ownedPaths: string[];
 	preservePaths?: string[];
 }
-
 export interface OwnedDiscardPlan {
 	revertPaths: string[];
 	preservePaths: string[];
@@ -101,7 +93,6 @@ export interface OwnedDiscardPlan {
 	unownedChangedPaths: string[];
 	canDiscardOwnedChanges: boolean;
 }
-
 export interface ImprovementLoopConfig {
 	loopId: string;
 	objective: string;
@@ -116,7 +107,6 @@ export interface ImprovementLoopConfig {
 	createdAt: number;
 	cwd: string;
 }
-
 export interface ImprovementSandboxRecord {
 	sandboxId: string;
 	status: "active" | "cleaned";
@@ -130,7 +120,6 @@ export interface ImprovementSandboxRecord {
 	patchBytes?: number;
 	reason?: string;
 }
-
 export interface ImprovementLoopState {
 	config: ImprovementLoopConfig;
 	runs: ImprovementRunRecord[];
@@ -142,7 +131,6 @@ export interface ImprovementLoopState {
 	lastDecision: ImprovementDecisionResult | null;
 	logPath: string;
 }
-
 export interface ImprovementLoopPaths {
 	rootDir: string;
 	workspaceDir: string;
@@ -152,7 +140,6 @@ export interface ImprovementLoopPaths {
 	workspaceKey: string;
 	loopId: string;
 }
-
 export interface ImprovementLoopInitInput extends ImprovementLoopStatusInput {
 	objective: string;
 	metricName: string;
@@ -165,7 +152,6 @@ export interface ImprovementLoopInitInput extends ImprovementLoopStatusInput {
 	lowConfidenceAction?: LowConfidenceAction;
 	reset?: boolean;
 }
-
 export interface ImprovementLoopRecordInput extends ImprovementLoopStatusInput {
 	runId?: string | number;
 	metric: number | null | undefined;
@@ -176,13 +162,11 @@ export interface ImprovementLoopRecordInput extends ImprovementLoopStatusInput {
 	evidenceRef?: string;
 	nextHint?: string;
 }
-
 export interface ImprovementLoopStatusInput {
 	cwd: string;
 	loopId?: string;
 	agentDir?: string;
 }
-
 export interface ImprovementSandboxCreateInput extends ImprovementLoopStatusInput {
 	exec: ImprovementLoopExec;
 	baseRef?: string;
@@ -190,26 +174,22 @@ export interface ImprovementSandboxCreateInput extends ImprovementLoopStatusInpu
 	sandboxId?: string;
 	signal?: AbortSignal;
 }
-
 export interface ImprovementSandboxCleanupInput extends ImprovementLoopStatusInput {
 	exec: ImprovementLoopExec;
 	sandboxId?: string;
 	reason?: string;
 	signal?: AbortSignal;
 }
-
 export interface ImprovementSandboxExportInput extends ImprovementLoopStatusInput {
 	exec: ImprovementLoopExec;
 	sandboxId?: string;
 	allowEmptyPatch?: boolean;
 	signal?: AbortSignal;
 }
-
 type ImprovementLoopLogEntry =
 	| ({ type: "config" } & ImprovementLoopConfig)
 	| ({ type: "run" } & ImprovementRunRecord)
 	| ({ type: "sandbox" } & ImprovementSandboxRecord);
-
 export type ImprovementLoopToolAction =
 	| "init"
 	| "status"
@@ -218,7 +198,6 @@ export type ImprovementLoopToolAction =
 	| "sandbox_create"
 	| "sandbox_export"
 	| "sandbox_cleanup";
-
 export interface ImprovementMeasurementCommandResult {
 	stdout: string;
 	stderr: string;
@@ -227,7 +206,6 @@ export interface ImprovementMeasurementCommandResult {
 	stdoutTruncated?: boolean;
 	stderrTruncated?: boolean;
 }
-
 export interface ImprovementMeasurementResult {
 	command: string;
 	exitCode: number;
@@ -246,13 +224,11 @@ export interface ImprovementMeasurementResult {
 	checksStdout?: string;
 	checksStderr?: string;
 }
-
 export type ImprovementLoopExec = (
 	command: string,
 	args: string[],
 	options?: { cwd?: string; timeout?: number; signal?: AbortSignal; maxBuffer?: number },
 ) => Promise<ImprovementMeasurementCommandResult>;
-
 export interface ImprovementLoopToolDetails {
 	action: ImprovementLoopToolAction;
 	state: ImprovementLoopState | null;
@@ -261,26 +237,21 @@ export interface ImprovementLoopToolDetails {
 	sandbox?: ImprovementSandboxRecord;
 	logPath: string;
 }
-
 const METRIC_LINE_PREFIX = "METRIC";
 const DENIED_METRIC_NAMES = new Set(["__proto__", "constructor", "prototype"]);
 const METRIC_NAME_RE = /^[\w.µ]+$/u;
 const DECIMAL_NUMBER_RE = /^[+-]?(?:(?:\d+(?:\.\d*)?)|(?:\.\d+))(?:[eE][+-]?\d+)?$/;
-
 function normalizeFiniteNumber(value: unknown): number | null {
 	if (typeof value !== "number" || !Number.isFinite(value)) return null;
 	return value;
 }
-
 function normalizeNonNegative(value: number | undefined, fallback: number): number {
 	if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return fallback;
 	return value;
 }
-
 function normalizeDirection(direction: MetricDirection | undefined): MetricDirection {
 	return direction === "higher" ? "higher" : "lower";
 }
-
 export function parseMetricLines(output: string): Map<string, number> {
 	const metrics = new Map<string, number>();
 	for (const line of output.split(/\r?\n/)) {
@@ -298,11 +269,9 @@ export function parseMetricLines(output: string): Map<string, number> {
 	}
 	return metrics;
 }
-
 export function metricMapFromOutput(output: string): Record<string, number> {
 	return Object.fromEntries(parseMetricLines(output));
 }
-
 export function selectPrimaryMetric(
 	metrics: Map<string, number> | Record<string, number>,
 	metricName: string,
@@ -310,7 +279,6 @@ export function selectPrimaryMetric(
 	const value = metrics instanceof Map ? metrics.get(metricName) : metrics[metricName];
 	return normalizeFiniteNumber(value);
 }
-
 export function compareMetric(
 	current: number,
 	best: number | null | undefined,
@@ -327,7 +295,6 @@ export function compareMetric(
 			improved: true,
 		};
 	}
-
 	const delta = direction === "lower" ? normalizedBest - current : current - normalizedBest;
 	const relativeDelta = normalizedBest === 0 ? null : delta / Math.abs(normalizedBest);
 	return {
@@ -339,20 +306,17 @@ export function compareMetric(
 		improved: delta > 0,
 	};
 }
-
 export function median(values: number[]): number | null {
 	const finite = values.filter(Number.isFinite).sort((a, b) => a - b);
 	if (finite.length === 0) return null;
 	const mid = Math.floor(finite.length / 2);
 	return finite.length % 2 === 0 ? (finite[mid - 1] + finite[mid]) / 2 : finite[mid];
 }
-
 export function medianAbsoluteDeviation(values: number[]): number | null {
 	const m = median(values);
 	if (m === null) return null;
 	return median(values.filter(Number.isFinite).map((value) => Math.abs(value - m)));
 }
-
 export function computeMadConfidence(improvementDelta: number, samples: number[]): ConfidenceResult {
 	const finite = samples.filter(Number.isFinite);
 	if (finite.length < 3) {
@@ -369,7 +333,6 @@ export function computeMadConfidence(improvementDelta: number, samples: number[]
 		sampleCount: finite.length,
 	};
 }
-
 export function decideImprovement(input: ImprovementDecisionInput): ImprovementDecisionResult {
 	const direction = normalizeDirection(input.direction);
 	const minDelta = normalizeNonNegative(input.minDelta, 0);
@@ -377,13 +340,10 @@ export function decideImprovement(input: ImprovementDecisionInput): ImprovementD
 	const minConfidence = normalizeNonNegative(input.minConfidence, 0);
 	const confidenceMode = input.confidenceMode ?? (minConfidence > 0 ? "mad" : "none");
 	const lowConfidenceAction = input.lowConfidenceAction ?? "retry";
-
 	const emptyConfidence: ConfidenceResult = { mode: confidenceMode, value: null, noiseFloor: null, sampleCount: 0 };
-
 	if (input.checksPass === false) {
 		return { decision: "discard", reason: "checks_failed", comparison: null, confidence: emptyConfidence };
 	}
-
 	const current = normalizeFiniteNumber(input.currentMetric);
 	if (current === null) {
 		return {
@@ -393,7 +353,6 @@ export function decideImprovement(input: ImprovementDecisionInput): ImprovementD
 			confidence: emptyConfidence,
 		};
 	}
-
 	const best = normalizeFiniteNumber(input.bestMetric) ?? null;
 	const comparison = compareMetric(current, best, direction);
 	if (best === null) {
@@ -408,7 +367,6 @@ export function decideImprovement(input: ImprovementDecisionInput): ImprovementD
 	if (comparison.relativeDelta !== null && comparison.relativeDelta < minRelativeDelta) {
 		return { decision: "discard", reason: "below_min_relative_delta", comparison, confidence: emptyConfidence };
 	}
-
 	if (confidenceMode === "mad" && minConfidence > 0) {
 		const samples = [...(input.noiseMetrics ?? []), current];
 		const confidence = computeMadConfidence(comparison.delta, samples);
@@ -430,21 +388,16 @@ export function decideImprovement(input: ImprovementDecisionInput): ImprovementD
 		}
 		return { decision: "keep", reason: "metric_improved", comparison, confidence };
 	}
-
 	return { decision: "keep", reason: "metric_improved", comparison, confidence: emptyConfidence };
 }
-
 export function serializeRunRecord(record: ImprovementRunRecord | ImprovementLoopLogEntry): string {
 	return JSON.stringify(record);
 }
-
 export async function appendRunRecord(filePath: string, record: ImprovementRunRecord): Promise<void> {
 	await mkdir(dirname(filePath), { recursive: true });
 	await writeFile(filePath, `${serializeRunRecord(record)}\n`, { flag: "a" });
 }
-
 export const readRunRecords = readLoopLogEntries<ImprovementRunRecord>;
-
 function normalizeLoopId(loopId: string | undefined): string {
 	const normalized = (loopId ?? "default")
 		.trim()
@@ -452,18 +405,15 @@ function normalizeLoopId(loopId: string | undefined): string {
 		.replace(/^-+|-+$/g, "");
 	return normalized || "default";
 }
-
 function workRunIdForLoop(loopId: string): string {
 	const portable = loopId.toLowerCase();
 	if (portable.length <= 64) return portable;
 	const suffix = sha256Hex(portable).slice(0, 16);
 	return `${portable.slice(0, 47)}-${suffix}`;
 }
-
 function workspaceKeyFor(cwd: string): string {
 	return sha256Hex(cwd).slice(0, 16);
 }
-
 export function improvementLoopPaths(input: ImprovementLoopStatusInput): ImprovementLoopPaths {
 	const agentDir = input.agentDir ?? getAgentDir();
 	const workspaceKey = workspaceKeyFor(input.cwd);
@@ -481,16 +431,13 @@ export function improvementLoopPaths(input: ImprovementLoopStatusInput): Improve
 		loopId,
 	};
 }
-
 function acquireImprovementLoopWork(input: ImprovementLoopStatusInput, paths: ImprovementLoopPaths): void {
 	const agentDir = input.agentDir ?? getAgentDir();
 	getProcessWorkRun(agentDir, "improvement", paths.workspaceKey, workRunIdForLoop(paths.loopId));
 }
-
 function finiteRunMetric(run: ImprovementRunRecord): number | null {
 	return normalizeFiniteNumber(run.metric);
 }
-
 function betterRun(
 	current: ImprovementRunRecord,
 	best: ImprovementRunRecord | null,
@@ -502,7 +449,6 @@ function betterRun(
 	if (currentMetric === null || bestMetric === null) return best;
 	return compareMetric(currentMetric, bestMetric, direction).improved ? current : best;
 }
-
 function configFromInit(input: ImprovementLoopInitInput, loopId: string): ImprovementLoopConfig {
 	return {
 		loopId,
@@ -519,7 +465,6 @@ function configFromInit(input: ImprovementLoopInitInput, loopId: string): Improv
 		cwd: input.cwd,
 	};
 }
-
 async function readLoopLogEntries<T extends ImprovementLoopLogEntry | ImprovementRunRecord = ImprovementLoopLogEntry>(
 	logPath: string,
 ): Promise<T[]> {
@@ -535,7 +480,6 @@ async function readLoopLogEntries<T extends ImprovementLoopLogEntry | Improvemen
 		.filter((line) => line.trim().length > 0)
 		.map((line) => JSON.parse(line) as T);
 }
-
 function reconstructImprovementLoopState(
 	entries: ImprovementLoopLogEntry[],
 	logPath: string,
@@ -562,14 +506,12 @@ function reconstructImprovementLoopState(
 		}
 	}
 	if (!config) return null;
-
 	const baselineMetric = finiteRunMetric(runs[0] ?? ({} as ImprovementRunRecord));
 	let bestRun: ImprovementRunRecord | null = null;
 	for (const run of runs) {
 		if (run.decision !== "keep" || finiteRunMetric(run) === null) continue;
 		bestRun = betterRun(run, bestRun, config.direction);
 	}
-
 	const sandboxes = [...sandboxById.values()].sort((a, b) => a.createdAt - b.createdAt);
 	const activeSandbox = [...sandboxes].reverse().find((sandbox) => sandbox.status === "active") ?? null;
 	return {
@@ -584,7 +526,6 @@ function reconstructImprovementLoopState(
 		logPath,
 	};
 }
-
 export async function initImprovementLoop(input: ImprovementLoopInitInput): Promise<ImprovementLoopState> {
 	const paths = improvementLoopPaths(input);
 	acquireImprovementLoopWork(input, paths);
@@ -600,7 +541,6 @@ export async function initImprovementLoop(input: ImprovementLoopInitInput): Prom
 	if (!state) throw new Error("Failed to initialize improvement loop state");
 	return state;
 }
-
 export async function readImprovementLoopState(
 	input: ImprovementLoopStatusInput,
 ): Promise<ImprovementLoopState | null> {
@@ -609,19 +549,16 @@ export async function readImprovementLoopState(
 	acquireImprovementLoopWork(input, paths);
 	return reconstructImprovementLoopState(await readLoopLogEntries(paths.logPath), paths.logPath);
 }
-
 function createSandboxId(input: ImprovementSandboxCreateInput): string {
 	if (input.sandboxId) return normalizeLoopId(input.sandboxId);
 	const seed = `${input.cwd}:${input.loopId ?? "default"}:${Date.now()}:${Math.random()}`;
 	return `${Date.now()}-${sha256Hex(seed).slice(0, 8)}`;
 }
-
 async function requireImprovementLoop(input: ImprovementLoopStatusInput): Promise<ImprovementLoopState> {
 	const state = await readImprovementLoopState(input);
 	if (!state) throw new Error("Improvement loop is not initialized; call init first.");
 	return state;
 }
-
 async function appendLoopEntry(
 	input: ImprovementLoopStatusInput,
 	entry: Exclude<ImprovementLoopLogEntry, { type: "config" }>,
@@ -638,7 +575,6 @@ async function appendLoopEntry(
 		);
 	return updated;
 }
-
 async function runGit(
 	exec: ImprovementLoopExec,
 	cwd: string,
@@ -647,7 +583,6 @@ async function runGit(
 ): Promise<ImprovementMeasurementCommandResult> {
 	return exec("git", args, { cwd, timeout: 60_000, signal, maxBuffer: 64 * 1024 });
 }
-
 async function requireActiveSandbox(
 	input: ImprovementSandboxExportInput | ImprovementSandboxCleanupInput,
 	errorMessage: string,
@@ -660,7 +595,6 @@ async function requireActiveSandbox(
 	if (sandbox?.status !== "active") throw new Error(errorMessage);
 	return sandbox;
 }
-
 export async function createImprovementSandbox(input: ImprovementSandboxCreateInput): Promise<ImprovementLoopState> {
 	const state = await requireImprovementLoop(input);
 	if (state.activeSandbox) {
@@ -697,7 +631,6 @@ export async function createImprovementSandbox(input: ImprovementSandboxCreateIn
 	};
 	return appendLoopEntry(input, { type: "sandbox", ...sandbox });
 }
-
 export async function exportImprovementSandboxPatch(
 	input: ImprovementSandboxExportInput,
 ): Promise<ImprovementLoopState> {
@@ -717,7 +650,6 @@ export async function exportImprovementSandboxPatch(
 		patchBytes: Buffer.byteLength(diff.stdout),
 	});
 }
-
 export async function cleanupImprovementSandbox(input: ImprovementSandboxCleanupInput): Promise<ImprovementLoopState> {
 	const sandbox = await requireActiveSandbox(input, "No active sandbox found to clean up.");
 	const remove = await runGit(
@@ -737,7 +669,6 @@ export async function cleanupImprovementSandbox(input: ImprovementSandboxCleanup
 		reason: input.reason,
 	});
 }
-
 export async function recordImprovementRun(input: ImprovementLoopRecordInput): Promise<ImprovementLoopState> {
 	const state = await requireImprovementLoop(input);
 	const runId = input.runId ?? state.runs.length + 1;
@@ -777,7 +708,6 @@ export async function recordImprovementRun(input: ImprovementLoopRecordInput): P
 	const updated = await appendLoopEntry(input, { type: "run", ...record });
 	return { ...updated, lastDecision: decision };
 }
-
 function secondaryMetricsFrom(
 	parsedMetrics: Record<string, number>,
 	primaryName: string,
@@ -785,7 +715,6 @@ function secondaryMetricsFrom(
 	const secondary = Object.fromEntries(Object.entries(parsedMetrics).filter(([name]) => name !== primaryName));
 	return Object.keys(secondary).length > 0 ? secondary : undefined;
 }
-
 export async function runImprovementMeasurement(input: {
 	exec: ImprovementLoopExec;
 	cwd: string;
@@ -832,7 +761,6 @@ export async function runImprovementMeasurement(input: {
 		checksStderr = checks.stderr;
 		checksPass = checks.code === 0 && !checks.killed;
 	}
-
 	return {
 		command,
 		exitCode: result.code,
@@ -852,7 +780,6 @@ export async function runImprovementMeasurement(input: {
 		checksStderr,
 	};
 }
-
 export function parseGitPorcelainStatus(status: string): GitStatusEntry[] {
 	return status
 		.split("\n")
@@ -869,23 +796,18 @@ export function parseGitPorcelainStatus(status: string): GitStatusEntry[] {
 			return { index, workingTree, path: rawPath };
 		});
 }
-
 function entriesFromStatus(status: string | GitStatusEntry[]): GitStatusEntry[] {
 	return Array.isArray(status) ? status : parseGitPorcelainStatus(status);
 }
-
 function normalizePath(path: string): string {
 	return path.replace(/\\/g, "/").replace(/^\.\//, "");
 }
-
 function pathSet(paths: string[]): Set<string> {
 	return new Set(paths.map(normalizePath).filter(Boolean));
 }
-
 function entryPaths(entry: GitStatusEntry): string[] {
 	return [entry.path, entry.origPath].filter((value): value is string => typeof value === "string").map(normalizePath);
 }
-
 function statusPathSet(entries: GitStatusEntry[]): Set<string> {
 	const paths = new Set<string>();
 	for (const entry of entries) {
@@ -893,14 +815,12 @@ function statusPathSet(entries: GitStatusEntry[]): Set<string> {
 	}
 	return paths;
 }
-
 function isPreserved(path: string, preservePaths: Set<string>): boolean {
 	for (const preserve of preservePaths) {
 		if (path === preserve || path.startsWith(`${preserve}/`)) return true;
 	}
 	return false;
 }
-
 export function planOwnedDiscard(input: OwnedDiscardPlanInput): OwnedDiscardPlan {
 	const beforePaths = statusPathSet(entriesFromStatus(input.beforeStatus));
 	const afterPaths = statusPathSet(entriesFromStatus(input.afterStatus));
@@ -910,7 +830,6 @@ export function planOwnedDiscard(input: OwnedDiscardPlanInput): OwnedDiscardPlan
 	const protectedUserDirtyPaths: string[] = [];
 	const unownedChangedPaths: string[] = [];
 	const preservedChangedPaths: string[] = [];
-
 	for (const path of afterPaths) {
 		if (isPreserved(path, preservePaths)) {
 			preservedChangedPaths.push(path);
@@ -926,7 +845,6 @@ export function planOwnedDiscard(input: OwnedDiscardPlanInput): OwnedDiscardPlan
 		}
 		revertPaths.push(path);
 	}
-
 	return {
 		revertPaths: [...new Set(revertPaths)].sort(),
 		preservePaths: [...new Set(preservedChangedPaths)].sort(),
@@ -935,7 +853,6 @@ export function planOwnedDiscard(input: OwnedDiscardPlanInput): OwnedDiscardPlan
 		canDiscardOwnedChanges: protectedUserDirtyPaths.length === 0,
 	};
 }
-
 /** Keep/discard thresholds, defined once for the loop and decision tools. */
 const improvementThresholdFields = {
 	minDelta: Type.Optional(Type.Number({ description: "Minimum absolute improvement required to keep. Default 0." })),
@@ -956,7 +873,6 @@ const improvementThresholdFields = {
 		}),
 	),
 };
-
 const DecisionToolParams = Type.Object(
 	{
 		currentMetric: Type.Number({ description: "Measured primary metric for the candidate run." }),
@@ -974,7 +890,6 @@ const DecisionToolParams = Type.Object(
 	},
 	{ additionalProperties: false },
 );
-
 export function createImprovementDecisionTool(): ToolDefinition<typeof DecisionToolParams, ImprovementDecisionResult> {
 	return defineTool({
 		name: "improvement_decision",
@@ -1000,7 +915,6 @@ export function createImprovementDecisionTool(): ToolDefinition<typeof DecisionT
 		},
 	});
 }
-
 const LoopToolParams = Type.Object(
 	{
 		action: StringEnum(
@@ -1081,13 +995,11 @@ const LoopToolParams = Type.Object(
 	},
 	{ additionalProperties: false },
 );
-
 function requireString(value: string | undefined, label: string): string {
 	const trimmed = value?.trim();
 	if (!trimmed) throw new Error(`${label} is required`);
 	return trimmed;
 }
-
 function summarizeLoopState(state: ImprovementLoopState | null): string {
 	if (!state) return "Improvement loop is not initialized.";
 	const lines = [
@@ -1103,7 +1015,6 @@ function summarizeLoopState(state: ImprovementLoopState | null): string {
 	if (state.activeSandbox) lines.push(`Active sandbox: ${state.activeSandbox.worktreePath}`);
 	return lines.join("\n");
 }
-
 export function createImprovementLoopTool(
 	exec?: ImprovementLoopExec,
 ): ToolDefinition<typeof LoopToolParams, ImprovementLoopToolDetails> {
@@ -1137,7 +1048,6 @@ export function createImprovementLoopTool(
 					details: { action: "init", state, logPath: state.logPath },
 				};
 			}
-
 			if (params.action === "record") {
 				const state = await recordImprovementRun({
 					cwd,
@@ -1161,7 +1071,6 @@ export function createImprovementLoopTool(
 					details: { action: "record", state, decision: decision ?? undefined, logPath: state.logPath },
 				};
 			}
-
 			if (params.action === "measure") {
 				if (!exec) throw new Error("improvement_loop measure requires createImprovementLoopTool(pi.exec)");
 				const before = await requireImprovementLoop({ cwd, loopId: params.loopId });
@@ -1210,7 +1119,6 @@ export function createImprovementLoopTool(
 					},
 				};
 			}
-
 			if (params.action === "sandbox_create") {
 				if (!exec) throw new Error("improvement_loop sandbox_create requires createImprovementLoopTool(pi.exec)");
 				const state = await createImprovementSandbox({
@@ -1233,7 +1141,6 @@ export function createImprovementLoopTool(
 					details: { action: "sandbox_create", state, sandbox, logPath: state.logPath },
 				};
 			}
-
 			if (params.action === "sandbox_export") {
 				if (!exec) throw new Error("improvement_loop sandbox_export requires createImprovementLoopTool(pi.exec)");
 				const state = await exportImprovementSandboxPatch({
@@ -1257,7 +1164,6 @@ export function createImprovementLoopTool(
 					details: { action: "sandbox_export", state, sandbox, logPath: state.logPath },
 				};
 			}
-
 			if (params.action === "sandbox_cleanup") {
 				if (!exec) throw new Error("improvement_loop sandbox_cleanup requires createImprovementLoopTool(pi.exec)");
 				const state = await cleanupImprovementSandbox({
@@ -1276,7 +1182,6 @@ export function createImprovementLoopTool(
 					details: { action: "sandbox_cleanup", state, sandbox, logPath: state.logPath },
 				};
 			}
-
 			const state = await readImprovementLoopState({ cwd, loopId: params.loopId });
 			const paths = improvementLoopPaths({ cwd, loopId: params.loopId });
 			return {

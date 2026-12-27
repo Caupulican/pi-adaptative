@@ -392,7 +392,7 @@ export class PendingInputQueueController implements ForegroundInputPort {
 		const commandName = command.invocationName;
 		// A command's context cannot escape its invocation. Join every requested reload even if the
 		// extension forgets to await it, so generation replacement ends before foreground cleanup resumes.
-		const ctx = runner.createCommandContext();
+		const ctx = runner.createCommandContext(command.sourceInfo.path);
 		let active = true;
 		const reloads: Promise<void>[] = [];
 		if (beginRuntimeHandoff || runtimeLease) {

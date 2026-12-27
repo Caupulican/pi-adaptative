@@ -3,6 +3,7 @@ import { homedir, tmpdir } from "node:os";
 import nodePath from "node:path";
 import {
 	extractNestedExpansionScripts,
+	type ShellToken,
 	tokenizeShellCommand,
 } from "../../kernel/tool-contracts/shell-command-parser.ts";
 import { pathContains } from "../../kernel/utils/paths.ts";
@@ -14,12 +15,17 @@ const SHELL_VAR_REF_RE = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}|([A-Za
 export const [UNRESOLVED_SHELL_VALUE, UNKNOWN_VAR] = ["$__unresolved__", "\0unknown"];
 export const UNKNOWN_CWD = "\0__unknown_cwd__";
 
+export function lookupShellVar(vars: ReadonlyMap<string, string>, key: string): string | undefined {
+	const bound = vars.get(key);
+	return bound === UNKNOWN_VAR || (bound === undefined && vars.has("*")) ? UNKNOWN_VAR : bound;
+}
+
 export function expandShellVars(raw: string, vars: ReadonlyMap<string, string>, depth = 0): string {
 	if (depth > 4) return raw;
 	return raw.replace(SHELL_VAR_REF_RE, (full, braced?: string, fallback?: string, plain?: string) => {
 		const key = braced ?? plain ?? "";
-		const bound = vars.get(key);
-		if (bound === UNKNOWN_VAR || (bound === undefined && vars.has("*"))) return UNRESOLVED_SHELL_VALUE;
+		const bound = lookupShellVar(vars, key);
+		if (bound === UNKNOWN_VAR) return UNRESOLVED_SHELL_VALUE;
 		if (bound !== undefined && (fallback === undefined || bound !== "")) return bound;
 		if (key === "TMPDIR" || key === "TMP" || key === "TEMP") {
 			const envVal = process.env[key];
@@ -28,6 +34,221 @@ export function expandShellVars(raw: string, vars: ReadonlyMap<string, string>, 
 		}
 		return fallback !== undefined ? expandShellVars(fallback, vars, depth + 1) : full;
 	});
+}
+
+export interface ExpandedPosixWord {
+	value: string;
+	expanded: boolean;
+	unresolved: boolean;
+}
+
+export interface ShellPrefixAssignment {
+	readonly name: string;
+	readonly rawValue: string;
+	readonly value: string;
+	readonly quotedValue: boolean;
+}
+
+export function expandPosixShellWord(
+	token: ShellToken | string,
+	vars: ReadonlyMap<string, string>,
+	opts?: { strictFallback?: boolean },
+	depth = 0,
+): ExpandedPosixWord {
+	if (depth > 4) return { value: "", expanded: true, unresolved: true };
+	const strict = opts?.strictFallback === true;
+	const raw = typeof token === "string" ? undefined : token.raw;
+	let [value, expanded, unresolved] = ["", false, false];
+	const expandParam = (src: string, start: number, inDouble: boolean): number => {
+		const next = src[start + 1];
+		if (next === "(" || next === "[" || next === "`" || (!inDouble && (next === "'" || next === '"'))) {
+			expanded = true;
+			unresolved = true;
+			return src.length;
+		}
+		if (next === "{") {
+			let [close, braceDepth] = [-1, 1];
+			let q: "" | "'" | '"' = "";
+			for (let j = start + 2; j < src.length; j++) {
+				const c = src[j]!;
+				if (q === "'") {
+					if (c === "'") q = "";
+					continue;
+				}
+				if (c === "\\" && j + 1 < src.length) {
+					j++;
+					continue;
+				}
+				if (c === "'" && !inDouble && q !== '"') q = "'";
+				else if (c === '"') q = q === '"' ? "" : q || '"';
+				else if (!q && c === "{") braceDepth++;
+				else if (!q && c === "}" && --braceDepth === 0) {
+					close = j;
+					break;
+				}
+			}
+			expanded = true;
+			if (close < 0) {
+				unresolved = true;
+				return src.length;
+			}
+			const m = /^([A-Za-z_][A-Za-z0-9_]*)(?::-([\s\S]*))?$/.exec(src.slice(start + 2, close));
+			if (!m) {
+				unresolved = true;
+				return close;
+			}
+			const [key, fallback] = [m[1]!, m[2]];
+			const bound = lookupShellVar(vars, key);
+			if (bound === UNKNOWN_VAR) unresolved = true;
+			else if (bound !== undefined && (fallback === undefined || bound !== "")) value += bound;
+			else if (!strict && (key === "TMPDIR" || key === "TMP" || key === "TEMP")) {
+				const envVal = process.env[key];
+				if (envVal) value += envVal;
+				else if (fallback !== undefined) walk(fallback, inDouble, depth + 1);
+				else value += tmpdir();
+			} else if (fallback !== undefined) {
+				if (bound === undefined && strict) unresolved = true;
+				else walk(fallback, inDouble, depth + 1);
+			} else unresolved = true;
+			return close;
+		}
+		if (next !== undefined && /[A-Za-z_]/.test(next)) {
+			let end = start + 2;
+			while (end < src.length && /[A-Za-z0-9_]/.test(src[end]!)) end++;
+			const key = src.slice(start + 1, end);
+			expanded = true;
+			const bound = lookupShellVar(vars, key);
+			if (bound === UNKNOWN_VAR) unresolved = true;
+			else if (bound !== undefined) value += bound;
+			else if (!strict && (key === "TMPDIR" || key === "TMP" || key === "TEMP"))
+				value += process.env[key] || tmpdir();
+			else unresolved = true;
+			return end - 1;
+		}
+		if (next !== undefined && /[@*#?$!0-9-]/.test(next)) {
+			expanded = true;
+			unresolved = true;
+			return start + 1;
+		}
+		value += "$";
+		return start;
+	};
+	const walk = (src: string, inDouble: boolean, d: number): void => {
+		if (d > 4) {
+			expanded = true;
+			unresolved = true;
+			return;
+		}
+		let quote: "" | "'" | '"' = inDouble ? '"' : "";
+		for (let i = 0; i < src.length && !unresolved; i++) {
+			const ch = src[i]!;
+			const next = src[i + 1];
+			if (quote === "'") {
+				if (ch === "'") quote = "";
+				else value += ch;
+				continue;
+			}
+			if (ch === "\\") {
+				if (next === "\n") {
+					i++;
+					continue;
+				}
+				if (next === "\r" && src[i + 2] === "\n") {
+					i += 2;
+					continue;
+				}
+				if (quote === '"') {
+					if (next !== undefined && '"\\$`'.includes(next)) {
+						value += next;
+						i++;
+					} else value += ch;
+				} else if (next !== undefined) {
+					value += next;
+					i++;
+				} else value += ch;
+				continue;
+			}
+			if (quote === '"') {
+				if (ch === '"') quote = "";
+				else if (ch === "`") {
+					expanded = true;
+					unresolved = true;
+				} else if (ch === "$") i = expandParam(src, i, true);
+				else value += ch;
+				continue;
+			}
+			if (ch === "'" || ch === '"') quote = ch;
+			else if (ch === "`") {
+				expanded = true;
+				unresolved = true;
+			} else if (ch === "$") i = expandParam(src, i, false);
+			else value += ch;
+		}
+	};
+	if (raw !== undefined) walk(raw, false, depth);
+	else {
+		const src = typeof token === "string" ? token : token.value;
+		for (let i = 0; i < src.length && !unresolved; i++) {
+			const ch = src[i]!;
+			if (ch === "`") {
+				expanded = true;
+				unresolved = true;
+			} else if (ch === "$") i = expandParam(src, i, false);
+			else value += ch;
+		}
+	}
+	return { value, expanded, unresolved };
+}
+
+export function splitShellPrefixTokens(words: readonly (ShellToken | string)[]): {
+	prefix: ShellPrefixAssignment[];
+	seg: (ShellToken | string)[];
+} {
+	const prefix: ShellPrefixAssignment[] = [];
+	let i = 0;
+	for (; i < words.length; i++) {
+		const word = words[i]!;
+		const val = typeof word === "string" ? word : word.value;
+		const raw = typeof word === "string" ? undefined : word.raw;
+		const assign = SHELL_VAR_ASSIGN_RE.exec(raw ?? val);
+		if (!assign) break;
+		const valAssign = SHELL_VAR_ASSIGN_RE.exec(val);
+		const [name, rawValue] = [assign[1]!, assign[2]!];
+		const value = valAssign ? valAssign[2]! : rawValue;
+		const quotedValue =
+			raw !== undefined ? /['"\\]/.test(rawValue) && (typeof word === "string" || !word.expansions?.length) : false;
+		prefix.push({ name, rawValue, value, quotedValue });
+	}
+	return { prefix, seg: words.slice(i) };
+}
+
+export function applyShellAssignment(
+	name: string,
+	rawValue: string,
+	state: { cwd: string; readonly vars: Map<string, string> },
+	scratchDirs: readonly string[],
+	touched?: Set<string>,
+	rawSource?: string,
+): void {
+	touched?.add(name);
+	const unresolved = () =>
+		state.vars.set(name, name === "TMPDIR" || name === "CDPATH" ? UNKNOWN_VAR : UNRESOLVED_SHELL_VALUE);
+	if (rawSource !== undefined) {
+		const exp = expandPosixShellWord({ kind: "arg", value: rawValue, raw: rawSource }, state.vars);
+		if (!exp.unresolved) {
+			state.vars.set(name, exp.value);
+			return;
+		}
+	}
+	if (/\$\(|`/.test(rawValue)) {
+		const resolved = resolveMktempTarget(rawValue, state.cwd, state.vars, scratchDirs);
+		if (resolved) state.vars.set(name, resolved);
+		else unresolved();
+		return;
+	}
+	const expanded = expandShellVars(rawValue, state.vars);
+	if (/[$`\0]/.test(expanded)) unresolved();
+	else state.vars.set(name, expanded);
 }
 
 export function hasParentTraversal(value: string): boolean {
@@ -87,7 +308,9 @@ export function resolveMktempTarget(
 	const fileName = `${expTpl ?? "tmp.XXXXXX"}${suffix ?? ""}`;
 	if (expBase !== undefined || hasT || hasTmpdirFlag || expTpl === undefined) {
 		if (expTpl !== undefined && hasSlash(expTpl)) return undefined;
-		const envTmp = vars.has("TMPDIR") ? vars.get("TMPDIR") : (process.env.TMPDIR ?? tmpdir());
+		const boundTmp = lookupShellVar(vars, "TMPDIR");
+		if (boundTmp === UNKNOWN_VAR) return undefined;
+		const envTmp = boundTmp !== undefined ? boundTmp : (process.env.TMPDIR ?? tmpdir());
 		if (expBase === undefined && (!envTmp || bad(envTmp) || !nodePath.isAbsolute(envTmp))) return undefined;
 		return nodePath.resolve(expBase !== undefined ? nodePath.resolve(cwd, expandPath(expBase)) : envTmp!, fileName);
 	}

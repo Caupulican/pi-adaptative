@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import chalk from "chalk";
 import { admitNamedResource, type ResourceDiagnostic } from "../kernel/diagnostics.ts";
@@ -376,6 +376,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 	private eventBus: EventBus;
 	private packageManager: DefaultPackageManager;
 	private additionalExtensionPaths: string[];
+	private readonly resolvedAdditionalExtensionPaths = new Map<string, string>();
 	private additionalSkillPaths: string[];
 	private additionalPromptTemplatePaths: string[];
 	private additionalThemePaths: string[];
@@ -607,11 +608,28 @@ export class DefaultResourceLoader implements ResourceLoader {
 		const exact = resolvePath(entry, this.cwd);
 		return existsSync(exact) ? exact : this.resolveResourcePath(entry);
 	}
+	private resolveInitialLocalCliPath(entry: string): string {
+		const exact = resolvePath(entry, this.cwd);
+		if (lstatSync(exact, { throwIfNoEntry: false }) !== undefined) return exact;
+		const trimmed = this.resolveResourcePath(entry);
+		return lstatSync(trimmed, { throwIfNoEntry: false }) !== undefined ? trimmed : exact;
+	}
+	private resolveAdditionalExtensionSources(): string[] {
+		return this.additionalExtensionPaths.map((entry) => {
+			if (!isLocalPath(entry)) return entry;
+			let resolved = this.resolvedAdditionalExtensionPaths.get(entry);
+			if (resolved === undefined) {
+				resolved = this.resolveInitialLocalCliPath(entry);
+				this.resolvedAdditionalExtensionPaths.set(entry, resolved);
+			}
+			return resolved;
+		});
+	}
 	/** Explicitly supplied paths the project-instruction boundary refuses, so each refusal is reported, never silent. */
-	private refusedInstructionPaths(paths: string[]): string[] {
+	private refusedInstructionPaths(paths: string[], exact = false): string[] {
 		return paths
 			.filter((path) => !this.isInstructionPathAdmitted(path))
-			.map((path) => this.resolveExactOrTrimmedPath(path));
+			.map((path) => (exact ? resolvePath(path, this.cwd) : this.resolveExactOrTrimmedPath(path)));
 	}
 	/** The configured packages' resources; a loader that installs nothing skips each package that is not installed. */
 	private async resolveConfiguredPackages(skipSettingsReload = false) {
@@ -619,11 +637,13 @@ export class DefaultResourceLoader implements ResourceLoader {
 		const resolvedPaths = await this.packageManager.resolve(
 			this.installMissingPackages ? undefined : async () => "skip",
 		);
-		const additionalExtensionPaths = this.filterInstructionPaths(this.additionalExtensionPaths);
+		const resolvedAdditionalExtensionPaths = this.resolveAdditionalExtensionSources();
+		const additionalExtensionPaths = this.filterInstructionPaths(resolvedAdditionalExtensionPaths);
 		const cliExtensionPaths = await this.packageManager.resolveExtensionSources(additionalExtensionPaths, {
 			temporary: true,
+			exact: true,
 		});
-		return { resolvedPaths, additionalExtensionPaths, cliExtensionPaths };
+		return { resolvedPaths, additionalExtensionPaths, resolvedAdditionalExtensionPaths, cliExtensionPaths };
 	}
 	/** The profile editor also needs paths disabled in the active profile. */
 	async getDiscoverableExtensionPaths(): Promise<string[]> {
@@ -794,7 +814,9 @@ export class DefaultResourceLoader implements ResourceLoader {
 			const canonical = canonicalizePath(resolved);
 			if (seen.has(canonical)) continue;
 			seen.add(canonical);
-			candidates.push({ ...candidate, path: resolved });
+			const metadata = candidate.metadata ? { ...candidate.metadata, baseDir: candidate.baseDir } : undefined;
+			if (metadata) metadataByPath.set(resolved, metadata);
+			candidates.push({ ...candidate, path: resolved, metadata });
 		}
 		return { candidates, cliEnabledExtensions, workerGrantedExtensionPaths };
 	}
@@ -976,9 +998,8 @@ export class DefaultResourceLoader implements ResourceLoader {
 		let loaded: readonly Extension[] = [];
 		let candidate: LoadExtensionsResult | undefined;
 		try {
-			const { resolvedPaths, additionalExtensionPaths, cliExtensionPaths } = await this.resolveConfiguredPackages(
-				options.skipSettingsReload,
-			);
+			const { resolvedPaths, additionalExtensionPaths, resolvedAdditionalExtensionPaths, cliExtensionPaths } =
+				await this.resolveConfiguredPackages(options.skipSettingsReload);
 			const metadataByPath = new Map<string, PathMetadata>();
 			this.extensionSkillSourceInfos = new Map();
 			this.extensionPromptSourceInfos = new Map();
@@ -1067,7 +1088,8 @@ export class DefaultResourceLoader implements ResourceLoader {
 				"Extension",
 				extensionsResult,
 				additionalExtensionPaths,
-				this.additionalExtensionPaths,
+				resolvedAdditionalExtensionPaths,
+				true,
 			);
 			if (this.extensionsOverride) loaded = [...loaded];
 			candidate = this.extensionsOverride ? this.extensionsOverride(extensionsResult) : extensionsResult;
@@ -1479,6 +1501,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		target: ResourceDiagnostic[] | LoadExtensionsResult,
 		paths: string[],
 		instructions?: string[],
+		exact = false,
 	): void {
 		const report = (path: string, refusal?: string) => {
 			const missing = `${label} path does not exist`;
@@ -1489,12 +1512,12 @@ export class DefaultResourceLoader implements ResourceLoader {
 			}
 		};
 		if (instructions) {
-			for (const path of this.refusedInstructionPaths(instructions))
+			for (const path of this.refusedInstructionPaths(instructions, exact))
 				report(path, refusedProjectInstructionMessage(path));
 		}
 		for (const entry of paths) {
 			if (instructions && !isLocalPath(entry)) continue;
-			const path = this.resolveExactOrTrimmedPath(entry);
+			const path = exact ? resolvePath(entry, this.cwd) : this.resolveExactOrTrimmedPath(entry);
 			if (!existsSync(path)) report(path);
 		}
 	}

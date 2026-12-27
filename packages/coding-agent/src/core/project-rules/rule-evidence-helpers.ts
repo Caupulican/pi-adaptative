@@ -675,8 +675,14 @@ export const filterDiffForScope = (
 };
 
 const YAML_HEADER_LINE_RE = /^(?:[ \t]*(?:#|-|\?|[\]{},:]|"|')|[ \t]+|["']?[A-Za-z0-9_.-]+["']?[ \t]*:)/;
-const YAML_BLOCK_SCALAR_KEY_RE =
-	/(?:^ *-\s+|:\s*)(?:(?:&[^\s,[\]{}]+|!<[^>\s]+>|![^<\s,[\]{}][^\s,[\]{}]*|!)\s+)*[|>](?:[+-]?\d*|\d+[+-]?)(?:\s+#.*|\s*)$/;
+const YAML_PROP = "(?:&[^\\s,[\\]{}]+|!<[^>\\s]+>|![^<\\s,[\\]{}][^\\s,[\\]{}]*|!)";
+const YAML_BLOCK_SCALAR_HEAD = "[|>](?:[+-]?\\d*|\\d+[+-]?)(?:[ \\t]+#.*|[ \\t]*)$";
+const YAML_BLOCK_SCALAR_KEY_RE = new RegExp(`(?:^ *-\\s+|:\\s*)(?:${YAML_PROP}\\s+)*${YAML_BLOCK_SCALAR_HEAD}`);
+const YAML_BLOCK_SCALAR_VALUE_RE = new RegExp(`^[ \\t]+(?:${YAML_PROP}[ \\t]+)*${YAML_BLOCK_SCALAR_HEAD}`);
+const YAML_STANDALONE_PROPS_RE = new RegExp(`^[ \\t]+${YAML_PROP}(?:[ \\t]+${YAML_PROP})*(?:[ \\t]+#.*|[ \\t]*)$`);
+const YAML_PENDING_VALUE_LINE_RE = new RegExp(
+	`^( *)(?:-(?:[ \\t]+${YAML_PROP})*|[^\\s#][^:]*:(?:[ \\t]+${YAML_PROP})*)(?:[ \\t]+#.*|[ \\t]*)$`,
+);
 const UNTERMINATED_FENCE_RE = /^ {0,3}(?:```|~~~)/;
 const UNTERMINATED_SCOPE_KEY_RE = /(?:^|[{,\s])["']?(?:paths|globs)["']?[ \t]*:/im;
 
@@ -687,6 +693,7 @@ function unterminatedHeaderSlice(body: string): { slice: string; exhausted: bool
 	let sawBlank = false;
 	let bounded = false;
 	let blockScalarIndent: number | undefined;
+	let pendingValueIndent: number | undefined;
 	const kept: string[] = [];
 	for (let i = 0; i < limit; i++) {
 		const line = lines[i]!;
@@ -701,6 +708,28 @@ function unterminatedHeaderSlice(body: string): { slice: string; exhausted: bool
 			}
 			blockScalarIndent = undefined;
 		}
+		if (pendingValueIndent !== undefined) {
+			if (isBlank || line.trimStart().startsWith("#")) {
+				sawBlank = isBlank;
+				kept.push(line);
+				continue;
+			}
+			if (!isClippedLastLine && leadingSpaces > pendingValueIndent) {
+				if (YAML_BLOCK_SCALAR_VALUE_RE.test(line)) {
+					blockScalarIndent = pendingValueIndent;
+					pendingValueIndent = undefined;
+					sawBlank = false;
+					kept.push(line);
+					continue;
+				}
+				if (YAML_STANDALONE_PROPS_RE.test(line)) {
+					sawBlank = false;
+					kept.push(line);
+					continue;
+				}
+			}
+			pendingValueIndent = undefined;
+		}
 		if (!isClippedLastLine && UNTERMINATED_FENCE_RE.test(line)) {
 			bounded = true;
 			break;
@@ -709,8 +738,12 @@ function unterminatedHeaderSlice(body: string): { slice: string; exhausted: bool
 			bounded = true;
 			break;
 		}
-		if (!isClippedLastLine && !line.trimStart().startsWith("#") && YAML_BLOCK_SCALAR_KEY_RE.test(line)) {
-			blockScalarIndent = leadingSpaces;
+		if (!isClippedLastLine && !line.trimStart().startsWith("#")) {
+			if (YAML_BLOCK_SCALAR_KEY_RE.test(line)) blockScalarIndent = leadingSpaces;
+			else {
+				const pending = YAML_PENDING_VALUE_LINE_RE.exec(line);
+				if (pending) pendingValueIndent = pending[1]!.length;
+			}
 		}
 		sawBlank = isBlank;
 		kept.push(line);

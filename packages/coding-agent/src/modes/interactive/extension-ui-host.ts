@@ -142,13 +142,13 @@ export class ExtensionUiHost {
 		if (shortcuts.size === 0) return;
 
 		// Create a context for shortcut handlers
-		const createContext = (): ExtensionContext => ({
+		const createContext = (extensionPath: string): ExtensionContext => ({
 			ui: this.createExtensionUIContext(),
 			hasUI: true,
 			mode: "tui",
 			cwd: this.deps.getSessionManager().getCwd(),
 			sessionManager: this.deps.getSessionManager(),
-			modelRegistry: this.deps.getModelRegistry(),
+			modelRegistry: extensionRunner.createModelRegistryView(extensionPath),
 			model: this.deps.getSession().model,
 			isIdle: () => !this.deps.getSession().isStreaming,
 			signal: this.deps.getSession().agent.signal,
@@ -179,7 +179,7 @@ export class ExtensionUiHost {
 					};
 					// Preserve synchronous invocation while observing asynchronous settlement without blocking input.
 					try {
-						void Promise.resolve(shortcut.handler(createContext())).catch(reportError);
+						void Promise.resolve(shortcut.handler(createContext(shortcut.extensionPath))).catch(reportError);
 					} catch (err) {
 						reportError(err);
 					}

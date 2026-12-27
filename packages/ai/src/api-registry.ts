@@ -29,6 +29,11 @@ export function registerApiProvider<TApi extends Api, TOptions extends StreamOpt
 	apiProviderRegistry.set(provider.api, wrapProvider(provider), sourceId);
 }
 
+/** Reserve a monotonic layer order for a write that may later own an API provider on rollback. */
+export function reserveApiProviderOrder(): number {
+	return apiProviderRegistry.reserveOrder();
+}
+
 /** Snapshot the monotonic layer orders for `sourceId` so rollback preserves global precedence. */
 export function snapshotApiProviderPositions(sourceId: string): Map<string, number> {
 	return apiProviderRegistry.snapshotSourcePositions(sourceId);

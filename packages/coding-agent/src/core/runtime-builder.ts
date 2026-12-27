@@ -37,7 +37,12 @@ import type { CapabilityTierPolicy } from "../kernel/capability-tier.ts";
 import type { Agent, AgentContext, AgentMessage, AgentTool, ThinkingLevel } from "../kernel/index.ts";
 import { settleIndependentLifecycle } from "../kernel/lifecycle-settlement.ts";
 import type { SessionManager } from "../kernel/node.ts";
-import { createSyntheticSourceInfo, type PathMetadata, type SourceInfo } from "../kernel/source-info.ts";
+import {
+	createSyntheticSourceInfo,
+	type PathMetadata,
+	type SourceInfo,
+	syntheticSourceName,
+} from "../kernel/source-info.ts";
 import { GOAL_LIFECYCLE_TOOL_NAMES, LEGACY_GOAL_TOOL_NAME } from "../kernel/tool-contracts/goal-tool-names.ts";
 import { LOOKUP_SUB_TOOL_NAMES, LOOKUP_TOOL_NAME } from "../kernel/tool-contracts/lookup-tool-name.ts";
 import { wrapToolExecution } from "../kernel/tool-contracts/tool-execution-wrapper.ts";
@@ -2463,8 +2468,8 @@ export class RuntimeBuilder {
 	 * Falls back to full reload on error.
 	 */
 	async loadExtensionLive(extensionPath: string, options?: RuntimeReloadOptions): Promise<void> {
-		const writer = this._beginMutation("load extension", options);
 		const resolvedPath = resolveExactOrNormalizedPath(extensionPath, this.deps.getCwd());
+		const writer = this._beginMutation("load extension", options);
 		try {
 			this._assertExtensionLoadAllowed(resolvedPath, "explicit", this.deps.getCwd());
 		} catch (error) {
@@ -2559,10 +2564,10 @@ export class RuntimeBuilder {
 		writer: RuntimeMutationLease,
 		metadata?: PathMetadata,
 	): Promise<Extension> {
+		const baseDir = this.deps.getCwd();
+		const meta: PathMetadata = metadata ?? { source: "local", scope: "temporary", origin: "top-level", baseDir };
 		const { extension, error } = await writer.runCandidateCallback(this.deps.getExtensionRunner(), () =>
-			this.deps
-				.getResourceLoader()
-				.loadSingleExtension(extensionPath, { exact: true, ...(metadata ? { metadata } : {}) }),
+			this.deps.getResourceLoader().loadSingleExtension(extensionPath, { exact: true, metadata: meta }),
 		);
 		if (error || !extension) throw new Error(error || `Failed to load extension: ${extensionPath}`);
 		return extension;
@@ -2586,60 +2591,47 @@ export class RuntimeBuilder {
 	 */
 	async reconcileLoadedExtensions(options?: RuntimeReloadOptions): Promise<void> {
 		const writer = this._beginMutation("reconcile extensions", options);
-		try {
-			try {
-				const loader = this.deps.getResourceLoader();
-				const cwd = this.deps.getCwd();
-				const candidates: ReconcilableExtensionCandidate[] = loader.getReconcilableExtensionCandidates
-					? await loader.getReconcilableExtensionCandidates()
-					: (await loader.getDiscoverableExtensionPaths()).map((path) => ({
-							path,
-							authority: "profile",
-							baseDir: cwd,
-						}));
-				const { loadedExtensions, extensions } = this._resolveRuntimeExtensions();
-				const targetPlans = new Map<
-					string,
-					{ authority: "loaded" | ExtensionImportAuthority; baseDir: string; metadata?: PathMetadata }
-				>();
-				for (const extension of extensions)
-					targetPlans.set(extension.path, { authority: "loaded", baseDir: extension.sourceInfo.baseDir ?? "" });
-				for (const path of this._explicitLiveExtensionPaths) {
-					if (this.deps.profileFilter().isExtensionPathAllowed(path, "explicit", cwd))
-						targetPlans.set(path, { authority: "explicit", baseDir: cwd });
-				}
-				for (const candidate of candidates) {
-					if (
-						!targetPlans.has(candidate.path) &&
-						this.deps
-							.profileFilter()
-							.isExtensionPathAllowed(candidate.path, candidate.authority, candidate.baseDir)
-					) {
-						targetPlans.set(candidate.path, {
-							authority: candidate.authority,
-							baseDir: candidate.baseDir,
-							metadata: candidate.metadata,
-						});
-					}
-				}
-				// Apply unloads first, then loads; outer recovery reload restores one coherent runtime on failure.
-				for (const extension of [...loadedExtensions]) {
-					if (targetPlans.has(extension.path) || targetPlans.has(extension.resolvedPath)) continue;
-					await this._changeExtensionLive(extension.path, "deactivate", false, writer);
-				}
-				for (const [path, plan] of targetPlans) {
-					if (plan.authority === "loaded" || loader.getLoadedExtension(path)) continue;
-					this._assertExtensionLoadAllowed(path, plan.authority, plan.baseDir);
-					await this._changeExtensionLive(path, plan.authority, false, writer, plan.metadata);
-				}
-				this.deps.notifyExtensionsChanged();
-			} catch (error) {
-				await this._recoverLiveExtensionFailure(writer);
-				throw error;
+		return this._settleLiveExtensionMutation(writer, async () => {
+			const loader = this.deps.getResourceLoader();
+			const cwd = this.deps.getCwd();
+			const hasPlan = Boolean(loader.getReconcilableExtensionCandidates);
+			const candidates: ReconcilableExtensionCandidate[] = loader.getReconcilableExtensionCandidates
+				? await loader.getReconcilableExtensionCandidates()
+				: (await loader.getDiscoverableExtensionPaths()).map((path) => ({
+						path,
+						authority: "profile",
+						baseDir: cwd,
+					}));
+			const { loadedExtensions, extensions } = this._resolveRuntimeExtensions();
+			const profileFilter = this.deps.profileFilter();
+			const targetPlans = new Map<
+				string,
+				{ authority: "loaded" | ExtensionImportAuthority; baseDir: string; metadata?: PathMetadata }
+			>();
+			for (const ext of extensions) {
+				if (!hasPlan || ext.sourceInfo.source === "inline" || syntheticSourceName(ext.path) !== undefined)
+					targetPlans.set(ext.path, { authority: "loaded", baseDir: ext.sourceInfo.baseDir ?? "" });
 			}
-		} finally {
-			writer.release();
-		}
+			for (const path of this._explicitLiveExtensionPaths) {
+				if (profileFilter.isExtensionPathAllowed(path, "explicit", cwd))
+					targetPlans.set(path, { authority: "explicit", baseDir: cwd });
+			}
+			for (const { path, authority, baseDir, metadata } of candidates) {
+				if (!targetPlans.has(path) && profileFilter.isExtensionPathAllowed(path, authority, baseDir))
+					targetPlans.set(path, { authority, baseDir, metadata });
+			}
+			// Apply unloads first, then loads; outer recovery reload restores one coherent runtime on failure.
+			for (const extension of [...loadedExtensions]) {
+				if (targetPlans.has(extension.path) || targetPlans.has(extension.resolvedPath)) continue;
+				await this._changeExtensionLive(extension.path, "deactivate", false, writer);
+			}
+			for (const [path, plan] of targetPlans) {
+				if (plan.authority === "loaded" || loader.getLoadedExtension(path)) continue;
+				this._assertExtensionLoadAllowed(path, plan.authority, plan.baseDir);
+				await this._changeExtensionLive(path, plan.authority, false, writer, plan.metadata);
+			}
+			this.deps.notifyExtensionsChanged();
+		});
 	}
 	checkDirectScriptExecution(
 		toolName: string,

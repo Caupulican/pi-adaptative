@@ -9,14 +9,12 @@ import { StreamingMarkdown } from "./streaming-markdown.ts";
 import { CachedTextComponent, frameTextRows, type PreparedTextBlock } from "./text-layout.ts";
 
 const STRICT_STRIKETHROUGH_REGEX = /^(~~)(?=[^\s~])((?:\\.|[^\\])*?(?:\\.|[^\s~\\]))\1(?=[^~]|$)/;
-
 class StrictStrikethroughTokenizer extends Tokenizer {
 	override del(src: string): Tokens.Del | undefined {
 		const match = STRICT_STRIKETHROUGH_REGEX.exec(src);
 		if (!match) {
 			return undefined;
 		}
-
 		const text = match[2];
 		return {
 			type: "del",
@@ -26,14 +24,12 @@ class StrictStrikethroughTokenizer extends Tokenizer {
 		};
 	}
 }
-
 /**
  * Candidates for reference styling in plain text: a path with a slash (`src/a.ts:12`, `~/x`, `../y/z`), a bare
  * `file.ext:line[:col]`, and an issue or pull request number (`#42`). `isReference` then drops the look-alikes.
  */
 const REFERENCE_PATTERN =
 	/(?<![\w/.~:@-])(?:~|\.{1,2})?\/?(?:[\w@.-]+\/)+[\w@.-]*[\w@](?::\d+(?::\d+)?)?(?![\w/])|(?<![\w/.@-])[\w-]+\.[A-Za-z]\w{0,7}:\d+(?::\d+)?|(?<![\w&#])#\d{1,6}\b/g;
-
 /** Whether a candidate reads as a file or issue reference: not `and/or`, not a date, not a ratio. */
 function isReference(candidate: string): boolean {
 	if (candidate.startsWith("#")) return true;
@@ -44,7 +40,6 @@ function isReference(candidate: string): boolean {
 	if (/\.[A-Za-z]\w{0,7}$/.test(path)) return true;
 	return path.split("/").length > 2;
 }
-
 function trimPartialClosingFences(tokens: readonly Token[]): void {
 	const token = tokens[tokens.length - 1];
 	if (token?.type === "list") {
@@ -55,11 +50,9 @@ function trimPartialClosingFences(tokens: readonly Token[]): void {
 		trimPartialClosingFences(token.tokens ?? []);
 		return;
 	}
-
 	if (token?.type !== "code") {
 		return;
 	}
-
 	// Markdown fenced code blocks can use either backticks or tildes, with length 3 or more.
 	// Capture the opening fence marker so a streamed partial closing fence shorter than
 	// the opener can be removed from code content below. This prevents content from

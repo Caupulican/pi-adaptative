@@ -479,16 +479,25 @@ export class ExtensionBindingController {
 				},
 				unregisterProvider: (name) => {
 					assertResourceMutation();
-					if (this.retiringProviderRunner === runner) return;
-					this.deps.getModelRegistry().unregisterProvider(name);
+					if (this.retiringProviderRunner === runner) return false;
+					const registry = this.deps.getModelRegistry();
+					if (this.reloadProviderTx)
+						registry.unregisterProvidersIfGenerationMatches(
+							[{ name, generation: registry.getProviderGeneration(name) }],
+							this.reloadProviderTx,
+						);
+					else registry.unregisterProvider(name);
 					this.deps.refreshCurrentModelFromRegistry();
+					return true;
 				},
 				unregisterProviderIfGenerationMatches: (name, generation) => {
 					assertResourceMutation();
+					if (this.retiringProviderRunner === runner) return false;
 					this.deps
 						.getModelRegistry()
 						.unregisterProvidersIfGenerationMatches([{ name, generation }], this.reloadProviderTx);
 					this.deps.refreshCurrentModelFromRegistry();
+					return true;
 				},
 			},
 		);

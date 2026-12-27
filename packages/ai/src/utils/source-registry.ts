@@ -47,6 +47,11 @@ export class SourceRegistry<T> {
 		}
 	}
 
+	/** Advance and return the next monotonic layer order without inserting a layer. */
+	reserveOrder(): number {
+		return this.nextOrder++;
+	}
+
 	/** Capture the monotonic layer order of every key owned by `sourceId`. */
 	snapshotSourcePositions(sourceId: string): Map<string, number> {
 		const positions = new Map<string, number>();

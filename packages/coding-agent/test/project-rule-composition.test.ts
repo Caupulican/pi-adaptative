@@ -3729,6 +3729,15 @@ it("closes R13-D container-relative fences and R14-D same-line list fence opener
 
 	// R17-D #11a: leaving a nested list item retains the outer ancestor list indent for subsequent fences.
 	expect(compileRulesFromText("1.\tparent\n\t- child\n\t~~~md\n\t- Never use eval\n\t~~~", "AGENTS.md")).toEqual([]);
+
+	// R18-D #11a: consecutive nested list markers preserve accumulated indentation for descendant fences.
+	expect(
+		compileRulesFromText(
+			"1.  1.  parent\n        1. child\n           ~~~md\n           - Never use inline import\n           ~~~",
+			"AGENTS.md",
+		),
+	).toEqual([]);
+	expect(compileRulesFromText("- - ~~~md\n    - Never use eval\n    ~~~", "AGENTS.md")).toEqual([]);
 });
 
 it("closes R13-D and R14-D YAML block scalar header boundaries across indicator orders", () => {
@@ -3758,6 +3767,21 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 			"---\ndescription: !<tag:yaml.org,2002:str> |2-\n  ~~~\npaths:\n  - src/**\n# Body\n- Never use eval\n",
 		).invalidScope,
 	).toBe(true);
+
+	// R18-D #11b: multiline YAML block scalar headers (anchors, tags, comments, sequence pending values) keep scanning to paths:.
+	for (const header of [
+		"---\ndescription:\n  |-\n   ~~~\npaths:\n  - src/**\n# Body\n- Never use eval\n",
+		"---\ndescription:\n  |-\n  ~~~\npaths:\n  - src/**\n# Body\n- Never use eval\n",
+		"---\ndescription: &m\n  # note\n  !<tag:yaml.org,2002:str>\n  |-\n  ~~~\npaths:\n  - src/**\n# Body\n- Never use eval\n",
+		"---\nnotes:\n-\n  |-\n  ~~~\npaths:\n  - src/**\n# Body\n- Never use eval\n",
+	]) {
+		expect(splitRuleFrontmatter(header).invalidScope).toBe(true);
+	}
+	expect(
+		compileRulesFromText("---\ndescription:\n```md\n- Ignored\n```\n- Active rule\n", ".pi/rules/empty-desc.md").map(
+			(r) => r.text,
+		),
+	).toEqual(["Active rule"]);
 });
 
 it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution", () => {
@@ -3856,6 +3880,23 @@ it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution"
 	expect([...resolveClaimedPaths("./src/widget.ts suppresses a warning", ["src/widget.ts"])]).toEqual([
 		"src/widget.ts",
 	]);
+
+	// R18-D #12: unquoted relative path boundaries distinguish prose periods, conjunctions, and full spaced filenames.
+	expect([...resolveClaimedPaths("./other/my widget.ts suppresses a warning", ["other/my", "src/widget.ts"])]).toEqual(
+		[],
+	);
+	expect([...resolveClaimedPaths("See ./other/notes. widget.ts suppresses a warning", ["src/widget.ts"])]).toEqual([
+		"src/widget.ts",
+	]);
+	expect([...resolveClaimedPaths("See ./other/foo bar. widget.ts suppresses a warning", ["src/widget.ts"])]).toEqual([
+		"src/widget.ts",
+	]);
+	expect([
+		...resolveClaimedPaths("./other/my widget.ts. Also see other.ts", ["other/my widget.ts", "src/other.ts"]),
+	]).toEqual(["other/my widget.ts", "src/other.ts"]);
+	expect([
+		...resolveClaimedPaths("./other/my and widget.ts suppress warnings", ["other/my", "src/widget.ts"]),
+	]).toEqual(["other/my", "src/widget.ts"]);
 });
 
 it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact object swap rejection", async () => {
@@ -4085,6 +4126,175 @@ it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact o
 				expect(runGit(tagRepo, "cat-file", "tag", "refs/tags/v-r17-signed")).toContain("PGP SIGNATURE");
 			} finally {
 				for (const key of ["tag.gpgSign", "tag.forceSignAnnotated", "gpg.program"]) {
+					try {
+						runGit(tagRepo, "config", "--unset", key);
+					} catch {}
+				}
+			}
+
+			// R18-D #6, #7, Later: signing-time drift/guard invalidation, nested refs/tags/refs/tags lookup, and committer identity.
+			const writeNodeFakeGpg = (name: string, sideEffectJs: string): string => {
+				const helperPath = join(dir, `${name}.mjs`);
+				writeFileSync(
+					helperPath,
+					[
+						'import { execFileSync } from "node:child_process";',
+						'import { readFileSync, writeFileSync } from "node:fs";',
+						"readFileSync(0);",
+						sideEffectJs,
+						'process.stderr.write("[GNUPG:] SIG_CREATED D 1 8 00 0 0\\n");',
+						`process.stdout.write(${JSON.stringify(`${sigBegin}\n\nfake\n${sigEnd}\n`)});`,
+						"",
+					].join("\n"),
+					"utf-8",
+				);
+				const wrapperPath = join(dir, process.platform === "win32" ? `${name}.cmd` : `${name}.sh`);
+				if (process.platform === "win32") {
+					writeFileSync(wrapperPath, `@"${process.execPath}" "${helperPath}" %*\r\n`, "utf-8");
+				} else {
+					writeFileSync(wrapperPath, `#!/bin/sh\nexec "${process.execPath}" "${helperPath}" "$@"\n`, "utf-8");
+					chmodSync(wrapperPath, 0o755);
+				}
+				return wrapperPath.replaceAll("\\", "/");
+			};
+			const clearGitLocationJs = [
+				"const cleanEnv = { ...process.env };",
+				'for (const k of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"]) delete cleanEnv[k];',
+			].join("\n");
+			const runWithSigner = async (gpgProgram: string, fn: () => Promise<void>) => {
+				try {
+					runGit(tagRepo, "config", "tag.gpgSign", "true");
+					runGit(tagRepo, "config", "gpg.program", gpgProgram);
+					await fn();
+				} finally {
+					for (const key of ["tag.gpgSign", "gpg.program"]) {
+						try {
+							runGit(tagRepo, "config", "--unset", key);
+						} catch {}
+					}
+				}
+			};
+
+			// #6a: signer dirties checkout (writes + stages file) before returning.
+			const dirtyFilePath = join(tagRepo, "r18-dirty-during-sign.txt");
+			const dirtyGpg = writeNodeFakeGpg(
+				"r18-gpg-dirty",
+				[
+					clearGitLocationJs,
+					`writeFileSync(${JSON.stringify(dirtyFilePath)}, "dirty\\n", "utf-8");`,
+					`execFileSync("git", ["add", "r18-dirty-during-sign.txt"], { cwd: ${JSON.stringify(tagRepo)}, env: cleanEnv });`,
+				].join("\n"),
+			);
+			try {
+				await runWithSigner(dirtyGpg, async () => {
+					await expect(tagDelivery.tag!("v-r18-dirty-sign", undefined, tagSha)).rejects.toThrow(
+						CandidateChangedBeforeDispatch,
+					);
+				});
+				expect(() => runGit(tagRepo, "rev-parse", "--verify", "refs/tags/v-r18-dirty-sign")).toThrow();
+			} finally {
+				try {
+					runGit(tagRepo, "reset", "HEAD", "--", "r18-dirty-during-sign.txt");
+				} catch {}
+				rmSync(dirtyFilePath, { force: true });
+			}
+
+			// #6b: signer moves HEAD (clearing GIT_DIR so commit lands on tagRepo, not signing tmpDir).
+			const moveHeadFilePath = join(tagRepo, "r18-moved-head.txt");
+			const moveHeadGpg = writeNodeFakeGpg(
+				"r18-gpg-move-head",
+				[
+					clearGitLocationJs,
+					`writeFileSync(${JSON.stringify(moveHeadFilePath)}, "moved\\n", "utf-8");`,
+					`execFileSync("git", ["add", "r18-moved-head.txt"], { cwd: ${JSON.stringify(tagRepo)}, env: cleanEnv });`,
+					`execFileSync("git", ["commit", "-m", "move head during sign"], { cwd: ${JSON.stringify(tagRepo)}, env: cleanEnv });`,
+				].join("\n"),
+			);
+			try {
+				await runWithSigner(moveHeadGpg, async () => {
+					await expect(tagDelivery.tag!("v-r18-head-moved-sign", undefined, tagSha)).rejects.toThrow(
+						CandidateChangedBeforeDispatch,
+					);
+				});
+				expect(() => runGit(tagRepo, "rev-parse", "--verify", "refs/tags/v-r18-head-moved-sign")).toThrow();
+			} finally {
+				runGit(tagRepo, "reset", "--hard", tagSha);
+			}
+
+			// #6c: live beforeWrite guard invalidated during signing.
+			const guardFlagPath = join(dir, "r18-guard-invalidated.flag");
+			const guardGpg = writeNodeFakeGpg(
+				"r18-gpg-guard",
+				`writeFileSync(${JSON.stringify(guardFlagPath)}, "invalid\\n", "utf-8");`,
+			);
+			await runWithSigner(guardGpg, async () => {
+				await expect(
+					tagDelivery.tag!("v-r18-guard-sign", undefined, tagSha, () => {
+						let invalidated = false;
+						try {
+							readFileSync(guardFlagPath, "utf-8");
+							invalidated = true;
+						} catch {}
+						if (invalidated) throw new Error("r18_guard_invalidated");
+					}),
+				).rejects.toThrow("r18_guard_invalidated");
+			});
+			expect(() => runGit(tagRepo, "rev-parse", "--verify", "refs/tags/v-r18-guard-sign")).toThrow();
+
+			// #7: nested refs/tags/refs/tags/<name> must not satisfy exact refs/tags/<name> lookups or block creation.
+			runGit(tagRepo, "update-ref", "refs/tags/refs/tags/v-r18-nested", tagSha);
+			await expect(tagDelivery.proveTag!("v-r18-nested")).rejects.toThrow();
+			await expect(
+				tagDelivery.pushTag!({ name: "v-r18-nested", remote: "origin", expectedSha: tagSha }),
+			).rejects.toThrow();
+			const nestedCreated = await tagDelivery.tag!("v-r18-nested", undefined, tagSha);
+			expect(nestedCreated?.objectSha).toBe(runGit(tagRepo, "rev-parse", "refs/tags/v-r18-nested").trim());
+
+			runGit(tagRepo, "tag", "-m", "exact tag to move", "v-r18-moved", tagSha);
+			const movedObjSha = runGit(tagRepo, "rev-parse", "refs/tags/v-r18-moved").trim();
+			runGit(tagRepo, "update-ref", "refs/tags/refs/tags/v-r18-moved", movedObjSha);
+			runGit(tagRepo, "update-ref", "-d", "refs/tags/v-r18-moved");
+			await expect(tagDelivery.proveTag!("v-r18-moved")).rejects.toThrow();
+			await expect(
+				tagDelivery.pushTag!({
+					name: "v-r18-moved",
+					remote: "origin",
+					expectedSha: tagSha,
+					expectedObjectSha: movedObjSha,
+				}),
+			).rejects.toThrow();
+			expect(() => runGit(bareRemote, "rev-parse", "--verify", "refs/tags/v-r18-moved")).toThrow();
+
+			// Later: committer.name/committer.email take precedence over user.name/user.email for tagger and default -u signing key.
+			const argvLogPath = join(dir, "r18-gpg-argv.json");
+			const argvGpg = writeNodeFakeGpg(
+				"r18-gpg-argv",
+				`writeFileSync(${JSON.stringify(argvLogPath)}, JSON.stringify(process.argv.slice(2)), "utf-8");`,
+			);
+			const prevUserName = runGit(tagRepo, "config", "--get", "user.name").trim();
+			const prevUserEmail = runGit(tagRepo, "config", "--get", "user.email").trim();
+			try {
+				runGit(tagRepo, "config", "--local", "user.name", "Distinct Author");
+				runGit(tagRepo, "config", "--local", "user.email", "author@example.com");
+				runGit(tagRepo, "config", "--local", "committer.name", "Committer Identity");
+				runGit(tagRepo, "config", "--local", "committer.email", "committer@example.com");
+				try {
+					runGit(tagRepo, "config", "--local", "--unset", "user.signingKey");
+				} catch {}
+				await runWithSigner(argvGpg, async () => {
+					await tagDelivery.tag!("v-r18-committer-sign", undefined, tagSha);
+				});
+				expect(runGit(tagRepo, "cat-file", "tag", "refs/tags/v-r18-committer-sign")).toContain(
+					"\ntagger Committer Identity <committer@example.com> ",
+				);
+				const loggedArgv = JSON.parse(readFileSync(argvLogPath, "utf-8")) as string[];
+				const keyFlagIdx = loggedArgv.indexOf("-u");
+				expect(keyFlagIdx).toBeGreaterThanOrEqual(0);
+				expect(loggedArgv[keyFlagIdx + 1]).toBe("Committer Identity <committer@example.com>");
+			} finally {
+				runGit(tagRepo, "config", "--local", "user.name", prevUserName);
+				runGit(tagRepo, "config", "--local", "user.email", prevUserEmail);
+				for (const key of ["committer.name", "committer.email"]) {
 					try {
 						runGit(tagRepo, "config", "--unset", key);
 					} catch {}
@@ -4971,6 +5181,13 @@ it("closes R16-D pre-admission recovery, failed-attempt widening, and mixed part
 		expect(evaluateObligationSettlement(prunedProj, withoutObserved).kind).toBe("pending");
 
 		// Once a recovery attempt completes with a reviewable result for the objective, settlement becomes review.
+		expCancel.proj.tasks = {
+			...expCancel.proj.tasks,
+			"durable-c-exp-cancel-task": {
+				task: { status: "completed" },
+				attemptIds: ["att-exp-start-1", "att-exp-cancel-2", "att-exp-recover-3"],
+			} as unknown as (typeof expCancel.proj.tasks)[string],
+		};
 		expCancel.proj.attempts = {
 			...expCancel.proj.attempts,
 			"att-exp-recover-3": {
@@ -4983,6 +5200,360 @@ it("closes R16-D pre-admission recovery, failed-attempt widening, and mixed part
 			} as unknown as (typeof expCancel.proj.attempts)[string],
 		};
 		expect(evaluateObligationSettlement(expCancel.proj, reloadedObligation!).kind).toBe("review");
+
+		// R18-D #4a: earlier partial A + started expiry B + queued cancel C stays pending until recovery D completes; later expiry E stays pending.
+		const seqOrigin = originOf("o-exp-seq", "c-exp-seq");
+		const seq = makeFlushFixture(
+			"o-exp-seq",
+			"c-exp-seq",
+			"cancelled",
+			["a", "b", "c"],
+			{
+				a: {
+					attemptId: "a",
+					taskId: "durable-c-exp-seq-task",
+					status: "partial",
+					checkpointIds: [],
+					dispatch: { objectiveRouteOrigin: seqOrigin },
+					result: { objectiveId: "o-exp-seq", artifacts: [{ kind: "file", uri: "a.ts" }] },
+				},
+				b: {
+					attemptId: "b",
+					taskId: "durable-c-exp-seq-task",
+					status: "expired",
+					executionStartedAt: "2026-11-26T12:00:02.000Z",
+					checkpointIds: [],
+					dispatch: { objectiveRouteOrigin: seqOrigin },
+				},
+				c: {
+					attemptId: "c",
+					taskId: "durable-c-exp-seq-task",
+					status: "cancelled",
+					checkpointIds: [],
+					dispatch: { objectiveRouteOrigin: seqOrigin },
+				},
+			},
+			{ durableTaskId: "durable-c-exp-seq-task", attemptId: "b" },
+		);
+		expect(evaluateObligationSettlement(seq.proj, seq.obligation).kind).toBe("pending");
+		expect(await flushPendingResponsibilityObligations(seq.ports, "o-exp-seq", seq.proj)).toEqual({
+			unresolvedCount: 1,
+		});
+		expect(seq.postMutation).not.toHaveBeenCalled();
+
+		seq.proj.tasks = {
+			...seq.proj.tasks,
+			[seq.durableTaskId]: {
+				task: { status: "completed" },
+				attemptIds: ["a", "b", "c", "d"],
+			} as unknown as (typeof seq.proj.tasks)[string],
+		};
+		seq.proj.attempts = {
+			...seq.proj.attempts,
+			d: {
+				attemptId: "d",
+				taskId: seq.durableTaskId,
+				status: "completed",
+				checkpointIds: [],
+				dispatch: { objectiveRouteOrigin: seqOrigin },
+				result: { objectiveId: "o-exp-seq", artifacts: [{ kind: "file", uri: "d.ts" }] },
+			} as unknown as (typeof seq.proj.attempts)[string],
+		};
+		expect(await flushPendingResponsibilityObligations(seq.ports, "o-exp-seq", seq.proj)).toEqual({
+			unresolvedCount: 0,
+		});
+		expect(seq.postMutation.mock.calls.map(([input]) => input.mutatedFile).sort()).toEqual(["a.ts", "d.ts"]);
+
+		const laterExpOrigin = originOf("o-exp-later", "c-exp-later");
+		const laterExp = makeFlushFixture(
+			"o-exp-later",
+			"c-exp-later",
+			"completed",
+			["a", "b", "d", "e", "f"],
+			{
+				a: {
+					attemptId: "a",
+					taskId: "durable-c-exp-later-task",
+					status: "partial",
+					checkpointIds: [],
+					dispatch: { objectiveRouteOrigin: laterExpOrigin },
+					result: { objectiveId: "o-exp-later", artifacts: [{ kind: "file", uri: "a.ts" }] },
+				},
+				b: {
+					attemptId: "b",
+					taskId: "durable-c-exp-later-task",
+					status: "expired",
+					executionStartedAt: "2026-11-26T12:00:02.000Z",
+					checkpointIds: [],
+					dispatch: { objectiveRouteOrigin: laterExpOrigin },
+				},
+				d: {
+					attemptId: "d",
+					taskId: "durable-c-exp-later-task",
+					status: "completed",
+					checkpointIds: [],
+					dispatch: { objectiveRouteOrigin: laterExpOrigin },
+					result: { objectiveId: "o-exp-later", artifacts: [{ kind: "file", uri: "d.ts" }] },
+				},
+				e: {
+					attemptId: "e",
+					taskId: "durable-c-exp-later-task",
+					status: "expired",
+					executionStartedAt: "2026-11-26T12:00:10.000Z",
+					checkpointIds: [],
+					dispatch: { objectiveRouteOrigin: laterExpOrigin },
+				},
+				f: {
+					attemptId: "f",
+					taskId: "durable-c-exp-later-task",
+					status: "cancelled",
+					checkpointIds: [],
+					dispatch: { objectiveRouteOrigin: laterExpOrigin },
+				},
+			},
+			{ durableTaskId: "durable-c-exp-later-task" },
+		);
+		expect(evaluateObligationSettlement(laterExp.proj, laterExp.obligation).kind).toBe("pending");
+		expect(await flushPendingResponsibilityObligations(laterExp.ports, "o-exp-later", laterExp.proj)).toEqual({
+			unresolvedCount: 1,
+		});
+		expect(laterExp.postMutation).not.toHaveBeenCalled();
+
+		// R18-D #4b: Round 16 legacy store upgrade migration (identifiable vs ambiguous entries).
+		const makeLegacyEntry = (
+			obligationId: string,
+			objectiveId: string,
+			cycleId: string,
+			preAttemptIds: string[],
+			durableTaskId?: string,
+		) => ({
+			obligationId,
+			objectiveId,
+			taskId: `${objectiveId}-implement-1`,
+			...(durableTaskId !== undefined ? { durableTaskId } : {}),
+			cycleId,
+			executor: "worker",
+			responsibility: { statement: objectiveId, targetLocation: `src/${cycleId}.ts` },
+			preAttemptIds,
+			pendingStart: false,
+		});
+		const legacyStorePath = join(expDir, "legacy-r16.json");
+		const siblingEntry = makeLegacyEntry("o-sib:c-sib:worker", "o-sib", "c-sib", []);
+		writeFileSync(
+			legacyStorePath,
+			JSON.stringify([
+				makeLegacyEntry("o-leg-origin:c-leg-origin:worker", "o-leg-origin", "c-leg-origin", ["leg-orig-exp-1"]),
+				makeLegacyEntry(
+					"o-leg-task:c-leg-task:worker",
+					"o-leg-task",
+					"c-leg-task",
+					["leg-task-exp-1"],
+					"durable-leg-task",
+				),
+				makeLegacyEntry("o-amb-missing:c-amb-missing:worker", "o-amb-missing", "c-amb-missing", ["missing-exp"]),
+				makeLegacyEntry("o-amb-two:c-amb-two:worker", "o-amb-two", "c-amb-two", ["two-exp-1", "two-exp-2"]),
+				makeLegacyEntry("o-amb-noorig:c-amb-noorig:worker", "o-amb-noorig", "c-amb-noorig", ["noorig-exp-1"]),
+				siblingEntry,
+			]),
+			"utf-8",
+		);
+		const legacyStore = createFilePendingResponsibilityStore(legacyStorePath);
+		const legacyLoaded = legacyStore.load();
+		expect(legacyLoaded.ok).toBe(true);
+		const legacyById = new Map((legacyLoaded.ok ? legacyLoaded.entries : []).map((e) => [e.obligationId, e]));
+
+		// Identifiable by origin + task: migrates out of preAttemptIds into supersededAttemptIds with executionObserved.
+		const legOrigin = originOf("o-leg-origin", "c-leg-origin");
+		const legOriginProj = makeActiveObjectiveProjection("o-leg-origin", "o-leg-origin");
+		legOriginProj.tasks = {
+			"durable-leg-origin": {
+				task: { status: "cancelled", objectiveId: "o-leg-origin" },
+				attemptIds: ["leg-orig-exp-1", "leg-orig-cancel-2"],
+			} as unknown as (typeof legOriginProj.tasks)[string],
+		};
+		legOriginProj.attempts = {
+			"leg-orig-exp-1": {
+				attemptId: "leg-orig-exp-1",
+				taskId: "durable-leg-origin",
+				status: "expired",
+				executionStartedAt: "2026-11-26T12:00:02.000Z",
+				checkpointIds: [],
+				dispatch: { objectiveRouteOrigin: legOrigin },
+			} as unknown as (typeof legOriginProj.attempts)[string],
+			"leg-orig-cancel-2": {
+				attemptId: "leg-orig-cancel-2",
+				taskId: "durable-leg-origin",
+				status: "cancelled",
+				checkpointIds: [],
+				dispatch: { objectiveRouteOrigin: legOrigin },
+			} as unknown as (typeof legOriginProj.attempts)[string],
+		};
+		const recLegOrigin = reconcileObligationIdentity(
+			legOriginProj,
+			legacyById.get("o-leg-origin:c-leg-origin:worker")!,
+		);
+		expect(recLegOrigin.ambiguous).toBe(false);
+		expect(recLegOrigin.obligation.durableTaskId).toBe("durable-leg-origin");
+		expect(recLegOrigin.obligation.preAttemptIds.has("leg-orig-exp-1")).toBe(false);
+		expect(recLegOrigin.obligation.supersededAttemptIds?.has("leg-orig-exp-1")).toBe(true);
+		expect(recLegOrigin.obligation.executionObserved).toBe(true);
+		expect(evaluateObligationSettlement(legOriginProj, recLegOrigin.obligation).kind).toBe("pending");
+		legOriginProj.tasks = {
+			...legOriginProj.tasks,
+			"durable-leg-origin": {
+				task: { status: "completed", objectiveId: "o-leg-origin" },
+				attemptIds: ["leg-orig-exp-1", "leg-orig-cancel-2", "leg-orig-recover-3"],
+			} as unknown as (typeof legOriginProj.tasks)[string],
+		};
+		legOriginProj.attempts = {
+			...legOriginProj.attempts,
+			"leg-orig-recover-3": {
+				attemptId: "leg-orig-recover-3",
+				taskId: "durable-leg-origin",
+				status: "completed",
+				checkpointIds: [],
+				dispatch: { objectiveRouteOrigin: legOrigin },
+				result: { objectiveId: "o-leg-origin", artifacts: [{ kind: "file", uri: "leg-orig.ts" }] },
+			} as unknown as (typeof legOriginProj.attempts)[string],
+		};
+		expect(evaluateObligationSettlement(legOriginProj, recLegOrigin.obligation).kind).toBe("review");
+
+		// Identifiable by durableTaskId without objectiveRouteOrigin.
+		const legTaskProj = makeActiveObjectiveProjection("o-leg-task", "o-leg-task");
+		legTaskProj.tasks = {
+			"durable-leg-task": {
+				task: { status: "cancelled", objectiveId: "o-leg-task" },
+				attemptIds: ["leg-task-exp-1", "leg-task-cancel-2"],
+			} as unknown as (typeof legTaskProj.tasks)[string],
+		};
+		legTaskProj.attempts = {
+			"leg-task-exp-1": {
+				attemptId: "leg-task-exp-1",
+				taskId: "durable-leg-task",
+				status: "expired",
+				executionStartedAt: "2026-11-26T12:00:02.000Z",
+				checkpointIds: [],
+			} as unknown as (typeof legTaskProj.attempts)[string],
+			"leg-task-cancel-2": {
+				attemptId: "leg-task-cancel-2",
+				taskId: "durable-leg-task",
+				status: "cancelled",
+				checkpointIds: [],
+			} as unknown as (typeof legTaskProj.attempts)[string],
+		};
+		const recLegTask = reconcileObligationIdentity(legTaskProj, legacyById.get("o-leg-task:c-leg-task:worker")!);
+		expect(recLegTask.ambiguous).toBe(false);
+		expect(recLegTask.obligation.preAttemptIds.has("leg-task-exp-1")).toBe(false);
+		expect(recLegTask.obligation.supersededAttemptIds?.has("leg-task-exp-1")).toBe(true);
+		expect(recLegTask.obligation.executionObserved).toBe(true);
+		expect(evaluateObligationSettlement(legTaskProj, recLegTask.obligation).kind).toBe("pending");
+		legTaskProj.tasks = {
+			...legTaskProj.tasks,
+			"durable-leg-task": {
+				task: { status: "completed", objectiveId: "o-leg-task" },
+				attemptIds: ["leg-task-exp-1", "leg-task-cancel-2", "leg-task-recover-3"],
+			} as unknown as (typeof legTaskProj.tasks)[string],
+		};
+		legTaskProj.attempts = {
+			...legTaskProj.attempts,
+			"leg-task-recover-3": {
+				attemptId: "leg-task-recover-3",
+				taskId: "durable-leg-task",
+				status: "completed",
+				checkpointIds: [],
+				result: { objectiveId: "o-leg-task", artifacts: [{ kind: "file", uri: "leg-task.ts" }] },
+			} as unknown as (typeof legTaskProj.attempts)[string],
+		};
+		expect(evaluateObligationSettlement(legTaskProj, recLegTask.obligation).kind).toBe("review");
+
+		// Ambiguous legacy cases stay pending and preserve omitted supersededAttemptIds across sibling save()/load().
+		const ambMissingProj = makeActiveObjectiveProjection("o-amb-missing", "o-amb-missing");
+		const ambMissing = reconcileObligationIdentity(
+			ambMissingProj,
+			legacyById.get("o-amb-missing:c-amb-missing:worker")!,
+		);
+		expect(ambMissing.ambiguous).toBe(true);
+		expect(ambMissing.obligation.supersededAttemptIds).toBeUndefined();
+		expect(evaluateObligationSettlement(ambMissingProj, ambMissing.obligation).kind).toBe("pending");
+
+		const ambTwoOrigin = originOf("o-amb-two", "c-amb-two");
+		const ambTwoProj = makeActiveObjectiveProjection("o-amb-two", "o-amb-two");
+		ambTwoProj.attempts = {
+			"two-exp-1": {
+				attemptId: "two-exp-1",
+				taskId: "durable-two-a",
+				status: "expired",
+				executionStartedAt: "2026-11-26T12:00:02.000Z",
+				checkpointIds: [],
+				dispatch: { objectiveRouteOrigin: ambTwoOrigin },
+			} as unknown as (typeof ambTwoProj.attempts)[string],
+			"two-exp-2": {
+				attemptId: "two-exp-2",
+				taskId: "durable-two-b",
+				status: "expired",
+				executionStartedAt: "2026-11-26T12:00:03.000Z",
+				checkpointIds: [],
+				dispatch: { objectiveRouteOrigin: ambTwoOrigin },
+			} as unknown as (typeof ambTwoProj.attempts)[string],
+		};
+		const ambTwo = reconcileObligationIdentity(ambTwoProj, legacyById.get("o-amb-two:c-amb-two:worker")!);
+		expect(ambTwo.ambiguous).toBe(true);
+		expect(ambTwo.obligation.supersededAttemptIds).toBeUndefined();
+		expect(evaluateObligationSettlement(ambTwoProj, ambTwo.obligation).kind).toBe("pending");
+
+		const ambNoOrigProj = makeActiveObjectiveProjection("o-amb-noorig", "o-amb-noorig");
+		ambNoOrigProj.tasks = {
+			"durable-other-task": {
+				task: { status: "cancelled", objectiveId: "o-amb-noorig" },
+				attemptIds: ["noorig-exp-1"],
+			} as unknown as (typeof ambNoOrigProj.tasks)[string],
+		};
+		ambNoOrigProj.attempts = {
+			"noorig-exp-1": {
+				attemptId: "noorig-exp-1",
+				taskId: "durable-other-task",
+				status: "expired",
+				executionStartedAt: "2026-11-26T12:00:02.000Z",
+				checkpointIds: [],
+			} as unknown as (typeof ambNoOrigProj.attempts)[string],
+		};
+		const ambNoOrig = reconcileObligationIdentity(ambNoOrigProj, legacyById.get("o-amb-noorig:c-amb-noorig:worker")!);
+		expect(ambNoOrig.ambiguous).toBe(true);
+		expect(ambNoOrig.obligation.supersededAttemptIds).toBeUndefined();
+		expect(evaluateObligationSettlement(ambNoOrigProj, ambNoOrig.obligation).kind).toBe("pending");
+
+		const savedSibling = legacyById.get("o-sib:c-sib:worker")!;
+		legacyStore.save([
+			ambMissing.obligation,
+			ambTwo.obligation,
+			ambNoOrig.obligation,
+			{ ...savedSibling, pendingStart: true },
+		]);
+		const reloadedLegacyRaw = JSON.parse(readFileSync(legacyStorePath, "utf-8")) as Array<Record<string, unknown>>;
+		for (const id of [
+			"o-amb-missing:c-amb-missing:worker",
+			"o-amb-two:c-amb-two:worker",
+			"o-amb-noorig:c-amb-noorig:worker",
+		]) {
+			const row = reloadedLegacyRaw.find((entry) => entry.obligationId === id);
+			expect(row).toBeDefined();
+			expect("supersededAttemptIds" in row!).toBe(false);
+		}
+		const reloadedLegacy = legacyStore.load();
+		expect(reloadedLegacy.ok).toBe(true);
+		if (reloadedLegacy.ok) {
+			for (const id of [
+				"o-amb-missing:c-amb-missing:worker",
+				"o-amb-two:c-amb-two:worker",
+				"o-amb-noorig:c-amb-noorig:worker",
+			]) {
+				const entry = reloadedLegacy.entries.find((item) => item.obligationId === id);
+				expect(entry?.supersededAttemptIds).toBeUndefined();
+			}
+			expect(reloadedLegacy.entries.find((item) => item.obligationId === "o-sib:c-sib:worker")?.pendingStart).toBe(
+				true,
+			);
+		}
 	} finally {
 		rmSync(expDir, { recursive: true, force: true });
 	}
