@@ -50,7 +50,6 @@ import {
 } from "./parser-types.ts";
 
 const FORBIDDEN_KEYWORDS = new Set(["import", "export", "with", "debugger"]);
-
 const BINARY_PRECEDENCE: Readonly<Record<string, number>> = {
 	"??": 4,
 	"||": 5,
@@ -78,13 +77,10 @@ const BINARY_PRECEDENCE: Readonly<Record<string, number>> = {
 	"%": 14,
 	"**": 15,
 };
-
 const UNARY_OPS = new Set<UnaryOperator>(["!", "~", "+", "-", "typeof", "void", "delete"]);
-
 function isPropertyName(tok: Token): boolean {
 	return tok.type === "id" || tok.type === "kw" || tok.type === "string" || tok.type === "number";
 }
-
 function isUpdateOperator(tok: Token): boolean {
 	return tok.type === "op" && (tok.value === "++" || tok.value === "--");
 }
@@ -94,61 +90,50 @@ export function parseScript(source: string): Program {
 	const parser = new Parser(tokens);
 	return parser.parseProgram();
 }
-
 class Parser implements TypeSkipCursor, NodeFactory {
 	private readonly tokens: readonly Token[];
 	private pos = 0;
 	private nodeCount = 0;
 	private depth = 0;
-
 	constructor(tokens: readonly Token[]) {
 		this.tokens = tokens;
 	}
-
 	cur(): Token {
 		return this.tokens[this.pos] ?? this.tokens[this.tokens.length - 1];
 	}
-
 	peek(offset = 1): Token {
 		const idx = this.pos + offset;
 		return this.tokens[idx] ?? this.tokens[this.tokens.length - 1];
 	}
-
 	next(): Token {
 		const tok = this.cur();
 		if (this.pos < this.tokens.length - 1) this.pos++;
 		return tok;
 	}
-
 	node<const T extends NodeFields>(loc: SourceLoc, fields: T): T & SourceLoc {
 		if (++this.nodeCount > MAX_AST_NODES) {
 			throw new CodeModeLimitError(`Script exceeds maximum AST node limit of ${MAX_AST_NODES}`);
 		}
 		return { ...fields, line: loc.line, column: loc.column };
 	}
-
 	enter(): void {
 		if (++this.depth > MAX_PARSE_DEPTH) {
 			throw new CodeModeLimitError(`Script exceeds maximum parse nesting depth of ${MAX_PARSE_DEPTH}`);
 		}
 	}
-
 	exit(): void {
 		this.depth--;
 	}
-
 	match(type: Token["type"], value?: string): boolean {
 		const tok = this.cur();
 		if (tok.type !== type) return false;
 		return value === undefined || tok.value === value;
 	}
-
 	eat(type: Token["type"], value?: string): boolean {
 		if (!this.match(type, value)) return false;
 		this.next();
 		return true;
 	}
-
 	expect(type: Token["type"], value?: string): Token {
 		const tok = this.cur();
 		if (tok.type !== type || (value !== undefined && tok.value !== value)) {
@@ -161,16 +146,13 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		}
 		return this.next();
 	}
-
 	private readIdentifier(): string {
 		const tok = this.expect("id");
 		return assertAllowedIdentifierName(tok.value, tok);
 	}
-
 	private identifierPattern(tok: Token): Pattern {
 		return this.node(tok, { type: "IdentifierPattern", name: assertAllowedIdentifierName(tok.value, tok) });
 	}
-
 	private eatAsyncFunctionPrefix(): boolean {
 		if (!this.match("id", "async")) return false;
 		const next = this.peek();
@@ -178,7 +160,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		this.next();
 		return true;
 	}
-
 	consumeSemicolon(): void {
 		if (this.eat("punc", ";")) return;
 		const tok = this.cur();
@@ -187,7 +168,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		}
 		throw new CodeModeSyntaxError(`Expected ';' before '${tok.value || tok.type}'`, tok.line, tok.column);
 	}
-
 	parseProgram(): Program {
 		const start = this.cur();
 		const body: Statement[] = [];
@@ -196,7 +176,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		}
 		return this.node(start, { type: "Program", body });
 	}
-
 	private allowedToken(context: "statement" | "construct"): Token {
 		const tok = this.cur();
 		if (tok.type === "kw" && FORBIDDEN_KEYWORDS.has(tok.value)) {
@@ -204,7 +183,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		}
 		return tok;
 	}
-
 	private parseStatement(): Statement {
 		this.enter();
 		try {
@@ -264,7 +242,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 			this.exit();
 		}
 	}
-
 	private parseBlock(): BlockStatement {
 		const start = this.expect("punc", "{");
 		const body: Statement[] = [];
@@ -277,7 +254,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		this.next();
 		return this.node(start, { type: "BlockStatement", body });
 	}
-
 	private parseVariableDeclaration(inForHeader: boolean): VariableDeclaration {
 		const start = this.next();
 		const kind = start.value as "const" | "let" | "var";
@@ -296,19 +272,16 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		if (!inForHeader) this.consumeSemicolon();
 		return this.node(start, { type: "VariableDeclaration", kind, declarations });
 	}
-
 	private parseFunctionDeclaration(isAsync: boolean): FunctionDeclaration {
 		const start = this.expect("kw", "function");
 		const id = this.readIdentifier();
 		return this.node(start, { type: "FunctionDeclaration", id, ...this.parseFunctionTail(), async: isAsync });
 	}
-
 	private parseFunctionTail() {
 		skipTypeArgs(this);
 		const params = this.parseParamList(true);
 		return { params, body: this.parseBlock() };
 	}
-
 	private parseParamList(stopBeforeBlock: boolean): Pattern[] {
 		this.expect("punc", "(");
 		const params: Pattern[] = [];
@@ -328,14 +301,12 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		if (this.eat("punc", ":")) skipTypeAnnotation(this, stopBeforeBlock);
 		return params;
 	}
-
 	private parseTypedBinding(allowOptional = false): Pattern {
 		const binding = this.parseBindingPattern();
 		if (allowOptional) this.eat("punc", "?");
 		if (this.eat("punc", ":")) skipTypeAnnotation(this, false);
 		return binding;
 	}
-
 	private parseBindingPattern(): Pattern {
 		this.enter();
 		try {
@@ -352,7 +323,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 			this.exit();
 		}
 	}
-
 	private parseBracketList<T>(
 		parseRest: (loc: SourceLoc) => T,
 		parseItem: () => T,
@@ -379,13 +349,11 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		this.expect("punc", "]");
 		return items;
 	}
-
 	private parsePatternElementWithDefault(pat = this.parseBindingPattern()): Pattern {
 		return this.eat("assign", "=")
 			? this.node(pat, { type: "AssignmentPattern", left: pat, right: this.parseAssignment(true) })
 			: pat;
 	}
-
 	private parseArrayPattern(): ArrayPattern {
 		const start = this.expect("punc", "[");
 		const elements = this.parseBracketList<Pattern>(
@@ -395,7 +363,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		);
 		return this.node(start, { type: "ArrayPattern", elements });
 	}
-
 	private readPropertyKey(context: "object literal" | "destructuring"): string | Expression {
 		if (this.eat("punc", "[")) {
 			const key = context === "object literal" ? this.parseAssignment(true) : this.parseExpression(true);
@@ -406,7 +373,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		if (isPropertyName(tok)) return this.next().value;
 		throw new CodeModeSyntaxError(`Expected property key in ${context}`, tok.line, tok.column);
 	}
-
 	private shorthandName(
 		key: string | Expression,
 		loc: SourceLoc,
@@ -417,7 +383,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		}
 		return assertAllowedIdentifierName(key, loc);
 	}
-
 	private parseObjectPattern(): ObjectPattern {
 		const start = this.expect("punc", "{");
 		const properties: ObjectPatternProperty[] = [];
@@ -440,14 +405,12 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		this.expect("punc", "}");
 		return this.node(start, { type: "ObjectPattern", properties, rest });
 	}
-
 	private parseParenthesizedExpression(): Expression {
 		this.expect("punc", "(");
 		const expression = this.parseExpression(true);
 		this.expect("punc", ")");
 		return expression;
 	}
-
 	private parseIf(): Statement {
 		const start = this.expect("kw", "if");
 		const test = this.parseParenthesizedExpression();
@@ -455,13 +418,11 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		const alternate = this.eat("kw", "else") ? this.parseStatement() : null;
 		return this.node(start, { type: "IfStatement", test, consequent, alternate });
 	}
-
 	private parseWhile(): Statement {
 		const start = this.expect("kw", "while");
 		const test = this.parseParenthesizedExpression();
 		return this.node(start, { type: "WhileStatement", test, body: this.parseStatement() });
 	}
-
 	private parseDoWhile(): Statement {
 		const start = this.expect("kw", "do");
 		const body = this.parseStatement();
@@ -470,12 +431,10 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		this.eat("punc", ";");
 		return this.node(start, { type: "DoWhileStatement", body, test });
 	}
-
 	private parseFor(): Statement {
 		const start = this.expect("kw", "for");
 		const isAwait = this.eat("kw", "await");
 		this.expect("punc", "(");
-
 		let init: VariableDeclaration | Expression | null = null;
 		if (!this.match("punc", ";")) {
 			if (this.match("kw", "const") || this.match("kw", "let") || this.match("kw", "var")) {
@@ -484,7 +443,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 				init = this.parseExpression(false);
 			}
 		}
-
 		if (this.match("kw", "in") || this.match("id", "of")) {
 			const kind = this.next().value as "in" | "of";
 			if (isAwait && kind !== "of") {
@@ -511,7 +469,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 				body: this.parseStatement(),
 			});
 		}
-
 		if (isAwait) throw new CodeModeSyntaxError("'for await' requires 'of'", start.line, start.column);
 		this.expect("punc", ";");
 		const test = this.match("punc", ";") ? null : this.parseExpression(true);
@@ -520,7 +477,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		this.expect("punc", ")");
 		return this.node(start, { type: "ForStatement", init, test, update, body: this.parseStatement() });
 	}
-
 	private parseSwitch(): Statement {
 		const start = this.expect("kw", "switch");
 		const discriminant = this.parseParenthesizedExpression();
@@ -549,7 +505,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		this.expect("punc", "}");
 		return this.node(start, { type: "SwitchStatement", discriminant, cases });
 	}
-
 	private parseReturn(): Statement {
 		const start = this.expect("kw", "return");
 		let argument: Expression | null = null;
@@ -564,7 +519,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		this.consumeSemicolon();
 		return this.node(start, { type: "ReturnStatement", argument });
 	}
-
 	private parseBreakOrContinue(kind: "break" | "continue"): Statement {
 		const start = this.next();
 		const label = this.match("id") && !this.cur().lineTerminatorBefore ? this.next().value : null;
@@ -573,7 +527,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 			? this.node(start, { type: "BreakStatement", label })
 			: this.node(start, { type: "ContinueStatement", label });
 	}
-
 	private parseTry(): Statement {
 		const start = this.expect("kw", "try");
 		const block = this.parseBlock();
@@ -593,7 +546,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		}
 		return this.node(start, { type: "TryStatement", block, handler, finalizer });
 	}
-
 	private parseThrow(): Statement {
 		const start = this.expect("kw", "throw");
 		if (this.cur().lineTerminatorBefore) {
@@ -603,7 +555,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		this.consumeSemicolon();
 		return this.node(start, { type: "ThrowStatement", argument });
 	}
-
 	private parseExpression(allowIn: boolean): Expression {
 		const first = this.parseAssignment(allowIn);
 		if (!this.match("punc", ",")) return first;
@@ -611,7 +562,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		while (this.eat("punc", ",")) expressions.push(this.parseAssignment(allowIn));
 		return this.node(first, { type: "SequenceExpression", expressions });
 	}
-
 	private parseArrowFunction(): Expression {
 		const start = this.cur();
 		const isAsync = this.eat("id", "async");
@@ -623,7 +573,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		const body = this.match("punc", "{") ? this.parseBlock() : this.parseAssignment(true);
 		return this.node(start, { type: "ArrowFunctionExpression", params, body, async: isAsync });
 	}
-
 	private parseAssignment(allowIn: boolean): Expression {
 		this.enter();
 		try {
@@ -640,7 +589,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 			this.exit();
 		}
 	}
-
 	private parseConditional(allowIn: boolean): Expression {
 		const test = this.parseBinary(1, allowIn);
 		if (!this.eat("punc", "?")) return test;
@@ -653,7 +601,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 			alternate: this.parseAssignment(allowIn),
 		});
 	}
-
 	private parseBinary(minPrec: number, allowIn: boolean): Expression {
 		let left = this.parseUnary();
 		while (true) {
@@ -694,7 +641,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		}
 		return left;
 	}
-
 	private updateExpression(tok: Token, argument: Expression, prefix: boolean): Expression {
 		convertExprToSimpleTarget(argument, this);
 		return this.node(prefix ? tok : argument, {
@@ -704,7 +650,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 			prefix,
 		});
 	}
-
 	private parseUnary(): Expression {
 		const tok = this.cur();
 		const update = isUpdateOperator(tok);
@@ -723,7 +668,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		if (awaiting) return this.node(tok, { type: "AwaitExpression", argument });
 		return this.node(tok, { type: "UnaryExpression", operator: tok.value as UnaryOperator, argument });
 	}
-
 	private parsePostfix(): Expression {
 		let expr = this.parseMemberOrCall(true);
 		while (!this.cur().lineTerminatorBefore) {
@@ -732,11 +676,9 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		}
 		return expr;
 	}
-
 	private parseMemberOrCall(allowCall: boolean): Expression {
 		let expr = this.match("kw", "new") ? this.parseNew() : this.parsePrimary();
 		let hasOptional = false;
-
 		while (true) {
 			const optional = this.eat("punc", "?.");
 			if (optional) {
@@ -789,24 +731,20 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		}
 		return hasOptional ? this.node(expr, { type: "ChainExpression", expression: expr }) : expr;
 	}
-
 	private parseNew(): Expression {
 		const start = this.expect("kw", "new");
 		const callee = this.parseMemberOrCall(false);
 		const args = this.match("punc", "(") ? this.parseArguments() : [];
 		return this.node(start, { type: "NewExpression", callee, arguments: args });
 	}
-
 	private readPropertyName(): Token {
 		const tok = this.cur();
 		if (tok.type === "id" || tok.type === "kw") return this.next();
 		throw new CodeModeSyntaxError(`Expected property name, found '${tok.value || tok.type}'`, tok.line, tok.column);
 	}
-
 	private parseSpread(start: SourceLoc): SpreadElement {
 		return this.node(start, { type: "SpreadElement", argument: this.parseAssignment(true) });
 	}
-
 	private parseArguments(): (Expression | SpreadElement)[] {
 		this.expect("punc", "(");
 		const args: (Expression | SpreadElement)[] = [];
@@ -818,7 +756,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		this.expect("punc", ")");
 		return args;
 	}
-
 	private parsePrimary(): Expression {
 		this.enter();
 		try {
@@ -870,26 +807,22 @@ class Parser implements TypeSkipCursor, NodeFactory {
 			this.exit();
 		}
 	}
-
 	private parseFunctionExpression(isAsync: boolean, methodStart?: SourceLoc): Expression {
 		const start = methodStart ?? this.expect("kw", "function");
 		const id = !methodStart && this.match("id") ? this.readIdentifier() : null;
 		return this.node(start, { type: "FunctionExpression", id, ...this.parseFunctionTail(), async: isAsync });
 	}
-
 	private parseTemplateLiteral(): TemplateLiteral {
 		const start = this.cur();
 		const quasis: string[] = [];
 		const rawQuasis: string[] = [];
 		const expressions: Expression[] = [];
-
 		if (start.type === "templateNoSub") {
 			this.next();
 			quasis.push(start.value);
 			rawQuasis.push(start.raw ?? start.value);
 			return this.node(start, { type: "TemplateLiteral", quasis, rawQuasis, expressions });
 		}
-
 		const head = this.expect("templateHead");
 		quasis.push(head.value);
 		rawQuasis.push(head.raw ?? head.value);
@@ -910,7 +843,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		}
 		return this.node(start, { type: "TemplateLiteral", quasis, rawQuasis, expressions });
 	}
-
 	private parseArrayLiteral(): Expression {
 		const start = this.expect("punc", "[");
 		const elements = this.parseBracketList<Expression | SpreadElement>(
@@ -920,7 +852,6 @@ class Parser implements TypeSkipCursor, NodeFactory {
 		);
 		return this.node(start, { type: "ArrayExpression", elements });
 	}
-
 	private parseObjectLiteral(): ObjectExpression {
 		const start = this.expect("punc", "{");
 		const properties: (ObjectProperty | SpreadElement)[] = [];

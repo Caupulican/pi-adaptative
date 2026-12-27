@@ -151,7 +151,8 @@ export interface ResourceLoader {
 	loadSingleExtension(
 		path: string,
 		options?: { exact?: boolean; metadata?: PathMetadata },
-	): Promise<{ extension: Extension | null; error: string | null }>;
+	): Promise<{ extension: Extension | null; error: string | null; displaced?: Extension[] }>;
+	restoreDisplacedExtensions?(candidate: Extension, displaced: readonly Extension[]): void;
 	getReconcilableExtensionCandidates?(): Promise<ReconcilableExtensionCandidate[]>;
 	/** Revalidate whether an extension path is currently admitted by instruction and worker boundaries. */
 	isExtensionPathAdmitted?(path: string, scope?: PathMetadata["scope"]): boolean;
@@ -844,7 +845,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 	async loadSingleExtension(
 		extensionPath: string,
 		options?: { exact?: boolean; metadata?: PathMetadata },
-	): Promise<{ extension: Extension | null; error: string | null }> {
+	): Promise<{ extension: Extension | null; error: string | null; displaced?: Extension[] }> {
 		const result = await this.loadAdmittedExtension(
 			extensionPath,
 			this.cwd,
@@ -852,18 +853,29 @@ export class DefaultResourceLoader implements ResourceLoader {
 			this.extensionsResult.runtime,
 			options?.exact ? { exact: true } : undefined,
 		);
+		let displaced: Extension[] | undefined;
 		if (result.extension && !result.error) {
 			const loaded = result.extension;
 			if (options?.metadata) {
 				this.applyExtensionSourceInfo([loaded], new Map([[loaded.path, options.metadata]]));
 			}
 			// Drop any stale generation at the same path before registering the fresh one for _buildRuntime().
+			displaced = this.extensionsResult.extensions.filter(
+				(e) => e.path === loaded.path || e.resolvedPath === loaded.resolvedPath,
+			);
 			this.extensionsResult.extensions = this.extensionsResult.extensions.filter(
 				(e) => e.path !== loaded.path && e.resolvedPath !== loaded.resolvedPath,
 			);
 			this.extensionsResult.extensions.push(loaded);
 		}
-		return result;
+		return displaced?.length ? { ...result, displaced } : result;
+	}
+	restoreDisplacedExtensions(candidate: Extension, displaced: readonly Extension[]): void {
+		const next = this.extensionsResult.extensions.filter(
+			(e) => e !== candidate && e.disposers !== candidate.disposers,
+		);
+		for (const ext of displaced) if (!next.some((e) => e.disposers === ext.disposers)) next.push(ext);
+		this.extensionsResult.extensions = next;
 	}
 	async loadIsolatedExtension(
 		extensionPath: string,

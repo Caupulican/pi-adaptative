@@ -79,8 +79,8 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			? new Set(prof.toolNames)
 			: config.allowedToolNames && new Set(config.allowedToolNames);
 		this._excludedToolNames = prof ? undefined : config.excludedToolNames && new Set(config.excludedToolNames);
-		this._toolProfileFilter = config.toolProfileFilter
-			? { allow: config.toolProfileFilter.allow ?? [], block: config.toolProfileFilter.block ?? [] }
+		this._explicitToolProfileFilter = config.toolProfileFilter
+			? { allow: [...(config.toolProfileFilter.allow ?? [])], block: [...(config.toolProfileFilter.block ?? [])] }
 			: undefined;
 		this._baseToolsOverride = config.baseToolsOverride;
 		const {
@@ -256,11 +256,13 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			getAllowedToolNames: () => this._allowedToolNames,
 			getExcludedToolNames: () => this._excludedToolNames,
 			getToolProfileFilter: () => this._toolProfileFilter,
+			getExplicitToolProfileFilter: () => this._explicitToolProfileFilter,
 			isExplicitModel: () => this._isExplicitModel,
 			isExplicitThinking: () => this._isExplicitThinking,
 			setThinkingLevel: (level, assertCurrent) =>
 				this._setThinkingLevel(level, { persistSettings: false }, assertCurrent),
 		});
+		this._toolProfileFilter = this._profileFilter.deriveToolProfileFilter();
 		this._toolPerformanceStore = ToolPerformanceStore.forAgentDir(this._agentDir, { writeBehind: {} });
 		this._toolSelection = new ToolSelectionController({
 			store: this._toolPerformanceStore,
@@ -554,6 +556,10 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 		return this._disposed;
 	}
 
+	beginExtensionShutdown(): void {
+		this._extensionBinding.setRetiringProviderRunner(this._extensionRunner);
+	}
+
 	/** Remove all listeners, stop runtime owners, and release resources for this session. */
 	dispose(): void {
 		if (this._disposed) return;
@@ -566,6 +572,7 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 		this._ownerReturnBrief.dispose();
 		const humanInputPreparation = this._humanInput.invalidate("session dispose");
 		this._runtimeBuilder.closeMutationAdmission();
+		this.beginExtensionShutdown();
 		this._runtimeAdmission.close();
 		trackRequired(async () => this._compaction.cancelIdlePreparation());
 		trackRequired(async () => this._pendingQueue.close());
@@ -653,6 +660,7 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 		lanesEnded: Promise<void>,
 	): Promise<void> {
 		const { safely, track, trackRequired, finish } = createSessionShutdownTracker();
+		this.beginExtensionShutdown();
 		if (this._preserveResourceLoaderOnDispose) {
 			safely(() => this._extensionRunner.retire());
 		} else {

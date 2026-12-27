@@ -39,7 +39,6 @@ const MAX_RETAINED_GIT_STDERR_BYTES = 8 * 1024 * 1024;
 const DEFAULT_GIT_FILTER_TIMEOUT_SECONDS = 10 * 60;
 const GIT_FILTER_KILL_GRACE_MS = 2_000;
 const DEFAULT_GIT_FILTER_SPILL_FLUSH_TIMEOUT_MS = 30_000;
-
 function maxRetainedGitOutputBytes(): number {
 	const raw = process.env.PI_GIT_FILTER_MAX_RETAINED_BYTES;
 	if (raw !== undefined) {
@@ -57,7 +56,6 @@ export interface FilterResult {
 	/** Set when git output exceeded the in-memory retention budget; the file holds the full output. */
 	fullOutputPath?: string;
 }
-
 interface GitQueryResult {
 	stdout: string;
 	stderr: string;
@@ -67,7 +65,6 @@ interface GitQueryResult {
 	/** Set when stdout exceeded the retention budget and was spilled to a temp file. */
 	overflow?: { fullOutputPath: string; totalBytes: number };
 }
-
 interface GitFilterOptions {
 	signal?: AbortSignal;
 	timeout?: number;
@@ -83,7 +80,6 @@ export function unicodeTruncate(str: string, maxLength: number): string {
 	if (chars.length <= maxLength) return str;
 	return `${chars.slice(0, maxLength).join("")}...`;
 }
-
 function rawText(res: GitQueryResult, combine = false): string {
 	if (combine) return `${res.stderr}${res.stderr && res.stdout ? "\n" : ""}${res.stdout}`;
 	return res.stderr || res.stdout;
@@ -104,11 +100,9 @@ function resultFromQuery(
 		...(res.overflow ? { fullOutputPath: res.overflow.fullOutputPath } : {}),
 	};
 }
-
 function queryFailure(res: GitQueryResult, rawOut = rawText(res), output = rawOut): FilterResult {
 	return resultFromQuery(res, output, res.status ?? 1, rawOut);
 }
-
 function firstNonblankLine(text: string): string | undefined {
 	return text
 		.split("\n")
@@ -123,7 +117,6 @@ export async function runGitQuery(
 	options?: GitFilterOptions,
 ): Promise<GitQueryResult> {
 	if (options?.signal?.aborted) throw new Error("aborted");
-
 	const child = spawn("git", [...globalOptions, ...args], {
 		cwd,
 		detached: process.platform !== "win32",
@@ -132,7 +125,6 @@ export async function runGitQuery(
 		windowsHide: true,
 	});
 	trackDetachedChild(child);
-
 	const stdoutChunks: Buffer[] = [];
 	const stderrChunks: Buffer[] = [];
 	const maxRetainedBytes = maxRetainedGitOutputBytes();
@@ -209,7 +201,6 @@ export async function runGitQuery(
 	};
 	const timeoutSeconds =
 		options?.timeout && options.timeout > 0 ? options.timeout : DEFAULT_GIT_FILTER_TIMEOUT_SECONDS;
-
 	try {
 		child.stdout?.on("data", (chunk: Buffer) => {
 			totalStdoutBytes += chunk.length;
@@ -307,7 +298,6 @@ export type GitCommandClassification =
 			/** A final `| head -N`, `| tail -N` or `| cat` stage, applied to the filtered output. */
 			tailStage?: GitTailStage;
 	  };
-
 const INELIGIBLE: GitCommandClassification = { eligible: false };
 
 /** `head -N`, `head -n N`, `tail -N`, `tail -n N`, or a bare `cat`: stages that only bound or pass output. */
@@ -465,18 +455,15 @@ export function detectGitState(gitDir: string): string[] {
 	if (existsSync(join(gitDir, "applying"))) states.push("am in progress");
 	return states;
 }
-
 type GitHandler = (
 	cwd: string,
 	globalOptions: string[],
 	args: string[],
 	options?: GitFilterOptions,
 ) => Promise<FilterResult>;
-
 const handleStatus: GitHandler = async (cwd, globalOptions, args, options) => {
 	const isSimple =
 		args.length === 0 || args.every((arg) => arg === "-s" || arg === "--short" || arg === "-b" || arg === "--branch");
-
 	if (!isSimple) {
 		const res = await runGitQuery(cwd, globalOptions, ["status", ...args], options);
 		if (res.status !== 0) return queryFailure(res);
@@ -487,14 +474,12 @@ const handleStatus: GitHandler = async (cwd, globalOptions, args, options) => {
 		const output = cleanedLines.join("\n");
 		return resultFromQuery(res, output || "success", 0);
 	}
-
 	const res = await runGitQuery(cwd, globalOptions, ["status", "--porcelain=v1", "-b"], options);
 	let rawOut = rawText(res);
 	if (res.status !== 0) {
 		if (rawOut.includes("not a git repository")) rawOut = "fatal: not a git repository";
 		return queryFailure(res, rawOut, rawOut.trim());
 	}
-
 	const lines = res.stdout.split("\n").filter((line) => line.trim().length > 0);
 	let branchLine = "";
 	const fileLines: string[] = [];
@@ -505,7 +490,6 @@ const handleStatus: GitHandler = async (cwd, globalOptions, args, options) => {
 			fileLines.push(line);
 		}
 	}
-
 	let statePrefix = "";
 	const gitDirRes = await runGitQuery(cwd, globalOptions, ["rev-parse", "--git-dir"], options);
 	if (gitDirRes.status === 0) {
@@ -513,19 +497,16 @@ const handleStatus: GitHandler = async (cwd, globalOptions, args, options) => {
 		const states = detectGitState(gitDir);
 		if (states.length > 0) statePrefix = `[${states.join(", ")}]\n`;
 	}
-
 	if (branchLine.includes("HEAD (no branch)")) {
 		const headHashRes = await runGitQuery(cwd, globalOptions, ["rev-parse", "--short", "HEAD"], options);
 		const hash = headHashRes.status === 0 ? headHashRes.stdout.trim() : "unknown";
 		branchLine = `## HEAD (detached at ${hash})`;
 	}
-
 	if (fileLines.length === 0) {
 		return resultFromQuery(res, `${statePrefix}${branchLine}\nnothing to commit, working tree clean`, 0);
 	}
 	return resultFromQuery(res, `${statePrefix}${branchLine}\n${fileLines.join("\n")}`, 0);
 };
-
 const STAT_FLAGS = new Set([
 	"--stat",
 	"--numstat",
@@ -535,28 +516,22 @@ const STAT_FLAGS = new Set([
 	"--name-status",
 	"--check",
 ]);
-
 function isPrettyFormat(arg: string): boolean {
 	return arg.startsWith("--pretty") || arg.startsWith("--format") || arg === "--oneline";
 }
-
 const COMMIT_METADATA = /^(?:Author|Date|Merge):/u;
-
 function shortCommit(line: string): string {
 	return line.replace(/^commit ([0-9a-f]{7})[0-9a-f]+/, "commit $1");
 }
-
 const handleLog: GitHandler = async (cwd, globalOptions, args, options) => {
 	const hasLimit = args.some(
 		(arg) => /^-n\d+$/.test(arg) || arg === "-n" || /^-?\d+$/.test(arg) || arg.startsWith("--max-count"),
 	);
 	const hasPretty = args.some(isPrettyFormat);
-
 	const logArgs = hasLimit ? ["log", ...args] : ["log", "-n", "10", "--no-merges", ...args];
 	const res = await runGitQuery(cwd, globalOptions, logArgs, options);
 	if (hasPretty) return resultFromQuery(res);
 	if (res.status !== 0) return queryFailure(res);
-
 	const commits = res.stdout.split(/(?=^commit [0-9a-f]{7,40})/m).filter((commit) => commit.trim().length > 0);
 	const compactedCommits: string[] = [];
 	const trailerPrefixes = [
@@ -568,7 +543,6 @@ const handleLog: GitHandler = async (cwd, globalOptions, args, options) => {
 		"Suggested-by:",
 		"CC:",
 	];
-
 	for (const commit of commits) {
 		const lines = commit.split("\n");
 		const commitLine = lines[0];
@@ -587,7 +561,6 @@ const handleLog: GitHandler = async (cwd, globalOptions, args, options) => {
 		if (omitted > 0) displayBody.push(`    ... (${omitted} lines omitted)`);
 		compactedCommits.push(`${shortCommit(commitLine)}\n${displayBody.join("\n")}`);
 	}
-
 	return resultFromQuery(res, compactedCommits.join("\n\n"), 0);
 };
 
@@ -598,7 +571,6 @@ export function compactDiff(diffOutput: string, maxLines = 150): { compacted: st
 	let truncated = false;
 	let contextBuffer: string[] = [];
 	let trailingContextRemaining = 0;
-
 	for (const line of lines) {
 		if (linesCount >= maxLines) {
 			truncated = true;
@@ -653,22 +625,18 @@ export function compactDiff(diffOutput: string, maxLines = 150): { compacted: st
 			linesCount++;
 		}
 	}
-
 	return { compacted: output.join("\n"), truncated };
 }
-
 const handleDiff: GitHandler = async (cwd, globalOptions, args, options) => {
 	const cleanArgs = [...args];
 	const noCompactIndex = cleanArgs.indexOf("--no-compact");
 	const optOut = noCompactIndex !== -1;
 	if (optOut) cleanArgs.splice(noCompactIndex, 1);
-
 	const isStatOnly = cleanArgs.some((arg) => STAT_FLAGS.has(arg));
 	if (optOut || isStatOnly) {
 		const res = await runGitQuery(cwd, globalOptions, ["diff", ...cleanArgs], options);
 		return resultFromQuery(res);
 	}
-
 	const hasDoubleDash = cleanArgs.includes("--");
 	if (!hasDoubleDash) {
 		const pathIdx = cleanArgs.findIndex((arg) => {
@@ -678,18 +646,15 @@ const handleDiff: GitHandler = async (cwd, globalOptions, args, options) => {
 		});
 		if (pathIdx !== -1) cleanArgs.splice(pathIdx, 0, "--");
 	}
-
 	const statRes = await runGitQuery(cwd, globalOptions, ["diff", "--stat", ...cleanArgs], options);
 	if (statRes.status !== 0) return queryFailure(statRes);
 	const diffRes = await runGitQuery(cwd, globalOptions, ["diff", ...cleanArgs], options);
 	if (diffRes.status !== 0) return queryFailure(diffRes);
-
 	const { compacted, truncated } = compactDiff(diffRes.stdout);
 	let output = `${statRes.stdout.trimEnd()}\n\n${compacted}`.trim();
 	if (truncated) output += "\n\n[Diff truncated. Re-run with: git diff --no-compact]";
 	return resultFromQuery(diffRes, output, 0, diffRes.stdout);
 };
-
 const handleShow: GitHandler = async (cwd, globalOptions, args, options) => {
 	const hasStatOnly = args.some((arg) => STAT_FLAGS.has(arg));
 	const hasPretty = args.some(isPrettyFormat);
@@ -697,7 +662,6 @@ const handleShow: GitHandler = async (cwd, globalOptions, args, options) => {
 	const showRes = await runGitQuery(cwd, globalOptions, ["show", ...args], options);
 	if (hasStatOnly || hasPretty || hasBlob) return resultFromQuery(showRes);
 	if (showRes.status !== 0) return queryFailure(showRes);
-
 	const lines = showRes.stdout.split("\n");
 	const diffStart = lines.findIndex((line) => line.startsWith("diff --git"));
 	const headerLines = diffStart === -1 ? lines : lines.slice(0, diffStart);
@@ -712,7 +676,6 @@ const handleShow: GitHandler = async (cwd, globalOptions, args, options) => {
 	if (truncated) output += "\n\n[Diff truncated.]";
 	return resultFromQuery(showRes, output.trim(), 0);
 };
-
 const handleAdd: GitHandler = async (cwd, globalOptions, args, options) => {
 	const passthrough = args.length === 0;
 	const addRes = await runGitQuery(cwd, globalOptions, ["add", ...args], options);
@@ -725,7 +688,6 @@ const handleAdd: GitHandler = async (cwd, globalOptions, args, options) => {
 	}
 	return resultFromQuery(addRes, rawOut.trim() || "Successfully staged.", 0, rawOut);
 };
-
 async function runCombinedQuery(
 	cwd: string,
 	globalOptions: string[],
@@ -738,7 +700,6 @@ async function runCombinedQuery(
 	if (res.status !== 0) return queryFailure(res, rawOut);
 	return resultFromQuery(res, summarize(rawOut, res.stdout), 0, rawOut);
 }
-
 const handleCommit: GitHandler = (cwd, globalOptions, args, options) => {
 	return runCombinedQuery(cwd, globalOptions, ["commit", ...args], options, (rawOut) => {
 		if (rawOut.includes("nothing to commit") || rawOut.includes("working tree clean"))
@@ -746,7 +707,6 @@ const handleCommit: GitHandler = (cwd, globalOptions, args, options) => {
 		return firstNonblankLine(rawOut) || "Committed successfully.";
 	});
 };
-
 const handlePush: GitHandler = async (cwd, globalOptions, args, options) => {
 	const res = await runGitQuery(cwd, globalOptions, ["push", ...args], options);
 	const rawOut = rawText(res, true);
@@ -769,7 +729,6 @@ const handlePush: GitHandler = async (cwd, globalOptions, args, options) => {
 	const output = outputLines.length > 0 ? outputLines.join("\n") : "Push successful.";
 	return resultFromQuery(res, output, 0, rawOut);
 };
-
 function summarizePull(rawOut: string): string {
 	if (rawOut.includes("Already up to date.")) return "Already up to date.";
 	const lines = rawOut.split("\n");
@@ -778,14 +737,12 @@ function summarizePull(rawOut: string): string {
 	);
 	return summary.join("\n") || "Pull successful.";
 }
-
 function summarizeFetch(rawOut: string): string {
 	const refs = rawOut
 		.split("\n")
 		.filter((line) => line.includes("[new branch]") || line.includes("[new tag]") || line.includes("->"));
 	return refs.length ? `Fetched:\n${refs.map((line) => line.trim()).join("\n")}` : "Fetch successful (no new refs).";
 }
-
 const handleBranch: GitHandler = async (cwd, globalOptions, args, options) => {
 	if (args.includes("--show-current")) {
 		const res = await runGitQuery(cwd, globalOptions, ["branch", "--show-current"], options);
@@ -808,7 +765,6 @@ const handleBranch: GitHandler = async (cwd, globalOptions, args, options) => {
 	if (omitted > 0) remoteDisplay.push(`  remotes/... (${omitted} more remote branches)`);
 	return resultFromQuery(res, [...localBranches, ...remoteDisplay].join("\n"), 0, rawOut);
 };
-
 const handleStash: GitHandler = async (cwd, globalOptions, args, options) => {
 	const sub = args[0] || "push";
 	const res = await runGitQuery(cwd, globalOptions, ["stash", ...args], options);
@@ -823,7 +779,6 @@ const handleStash: GitHandler = async (cwd, globalOptions, args, options) => {
 		return resultFromQuery(res, "No local changes to save.", 0, rawOut);
 	return resultFromQuery(res, firstNonblankLine(res.stdout) || "Stash successful.", 0, rawOut);
 };
-
 const handleWorktree: GitHandler = (cwd, globalOptions, args, options) => {
 	const list = (args[0] || "list") === "list";
 	const argv = list ? ["worktree", "list"] : ["worktree", ...args];
@@ -837,13 +792,11 @@ const handleWorktree: GitHandler = (cwd, globalOptions, args, options) => {
 			.trim();
 	});
 };
-
 function combinedCommand(command: string, summarize: (rawOut: string) => string): [string, GitHandler] {
 	const handler: GitHandler = (cwd, globalOptions, args, options) =>
 		runCombinedQuery(cwd, globalOptions, [command, ...args], options, summarize);
 	return [command, handler];
 }
-
 const GIT_HANDLERS = new Map<string, GitHandler>([
 	["status", handleStatus],
 	["log", handleLog],
@@ -857,7 +810,6 @@ const GIT_HANDLERS = new Map<string, GitHandler>([
 	["stash", handleStash],
 	["worktree", handleWorktree],
 ]);
-
 function gitHandler(subcommand: string, args: string[]): GitHandler | undefined {
 	if (subcommand === "commit") {
 		for (const arg of args) {

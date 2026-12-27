@@ -685,7 +685,7 @@ const YAML_PENDING_TAIL_RE = new RegExp(
 const UNTERMINATED_FENCE_RE = /^ {0,3}(?:```|~~~)/;
 const UNTERMINATED_SCOPE_KEY_RE = /(?:^|[{,\s])["']?(?:paths|globs)["']?[ \t]*:/im;
 
-function yamlHeaderValueKind(line: string): "block" | "pending" | undefined {
+function yamlHeaderValueKind(line: string): "block" | "pending" | "value" | undefined {
 	let i = 0;
 	const skipWs = () => {
 		while (i < line.length && (line[i] === " " || line[i] === "\t")) i++;
@@ -743,7 +743,7 @@ function yamlHeaderValueKind(line: string): "block" | "pending" | undefined {
 	}
 	if (colon === -1) return undefined;
 	const tail = line.slice(colon + 1);
-	return YAML_BLOCK_SCALAR_TAIL_RE.test(tail) ? "block" : YAML_PENDING_TAIL_RE.test(tail) ? "pending" : undefined;
+	return YAML_BLOCK_SCALAR_TAIL_RE.test(tail) ? "block" : YAML_PENDING_TAIL_RE.test(tail) ? "pending" : "value";
 }
 
 function unterminatedHeaderSlice(body: string): { slice: string; exhausted: boolean } {
@@ -790,19 +790,14 @@ function unterminatedHeaderSlice(body: string): { slice: string; exhausted: bool
 			}
 			pendingValueIndent = undefined;
 		}
-		if (!isClippedLastLine && UNTERMINATED_FENCE_RE.test(line)) {
+		const kind = !isClippedLastLine && !isBlank ? yamlHeaderValueKind(line) : undefined;
+		const isProse = sawBlank && !isBlank && !/^[ \t]/.test(line) && !kind && !YAML_HEADER_LINE_RE.test(line);
+		if (!isClippedLastLine && (UNTERMINATED_FENCE_RE.test(line) || isProse)) {
 			bounded = true;
 			break;
 		}
-		if (!isClippedLastLine && sawBlank && !isBlank && !/^[ \t]/.test(line) && !YAML_HEADER_LINE_RE.test(line)) {
-			bounded = true;
-			break;
-		}
-		if (!isClippedLastLine && !line.trimStart().startsWith("#")) {
-			const kind = yamlHeaderValueKind(line);
-			if (kind === "block") blockScalarIndent = leadingSpaces;
-			else if (kind === "pending") pendingValueIndent = leadingSpaces;
-		}
+		if (kind === "block") blockScalarIndent = leadingSpaces;
+		else if (kind === "pending") pendingValueIndent = leadingSpaces;
 		sawBlank = isBlank;
 		kept.push(line);
 	}

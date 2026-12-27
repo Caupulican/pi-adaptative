@@ -106,7 +106,6 @@ export function newestSessionFileIn(
 ): { path: string; header: SessionHeader } | undefined {
 	return findNewestSessionHeader(dir, skip, links);
 }
-
 function findNewestSessionHeader(
 	dir: string,
 	skip: ((sessionId: string) => boolean) | undefined,
@@ -159,11 +158,9 @@ function findNewestSessionHeader(
 	}
 	return undefined;
 }
-
 function isMessageWithContent(message: AgentMessage): message is Message {
 	return typeof (message as Message).role === "string" && "content" in message;
 }
-
 function extractTextContent(message: Message): string {
 	const content = message.content;
 	if (typeof content === "string") {
@@ -174,7 +171,6 @@ function extractTextContent(message: Message): string {
 		.map((block) => block.text)
 		.join(" ");
 }
-
 const MAX_SESSION_FIRST_MESSAGE_CHARS = 2048;
 const MAX_SESSION_SEARCH_TEXT_CHARS = 20_000;
 const SESSION_INFO_READ_BUFFER_SIZE = 64 * 1024;
@@ -184,20 +180,16 @@ const CACHED_SESSION_INFO_BASE_BYTES = 256;
 const MAX_SESSION_INFO_READ_ATTEMPTS = 3;
 const RACY_MTIME_WINDOW_MS = 1000;
 const SESSION_LISTING_READ_FLAGS = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0);
-
 interface CachedSessionInfo {
 	readonly version: Stats;
 	readonly bytes: number;
 	readonly info: SessionInfo;
 }
-
 const sessionInfoCache = new Map<string, CachedSessionInfo>();
 let sessionInfoCacheBytes = 0;
-
 function boundSessionFirstMessage(text: string): string {
 	return text.length <= MAX_SESSION_FIRST_MESSAGE_CHARS ? text : text.slice(0, MAX_SESSION_FIRST_MESSAGE_CHARS);
 }
-
 function cloneSessionInfo(info: SessionInfo): SessionInfo {
 	return {
 		...info,
@@ -206,7 +198,6 @@ function cloneSessionInfo(info: SessionInfo): SessionInfo {
 		modified: new Date(info.modified.getTime()),
 	};
 }
-
 function estimateCachedSessionInfoBytes(filePath: string, info: SessionInfo): number {
 	const charCount =
 		filePath.length +
@@ -219,14 +210,12 @@ function estimateCachedSessionInfoBytes(filePath: string, info: SessionInfo): nu
 		info.allMessagesText.length;
 	return CACHED_SESSION_INFO_BASE_BYTES + charCount * 2;
 }
-
 function deleteCachedSessionInfo(filePath: string): void {
 	const existing = sessionInfoCache.get(filePath);
 	if (!existing) return;
 	sessionInfoCache.delete(filePath);
 	sessionInfoCacheBytes = Math.max(0, sessionInfoCacheBytes - existing.bytes);
 }
-
 function readCachedSessionInfo(filePath: string, version: Stats): SessionInfo | undefined {
 	const cached = sessionInfoCache.get(filePath);
 	if (!cached) return undefined;
@@ -238,7 +227,6 @@ function readCachedSessionInfo(filePath: string, version: Stats): SessionInfo | 
 	sessionInfoCache.set(filePath, cached);
 	return cloneSessionInfo(cached.info);
 }
-
 function writeCachedSessionInfo(filePath: string, version: Stats, info: SessionInfo): void {
 	if (Date.now() - version.mtimeMs <= RACY_MTIME_WINDOW_MS) return;
 	const cachedInfo = cloneSessionInfo(info);
@@ -263,21 +251,17 @@ function writeCachedSessionInfo(filePath: string, version: Stats, info: SessionI
 	});
 	sessionInfoCacheBytes += bytes;
 }
-
 function getMessageActivityTime(entry: SessionMessageEntry): number | undefined {
 	const message = entry.message;
 	if (!isMessageWithContent(message)) return undefined;
 	if (message.role !== "user" && message.role !== "assistant") return undefined;
-
 	const msgTimestamp = (message as { timestamp?: number }).timestamp;
 	if (typeof msgTimestamp === "number") {
 		return msgTimestamp;
 	}
-
 	const t = new Date(entry.timestamp).getTime();
 	return Number.isNaN(t) ? undefined : t;
 }
-
 async function buildSessionInfo(filePath: string): Promise<SessionInfo | null> {
 	for (let attempt = 0; attempt < MAX_SESSION_INFO_READ_ATTEMPTS; attempt++) {
 		let handle: Awaited<ReturnType<typeof open>> | undefined;
@@ -298,14 +282,12 @@ async function buildSessionInfo(filePath: string): Promise<SessionInfo | null> {
 			if (!headerResult.ok) return null;
 			const header = headerResult.header;
 			if (isAutoLearnSessionId(header.id)) return null;
-
 			let messageCount = 0;
 			let firstMessage = "";
 			let allMessagesText = "";
 			let name: string | undefined;
 			let lastActivityTime: number | undefined;
 			let sawHeaderLine = false;
-
 			const appendSearchText = (text: string) => {
 				if (!text || allMessagesText.length >= MAX_SESSION_SEARCH_TEXT_CHARS) return;
 				const prefix = allMessagesText.length === 0 ? "" : " ";
@@ -313,7 +295,6 @@ async function buildSessionInfo(filePath: string): Promise<SessionInfo | null> {
 				if (remaining <= 0) return;
 				allMessagesText += `${prefix}${text.slice(0, remaining)}`;
 			};
-
 			const processLine = (rawLine: string): void => {
 				const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
 				if (!sawHeaderLine) {
@@ -323,7 +304,6 @@ async function buildSessionInfo(filePath: string): Promise<SessionInfo | null> {
 				}
 				const entry = parseSessionEntryLine(line);
 				if (!isRecordObject(entry)) return;
-
 				if (entry.type === "session_info") {
 					name = entry.name?.trim() || undefined;
 					return;
@@ -334,25 +314,20 @@ async function buildSessionInfo(filePath: string): Promise<SessionInfo | null> {
 					return;
 				}
 				messageCount++;
-
 				const activityTime = getMessageActivityTime(entry);
 				if (typeof activityTime === "number") {
 					lastActivityTime = Math.max(lastActivityTime ?? 0, activityTime);
 				}
-
 				if (firstMessage && allMessagesText.length >= MAX_SESSION_SEARCH_TEXT_CHARS) return;
 				if (!isMessageWithContent(message)) return;
 				if (message.role !== "user" && message.role !== "assistant") return;
-
 				const textContent = extractTextContent(message);
 				if (!textContent) return;
-
 				appendSearchText(textContent);
 				if (!firstMessage && message.role === "user") {
 					firstMessage = boundSessionFirstMessage(textContent);
 				}
 			};
-
 			const buffer = Buffer.allocUnsafe(Math.min(SESSION_INFO_READ_BUFFER_SIZE, Math.max(1, stats.size)));
 			const decoder = new StringDecoder("utf8");
 			let position = 0;
@@ -371,7 +346,6 @@ async function buildSessionInfo(filePath: string): Promise<SessionInfo | null> {
 			for (const line of lines.push(decoder.end())) processLine(line);
 			const tail = lines.finish();
 			if (tail !== undefined) processLine(tail);
-
 			const [openedAfter, pathAfter] = await Promise.all([handle.stat(), lstat(filePath)]);
 			const stable =
 				openedAfter.isFile() &&
@@ -383,7 +357,6 @@ async function buildSessionInfo(filePath: string): Promise<SessionInfo | null> {
 			if (!stable && attempt + 1 < MAX_SESSION_INFO_READ_ATTEMPTS) {
 				continue;
 			}
-
 			const cwd = typeof header.cwd === "string" ? header.cwd : "";
 			const parentSessionPath = header.parentSession;
 			const headerTime = typeof header.timestamp === "string" ? new Date(header.timestamp).getTime() : NaN;
@@ -393,7 +366,6 @@ async function buildSessionInfo(filePath: string): Promise<SessionInfo | null> {
 					: !Number.isNaN(headerTime)
 						? new Date(headerTime)
 						: stats.mtime;
-
 			const info: SessionInfo = {
 				path: filePath,
 				id: header.id,
@@ -433,12 +405,10 @@ export async function buildSessionInfosWithConcurrency(
 	const results: (SessionInfo | null)[] = new Array(files.length).fill(null);
 	const inFlight = new Set<Promise<void>>();
 	let nextIndex = 0;
-
 	const startNext = (): void => {
 		const index = nextIndex++;
 		const file = files[index];
 		if (!file) return;
-
 		let task: Promise<void>;
 		task = buildSessionInfo(file)
 			.then((info) => {
@@ -453,7 +423,6 @@ export async function buildSessionInfosWithConcurrency(
 			});
 		inFlight.add(task);
 	};
-
 	while (nextIndex < files.length || inFlight.size > 0) {
 		while (nextIndex < files.length && inFlight.size < MAX_CONCURRENT_SESSION_INFO_LOADS) {
 			startNext();
@@ -462,10 +431,8 @@ export async function buildSessionInfosWithConcurrency(
 			await Promise.race(inFlight);
 		}
 	}
-
 	return results;
 }
-
 function isSessionFileCandidate(entry: Dirent): boolean {
 	return (
 		entry.name.endsWith(".jsonl") &&
@@ -477,7 +444,6 @@ function isSessionFileCandidate(entry: Dirent): boolean {
 		!entry.isCharacterDevice()
 	);
 }
-
 async function enumerateSessionCandidateFiles(dir: string): Promise<string[]> {
 	if (!existsSync(dir)) return [];
 	try {
@@ -503,10 +469,8 @@ export async function listSessionsFromDir(
 	if (files.length === 0) {
 		return sessions;
 	}
-
 	try {
 		const total = progressTotal ?? files.length;
-
 		let loaded = 0;
 		const results = await buildSessionInfosWithConcurrency(files, () => {
 			loaded++;
@@ -520,7 +484,6 @@ export async function listSessionsFromDir(
 	} catch {
 		// Return empty list on error
 	}
-
 	return sessions;
 }
 
@@ -589,9 +552,7 @@ export async function listAllSessionFiles(
 		sessions.sort((a, b) => b.modified.getTime() - a.modified.getTime());
 		return sessions;
 	}
-
 	const resolvedSessionsDir = normalizePath(sessionsDir);
-
 	try {
 		if (!existsSync(resolvedSessionsDir)) {
 			return [];
@@ -607,18 +568,15 @@ export async function listAllSessionFiles(
 		const sessions: SessionInfo[] = [];
 		const allFiles = dirFiles.flat();
 		const totalFiles = allFiles.length;
-
 		const results = await buildSessionInfosWithConcurrency(allFiles, () => {
 			loaded++;
 			progress?.(loaded, totalFiles);
 		});
-
 		for (const info of results) {
 			if (info) {
 				sessions.push(info);
 			}
 		}
-
 		sessions.sort((a, b) => b.modified.getTime() - a.modified.getTime());
 		return sessions;
 	} catch {

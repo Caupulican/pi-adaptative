@@ -90,11 +90,9 @@ export interface SlashCommandHost extends SessionReplacementHost {
 export class SlashCommandController {
 	private readonly host: SlashCommandHost;
 	private shortcutsHandle: OverlayHandle | undefined;
-
 	constructor(host: SlashCommandHost) {
 		this.host = host;
 	}
-
 	loadHost() {
 		return {
 			getLoadView: () => this.host.session.getProviderLoadView(),
@@ -102,7 +100,6 @@ export class SlashCommandController {
 			...this.operatorCommandOutput("/load"),
 		};
 	}
-
 	verificationHost() {
 		return {
 			listVerificationFindings: () => this.host.session.listVerificationFindings(),
@@ -114,7 +111,6 @@ export class SlashCommandController {
 			...this.operatorCommandOutput("/verification"),
 		};
 	}
-
 	edgeHost() {
 		return {
 			getEdgeGrants: () => this.host.session.getTerminalEdgeGrants(),
@@ -142,7 +138,6 @@ export class SlashCommandController {
 				),
 		};
 	}
-
 	memoryCommandHost() {
 		return {
 			getTranscriptHistoryStatus: () => this.host.session.getTranscriptHistoryStatus(),
@@ -157,7 +152,6 @@ export class SlashCommandController {
 			...this.operatorCommandOutput("/memory"),
 		};
 	}
-
 	verifyHost() {
 		return {
 			getVerificationObligations: () => this.host.session.getVerificationObligations(),
@@ -169,7 +163,6 @@ export class SlashCommandController {
 			...this.operatorCommandOutput("/verify"),
 		};
 	}
-
 	handleSecretsCommand(): Promise<void> {
 		if (!this.host.hasHumanAudience) {
 			this.host.showWarning(interfaceText().commandController.commands.secretsNeedsTerminal);
@@ -181,19 +174,15 @@ export class SlashCommandController {
 		});
 		return controller.open(this.host.extensionUiHost.createExtensionUIContext());
 	}
-
 	handleProfilesCommand(profileName?: string): Promise<void> {
 		return this.host.profileMenu.handleProfilesCommand(profileName);
 	}
-
 	async handleModelCommand(searchTerm?: string): Promise<void> {
 		await sessionFlows.handleModelCommand(this.host.sessionFlowHost(), searchTerm);
 	}
-
 	async handleThinkingCommand(arg?: string): Promise<void> {
 		await sessionFlows.handleThinkingCommand(this.host.sessionFlowHost(), arg);
 	}
-
 	async handlePeerCommand(argsText = ""): Promise<void> {
 		await handlePeerCommand(this.host, argsText);
 	}
@@ -225,11 +214,9 @@ export class SlashCommandController {
 		const result = await sessionFlows.showModelsSelector(host);
 		return result === "mounted" ? left.promise : result === "empty" ? "closed" : result;
 	}
-
 	handleCloneCommand(newSessionName?: string): Promise<void> {
 		return sessionFlows.handleCloneCommand(this.host, newSessionName);
 	}
-
 	async handleReloadCommand(): Promise<void> {
 		await this.handleReloadCommandWithResult();
 	}
@@ -248,9 +235,7 @@ export class SlashCommandController {
 			this.host.showWarning(interfaceText().interactive.foregroundBusy("reload", keyText("app.interrupt")));
 			return false;
 		}
-
 		this.host.extensionUiHost.resetExtensionUI();
-
 		const reloadBox = new Container();
 		const borderColor = (s: string) => theme.fg("border", s);
 		reloadBox.addChild(new DynamicBorder(borderColor));
@@ -258,7 +243,6 @@ export class SlashCommandController {
 		reloadBox.addChild(new Text(theme.fg("muted", interfaceText().commandController.commands.reloading), 1, 0));
 		reloadBox.addChild(new Spacer(1));
 		reloadBox.addChild(new DynamicBorder(borderColor));
-
 		const previousEditor = this.host.editor;
 		let reloadBoxActive = true;
 		this.host.overlayHost.swap(reloadBox, {
@@ -271,13 +255,11 @@ export class SlashCommandController {
 		// work begins. process.nextTick runs before I/O and can still make reloads
 		// appear frozen.
 		await new Promise((resolve) => setImmediate(resolve));
-
 		const dismissReloadBox = (editor: Component) => {
 			if (!reloadBoxActive) return;
 			reloadBoxActive = false;
 			this.host.overlayHost.swap(editor);
 		};
-
 		try {
 			await this.host.session.reload();
 			await this.host.refreshExtensionPresentation("reload");
@@ -320,15 +302,12 @@ export class SlashCommandController {
 			);
 		}
 	}
-
 	handleExportCommand(text: string): Promise<void> {
 		return sessionIoCommands.handleExportCommand(this.host, text);
 	}
-
 	handleImportCommand(text: string): Promise<void> {
 		return sessionIoCommands.handleImportCommand(this.host, text);
 	}
-
 	handleShareCommand(): Promise<void> {
 		return sessionIoCommands.handleShareCommand({
 			showError: (message) => this.host.showError(message),
@@ -339,7 +318,6 @@ export class SlashCommandController {
 			editor: this.host.editor,
 		});
 	}
-
 	handleCopyCommand(): Promise<void> {
 		return sessionIoCommands.handleCopyCommand({
 			session: this.host.session,
@@ -356,11 +334,9 @@ export class SlashCommandController {
 			},
 		});
 	}
-
 	handleNameCommand(text: string): Promise<void> {
 		return sessionIoCommands.handleNameCommand(this.host, text);
 	}
-
 	parseGoalContinueCommand(
 		text: string,
 	):
@@ -389,7 +365,6 @@ export class SlashCommandController {
 			? { ok: false, error: usage }
 			: { ok: true, maxTurns, maxStallTurns, maxWallClockMinutes };
 	}
-
 	async handleGoalCommand(text: string): Promise<void> {
 		let statusMessage: string | undefined;
 		await sessionFlows.handleGoalCommand(
@@ -428,7 +403,6 @@ export class SlashCommandController {
 			showError: (message: string) => this.host.showError(message),
 		};
 	}
-
 	async handleSoulCommand(text: string): Promise<void> {
 		await handleSoulCommand(
 			{
@@ -440,14 +414,12 @@ export class SlashCommandController {
 			text,
 		);
 	}
-
 	async handleSystemPromptCommand(text: string): Promise<void> {
 		await handleSystemPromptCommand(
 			{ prompt: this.host.session.ownerSystemPrompt, ...this.ownerTextCommandSurface() },
 			text,
 		);
 	}
-
 	handleTaskCommand(text: string): void {
 		let statusMessage: string | undefined;
 		sessionFlows.handleTaskCommand(
@@ -470,7 +442,6 @@ export class SlashCommandController {
 				(body) => this.host.activityLane?.announce(body, "neutral"),
 			);
 	}
-
 	async handleGoalContinueCommand(text: string): Promise<void> {
 		await sessionFlows.handleGoalContinueCommand(
 			{
@@ -484,7 +455,6 @@ export class SlashCommandController {
 		);
 		this.host.refreshActivityLane?.();
 	}
-
 	handleSessionCommand(): void {
 		sessionFlows.handleSessionCommand({
 			session: this.host.session,
@@ -493,7 +463,6 @@ export class SlashCommandController {
 			ui: this.host.ui,
 		});
 	}
-
 	async handleSelfCompactNowCommand(): Promise<void> {
 		try {
 			const outcome = await this.host.session.selfCompactNow();
@@ -514,11 +483,9 @@ export class SlashCommandController {
 			);
 		}
 	}
-
 	handleUsageCommand(): void {
 		reportCommands.handleUsageCommand(this.host);
 	}
-
 	handleUsageMenuCommand(text: string): void {
 		const registry = this.host.modelRegistry;
 		const session = this.host.session;
@@ -540,11 +507,9 @@ export class SlashCommandController {
 			text,
 		);
 	}
-
 	handleChangelogCommand(): void {
 		reportCommands.handleChangelogCommand(this.host);
 	}
-
 	handleHotkeysCommand(): void {
 		reportCommands.handleHotkeysCommand({
 			extensionRunner: this.host.extensionRunner,
@@ -574,7 +539,6 @@ export class SlashCommandController {
 			},
 		});
 	}
-
 	async handleClearCommand(newSessionName?: string): Promise<void> {
 		await replaceSession(this.host, {
 			replace: () => this.host.runtimeHost.newSession(),
@@ -587,7 +551,6 @@ export class SlashCommandController {
 			failed: interfaceText().commandController.commands.createSessionFailed,
 		});
 	}
-
 	copyResourcesRecursively(
 		src: string,
 		dest: string,
@@ -609,7 +572,6 @@ export class SlashCommandController {
 			}
 		}
 	}
-
 	handleInstallResourcesCommand(argsString: string): Promise<void> {
 		return resourceShellCommands.handleInstallResourcesCommand(
 			{
@@ -624,15 +586,12 @@ export class SlashCommandController {
 			argsString,
 		);
 	}
-
 	handleCurateCommand(args: string): void {
 		resourceShellCommands.handleCurateCommand(this.host, args);
 	}
-
 	handleConfigBackupCommand(fileArg?: string): Promise<void> {
 		return configBackup.handleConfigBackupCommand(this.host, fileArg);
 	}
-
 	async handleConfigRestoreCommand(fileArg: string): Promise<void> {
 		await configBackup.handleConfigRestoreCommand(
 			{
@@ -645,23 +604,18 @@ export class SlashCommandController {
 			fileArg,
 		);
 	}
-
 	handleDebugCommand(): void {
 		reportCommands.handleDebugCommand(this.host);
 	}
-
 	handleArminSaysHi(): void {
 		reportCommands.handleArminSaysHi(this.host);
 	}
-
 	handleDementedDelves(): void {
 		reportCommands.handleDementedDelves(this.host);
 	}
-
 	handleBashCommand(command: string, excludeFromContext = false): Promise<void> {
 		return resourceShellCommands.handleBashCommand(this.host, command, excludeFromContext);
 	}
-
 	handleCompactCommand(customInstructions?: string): Promise<void> {
 		return resourceShellCommands.handleCompactCommand(this.host, customInstructions);
 	}

@@ -42,14 +42,12 @@ export interface ConfigSelectorSettingsSource {
 	setSkillPaths(paths: string[]): void;
 	setThemePaths(paths: string[]): void;
 }
-
 type ResourceType = "extensions" | "skills" | "prompts" | "themes";
 
 /** The type name a group heading shows; the resource type itself stays the code's own value. */
 function resourceTypeLabel(resourceType: ResourceType): string {
 	return interfaceText().configScreen.resourceTypes[resourceType];
 }
-
 interface ResourceItem {
 	path: string;
 	enabled: boolean;
@@ -59,13 +57,11 @@ interface ResourceItem {
 	groupKey: string;
 	subgroupKey: string;
 }
-
 interface ResourceSubgroup {
 	type: ResourceType;
 	label: string;
 	items: ResourceItem[];
 }
-
 interface ResourceGroup {
 	key: string;
 	label: string;
@@ -85,11 +81,9 @@ export function replaceResourceFilterPattern(current: string[], pattern: string,
 	updated.push(`${enabled ? "+" : "-"}${pattern}`);
 	return updated;
 }
-
 function formatBaseDir(baseDir: string): string {
 	const homeDir = homedir();
 	let displayPath: string;
-
 	if (baseDir === homeDir) {
 		displayPath = "~";
 	} else if (baseDir.startsWith(homeDir)) {
@@ -99,10 +93,8 @@ function formatBaseDir(baseDir: string): string {
 	} else {
 		displayPath = baseDir.replace(/\\/g, "/");
 	}
-
 	return displayPath.endsWith("/") ? displayPath : `${displayPath}/`;
 }
-
 function getGroupLabel(metadata: PathMetadata): string {
 	const text = interfaceText().configScreen;
 	if (metadata.origin === "package") {
@@ -119,15 +111,12 @@ function getGroupLabel(metadata: PathMetadata): string {
 	}
 	return metadata.scope === "user" ? text.groups.userSettings : text.groups.projectSettings;
 }
-
 function buildGroups(resolved: ResolvedPaths): ResourceGroup[] {
 	const groupMap = new Map<string, ResourceGroup>();
-
 	const addToGroup = (resources: ResolvedResource[], resourceType: ResourceType) => {
 		for (const res of resources) {
 			const { path, enabled, metadata } = res;
 			const groupKey = `${metadata.origin}:${metadata.scope}:${metadata.source}:${metadata.baseDir ?? ""}`;
-
 			if (!groupMap.has(groupKey)) {
 				groupMap.set(groupKey, {
 					key: groupKey,
@@ -138,10 +127,8 @@ function buildGroups(resolved: ResolvedPaths): ResourceGroup[] {
 					subgroups: [],
 				});
 			}
-
 			const group = groupMap.get(groupKey)!;
 			const subgroupKey = `${groupKey}:${resourceType}`;
-
 			let subgroup = group.subgroups.find((sg) => sg.type === resourceType);
 			if (!subgroup) {
 				subgroup = {
@@ -151,7 +138,6 @@ function buildGroups(resolved: ResolvedPaths): ResourceGroup[] {
 				};
 				group.subgroups.push(subgroup);
 			}
-
 			const fileName = basename(path);
 			const parentFolder = basename(dirname(path));
 			let displayName: string;
@@ -173,7 +159,6 @@ function buildGroups(resolved: ResolvedPaths): ResourceGroup[] {
 			});
 		}
 	};
-
 	addToGroup(resolved.extensions, "extensions");
 	addToGroup(resolved.skills, "skills");
 	addToGroup(resolved.prompts, "prompts");
@@ -199,18 +184,14 @@ function buildGroups(resolved: ResolvedPaths): ResourceGroup[] {
 			subgroup.items.sort((a, b) => a.displayName.localeCompare(b.displayName));
 		}
 	}
-
 	return groups;
 }
-
 type FlatEntry =
 	| { type: "group"; group: ResourceGroup }
 	| { type: "subgroup"; subgroup: ResourceSubgroup; group: ResourceGroup }
 	| { type: "item"; item: ResourceItem };
-
 class ConfigSelectorHeader implements Component {
 	invalidate(): void {}
-
 	render(width: number): string[] {
 		const text = interfaceText().configScreen;
 		const title = theme.bold(text.title);
@@ -221,14 +202,12 @@ class ConfigSelectorHeader implements Component {
 		const hintWidth = visibleWidth(hint);
 		const titleWidth = visibleWidth(title);
 		const spacing = Math.max(1, width - titleWidth - hintWidth);
-
 		return [
 			truncateToWidth(`${title}${" ".repeat(spacing)}${hint}`, width, ""),
 			truncateToWidth(theme.fg("muted", text.filter), width),
 		];
 	}
 }
-
 class ResourceList implements Component, Focusable {
 	private groups: ResourceGroup[];
 	private flatItems: FlatEntry[] = [];
@@ -241,11 +220,9 @@ class ResourceList implements Component, Focusable {
 	private settingsManager: ConfigSelectorSettingsSource;
 	private cwd: string;
 	private agentDir: string;
-
 	public onCancel?: () => void;
 	public onExit?: () => void;
 	public onToggle?: (item: ResourceItem, newEnabled: boolean) => void;
-
 	private _focused = false;
 	get focused(): boolean {
 		return this._focused;
@@ -254,7 +231,6 @@ class ResourceList implements Component, Focusable {
 		this._focused = value;
 		this.searchInput.focused = value;
 	}
-
 	constructor(
 		groups: ResourceGroup[],
 		settingsManager: ConfigSelectorSettingsSource,
@@ -274,7 +250,6 @@ class ResourceList implements Component, Focusable {
 		this.buildFlatList();
 		this.filterItems("");
 	}
-
 	private buildFlatList(): void {
 		this.flatItems = [];
 		for (const group of this.groups) {
@@ -287,19 +262,16 @@ class ResourceList implements Component, Focusable {
 			}
 		}
 	}
-
 	private filterItems(query: string): void {
 		if (!query.trim()) {
 			this.filteredItems = this.flatItems;
 			this.indexChoices();
 			return;
 		}
-
 		const lowerQuery = query.toLowerCase();
 		const matchingItems = new Set<ResourceItem>();
 		const matchingSubgroups = new Set<ResourceSubgroup>();
 		const matchingGroups = new Set<ResourceGroup>();
-
 		for (const entry of this.flatItems) {
 			if (entry.type === "item") {
 				const item = entry.item;
@@ -324,7 +296,6 @@ class ResourceList implements Component, Focusable {
 				}
 			}
 		}
-
 		this.filteredItems = [];
 		for (const entry of this.flatItems) {
 			if (entry.type === "group" && matchingGroups.has(entry.group)) {
@@ -335,7 +306,6 @@ class ResourceList implements Component, Focusable {
 				this.filteredItems.push(entry);
 			}
 		}
-
 		this.indexChoices();
 	}
 
@@ -345,11 +315,9 @@ class ResourceList implements Component, Focusable {
 		for (const [index, entry] of this.filteredItems.entries()) if (entry.type === "item") this.choiceRows.push(index);
 		this.selectedChoice = 0;
 	}
-
 	private get selectedIndex(): number {
 		return this.choiceRows[this.selectedChoice] ?? 0;
 	}
-
 	updateItem(item: ResourceItem, enabled: boolean): void {
 		item.enabled = enabled;
 		// Update in groups too
@@ -363,21 +331,16 @@ class ResourceList implements Component, Focusable {
 			}
 		}
 	}
-
 	invalidate(): void {}
-
 	render(width: number, height?: number): string[] {
 		const lines: string[] = [];
-
 		if (height !== 1 || !this.choiceRows.length)
 			lines.push(...this.searchInput.render(width).map((line) => truncateToWidth(line, width, "", false, true)));
 		if (height === undefined) lines.push("");
-
 		if (this.filteredItems.length === 0) {
 			lines.push(truncateToWidth(theme.fg("muted", `  ${interfaceText().configScreen.empty}`), width));
 			return lines.slice(0, height);
 		}
-
 		const showPosition = height === undefined || height >= 4;
 		const { startIndex, endIndex } = getCenteredVisibleRange(
 			this.selectedIndex,
@@ -391,7 +354,6 @@ class ResourceList implements Component, Focusable {
 		for (let i = startIndex; i < endIndex; i++) {
 			const entry = this.filteredItems[i];
 			const isSelected = i === this.selectedIndex;
-
 			if (entry.type === "group") {
 				// Main group header (no cursor)
 				const groupLine = theme.fg("accent", theme.bold(entry.group.label));
@@ -422,13 +384,10 @@ class ResourceList implements Component, Focusable {
 			);
 			if (position) lines.push(theme.fg("dim", position));
 		}
-
 		return lines;
 	}
-
 	handleInput(data: string): void {
 		const kb = getKeybindings();
-
 		const next = listNavigationIndex(data, this.selectedChoice, this.choiceRows.length, this.pageRows, kb, "clamp");
 		if (next !== undefined) {
 			this.selectedChoice = next;
@@ -457,7 +416,6 @@ class ResourceList implements Component, Focusable {
 		this.searchInput.handleInput(data);
 		this.filterItems(this.searchInput.getValue());
 	}
-
 	private toggleResource(item: ResourceItem, enabled: boolean): void {
 		if (item.metadata.origin === "top-level") {
 			this.toggleTopLevelResource(item, enabled);
@@ -465,19 +423,16 @@ class ResourceList implements Component, Focusable {
 			this.togglePackageResource(item, enabled);
 		}
 	}
-
 	private toggleTopLevelResource(item: ResourceItem, enabled: boolean): void {
 		const scope = item.metadata.scope as "user" | "project";
 		const settings =
 			scope === "project" ? this.settingsManager.getProjectSettings() : this.settingsManager.getGlobalSettings();
-
 		const arrayKey = item.resourceType as "extensions" | "skills" | "prompts" | "themes";
 		const current = (settings[arrayKey] ?? []) as string[];
 
 		// Generate pattern for this resource
 		const pattern = this.getResourcePattern(item);
 		const updated = replaceResourceFilterPattern(current, pattern, enabled);
-
 		if (scope === "project") {
 			if (arrayKey === "extensions") {
 				this.settingsManager.setProjectExtensionPaths(updated);
@@ -500,20 +455,16 @@ class ResourceList implements Component, Focusable {
 			}
 		}
 	}
-
 	private togglePackageResource(item: ResourceItem, enabled: boolean): void {
 		const scope = item.metadata.scope as "user" | "project";
 		const settings =
 			scope === "project" ? this.settingsManager.getProjectSettings() : this.settingsManager.getGlobalSettings();
-
 		const packages = [...(settings.packages ?? [])] as PackageSource[];
 		const pkgIndex = packages.findIndex((pkg) => {
 			const source = typeof pkg === "string" ? pkg : pkg.source;
 			return source === item.metadata.source;
 		});
-
 		if (pkgIndex === -1) return;
-
 		let pkg = packages[pkgIndex];
 
 		// Convert string to object form if needed
@@ -529,7 +480,6 @@ class ResourceList implements Component, Focusable {
 		// Generate pattern relative to package root
 		const pattern = this.getPackageResourcePattern(item);
 		const updated = replaceResourceFilterPattern(current, pattern, enabled);
-
 		(pkg as Record<string, unknown>)[arrayKey] = updated.length > 0 ? updated : undefined;
 
 		// Clean up empty filter object
@@ -539,24 +489,20 @@ class ResourceList implements Component, Focusable {
 		if (!hasFilters) {
 			packages[pkgIndex] = (pkg as { source: string }).source;
 		}
-
 		if (scope === "project") {
 			this.settingsManager.setProjectPackages(packages);
 		} else {
 			this.settingsManager.setPackages(packages);
 		}
 	}
-
 	private getTopLevelBaseDir(scope: "user" | "project"): string {
 		return scope === "project" ? join(this.cwd, CONFIG_DIR_NAME) : this.agentDir;
 	}
-
 	private getResourcePattern(item: ResourceItem): string {
 		const scope = item.metadata.scope as "user" | "project";
 		const baseDir = item.metadata.baseDir ?? this.getTopLevelBaseDir(scope);
 		return relative(baseDir, item.path);
 	}
-
 	private getPackageResourcePattern(item: ResourceItem): string {
 		const baseDir = item.metadata.baseDir ?? dirname(item.path);
 		return relative(baseDir, item.path);
@@ -566,7 +512,6 @@ class ResourceList implements Component, Focusable {
 export class ConfigSelectorComponent extends Container implements Focusable {
 	private resourceList: ResourceList;
 	private readonly header = new ConfigSelectorHeader();
-
 	private _focused = false;
 	get focused(): boolean {
 		return this._focused;
@@ -575,7 +520,6 @@ export class ConfigSelectorComponent extends Container implements Focusable {
 		this._focused = value;
 		this.resourceList.focused = value;
 	}
-
 	constructor(
 		resolvedPaths: ResolvedPaths,
 		settingsManager: ConfigSelectorSettingsSource,
@@ -587,7 +531,6 @@ export class ConfigSelectorComponent extends Container implements Focusable {
 		terminalHeight?: number,
 	) {
 		super();
-
 		const groups = buildGroups(resolvedPaths);
 
 		// Add header
@@ -608,13 +551,11 @@ export class ConfigSelectorComponent extends Container implements Focusable {
 		this.addChild(new Spacer(1));
 		this.addChild(new DynamicBorder());
 	}
-
 	renderInViewport(width: number, height: number): string[] {
 		const rows = Math.max(1, Math.floor(height));
 		const header = rows >= 5 ? this.header.render(width).slice(0, rows >= 8 ? 2 : 1) : [];
 		return [...header, ...this.resourceList.render(width, rows - header.length)];
 	}
-
 	getResourceList(): ResourceList {
 		return this.resourceList;
 	}

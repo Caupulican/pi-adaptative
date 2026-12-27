@@ -1398,12 +1398,12 @@ describe("repo-tier base-directory rules and owner grants", () => {
 
 		for (const command of [
 			"X=/tmp/safe sh -c 'rm $X'",
-			"X=/tmp/safe; sh -c 'rm \"$X\"'",
-			'X=/tmp/safe; sh -c "rm \\$X"',
+			"export X=/tmp/safe; sh -c 'rm \"$X\"'",
+			'export X=/tmp/safe; sh -c "rm \\$X"',
 			"env X=/tmp/safe sh -c 'rm $X'",
 			"sh -c 'X=/tmp/safe; rm $X'",
 			`D=/tmp; D=${outPosix} env -C "$D" rm file`,
-			"X=/tmp/safe; git -c 'alias.d=!rm \"$X\"' d",
+			"export X=/tmp/safe; git -c 'alias.d=!rm \"$X\"' d",
 		]) {
 			expect(classify(command), command).toEqual([]);
 		}
@@ -1440,6 +1440,144 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			`shopt -s lastpipe; X=/tmp/safe; echo ${outPosix} | (read -r X); rm -f "$X"`,
 			`X=/tmp/safe; echo ${outPosix} | read -r X | cat; rm -f "$X"`,
 			`echo hi | (cd ${outPosix}); rm foo`,
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+	});
+
+	it("blocks Round 20 shell policy gaps (Findings #2, #5, #6, #7) without benign false positives", () => {
+		const repoCwd = process.cwd();
+		const outPosix = join(homedir(), "definitely-not-a-git-repo-tier1-test").replace(/\\/g, "/");
+		const classify = (command: string, effectiveCwd = repoCwd) =>
+			classifyTier1BoundaryOperations({
+				toolName: "bash",
+				args: { command },
+				cwd: effectiveCwd,
+				scopeCwd: effectiveCwd,
+				repoTier: "personal",
+			});
+		const classes = (command: string) => classify(command).map((op) => op.class);
+
+		// Finding #2: ANSI-C quoting, escaped single quotes, IFS splitting, unresolved args
+		for (const command of [
+			"bash -c $'echo ok; git push --force origin main'",
+			"bash -c $'echo \\'ok\\'; git push --force origin main'",
+			"bash -c $'git\\x20push\\t--\\146orce\\u0020origin\\U00000020main'",
+			"bash -c $'echo ok\\cJgit push --force origin main'",
+			"bash -c -- 'git push --force origin main'",
+			"bash -c -e 'git push --force origin main'",
+			"F='--force origin main'; git push $F",
+			"IFS=,; F='--force,origin,main'; git push $F",
+			"IFS=\"$UNKNOWN\"; F='--force,origin,main'; git push $F",
+			'git push "$UNKNOWN"',
+			"git push $UNKNOWN",
+			'nice git push "$UNKNOWN"',
+		]) {
+			expect(classes(command), command).toContain("git.publish");
+		}
+		for (const command of [
+			"bash -c $'echo \\z; git push --force'",
+			"bash -c $'git push\\0--force'",
+			'bash -c "$UNKNOWN"',
+			"bash -c $'echo unclosed",
+			"$CMD push --force origin main",
+			'git commit "$FLAG" -m x',
+			"git commit -m $MSG",
+			"git commit --message=$MSG",
+			"git -c user.name=$USER commit -m hi",
+			'git -c "$CFG" commit -m x',
+			'git -c core.hooksPath="$P" commit -m x',
+			'git -c alias.foo="$CMD" foo',
+		]) {
+			expect(classes(command), command).toContain("settings.authority");
+		}
+		for (const command of ["F='-rf /etc'; rm $F", "rm -$UNKNOWN", 'find "$DIR" -delete', 'find /etc "$ACT"']) {
+			expect(classes(command), command).toContain("destructive.fs");
+		}
+		for (const command of [
+			'echo "$UNKNOWN"',
+			'git commit -m "$MSG"',
+			'git commit --message="$MSG"',
+			'git -c user.name="$USER" commit -m "hi"',
+			"F='origin'; git push \"$F\" main",
+			'npm run "$SCRIPT"',
+			'find . -name "$PAT"',
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+
+		// Finding #5: Local unexported vars vs exported vars and untracked fallbacks
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+		const xFallback = "${X:-/home/me/data}";
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+		const xSafe = "${X:-/tmp/safe}";
+		for (const command of [
+			`unset X; X=/tmp/safe; sh -c 'rm -f "${xFallback}"'`,
+			`X=/tmp/safe; sh -c 'rm -f "${xFallback}"'`,
+			"X=/tmp/safe; sh -c 'rm -f \"$X\"'",
+			'X=/tmp/safe; sh -c "rm \\$X"',
+			"X=/tmp/safe; git -c 'alias.d=!rm \"$X\"' d",
+			`export X=/tmp/safe; export -n X; sh -c 'rm -f "${xFallback}"'`,
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'rm -f "${HOME:-/tmp/safe}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'rm -f "${UNTRACKED_VAR:-/tmp/safe}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'f=$(mktemp -p "${HOME:-/tmp}" probe.XXXXXX); rm -f "$f"',
+			`set -a; if true; then set +a; fi; X=/tmp/safe; sh -c 'rm -f "${xFallback}"'`,
+			`unset X; if true; then export X=/etc/passwd; fi; sh -c 'rm -f "${xSafe}"'`,
+			'declare -u X=/tmp/safe; rm -f "$X"',
+		]) {
+			expect(classes(command), command).toContain("destructive.fs");
+		}
+		for (const command of [
+			`export X=/tmp/safe; sh -c 'rm -f "${xFallback}"'`,
+			`export X; X=/tmp/safe; sh -c 'rm -f "${xFallback}"'`,
+			`X=/tmp/safe; export X; sh -c 'rm -f "${xFallback}"'`,
+			`set -a; X=/tmp/safe; sh -c 'rm -f "${xFallback}"'`,
+			`X=/tmp/safe sh -c 'rm -f "${xFallback}"'`,
+			`X=""; rm -f "${xSafe}"`,
+			`unset X; rm -f "${xSafe}"`,
+			'A=/tmp/safe; B="$A" sh -c \'rm -f "$B"\'',
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+
+		// Finding #6: Cross-prefix references and unresolved GIT_CONFIG_* hook bypasses
+		for (const command of [
+			"N=1; N=1 GIT_CONFIG_COUNT=$N GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
+			"N=1; N=2 GIT_CONFIG_COUNT=$N GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
+			"GIT_CONFIG_COUNT=$UNKNOWN GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
+			"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=$UNKNOWN GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
+			'GIT_CONFIG_PARAMETERS="$UNKNOWN" git commit -m x',
+			'git -c "$CFG" commit -m x',
+		]) {
+			expect(classes(command), command).toContain("settings.authority");
+		}
+		expect(
+			classify("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=Alice git commit -m x"),
+		).toEqual([]);
+
+		// Finding #7: In-process command/builtin wrapper peeling vs isolated wrappers
+		for (const command of [
+			`shopt -s lastpipe; X=/tmp/safe; echo ${outPosix} | command read -r X; rm -f "$X"`,
+			`shopt -s lastpipe; X=/tmp/safe; echo ${outPosix} | command -p read -r X; rm -f "$X"`,
+			`shopt -s lastpipe; X=/tmp/safe; echo ${outPosix} | command -- read -r X; rm -f "$X"`,
+			`shopt -s lastpipe; X=/tmp/safe; echo ${outPosix} | builtin read -r X; rm -f "$X"`,
+			`shopt -s lastpipe; X=/tmp/safe; echo ${outPosix} | builtin -- read -r X; rm -f "$X"`,
+			`shopt -s lastpipe; X=/tmp/safe; echo ${outPosix} | command builtin read -r X; rm -f "$X"`,
+			`echo hi | command cd ${outPosix}; rm foo`,
+			`X=${outPosix}; echo hi | builtin unset -v X; rm -f "\${X:-/tmp/safe}"`,
+		]) {
+			expect(classes(command), command).toContain("destructive.fs");
+		}
+		for (const command of [
+			'X=/tmp/safe; command -v read; rm -f "$X"',
+			'REPLY=/tmp/safe; command -v read; rm -f "$REPLY"',
+			'REPLY=/tmp/safe; command -pv read; rm -f "$REPLY"',
+			`X=/tmp/safe; echo ${outPosix} | env read -r X; rm -f "$X"`,
+			`X=/tmp/safe; echo ${outPosix} | nice read -r X; rm -f "$X"`,
+			`X=/tmp/safe; echo ${outPosix} | (command read -r X); rm -f "$X"`,
 		]) {
 			expect(classify(command), command).toEqual([]);
 		}

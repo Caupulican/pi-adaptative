@@ -3472,16 +3472,16 @@ describe("SDK public surface", () => {
 		{
 			const settingsManager = SettingsManager.inMemory({
 				resourceProfiles: {
-					all_tools: {
+					"all-tools": {
 						extensions: { allow: ["*"], block: ["pi-chat", "pi-collaboration"] },
 						tools: { allow: ["*"] },
 					},
-					block_one: {
+					"block-one": {
 						extensions: { allow: ["*"], block: ["pi-chat", "pi-collaboration"] },
 						tools: { allow: ["*"], block: ["ext_vis_tool", "ext_vis_cmd"] },
 					},
 				},
-				activeResourceProfiles: ["all_tools"],
+				activeResourceProfiles: ["all-tools"],
 			});
 			const loader = new DefaultResourceLoader({
 				cwd,
@@ -3547,7 +3547,7 @@ describe("SDK public surface", () => {
 				expect(cmdNames()).toContain("ext_vis_cmd");
 				expect(cmdNames()).toContain("ext_keep_cmd");
 
-				settingsManager.setActiveProfile("block_one", "global");
+				settingsManager.setActiveProfile("block-one", "global");
 				await session.reconcileLoadedExtensions();
 				expect(allToolNames()).not.toContain("ext_vis_tool");
 				expect(session.getActiveToolNames()).not.toContain("ext_vis_tool");
@@ -3556,7 +3556,7 @@ describe("SDK public surface", () => {
 				expect(session.getActiveToolNames()).toContain("ext_keep_tool");
 				expect(cmdNames()).toContain("ext_keep_cmd");
 
-				settingsManager.setActiveProfile("all_tools", "global");
+				settingsManager.setActiveProfile("all-tools", "global");
 				await session.reconcileLoadedExtensions();
 				expect(allToolNames()).toContain("ext_vis_tool");
 				expect(session.getActiveToolNames()).toContain("ext_vis_tool");
@@ -3873,9 +3873,10 @@ describe("SDK public surface", () => {
 		const authStorage = AuthStorage.inMemory();
 		const modelRegistry = ModelRegistry.inMemory(authStorage);
 
-		let phase: "old" | "candidate" = "old";
+		let phase: "old" | "failed-candidate" | "candidate" = "old";
 		let failOnReloadStart = false;
 		let externalScopeWriteDuringReload = false;
+		const failedCandidateDisposeAttempts: string[] = [];
 		const retiringScopeAttempts: string[] = [];
 		const loader = new DefaultResourceLoader({
 			cwd,
@@ -3915,6 +3916,15 @@ describe("SDK public surface", () => {
 						}
 					});
 					pi.onDispose(() => {
+						if (myPhase === "failed-candidate") {
+							try {
+								savedRegistry?.setProviderModelScope("scope-tx-p", []);
+								failedCandidateDisposeAttempts.push("dispose-succeeded");
+							} catch {
+								failedCandidateDisposeAttempts.push("dispose-rejected");
+							}
+							return;
+						}
 						if (myPhase !== "old") return;
 						try {
 							savedRegistry?.setProviderModelScope("scope-tx-p", []);
@@ -3943,6 +3953,7 @@ describe("SDK public surface", () => {
 			modelRegistry.setProviderModelScope("scope-tx-p", ["m1"]);
 
 			// Failed reload clearing scope restores prior ["m1"].
+			phase = "failed-candidate";
 			failOnReloadStart = true;
 			await expect(session.reload()).rejects.toThrow(/scope reload boom/);
 			expect(modelRegistry.getProviderModelScope("scope-tx-p")).toEqual(["m1"]);
@@ -3951,6 +3962,7 @@ describe("SDK public surface", () => {
 			externalScopeWriteDuringReload = true;
 			await expect(session.reload()).rejects.toThrow(/scope reload boom/);
 			expect(modelRegistry.getProviderModelScope("scope-tx-p")).toEqual(["m2"]);
+			expect(failedCandidateDisposeAttempts).toEqual(["dispose-rejected", "dispose-rejected"]);
 
 			// Retiring runner cannot clear verified scope during session_shutdown or onDispose.
 			failOnReloadStart = false;
@@ -4009,6 +4021,563 @@ describe("SDK public surface", () => {
 			expect(hits).toEqual(["Q", "Q", "P-base"]);
 		} finally {
 			registry.unregisterProviders(["f8-p", "f8-q"]);
+		}
+	});
+
+	it("replaces an occupied extension path atomically, rolling back failed candidates and retiring the previous generation", async () => {
+		const root = makeTempDir("pi-sdk-live-replace-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		const extFile = join(root, "live-ext.ts");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		const envRef = ["$SDK", "F3", "KEY"].join("_");
+		const hookKey = "__piSdkR19F3__";
+		const globals = globalThis as Record<string, unknown>;
+		interface GenRecord {
+			id: string;
+			pi: {
+				registerProvider: (name: string, cfg: unknown) => void;
+				unregisterProvider: (name: string) => void;
+				events: {
+					on: (ch: string, fn: (data: unknown) => void) => void;
+					emit: (ch: string, data: unknown) => void;
+				};
+			};
+			savedCtx?: { modelRegistry: ModelRegistry };
+			lifecycle: string[];
+		}
+		const state = { gens: [] as GenRecord[], eventHits: [] as string[] };
+		globals[hookKey] = state;
+
+		const writeGen = (id: string, sharedModel: string, ownProvider: string, ownModel: string, failStart: boolean) => {
+			const modelJson = (m: string) => JSON.stringify(testModelDef(m));
+			writeFileSync(
+				extFile,
+				`export default function (pi) {
+	const s = globalThis[${JSON.stringify(hookKey)}];
+	const rec = { id: ${JSON.stringify(id)}, pi, savedCtx: undefined, lifecycle: [] };
+	s.gens.push(rec);
+	pi.registerProvider("f3-shared-p", {
+		api: "openai-completions",
+		baseUrl: "http://127.0.0.1:9/${id}-shared",
+		apiKey: ${JSON.stringify(envRef)},
+		models: [${modelJson(sharedModel)}],
+	});
+	pi.registerProvider(${JSON.stringify(ownProvider)}, {
+		api: "openai-completions",
+		baseUrl: "http://127.0.0.1:9/${id}-own",
+		apiKey: ${JSON.stringify(envRef)},
+		models: [${modelJson(ownModel)}],
+	});
+	pi.events.on("r19:f3", () => s.eventHits.push(${JSON.stringify(id)}));
+	pi.on("session_start", (_event, ctx) => {
+		rec.savedCtx = ctx;
+		if (${JSON.stringify(failStart)}) throw new Error(${JSON.stringify(`${id} start boom`)});
+	});
+	pi.on("session_shutdown", () => rec.lifecycle.push(${JSON.stringify(`${id}:shutdown`)}));
+	pi.onDispose(() => rec.lifecycle.push(${JSON.stringify(`${id}:dispose`)}));
+}`,
+			);
+		};
+
+		const eventBus = createEventBus();
+		const settingsManager = SettingsManager.inMemory();
+		const authStorage = AuthStorage.inMemory();
+		const modelRegistry = ModelRegistry.inMemory(authStorage);
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			eventBus,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		await loader.reload();
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			settingsManager,
+			resourceLoader: loader,
+			authStorage,
+			modelRegistry,
+			sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+			executionLoopMode: "legacy_goal",
+			systemOneEnabled: false,
+		});
+		try {
+			await session.bindExtensions({ onError: () => {} });
+			writeGen("g1", "g1-shared-m", "f3-g1-only-p", "g1-only-m", false);
+			await session.loadExtensionLive(extFile);
+			const g1 = state.gens[0]!;
+			expect(modelRegistry.find("f3-shared-p", "g1-shared-m")?.id).toBe("g1-shared-m");
+			expect(modelRegistry.find("f3-g1-only-p", "g1-only-m")?.id).toBe("g1-only-m");
+			eventBus.emit("r19:f3", {});
+			expect(state.eventHits).toEqual(["g1"]);
+
+			// (a) Failing replacement rolls back modelRegistry, disposes candidate, and leaves Gen 1 alive.
+			writeGen("g2-fail", "g2-fail-shared-m", "f3-g2-fail-p", "g2-fail-m", true);
+			await expect(session.loadExtensionLive(extFile)).rejects.toThrow(/g2-fail start boom/);
+			const g2Fail = state.gens[1]!;
+			expect(g2Fail.lifecycle).toEqual(["g2-fail:dispose"]);
+			expect(g1.lifecycle).toEqual([]);
+			expect(modelRegistry.find("f3-shared-p", "g1-shared-m")?.id).toBe("g1-shared-m");
+			expect(modelRegistry.find("f3-g1-only-p", "g1-only-m")?.id).toBe("g1-only-m");
+			expect(modelRegistry.find("f3-shared-p", "g2-fail-shared-m")).toBeUndefined();
+			expect(modelRegistry.find("f3-g2-fail-p", "g2-fail-m")).toBeUndefined();
+			state.eventHits.length = 0;
+			eventBus.emit("r19:f3", {});
+			expect(state.eventHits).toEqual(["g1"]);
+
+			// (b) Valid replacement retires Gen 1, preserves Gen 2 providers, unsubscribes Gen 1 events, rejects stale writes.
+			writeGen("g2-ok", "g2-shared-m", "f3-g2-only-p", "g2-only-m", false);
+			await session.loadExtensionLive(extFile);
+			expect(g1.lifecycle).toEqual(["g1:shutdown", "g1:dispose"]);
+			expect(modelRegistry.find("f3-g1-only-p", "g1-only-m")).toBeUndefined();
+			expect(modelRegistry.find("f3-shared-p", "g1-shared-m")).toBeUndefined();
+			expect(modelRegistry.find("f3-shared-p", "g2-shared-m")?.id).toBe("g2-shared-m");
+			expect(modelRegistry.find("f3-g2-only-p", "g2-only-m")?.id).toBe("g2-only-m");
+			state.eventHits.length = 0;
+			eventBus.emit("r19:f3", {});
+			expect(state.eventHits).toEqual(["g2-ok"]);
+
+			const staleCfg = {
+				api: "openai-completions",
+				baseUrl: "http://127.0.0.1:9/stale",
+				apiKey: envRef,
+				models: [testModelDef("stale-m")],
+			};
+			expect(() => g1.pi.registerProvider("f3-shared-p", staleCfg)).toThrow(/no longer active/i);
+			expect(() => g1.pi.unregisterProvider("f3-shared-p")).toThrow(/no longer active/i);
+			expect(() => g1.pi.events.on("r19:f3", () => {})).toThrow(/no longer active/i);
+			expect(() => g1.pi.events.emit("r19:f3", {})).toThrow(/no longer active/i);
+			expect(() => g1.savedCtx!.modelRegistry.registerProvider("f3-shared-p", staleCfg)).toThrow(
+				/no longer active|inactive|owner/i,
+			);
+			expect(() => g1.savedCtx!.modelRegistry.unregisterProvider("f3-shared-p")).toThrow(
+				/no longer active|inactive|owner/i,
+			);
+			expect(() => g1.savedCtx!.modelRegistry.setProviderModelScope("f3-shared-p", [])).toThrow(
+				/no longer active|inactive|owner/i,
+			);
+			expect(modelRegistry.find("f3-shared-p", "g2-shared-m")?.id).toBe("g2-shared-m");
+			expect(modelRegistry.find("f3-g2-only-p", "g2-only-m")?.id).toBe("g2-only-m");
+
+			// Unloading Gen 2 removes its providers and leaves zero event callbacks.
+			await session.unloadExtensionLive(extFile);
+			expect(modelRegistry.find("f3-shared-p", "g2-shared-m")).toBeUndefined();
+			expect(modelRegistry.find("f3-g2-only-p", "g2-only-m")).toBeUndefined();
+			state.eventHits.length = 0;
+			eventBus.emit("r19:f3", {});
+			expect(state.eventHits).toEqual([]);
+		} finally {
+			delete globals[hookKey];
+			modelRegistry.unregisterProviders(["f3-shared-p", "f3-g1-only-p", "f3-g2-fail-p", "f3-g2-only-p"]);
+			await session.disposeAndWait();
+		}
+	});
+
+	it("keeps an explicit SDK toolProfileFilter enforced across reconcileLoadedExtensions, reload, and settings profile switches", async () => {
+		const root = makeTempDir("pi-sdk-explicit-tool-filter-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		const makeTool = (name: string) => ({
+			name,
+			label: name,
+			description: name,
+			parameters: { type: "object", properties: {} } as unknown as Parameters<
+				Parameters<NonNullable<DefaultResourceLoaderOptions["extensionFactories"]>[number]>[0]["registerTool"]
+			>[0]["parameters"],
+			async execute() {
+				return { content: [], details: {} };
+			},
+		});
+
+		// Part A: explicit block filter with no settings profile survives reconcileLoadedExtensions() and reload().
+		{
+			const settingsManager = SettingsManager.inMemory();
+			const loader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager,
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noContextFiles: true,
+				extensionFactories: [
+					(pi) => {
+						pi.registerTool(makeTool("ext_vis_tool"));
+						pi.registerTool(makeTool("ext_keep_tool"));
+					},
+				],
+			});
+			await loader.reload();
+			const authStorage = AuthStorage.inMemory();
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir,
+				settingsManager,
+				resourceLoader: loader,
+				authStorage,
+				modelRegistry: ModelRegistry.inMemory(authStorage),
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+				toolProfileFilter: { block: ["ext_vis_tool"] },
+				executionLoopMode: "legacy_goal",
+				systemOneEnabled: false,
+			});
+			try {
+				await session.bindExtensions({ onError: () => {} });
+				const names = () => session.getAllTools().map((t) => t.name);
+				expect(names()).not.toContain("ext_vis_tool");
+				expect(session.getActiveToolNames()).not.toContain("ext_vis_tool");
+				expect(names()).toContain("ext_keep_tool");
+
+				await session.reconcileLoadedExtensions();
+				expect(names()).not.toContain("ext_vis_tool");
+				expect(session.getActiveToolNames()).not.toContain("ext_vis_tool");
+				expect(names()).toContain("ext_keep_tool");
+
+				await session.reload();
+				expect(names()).not.toContain("ext_vis_tool");
+				expect(session.getActiveToolNames()).not.toContain("ext_vis_tool");
+				expect(names()).toContain("ext_keep_tool");
+			} finally {
+				await session.disposeAndWait();
+			}
+		}
+
+		// Part B: composes allow globs (conjunction) and block globs (union) across live settings profile switches.
+		{
+			const settingsManager = SettingsManager.inMemory({
+				resourceProfiles: {
+					"profile-a": {
+						extensions: { allow: ["*"], block: ["pi-chat", "pi-collaboration"] },
+						tools: { allow: ["*_tool"], block: ["ext_set_block_tool"] },
+					},
+					"profile-b": {
+						extensions: { allow: ["*"], block: ["pi-chat", "pi-collaboration"] },
+						tools: { allow: ["ext_keep_tool"] },
+					},
+				},
+				activeResourceProfiles: ["profile-a"],
+			});
+			const loader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager,
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noContextFiles: true,
+				extensionFactories: [
+					(pi) => {
+						for (const toolName of [
+							"ext_keep_tool",
+							"ext_keep_2_tool",
+							"ext_keep_x",
+							"other_tool",
+							"ext_sdk_block_tool",
+							"ext_set_block_tool",
+						]) {
+							pi.registerTool(makeTool(toolName));
+						}
+					},
+				],
+			});
+			await loader.reload();
+			const authStorage = AuthStorage.inMemory();
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir,
+				settingsManager,
+				resourceLoader: loader,
+				authStorage,
+				modelRegistry: ModelRegistry.inMemory(authStorage),
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+				toolProfileFilter: { allow: ["ext_*"], block: ["ext_sdk_block_tool"] },
+				executionLoopMode: "legacy_goal",
+				systemOneEnabled: false,
+			});
+			try {
+				await session.bindExtensions({ onError: () => {} });
+				const names = () => session.getAllTools().map((t) => t.name);
+				expect(names()).toContain("ext_keep_tool");
+				expect(names()).toContain("ext_keep_2_tool");
+				expect(names()).not.toContain("ext_keep_x");
+				expect(names()).not.toContain("other_tool");
+				expect(names()).not.toContain("ext_sdk_block_tool");
+				expect(names()).not.toContain("ext_set_block_tool");
+
+				settingsManager.setActiveProfile("profile-b", "global");
+				await session.reconcileLoadedExtensions();
+				expect(names()).toContain("ext_keep_tool");
+				expect(names()).not.toContain("ext_keep_2_tool");
+				expect(names()).not.toContain("ext_sdk_block_tool");
+
+				settingsManager.setActiveProfile("profile-a", "global");
+				await session.reconcileLoadedExtensions();
+				expect(names()).toContain("ext_keep_tool");
+				expect(names()).toContain("ext_keep_2_tool");
+				expect(names()).not.toContain("ext_keep_x");
+				expect(names()).not.toContain("other_tool");
+				expect(names()).not.toContain("ext_sdk_block_tool");
+				expect(names()).not.toContain("ext_set_block_tool");
+			} finally {
+				await session.disposeAndWait();
+			}
+		}
+	});
+
+	it("blocks outgoing extension provider and scope writes during AgentSessionRuntime.newSession shutdown and disposal", async () => {
+		const root = makeTempDir("pi-sdk-newsession-shutdown-guard-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		const extAFile = join(root, "ext-a.ts");
+		const extBFile = join(root, "ext-b.ts");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		const envRef = ["$SDK", "F8", "NEW", "KEY"].join("_");
+		const hookKey = "__piSdkR19F8__";
+		const globals = globalThis as Record<string, unknown>;
+		const shutdownOutcomes: string[] = [];
+		const disposeOutcomes: string[] = [];
+		globals[hookKey] = { shutdownOutcomes, disposeOutcomes };
+		const modelJson = (id: string) => JSON.stringify(testModelDef(id));
+		writeFileSync(
+			extAFile,
+			`export default function (pi) {
+	const rec = globalThis[${JSON.stringify(hookKey)}];
+	let savedCtx;
+	pi.registerProvider("ext-a-owned-p", {
+		api: "openai-completions",
+		baseUrl: "http://127.0.0.1:9/ext-a",
+		apiKey: ${JSON.stringify(envRef)},
+		models: [${modelJson("a1")}, ${modelJson("a2")}],
+	});
+	pi.on("session_start", (_event, ctx) => { savedCtx = ctx; });
+	const probe = (reg, out, rejectUnregLabel) => {
+		try { reg.setProviderModelScope("ext-a-owned-p", []); out.push("scope-succeeded"); } catch { out.push("scope-rejected"); }
+		try {
+			reg.registerProvider("ext-b-surviving-p", {
+				api: "openai-completions",
+				baseUrl: "http://127.0.0.1:9/bad-overwrite",
+				apiKey: ${JSON.stringify(envRef)},
+				models: [${modelJson("bad-m")}],
+			});
+			out.push("register-succeeded");
+		} catch { out.push("register-rejected"); }
+		try { reg.unregisterProvider("ext-a-owned-p"); out.push(rejectUnregLabel); } catch { out.push("unregister-rejected"); }
+	};
+	pi.on("session_shutdown", (_event, ctx) => probe(ctx.modelRegistry, rec.shutdownOutcomes, "unregister-noop"));
+	pi.onDispose(() => {
+		if (!savedCtx) { rec.disposeOutcomes.push("missing-ctx"); return; }
+		probe(savedCtx.modelRegistry, rec.disposeOutcomes, "unregister-succeeded");
+	});
+}`,
+		);
+		writeFileSync(
+			extBFile,
+			`export default function (pi) {
+	pi.registerProvider("ext-b-surviving-p", {
+		api: "openai-completions",
+		baseUrl: "http://127.0.0.1:9/ext-b",
+		apiKey: ${JSON.stringify(envRef)},
+		models: [${modelJson("b1")}, ${modelJson("b2")}],
+	});
+}`,
+		);
+
+		const authStorage = AuthStorage.inMemory();
+		const modelRegistry = ModelRegistry.inMemory(authStorage);
+		const settingsManager = SettingsManager.inMemory();
+		let includeExtA = true;
+		const runtime = await createAgentSessionRuntime(
+			async ({ cwd: nextCwd, agentDir: nextAgentDir, sessionStartEvent }) => {
+				const services = await createAgentSessionServices({
+					cwd: nextCwd,
+					agentDir: nextAgentDir,
+					authStorage,
+					settingsManager,
+					modelRegistry,
+					resourceLoaderOptions: {
+						noExtensions: true,
+						noSkills: true,
+						noPromptTemplates: true,
+						noThemes: true,
+						noContextFiles: true,
+						additionalExtensionPaths: includeExtA ? [extAFile, extBFile] : [extBFile],
+					},
+				});
+				return prepareAgentSessionRuntime({
+					activate: async (sessionManager) => {
+						const activated = await createAgentSessionFromServices({
+							services,
+							sessionManager,
+							sessionStartEvent,
+						});
+						return { ...activated, services, diagnostics: [] };
+					},
+					dispose: () => services.resourceLoader.dispose?.(),
+				});
+			},
+			{
+				cwd,
+				agentDir,
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+			},
+		);
+		try {
+			await runtime.session.bindExtensions({
+				onError: () => {},
+				commandContextActions: headlessCommandActions(runtime, () => runtime.session),
+			});
+			modelRegistry.setProviderModelScope("ext-a-owned-p", ["a1"]);
+			modelRegistry.setProviderModelScope("ext-b-surviving-p", ["b1"]);
+
+			includeExtA = false;
+			await runtime.newSession();
+			expect(shutdownOutcomes).toEqual(["scope-rejected", "register-rejected", "unregister-noop"]);
+			expect(disposeOutcomes).toEqual(["scope-rejected", "register-rejected", "unregister-rejected"]);
+			expect(modelRegistry.find("ext-a-owned-p", "a1")?.id).toBe("a1");
+			expect(modelRegistry.find("ext-b-surviving-p", "b1")?.id).toBe("b1");
+			expect(modelRegistry.getProviderModelScope("ext-a-owned-p")).toEqual(["a1"]);
+			expect(modelRegistry.getProviderModelScope("ext-b-surviving-p")).toEqual(["b1"]);
+		} finally {
+			delete globals[hookKey];
+			modelRegistry.setProviderModelScope("ext-a-owned-p", undefined);
+			modelRegistry.setProviderModelScope("ext-b-surviving-p", undefined);
+			modelRegistry.unregisterProviders(["ext-a-owned-p", "ext-b-surviving-p"]);
+			await runtime.dispose();
+		}
+	});
+
+	it("rejects denied reloadExtension requests, clears the tentative grant, and puts RuntimeUpdateController in repairing", async () => {
+		const root = makeTempDir("pi-sdk-reload-ext-denied-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		const projectExtDir = join(cwd, ".pi", "extensions");
+		const projectFile = join(projectExtDir, "proj-denied.ts");
+		mkdirSync(projectExtDir, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		writeFileSync(
+			projectFile,
+			`export default function (pi) { pi.registerTool({ name: "proj_denied_tool", label: "D", description: "D", parameters: { type: "object", properties: {} }, async execute() { return { content: [], details: {} }; } }); }`,
+		);
+
+		// Subcase A: projectContextFiles: "off" denies reloadExtension, clears grant, and moves RuntimeUpdateController to repairing.
+		{
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ projectContextFiles: "off" }));
+			const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+			const loader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager,
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noContextFiles: true,
+			});
+			await loader.reload();
+			const authStorage = AuthStorage.inMemory();
+			const sessionManager = SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd);
+			const { session, getExtensionRunner } = await createAgentSession({
+				cwd,
+				agentDir,
+				settingsManager,
+				resourceLoader: loader,
+				authStorage,
+				modelRegistry: ModelRegistry.inMemory(authStorage),
+				sessionManager,
+				executionLoopMode: "legacy_goal",
+				systemOneEnabled: false,
+			});
+			try {
+				await session.bindExtensions({ onError: () => {} });
+				const updateController = new RuntimeUpdateController({
+					sessionManager,
+					getMessages: () => [],
+					reload: async (extensionPath) => {
+						if (!extensionPath) throw new Error("Missing extensionPath");
+						await session.reloadExtension(extensionPath);
+					},
+					appendNotice: async () => {},
+					ownsProcessSingletons: () => true,
+				});
+				const tool = updateController.createTool();
+				await tool.execute(
+					"r19-f9-upd",
+					{ action: "reload", verificationTool: "proj_denied_tool", extensionPath: projectFile },
+					undefined,
+					undefined,
+					getExtensionRunner().createContext(),
+				);
+				expect(await updateController.settle()).toBe("continue");
+				expect(updateController.getState()?.status).toBe("repairing");
+				expect(loader.getExtensions().extensions.flatMap((ext) => [...ext.tools.keys()])).not.toContain(
+					"proj_denied_tool",
+				);
+
+				// Enabling project instructions later must not import the rejected path via a stale grant.
+				settingsManager.setProjectContextFiles("on-demand", "global");
+				await session.reconcileLoadedExtensions();
+				expect(loader.getExtensions().extensions.flatMap((ext) => [...ext.tools.keys()])).not.toContain(
+					"proj_denied_tool",
+				);
+			} finally {
+				await session.disposeAndWait();
+			}
+		}
+
+		// Subcase B: projectTrusted: false denies reloadExtension and clears the tentative grant.
+		{
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ projectContextFiles: "on-demand" }));
+			const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
+			const loader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager,
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noContextFiles: true,
+			});
+			await loader.reload();
+			const authStorage = AuthStorage.inMemory();
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir,
+				settingsManager,
+				resourceLoader: loader,
+				authStorage,
+				modelRegistry: ModelRegistry.inMemory(authStorage),
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+				executionLoopMode: "legacy_goal",
+				systemOneEnabled: false,
+			});
+			try {
+				await session.bindExtensions({ onError: () => {} });
+				await expect(session.reloadExtension(projectFile)).rejects.toThrow();
+				expect(loader.getExtensions().extensions.flatMap((ext) => [...ext.tools.keys()])).not.toContain(
+					"proj_denied_tool",
+				);
+
+				settingsManager.setProjectTrusted(true);
+				await session.reconcileLoadedExtensions();
+				expect(loader.getExtensions().extensions.flatMap((ext) => [...ext.tools.keys()])).not.toContain(
+					"proj_denied_tool",
+				);
+			} finally {
+				await session.disposeAndWait();
+			}
 		}
 	});
 });

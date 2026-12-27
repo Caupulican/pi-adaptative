@@ -1,3 +1,4 @@
+import { validateExactBranchPushTarget, validateExactTagPushTarget } from "../../kernel/delivery-intent.ts";
 import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import type { ExecutionCharter } from "../autonomy/execution-charter.ts";
 import { ObjectiveExecutionInterruptedError } from "./current-objective-execution.ts";
@@ -115,20 +116,33 @@ async function pushCandidate(
 	const frozen = charter.delivery.git.push;
 	if (!frozen)
 		return { state: "failed", error: unresolvedError(charter.delivery, "push") ?? "push_upstream_unavailable" };
+	const targetErr = validateExactBranchPushTarget(frozen);
+	if (targetErr) return { state: "failed", error: targetErr };
 	if (!git?.push) return { state: "failed", error: "Git push unavailable" };
 	if (!git.proveDelivery) return { state: "failed", error: "delivery_proof_unavailable" };
-	const target = { remote: frozen.remote, ref: frozen.ref, expectedSha: sha };
+	const target = {
+		remote: frozen.remote,
+		ref: frozen.ref,
+		expectedSha: sha,
+		...(frozen.endpoint !== undefined ? { endpoint: frozen.endpoint } : {}),
+	};
 	try {
 		assertDeliveryCurrent(input);
 		const pushed = await git.push(target, signal, input.beforeEffect);
 		if (!pushed?.ref) return { state: "failed", error: "Missing ref" };
-		if (pushed.ref !== frozen.ref || (pushed.remote !== undefined && pushed.remote !== frozen.remote))
+		if (
+			pushed.ref !== frozen.ref ||
+			(pushed.remote !== undefined && pushed.remote !== frozen.remote) ||
+			(frozen.endpoint !== undefined && pushed.endpoint !== frozen.endpoint)
+		)
 			return { state: "failed", error: "push_upstream_drift" };
+		const proofEndpoint = target.endpoint ?? pushed.endpoint;
+		const proofTarget = proofEndpoint !== undefined ? { ...target, endpoint: proofEndpoint } : target;
 		const observation = await git.proveDelivery(
-			{ candidateUntrackedPaths: input.candidateUntrackedPaths, push: target },
+			{ candidateUntrackedPaths: input.candidateUntrackedPaths, push: proofTarget },
 			signal,
 		);
-		return provePushReceipt(target, observation);
+		return provePushReceipt(proofTarget, observation);
 	} catch (error) {
 		return gitFailure(error, prior);
 	}
@@ -197,6 +211,12 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 		if (tag.push) {
 			try {
 				if (!tag.remote || !input.git.pushTag) throw new Error("tag_push_unavailable");
+				const tagTargetErr = validateExactTagPushTarget({
+					remote: tag.remote,
+					name: tag.name,
+					endpoint: tag.endpoint,
+				});
+				if (tagTargetErr) throw new Error(tagTargetErr);
 				assertDeliveryCurrent(input);
 				const expectedObjectSha = sideEffects.tag.detail.objectSha;
 				if (!expectedObjectSha) throw new Error("tag_object_missing");
@@ -206,17 +226,21 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 						name: tag.name,
 						expectedSha: targetSha,
 						expectedObjectSha,
+						...(tag.endpoint !== undefined ? { endpoint: tag.endpoint } : {}),
 					},
 					input.signal,
 					input.beforeEffect,
 				);
 				if (pushed?.tag !== tag.name || pushed.observedSha !== targetSha || pushed.remote !== tag.remote)
 					throw new Error("tag_push_sha_mismatch");
+				if (tag.endpoint !== undefined && pushed.endpoint !== tag.endpoint)
+					throw new Error("tag_push_upstream_drift");
 				if (pushed.observedObjectSha !== expectedObjectSha) throw new Error("tag_push_object_mismatch");
 				sideEffects.tag_push = {
 					state: "proven",
 					detail: {
 						remote: pushed.remote,
+						...(pushed.endpoint !== undefined ? { endpoint: pushed.endpoint } : {}),
 						tag: pushed.tag,
 						observedSha: pushed.observedSha,
 						observedObjectSha: pushed.observedObjectSha,

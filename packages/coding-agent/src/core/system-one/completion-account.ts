@@ -378,61 +378,19 @@ const UNQUOTED_PATH_TOKEN = /^[^\s"'`<>()[\]{},;:]+/;
 const HORIZONTAL_WS = /^[^\S\r\n\u2028\u2029]+/;
 const TRAILING_SENTENCE_PUNCT = /[.,;:!?]+$/;
 const HAS_FILE_EXTENSION = /\.[A-Za-z][A-Za-z0-9]{0,9}$/;
+const SUPPRESSION_VERBS = new Set(
+	(
+		"is are was were has have does do did suppresses suppress suppressed silences silence silenced " +
+		"ignores ignore ignored disables disable disabled bypasses bypass bypassed exempts exempt exempted " +
+		"skips skipped uses use adds add keeps keep mentions mention"
+	).split(" "),
+);
 const RELATIVE_STOP_WORDS = new Set([
-	"and",
-	"or",
-	"vs",
-	"via",
-	"with",
-	"from",
-	"for",
-	"in",
-	"on",
-	"at",
-	"to",
-	"by",
-	"of",
-	"as",
-	"is",
-	"are",
-	"was",
-	"were",
-	"has",
-	"have",
-	"does",
-	"do",
-	"did",
-	"not",
-	"no",
-	"but",
-	"that",
-	"which",
-	"because",
-	"when",
-	"while",
-	"if",
-	"then",
-	"into",
-	"onto",
-	"after",
-	"before",
-	"suppresses",
-	"suppress",
-	"silences",
-	"silence",
-	"ignores",
-	"ignore",
-	"uses",
-	"use",
-	"adds",
-	"add",
-	"keeps",
-	"keep",
-	"mentions",
-	"mention",
-	"a",
-	"an",
-	"the",
+	...SUPPRESSION_VERBS,
+	...(
+		"and or vs via with from for in on at to by of as not no but that which because when while if " +
+		"then into onto after before a an the"
+	).split(" "),
 ]);
 const RELATIVE_SEGMENT = /^(?:\.\.?|[A-Za-z0-9_.-]+)$/;
 
@@ -554,6 +512,7 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 			!HAS_FILE_EXTENSION.test(initialTrimmed)
 		) {
 			let cursor = start + initialRaw.length;
+			let pendingEnd: number | undefined;
 			for (let count = 0; count < 6; count++) {
 				const wsMatch = HORIZONTAL_WS.exec(target.slice(cursor));
 				if (!wsMatch) break;
@@ -564,13 +523,18 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 				if (nextRaw.startsWith("./") || nextRaw.startsWith("../")) break;
 				const nextTrimmed = nextRaw.replace(TRAILING_SENTENCE_PUNCT, "");
 				if (!nextTrimmed) break;
-				if (RELATIVE_STOP_WORDS.has(nextTrimmed.toLowerCase())) break;
+				const nextLower = nextTrimmed.toLowerCase();
+				if (RELATIVE_STOP_WORDS.has(nextLower)) {
+					if (pendingEnd !== undefined && SUPPRESSION_VERBS.has(nextLower)) end = pendingEnd;
+					break;
+				}
 				const tokEnd = nextStart + nextTrimmed.length;
 				if (HAS_FILE_EXTENSION.test(nextTrimmed)) {
 					end = tokEnd;
 					break;
 				}
 				if (nextTrimmed.length < nextRaw.length) break;
+				pendingEnd = tokEnd;
 				cursor = nextStart + nextRaw.length;
 			}
 		}

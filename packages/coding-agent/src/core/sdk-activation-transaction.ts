@@ -76,6 +76,7 @@ export class SdkActivationTransaction {
 	private savedActions: SavedRuntimeActions | undefined;
 	private savedPending: ExtensionRuntime["pendingProviderRegistrations"] | undefined;
 	private savedOwned: ExtensionRuntime["providerRegistrations"] | undefined;
+	private savedActiveOwners: ExtensionRuntime["activeGenerationOwners"] | undefined;
 
 	constructor(modelRegistry: ModelRegistry, settingsManager: SettingsManager, captureSettings: boolean) {
 		this.modelRegistry = modelRegistry;
@@ -92,6 +93,7 @@ export class SdkActivationTransaction {
 		this.savedActions = snapshotRuntimeActions(runtime);
 		this.savedPending = [...runtime.pendingProviderRegistrations];
 		this.savedOwned = new Map(runtime.providerRegistrations);
+		this.savedActiveOwners = runtime.activeGenerationOwners;
 	}
 
 	captureRetiringProviders(
@@ -209,6 +211,7 @@ export class SdkActivationTransaction {
 				} else if (this.extRuntime && this.savedPending && this.savedOwned) {
 					if (this.savedActions) restoreRuntimeActions(this.extRuntime, this.savedActions);
 					this.extRuntime.pendingProviderRegistrations = this.savedPending;
+					this.extRuntime.activeGenerationOwners = this.savedActiveOwners;
 					this.extRuntime.providerRegistrations.clear();
 					for (const [name, registration] of this.savedOwned) {
 						this.extRuntime.providerRegistrations.set(name, registration);

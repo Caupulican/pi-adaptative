@@ -26,11 +26,9 @@ export function verticalCursorMove(lines: number): string {
 export type KeyboardProtocolNegotiationSequence =
 	| { type: "kitty-flags"; flags: number }
 	| { type: "device-attributes" };
-
 type WindowsConsoleModeHelper = {
 	enableVirtualTerminalInput: () => boolean;
 };
-
 function isWindowsConsoleModeHelper(value: unknown): value is WindowsConsoleModeHelper {
 	if (typeof value !== "object" || value === null) return false;
 	return (
@@ -51,7 +49,6 @@ export function parseKeyboardProtocolNegotiationSequence(
 	}
 	return undefined;
 }
-
 function isKeyboardProtocolNegotiationSequencePrefix(sequence: string, allowBareEscapePrefix: boolean): boolean {
 	return (allowBareEscapePrefix && sequence === "\x1b") || sequence === "\x1b[" || /^\x1b\[\?[\d;]*$/.test(sequence);
 }
@@ -119,7 +116,6 @@ export interface Terminal {
 
 	// Progress indicator (OSC 9;4)
 	setProgress(active: boolean): void;
-
 	readonly inputOnly?: boolean;
 }
 
@@ -128,7 +124,6 @@ class TerminalInput {
 	private stream?: NodeJS.ReadStream;
 	private wasRaw = false;
 	private detach?: () => void;
-
 	resume(stream: NodeJS.ReadStream, raw: boolean): void {
 		this.stream = stream;
 		this.wasRaw = stream.isRaw || false;
@@ -136,7 +131,6 @@ class TerminalInput {
 		stream.setEncoding("utf8");
 		stream.resume();
 	}
-
 	listen(onSequence: (sequence: string) => void, onPaste = onSequence): void {
 		const stream = this.stream!;
 		const buffer = new StdinBuffer({ detectUnframedPaste: process.platform === "win32" });
@@ -150,7 +144,6 @@ class TerminalInput {
 		};
 		stream.on("data", read);
 	}
-
 	stop(afterDetach?: () => void): void {
 		this.detach?.();
 		this.detach = undefined;
@@ -170,20 +163,16 @@ export class InputOnlyTerminal implements Terminal {
 	readonly kittyProtocolActive = false;
 	private readonly input: NodeJS.ReadStream;
 	private readonly stdin = new TerminalInput();
-
 	constructor(input: NodeJS.ReadStream = process.stdin) {
 		this.input = input;
 	}
-
 	start(onInput: (data: string) => void, _onResize: () => void): void {
 		this.stdin.resume(this.input, this.input.isTTY);
 		this.stdin.listen(onInput);
 	}
-
 	stop(): void {
 		this.stdin.stop();
 	}
-
 	async drainInput(_maxMs?: number, _idleMs?: number): Promise<void> {}
 	write(_data: string): void {}
 	moveBy(_lines: number): void {}
@@ -201,24 +190,19 @@ export class InputOnlyTerminal implements Terminal {
  */
 export class ProcessTerminal implements Terminal {
 	private readonly viewportMode?: TerminalViewportMode;
-
 	constructor(options: { workbench?: boolean; mouse?: boolean } = {}) {
 		if (options.workbench)
 			this.viewportMode = new TerminalViewportMode((data) => this.write(data), { mouse: options.mouse });
 	}
-
 	get alternateScreen(): boolean {
 		return this.viewportMode !== undefined;
 	}
-
 	setMouseSuspended(suspended: boolean): void {
 		this.viewportMode?.setMouseSuspended(suspended);
 	}
-
 	setMouseTracking(enabled: boolean): void {
 		this.viewportMode?.setMouseTracking(enabled);
 	}
-
 	private readonly stdin = new TerminalInput();
 	private input?: { receive: (data: string) => void; drains: number };
 	private resizeHandler?: () => void;
@@ -233,20 +217,16 @@ export class ProcessTerminal implements Terminal {
 	private readonly writeCapture = process.env.PI_TUI_WRITE_LOG
 		? createTerminalCapture(process.env.PI_TUI_WRITE_LOG)
 		: undefined;
-
 	get kittyProtocolActive(): boolean {
 		return this._kittyProtocolActive;
 	}
-
 	private get inputHandler() {
 		return this.input?.drains === 0 ? this.input.receive : undefined;
 	}
-
 	start(onInput: (data: string) => void, onResize: () => void): void {
 		this.viewportMode?.enter();
 		this.input = { receive: onInput, drains: 0 };
 		this.resizeHandler = onResize;
-
 		this.stdin.resume(process.stdin, true);
 
 		// Enable bracketed paste mode - terminal will wrap pastes in \x1b[200~ ... \x1b[201~
@@ -274,7 +254,6 @@ export class ProcessTerminal implements Terminal {
 		);
 		this.queryAndEnableKittyProtocol();
 	}
-
 	private handleInputSequence(sequence: string): void {
 		const phase = this.keyboardResponse;
 		if (phase) {
@@ -318,7 +297,6 @@ export class ProcessTerminal implements Terminal {
 			this.enableModifyOtherKeys();
 		}, KITTY_KEYBOARD_PROTOCOL_FALLBACK_TIMEOUT_MS);
 	}
-
 	private handleKeyboardProtocolNegotiationSequence(
 		negotiationSequence: KeyboardProtocolNegotiationSequence | undefined,
 	): boolean {
@@ -334,7 +312,6 @@ export class ProcessTerminal implements Terminal {
 		if (negotiationSequence.type === "device-attributes") this.enableModifyOtherKeys();
 		return true;
 	}
-
 	private readKeyboardProtocolNegotiationSequence(
 		sequence: string,
 		allowBareEscapePrefix: boolean,
@@ -357,7 +334,6 @@ export class ProcessTerminal implements Terminal {
 			prefix = "";
 		}
 	}
-
 	private setKeyboardProtocolNegotiationBuffer(sequence: string): void {
 		if (this.keyboardProtocolBufferFlushTimer) {
 			clearTimeout(this.keyboardProtocolBufferFlushTimer);
@@ -365,14 +341,12 @@ export class ProcessTerminal implements Terminal {
 		}
 		this.keyboardProtocolNegotiationBuffer = sequence;
 	}
-
 	private flushKeyboardProtocolNegotiationBufferAsInput(): void {
 		if (!this.keyboardProtocolNegotiationBuffer) return;
 		const sequence = this.keyboardProtocolNegotiationBuffer;
 		this.setKeyboardProtocolNegotiationBuffer("");
 		this.forwardInputSequence(sequence);
 	}
-
 	private scheduleKeyboardProtocolNegotiationBufferFlush(): void {
 		if (!this.keyboardProtocolNegotiationBuffer || this.keyboardProtocolBufferFlushTimer) return;
 		this.keyboardProtocolBufferFlushTimer = setTimeout(() => {
@@ -380,7 +354,6 @@ export class ProcessTerminal implements Terminal {
 			this.flushKeyboardProtocolNegotiationBufferAsInput();
 		}, KEYBOARD_PROTOCOL_RESPONSE_FRAGMENT_TIMEOUT_MS);
 	}
-
 	private forwardInputSequence(sequence: string): void {
 		if (!this.inputHandler) return;
 		const isAppleTerminal = sequence === "\r" && isAppleTerminalSession();
@@ -391,13 +364,11 @@ export class ProcessTerminal implements Terminal {
 		);
 		this.inputHandler(input);
 	}
-
 	private enableModifyOtherKeys(): void {
 		if (this._kittyProtocolActive || this._modifyOtherKeysActive) return;
 		process.stdout.write("\x1b[>4;2m");
 		this._modifyOtherKeysActive = true;
 	}
-
 	private clearKeyboardProtocolFallbackTimer(): void {
 		if (!this.keyboardProtocolFallbackTimer) return;
 		clearTimeout(this.keyboardProtocolFallbackTimer);
@@ -428,23 +399,19 @@ export class ProcessTerminal implements Terminal {
 			// Native helper not available — Shift+Tab won't be distinguishable from Tab.
 		}
 	}
-
 	async drainInput(maxMs = 1000, idleMs = 50): Promise<void> {
 		this.disableKeyboardProtocols();
 
 		// A delayed drain can finish after stop and restart. It owns only the input it muted.
 		const input = this.input;
 		const stream = process.stdin;
-
 		let lastDataTime = Date.now();
 		const onData = () => {
 			lastDataTime = Date.now();
 		};
-
 		stream.on("data", onData);
 		if (input) input.drains++;
 		const endTime = Date.now() + maxMs;
-
 		try {
 			while (true) {
 				const now = Date.now();
@@ -458,7 +425,6 @@ export class ProcessTerminal implements Terminal {
 			if (input) input.drains--;
 		}
 	}
-
 	private disableKeyboardProtocols(): void {
 		const shouldDisableKittyProtocol =
 			this.keyboardProtocolPushed || this._kittyProtocolActive || this.keyboardResponse === "pending";
@@ -479,7 +445,6 @@ export class ProcessTerminal implements Terminal {
 			this._modifyOtherKeysActive = false;
 		}
 	}
-
 	stop(): void {
 		if (this.clearProgressInterval()) {
 			process.stdout.write(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
@@ -487,10 +452,8 @@ export class ProcessTerminal implements Terminal {
 
 		// Disable bracketed paste mode
 		process.stdout.write("\x1b[?2004l");
-
 		this.disableKeyboardProtocols();
 		this.viewportMode?.leave();
-
 		this.stdin.stop(() => {
 			this.input = undefined;
 			if (this.resizeHandler) {
@@ -499,50 +462,39 @@ export class ProcessTerminal implements Terminal {
 			}
 		});
 	}
-
 	write(data: string): void {
 		process.stdout.write(data);
 		this.writeCapture?.write(data);
 	}
-
 	get columns(): number {
 		return process.stdout.columns || Number(process.env.COLUMNS) || 80;
 	}
-
 	get rows(): number {
 		return process.stdout.rows || Number(process.env.LINES) || 24;
 	}
-
 	moveBy(lines: number): void {
 		const move = verticalCursorMove(lines);
 		if (move) process.stdout.write(move);
 	}
-
 	hideCursor(): void {
 		process.stdout.write("\x1b[?25l");
 	}
-
 	showCursor(): void {
 		process.stdout.write("\x1b[?25h");
 	}
-
 	clearLine(): void {
 		process.stdout.write("\x1b[K");
 	}
-
 	clearFromCursor(): void {
 		process.stdout.write("\x1b[J");
 	}
-
 	clearScreen(): void {
 		process.stdout.write("\x1b[2J\x1b[H"); // Clear screen and move to home (1,1)
 	}
-
 	setTitle(title: string): void {
 		// OSC 0;title BEL - set terminal window title
 		process.stdout.write(`\x1b]0;${title}\x07`);
 	}
-
 	setProgress(active: boolean): void {
 		if (!process.stdout.isTTY) {
 			this.clearProgressInterval();
@@ -563,7 +515,6 @@ export class ProcessTerminal implements Terminal {
 			process.stdout.write(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
 		}
 	}
-
 	private clearProgressInterval(): boolean {
 		if (!this.progressInterval) return false;
 		clearInterval(this.progressInterval);

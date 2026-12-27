@@ -38,10 +38,8 @@ import type { EditorOverlayHost } from "./editor-overlay-host.ts";
 function isUnknownModel(model: Model<any> | undefined): boolean {
 	return !!model && model.provider === "unknown" && model.id === "unknown" && model.api === "unknown";
 }
-
 const LOGIN_CANCELLATION_MESSAGES = ["Login cancelled"] as const;
 const BEDROCK_CANCELLATION_MESSAGES = ["Login cancelled", "AWS SSO login was cancelled"] as const;
-
 const BUILT_IN_MODEL_PROVIDERS = new Set<string>(getProviders());
 
 /** The value behind the label a selector returned, so the words on screen never decide the branch the code takes. */
@@ -97,11 +95,9 @@ export class AuthDialogsController {
 	private activeLoginDialogOnUnmount: (() => void) | undefined;
 	private suppressActiveLoginDialogUnmount = false;
 	private activeOAuthSelectorCancel: (() => void) | undefined;
-
 	constructor(deps: AuthDialogsControllerDeps) {
 		this.deps = deps;
 	}
-
 	private get session(): AgentSession {
 		return this.deps.getSession();
 	}
@@ -114,7 +110,6 @@ export class AuthDialogsController {
 	private get ui(): AuthDialogsControllerUi {
 		return this.deps.ui;
 	}
-
 	cancelActiveDialog(): void {
 		this.authRevision++;
 		const cancelSelector = this.activeOAuthSelectorCancel;
@@ -122,7 +117,6 @@ export class AuthDialogsController {
 		cancelSelector?.();
 		if (this.activeLoginDialog) this.restoreEditorFromDialog(this.activeLoginDialog, "cancel");
 	}
-
 	private clearActiveDialog(dialog: LoginDialogComponent, outcome: "close" | "cancel"): boolean {
 		if (this.activeLoginDialog !== dialog) return false;
 		this.activeLoginDialog = undefined;
@@ -132,7 +126,6 @@ export class AuthDialogsController {
 		else dialog.close();
 		return true;
 	}
-
 	private mountLoginDialog(dialog: LoginDialogComponent): void {
 		this.activeLoginDialog = dialog;
 		const onUnmount = () => {
@@ -145,25 +138,21 @@ export class AuthDialogsController {
 		this.activeLoginDialogOnUnmount = onUnmount;
 		this.ui.overlayHost.swap(dialog, { onUnmount });
 	}
-
 	private restoreEditorFromDialog(dialog: LoginDialogComponent, outcome: "close" | "cancel" = "close"): boolean {
 		if (!this.clearActiveDialog(dialog, outcome)) return false;
 		this.ui.overlayHost.swap(this.ui.getEditor());
 		return true;
 	}
-
 	private detachLoginDialogForSelector(dialog: LoginDialogComponent): void {
 		if (this.activeLoginDialog === dialog && this.activeLoginDialogOnUnmount) {
 			this.suppressActiveLoginDialogUnmount = true;
 		}
 	}
-
 	private remountLoginDialog(dialog: LoginDialogComponent): boolean {
 		if (this.activeLoginDialog !== dialog || !this.activeLoginDialogOnUnmount) return false;
 		this.ui.overlayHost.swap(dialog, { onUnmount: this.activeLoginDialogOnUnmount });
 		return true;
 	}
-
 	private async runMountedLoginDialog(
 		dialog: LoginDialogComponent,
 		authenticate: () => Promise<void> | Promise<boolean>,
@@ -192,7 +181,6 @@ export class AuthDialogsController {
 			this.reportSessionUpdateError(revision, error);
 		}
 	}
-
 	private reportSessionUpdateError(revision: number, error: unknown): void {
 		if (revision === this.authRevision)
 			this.ui.showError(
@@ -201,7 +189,6 @@ export class AuthDialogsController {
 				),
 			);
 	}
-
 	private getLoginProviderOptions(authType?: "oauth" | "api_key"): AuthSelectorProvider[] {
 		const authStorage = this.modelRegistry.authStorage;
 		const oauthProviders = authStorage.getOAuthProviders();
@@ -212,7 +199,6 @@ export class AuthDialogsController {
 			authType: "oauth",
 			loginLabel: provider.loginLabel,
 		}));
-
 		const modelProviders = new Set(this.modelRegistry.getAll().map((model) => model.provider));
 		for (const providerId of modelProviders) {
 			if (!isApiKeyLoginProvider(providerId, oauthProviderIds)) {
@@ -227,11 +213,9 @@ export class AuthDialogsController {
 		if (!options.some((option) => option.id === TYPESAFE_PROVIDER)) {
 			options.push({ id: TYPESAFE_PROVIDER, name: "TypeSafe (System One)", authType: "api_key" });
 		}
-
 		const filteredOptions = authType ? options.filter((option) => option.authType === authType) : options;
 		return filteredOptions.sort((a, b) => a.name.localeCompare(b.name));
 	}
-
 	private getLogoutProviderOptions(): AuthSelectorProvider[] {
 		const options = this.modelRegistry.authStorage.listForRemoval().map((option) => ({
 			...option,
@@ -239,7 +223,6 @@ export class AuthDialogsController {
 		}));
 		return options.sort((a, b) => a.name.localeCompare(b.name));
 	}
-
 	private resolveAuthProviderOption(
 		providerReference: string,
 		providerOptions: AuthSelectorProvider[],
@@ -255,7 +238,6 @@ export class AuthDialogsController {
 		}
 		return undefined;
 	}
-
 	private async startProviderLogin(providerOption: AuthSelectorProvider): Promise<void> {
 		if (providerOption.authType === "oauth") {
 			await this.showLoginDialog(providerOption.id, providerOption.name);
@@ -265,7 +247,6 @@ export class AuthDialogsController {
 			await this.showApiKeyLoginDialog(providerOption.id, providerOption.name);
 		}
 	}
-
 	private async logoutProvider(providerOption: AuthSelectorProvider): Promise<void> {
 		const revision = this.authRevision;
 		const text = interfaceText().dialogs.authDialogs;
@@ -294,7 +275,6 @@ export class AuthDialogsController {
 			this.reportSessionUpdateError(revision, error);
 		}
 	}
-
 	private showLoginAuthTypeSelector(): void {
 		const text = interfaceText().dialogs.authDialogs;
 		// The method's own id decides the flow; the label is only what the selector hands back.
@@ -319,7 +299,6 @@ export class AuthDialogsController {
 			return { component: selector, focus: selector };
 		});
 	}
-
 	private showLoginProviderSelector(authType: "oauth" | "api_key"): void {
 		const providerOptions = this.getLoginProviderOptions(authType);
 		if (providerOptions.length === 0) {
@@ -327,7 +306,6 @@ export class AuthDialogsController {
 			this.ui.showStatus(authType === "oauth" ? text.noSubscriptionProviders : text.noApiKeyProviders);
 			return;
 		}
-
 		this.showProviderSelector(
 			"login",
 			providerOptions,
@@ -335,7 +313,6 @@ export class AuthDialogsController {
 			() => this.showLoginAuthTypeSelector(),
 		);
 	}
-
 	private showProviderSelector(
 		mode: "login" | "logout",
 		providerOptions: AuthSelectorProvider[],
@@ -367,7 +344,6 @@ export class AuthDialogsController {
 			return { component: selector, focus: selector };
 		});
 	}
-
 	async showOAuthSelector(mode: "login" | "logout", providerReference?: string): Promise<void> {
 		this.cancelActiveDialog();
 		if (mode === "login") {
@@ -384,13 +360,11 @@ export class AuthDialogsController {
 			this.showLoginAuthTypeSelector();
 			return;
 		}
-
 		const providerOptions = this.getLogoutProviderOptions();
 		if (providerOptions.length === 0) {
 			this.ui.showStatus(interfaceText().dialogs.authDialogs.noStoredCredentials);
 			return;
 		}
-
 		if (providerReference) {
 			const providerOption = this.resolveAuthProviderOption(providerReference, providerOptions);
 			if (!providerOption) {
@@ -400,7 +374,6 @@ export class AuthDialogsController {
 			await this.logoutProvider(providerOption);
 			return;
 		}
-
 		this.showProviderSelector(
 			mode,
 			providerOptions,
@@ -408,7 +381,6 @@ export class AuthDialogsController {
 			() => this.ui.requestRender(),
 		);
 	}
-
 	private async completeProviderAuthentication(
 		providerId: string,
 		providerName: string,
@@ -425,9 +397,7 @@ export class AuthDialogsController {
 			this.ui.showStatus(text.typesafeStatus);
 			return;
 		}
-
 		const actionLabel = authType === "oauth" ? text.loggedIn(providerName) : text.apiKeySaved(providerName);
-
 		let selectedModel: Model<any> | undefined;
 		let selectionError: string | undefined;
 		if (persisted && isUnknownModel(previousModel) && isUnknownModel(this.session.model)) {
@@ -450,7 +420,6 @@ export class AuthDialogsController {
 				}
 			}
 		}
-
 		await this.ui.updateAvailableProviderCount();
 		if (revision !== this.authRevision) return;
 		this.ui.invalidateFooter();
@@ -469,7 +438,6 @@ export class AuthDialogsController {
 			}
 		}
 	}
-
 	private showBedrockSetupDialog(providerId: string, providerName: string): void {
 		const text = interfaceText().dialogs.authDialogs;
 		const configuredProfile = this.getConfiguredBedrockProfile();
@@ -497,11 +465,9 @@ export class AuthDialogsController {
 			return { component: selector, focus: selector };
 		});
 	}
-
 	private getConfiguredBedrockProfile(): string | undefined {
 		return process.env.AWS_PROFILE?.trim() || this.settingsManager.getBedrockScopeSettings()?.profile;
 	}
-
 	private getConfiguredBedrockRegion(): string {
 		return (
 			process.env.AWS_REGION?.trim() ||
@@ -510,7 +476,6 @@ export class AuthDialogsController {
 			"us-east-1"
 		);
 	}
-
 	private async verifyAndActivateBedrockScope(
 		request: BedrockScopeVerificationRequest,
 	): Promise<Awaited<ReturnType<typeof verifyBedrockScope>>> {
@@ -518,7 +483,6 @@ export class AuthDialogsController {
 		activateVerifiedBedrockScope(this.settingsManager, this.modelRegistry, scope);
 		return scope;
 	}
-
 	private async completeBedrockSetup(
 		scope: Awaited<ReturnType<typeof verifyBedrockScope>>,
 		message: string,
@@ -546,7 +510,6 @@ export class AuthDialogsController {
 		this.mountLoginDialog(dialog);
 		return dialog;
 	}
-
 	private async showBedrockCredentialInfoDialog(providerId: string, providerName: string): Promise<void> {
 		this.cancelActiveDialog();
 		const text = interfaceText().dialogs.authDialogs;
@@ -580,7 +543,6 @@ export class AuthDialogsController {
 			BEDROCK_CANCELLATION_MESSAGES,
 		);
 	}
-
 	private async showBedrockSsoDialog(providerId: string, providerName: string): Promise<void> {
 		this.cancelActiveDialog();
 		const text = interfaceText().dialogs.authDialogs;
@@ -596,7 +558,6 @@ export class AuthDialogsController {
 				if (!profile) throw new Error(text.profileEmpty);
 				const region = (await dialog.showPrompt(text.regionPrompt, this.getConfiguredBedrockRegion())).trim();
 				if (!region) throw new Error(text.regionEmpty);
-
 				if (configuredProfile) {
 					dialog.showInfo([
 						theme.fg("text", text.usingProfile(profile)),
@@ -622,7 +583,6 @@ export class AuthDialogsController {
 			BEDROCK_CANCELLATION_MESSAGES,
 		);
 	}
-
 	private openProviderLoginDialog(providerId: string, providerName: string): LoginDialogComponent {
 		this.cancelActiveDialog();
 		// The mounted authentication operation owns completion and editor restoration.
@@ -630,7 +590,6 @@ export class AuthDialogsController {
 		this.mountLoginDialog(dialog);
 		return dialog;
 	}
-
 	private async showApiKeyLoginDialog(providerId: string, providerName: string): Promise<void> {
 		const dialog = this.openProviderLoginDialog(providerId, providerName);
 		const previousModel = this.session.model;
@@ -647,7 +606,6 @@ export class AuthDialogsController {
 			text.saveApiKeyFailed(providerName),
 		);
 	}
-
 	private showOAuthLoginSelect(dialog: LoginDialogComponent, prompt: OAuthSelectPrompt): Promise<string | undefined> {
 		this.activeOAuthSelectorCancel?.();
 		return new Promise((resolve) => {
@@ -678,7 +636,6 @@ export class AuthDialogsController {
 			this.ui.overlayHost.swap(selector, { onUnmount: () => finish(undefined, false) });
 		});
 	}
-
 	private async showLoginDialog(providerId: string, providerName: string): Promise<void> {
 		const dialog = this.openProviderLoginDialog(providerId, providerName);
 		const previousModel = this.session.model;

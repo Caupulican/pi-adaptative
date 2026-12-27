@@ -77,7 +77,6 @@ export interface ActivityLaneProjection {
 	active: ActivityLaneItem[];
 	terminal: ActivityLaneItem[];
 }
-
 const DEFAULT_TERMINAL_HOLD_MS = 2_000;
 const ELAPSED_TICK_MS = 1_000;
 /**
@@ -115,7 +114,6 @@ export function backgroundToolActivityId(taskId: string): string {
 export function isBackgroundToolActivityItem(item: Pick<ActivityLaneItem, "id" | "kind">): boolean {
 	return item.kind === "tool" && item.id.startsWith(BACKGROUND_TOOL_ACTIVITY_ID_PREFIX);
 }
-
 const STATUS_COLORS: Record<ActivityLaneStatus, ThemeColor> = {
 	active: "muted",
 	waiting: "warning",
@@ -124,7 +122,6 @@ const STATUS_COLORS: Record<ActivityLaneStatus, ThemeColor> = {
 	failure: "error",
 	neutral: "muted",
 };
-
 function taskLabel(step: TaskStep, state: TaskStepsState): string {
 	const total = state.steps.length + state.archive.completed + state.archive.cancelled;
 	const activeIndex = state.steps.findIndex((candidate) => candidate.id === step.id);
@@ -136,7 +133,6 @@ function taskLabel(step: TaskStep, state: TaskStepsState): string {
 	const content = step.status === "in_progress" ? (step.activeForm ?? step.content) : step.content;
 	return singleLinePreview(`${prefix} ${position}/${total} · ${content}`, MAX_ACTIVITY_LABEL_LENGTH);
 }
-
 function projectTaskState(state: TaskStepsState | undefined): ActivityLaneProjection {
 	if (!state) return { active: [], terminal: [] };
 	const inProgress = state.steps.find((step) => step.status === "in_progress");
@@ -191,7 +187,6 @@ function projectPlanState(plans: readonly PlanView[] | undefined): ActivityLaneP
 		terminal: [],
 	};
 }
-
 function projectGoalState(state: GoalState | undefined): ActivityLaneProjection {
 	if (!state) return { active: [], terminal: [] };
 	const rounds = state.continuationTurnsUsed ?? 0;
@@ -228,7 +223,6 @@ function projectGoalState(state: GoalState | undefined): ActivityLaneProjection 
 		],
 	};
 }
-
 function projectLaneRecords(records: readonly LaneRecord[]): ActivityLaneProjection {
 	const workers = records.filter((record) => record.type === "worker" || record.type === "managed-worker");
 	const active = workers
@@ -286,18 +280,15 @@ const SECONDARY_TEXT_MAX = 80;
 const AGGREGATE_GROUP_MAX = 3;
 const PLAN_TEXT_MIN = 24;
 const SLOT_GAP_WIDTH = 2;
-
 function isTerminalStatus(status: ActivityLaneStatus): boolean {
 	return status === "success" || status === "warning" || status === "failure" || status === "neutral";
 }
-
 interface AggregateGroup {
 	tag: string;
 	count: number;
 	waiting: boolean;
 	kind?: ActivityLaneKind;
 }
-
 interface LaneSlots {
 	turn: ActivityLaneItem | undefined;
 	overlay: ActivityLaneItem | undefined;
@@ -310,7 +301,6 @@ interface LaneSlots {
 	queue: ActivityLaneItem | undefined;
 	event: ActivityLaneItem | undefined;
 }
-
 function normalizeActivityTag(tag: string | undefined, fallback: "tool" | "worker"): string {
 	const normalized = (tag ?? fallback)
 		.replace(/[_\s-]+/g, " ")
@@ -318,7 +308,6 @@ function normalizeActivityTag(tag: string | undefined, fallback: "tool" | "worke
 		.toLowerCase();
 	return normalized || fallback;
 }
-
 function classifySlots(items: readonly ActivityLaneItem[]): LaneSlots {
 	let turn: ActivityLaneItem | undefined;
 	let overlay: ActivityLaneItem | undefined;
@@ -330,7 +319,6 @@ function classifySlots(items: readonly ActivityLaneItem[]): LaneSlots {
 	const groups = new Map<string, AggregateGroup>();
 	const running: ActivityLaneItem[] = [];
 	const inputCalls = new Set(items.filter((item) => item.phase === "input").map((item) => `tool:${item.toolCallId}`));
-
 	for (const item of items) {
 		if (isTerminalStatus(item.status)) {
 			event = item; // last one wins: transients are ordered oldest-first
@@ -368,7 +356,6 @@ function classifySlots(items: readonly ActivityLaneItem[]): LaneSlots {
 				break;
 		}
 	}
-
 	return {
 		turn,
 		overlay,
@@ -388,7 +375,6 @@ function hasAnimatedActivity(slots: LaneSlots): boolean {
 	const primary = slots.overlay ?? (!slots.turn ? slots.externalWait : undefined) ?? slots.turn;
 	return primary !== undefined && isActivityRunning(primary.status);
 }
-
 function oldestTimedItem(items: readonly ActivityLaneItem[]): ActivityLaneItem | undefined {
 	const active = items.filter((item) => isActivityRunning(item.status));
 	const candidates = active.length ? active : items;
@@ -409,7 +395,6 @@ function oldestTimedItem(items: readonly ActivityLaneItem[]): ActivityLaneItem |
 				: "oldest",
 	};
 }
-
 function resolveDisplayClock(
 	item: Omit<ActivityLaneItem, "status">,
 	now: number,
@@ -453,7 +438,6 @@ function resolveDisplayClock(
 	}
 	return {};
 }
-
 function sameActivityItem(a: ActivityLaneItem | undefined, b: ActivityLaneItem): boolean {
 	return (
 		a !== undefined &&
@@ -477,7 +461,6 @@ function sameActivityItem(a: ActivityLaneItem | undefined, b: ActivityLaneItem):
 		a.timingRole === b.timingRole
 	);
 }
-
 function renderConcurrency(theme: Theme, groups: readonly AggregateGroup[]): string {
 	const parts: string[] = [];
 	const shown = groups.slice(0, AGGREGATE_GROUP_MAX);
@@ -497,10 +480,8 @@ export interface ActivityStatusRow {
 	readonly awaitingInput?: boolean;
 	render(width: number): string;
 }
-
 type ActivityIndicator = (width: number) => readonly string[];
 type ActivityWork = Pick<SessionWorkState, "phase" | "foregroundBusy">;
-
 function queueChoices({ queue: item, overlay }: LaneSlots, foregroundBusy: boolean) {
 	if (!item?.queueControls) return undefined;
 	const { count, send: submit, edit } = item.queueControls(foregroundBusy);
@@ -519,7 +500,6 @@ function queueChoices({ queue: item, overlay }: LaneSlots, foregroundBusy: boole
 		fit: (width: number) => choices.find((text) => visibleWidth(text) <= width) ?? "",
 	};
 }
-
 function activityStatusRow(
 	theme: Theme,
 	items: readonly ActivityLaneItem[],
@@ -581,7 +561,6 @@ function activityStatusRow(
 			renderActivityLaneLine(theme, slots, width, now, animate, indicator, queue, subjectMinimum, work),
 	};
 }
-
 function renderActivityLaneLine(
 	theme: Theme,
 	slots: LaneSlots,
@@ -745,7 +724,6 @@ function renderActivityLaneLine(
 					truncateToWidth(slots.event.label + elapsed(slots.event), EVENT_TEXT_MAX, "…"),
 				)}`
 			: "";
-
 	const rightPart = (): string => [concurrencyPart, queuePart, eventPart].filter(Boolean).join(gap);
 	if (queuePart) {
 		if (visibleWidth(rightPart()) > secondaryBudget) eventPart = "";
@@ -757,17 +735,13 @@ function renderActivityLaneLine(
 		if (right > 0) right += SLOT_GAP_WIDTH; // breathing room before the right block
 		return safeWidth - leftBase - planGap - right;
 	};
-
 	const preferredPlanWidth = Math.max(PLAN_TEXT_MIN, Math.min(visibleWidth(planText), TURN_TEXT_MAX));
 	const hasWorkerGroup = slots.groups.some((g) => g.kind === "worker");
 	if (planText && planBudget() < preferredPlanWidth && eventPart) eventPart = "";
 	if (planText && planBudget() < preferredPlanWidth && concurrencyPart && !hasWorkerGroup) concurrencyPart = "";
-
 	const planAvailable = Math.max(0, planBudget());
 	const planPart = planText ? theme.fg(planColor, truncateToWidth(planText, planAvailable, "…")) : "";
-
 	const renderedRightPart = rightPart();
-
 	let line = turnPart + (turnPart && planPart ? gap : "") + planPart;
 	if (renderedRightPart) {
 		const pad = Math.max(line ? SLOT_GAP_WIDTH : 0, safeWidth - visibleWidth(line) - visibleWidth(renderedRightPart));
@@ -798,7 +772,6 @@ export class ActivityLaneComponent {
 	private tickerIntervalMs = ELAPSED_TICK_MS;
 	/** Clocks on screen the lane does not own (the Decision graph's stage and System One evaluation). */
 	private readonly externalClocks = new Set<string>();
-
 	constructor(
 		theme: Theme,
 		requestRender: (kind?: "presentation") => void,
@@ -825,7 +798,6 @@ export class ActivityLaneComponent {
 		else this.externalClocks.delete(id);
 		this.syncTicker();
 	}
-
 	private syncTicker(): void {
 		const visible = [...this.live.values(), ...this.canonical.values()].filter(
 			(item) => this.parentVisible || !isParentRuntimeItem(item),
@@ -852,7 +824,6 @@ export class ActivityLaneComponent {
 			this.ticker = undefined;
 		}
 	}
-
 	private setLive(item: Omit<ActivityLaneItem, "status">, status: "active" | "waiting", publish = true): boolean {
 		const previous = this.live.get(item.id);
 		const clock = resolveDisplayClock(item, this.now(), previous, isBackgroundToolActivityItem(item), this.wallNow());
@@ -874,7 +845,6 @@ export class ActivityLaneComponent {
 		}
 		return true;
 	}
-
 	private rememberTerminal(key: string): void {
 		this.seenTerminalKeys.add(key);
 		while (this.seenTerminalKeys.size > MAX_SEEN_TERMINALS) {
@@ -883,7 +853,6 @@ export class ActivityLaneComponent {
 			this.seenTerminalKeys.delete(oldest);
 		}
 	}
-
 	private addTransient(item: ActivityLaneItem): void {
 		while (this.transient.size >= MAX_TRANSIENT_ITEMS) {
 			const oldest = this.transient.keys().next().value;
@@ -903,7 +872,6 @@ export class ActivityLaneComponent {
 		timer.unref?.();
 		this.transientTimers.set(id, timer);
 	}
-
 	private applyProjection(projection: ActivityLaneProjection, showNewTerminals: boolean): void {
 		const keep = new Set<string>();
 		let changed = false;
@@ -936,7 +904,6 @@ export class ActivityLaneComponent {
 			this.requestRender();
 		}
 	}
-
 	replaceCanonical(sessionKey: string, snapshot: ActivityLaneCanonicalSnapshot): void {
 		if (this.sessionKey !== sessionKey) {
 			this.clearTransient();
@@ -951,7 +918,6 @@ export class ActivityLaneComponent {
 		}
 		this.applyProjection(projectActivityLane(snapshot), false);
 	}
-
 	updateCanonical(sessionKey: string, snapshot: ActivityLaneCanonicalSnapshot): void {
 		if (this.sessionKey !== sessionKey) {
 			this.replaceCanonical(sessionKey, snapshot);
@@ -959,11 +925,9 @@ export class ActivityLaneComponent {
 		}
 		this.applyProjection(projectActivityLane(snapshot), true);
 	}
-
 	start(item: Omit<ActivityLaneItem, "status">): void {
 		this.setLive(item, "active");
 	}
-
 	wait(item: Omit<ActivityLaneItem, "status">): void {
 		this.setLive(item, "waiting");
 	}
@@ -983,7 +947,6 @@ export class ActivityLaneComponent {
 		this.live.set(id, { ...current, firstTokenAt, firstVisibleTokenAt });
 		this.requestRender();
 	}
-
 	update(id: string, label: string): void {
 		const current = this.live.get(id);
 		if (!current) return;
@@ -992,17 +955,14 @@ export class ActivityLaneComponent {
 		this.live.set(id, { ...current, label: next });
 		this.requestRender();
 	}
-
 	remove(id: string): void {
 		if (!this.live.delete(id)) return;
 		this.syncTicker();
 		this.requestRender();
 	}
-
 	removeByPrefix(prefix: string): void {
 		this.removeMatching((item) => item.id.startsWith(prefix));
 	}
-
 	private removeMatching(matches: (item: ActivityLaneItem) => boolean): void {
 		let removed = false;
 		for (const [id, item] of this.live) {
@@ -1014,7 +974,6 @@ export class ActivityLaneComponent {
 		this.syncTicker();
 		this.requestRender();
 	}
-
 	reconcileByPrefix(prefix: string, items: readonly Omit<ActivityLaneItem, "status">[]): void {
 		const keep = new Set(items.map((item) => item.id));
 		let changed = false;
@@ -1032,7 +991,6 @@ export class ActivityLaneComponent {
 			this.requestRender();
 		}
 	}
-
 	finish(id: string, status: "success" | "failure" | "neutral", fallback?: Omit<ActivityLaneItem, "status">): void {
 		const current = this.live.get(id) ?? fallback;
 		this.live.delete(id);
@@ -1046,7 +1004,6 @@ export class ActivityLaneComponent {
 			});
 		this.requestRender();
 	}
-
 	announce(
 		label: string,
 		status: "success" | "warning" | "failure" | "neutral" = "success",
@@ -1061,13 +1018,11 @@ export class ActivityLaneComponent {
 		});
 		this.requestRender();
 	}
-
 	private clearTransient(): void {
 		for (const timer of this.transientTimers.values()) clearTimeout(timer);
 		this.transientTimers.clear();
 		this.transient.clear();
 	}
-
 	getItems(): ActivityLaneItem[] {
 		// Slot classification decides visibility; the turn state always feeds the turn slot.
 		return [...this.transient.values(), ...this.live.values(), ...this.canonical.values()];
@@ -1106,11 +1061,9 @@ export class ActivityLaneComponent {
 			this.foregroundOutcome = undefined;
 		}
 	}
-
 	setForegroundOutcome(status: "success" | "failure" | "neutral", label: string): void {
 		if (this.foregroundEpoch !== undefined) this.foregroundOutcome = { status, label };
 	}
-
 	syncHumanInputActivity(activity: { requestId: string; toolCallId?: string; waiting: boolean }): void {
 		const id = `runtime:input:${activity.requestId}`;
 		if (activity.waiting) {
@@ -1125,21 +1078,18 @@ export class ActivityLaneComponent {
 			this.remove(id);
 		}
 	}
-
 	setParentVisible(visible: boolean): void {
 		if (this.parentVisible === visible) return;
 		this.parentVisible = visible;
 		this.syncTicker();
 		this.requestRender();
 	}
-
 	setRootChatActive(active: boolean): void {
 		if (this.rootChatActive === active) return;
 		this.rootChatActive = active;
 		this.syncTicker();
 		this.requestRender();
 	}
-
 	readStatusRow(indicator?: ActivityIndicator, work?: ActivityWork): ActivityStatusRow | undefined {
 		return activityStatusRow(
 			this.theme,
@@ -1153,7 +1103,6 @@ export class ActivityLaneComponent {
 			work,
 		);
 	}
-
 	dispose(): void {
 		if (this.ticker) clearInterval(this.ticker);
 		this.ticker = undefined;

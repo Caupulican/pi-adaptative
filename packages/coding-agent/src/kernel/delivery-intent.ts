@@ -9,6 +9,7 @@ export interface GitPushIntent {
 	readonly exact: true;
 	readonly remote: string;
 	readonly ref: string;
+	readonly endpoint?: string;
 }
 
 export interface GitTagIntent {
@@ -17,6 +18,7 @@ export interface GitTagIntent {
 	readonly push: boolean;
 	/** Frozen at admission when this tag is pushed. Branch push is a separate intent. */
 	readonly remote?: string;
+	readonly endpoint?: string;
 }
 
 export interface PackagePublishIntent {
@@ -54,7 +56,7 @@ export interface DeliveryIntent {
 }
 
 export interface DeliveryAdmission {
-	readonly upstream: { readonly remote: string; readonly ref: string } | null;
+	readonly upstream: { readonly remote: string; readonly ref: string; readonly endpoint?: string } | null;
 	readonly baselineDirty: boolean;
 	readonly detached: boolean;
 	readonly packageName?: string;
@@ -75,6 +77,7 @@ export interface DeliveryInitialGitGrant {
 	readonly create_tag?: boolean;
 	readonly push_remote?: string;
 	readonly push_ref?: string;
+	readonly push_endpoint?: string;
 	readonly tag_name?: string;
 	readonly tag_push?: boolean;
 	readonly commit_message?: string;
@@ -90,4 +93,59 @@ export interface DeliveryInitialReleaseGrant {
 	readonly github_repository?: string;
 	readonly github_tag?: string;
 	readonly deploy_adapters?: readonly DeployAdapterIntent[];
+}
+
+const REF_BAD_CHARS = /[\x00-\x20\x7f~^:?*[\\]/;
+
+function isValidRefSuffix(suffix: string): boolean {
+	if (!suffix || suffix === "@" || suffix.startsWith("/") || suffix.endsWith("/") || suffix.endsWith("."))
+		return false;
+	if (suffix.includes("..") || suffix.includes("@{") || REF_BAD_CHARS.test(suffix)) return false;
+	for (const part of suffix.split("/")) {
+		if (!part || part.startsWith(".") || part.endsWith(".lock")) return false;
+	}
+	return true;
+}
+
+export function isValidBranchPushRef(ref: string): boolean {
+	return ref.startsWith("refs/heads/") && isValidRefSuffix(ref.slice("refs/heads/".length));
+}
+
+export function isValidTagName(name: string): boolean {
+	return isValidRefSuffix(name);
+}
+
+export function isValidRemoteName(remote: string): boolean {
+	return (
+		remote.length > 0 &&
+		remote !== "." &&
+		remote !== ".." &&
+		!remote.startsWith("-") &&
+		!/[\x00-\x20\x7f]/.test(remote)
+	);
+}
+
+export function isValidPushEndpoint(endpoint: string): boolean {
+	return endpoint.length > 0 && !endpoint.startsWith("-") && !/[\x00-\x1f\x7f]/.test(endpoint);
+}
+
+export function validateExactBranchPushTarget(target: {
+	readonly remote: string;
+	readonly ref: string;
+	readonly endpoint?: string;
+}): string | undefined {
+	if (!isValidRemoteName(target.remote) || !isValidBranchPushRef(target.ref)) return "push_upstream_unavailable";
+	if (target.endpoint !== undefined && !isValidPushEndpoint(target.endpoint)) return "push_upstream_unavailable";
+	return undefined;
+}
+
+export function validateExactTagPushTarget(target: {
+	readonly remote: string;
+	readonly name: string;
+	readonly endpoint?: string;
+}): string | undefined {
+	if (!isValidTagName(target.name)) return "tag_name_invalid";
+	if (!isValidRemoteName(target.remote)) return "tag_push_upstream_unavailable";
+	if (target.endpoint !== undefined && !isValidPushEndpoint(target.endpoint)) return "tag_push_upstream_unavailable";
+	return undefined;
 }

@@ -55,6 +55,7 @@ export interface CommitReceipt {
 export interface PushReceipt {
 	readonly remote: string;
 	readonly ref: string;
+	readonly endpoint?: string;
 	readonly observedSha: string;
 }
 
@@ -83,6 +84,7 @@ export interface DeliverySideEffects {
 	readonly tag?: SideEffectReceipt<{ tag: string; targetSha?: string; objectSha?: string }>;
 	readonly tag_push?: SideEffectReceipt<{
 		remote: string;
+		endpoint?: string;
 		tag: string;
 		observedSha: string;
 		observedObjectSha?: string;

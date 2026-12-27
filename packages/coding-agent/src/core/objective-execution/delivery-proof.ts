@@ -1,12 +1,27 @@
 import { execFile, execFileSync } from "node:child_process";
 import { lstatSync, statSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
+import {
+	isValidBranchPushRef,
+	isValidPushEndpoint,
+	isValidRemoteName,
+	validateExactBranchPushTarget,
+	validateExactTagPushTarget,
+} from "../../kernel/delivery-intent.ts";
 import { findRepositoryGitDirectory, readCommonGitDir } from "../../kernel/path-scope.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { canonicalizePath, resolvePath } from "../../utils/paths.ts";
 import { execCommand, GIT_SNAPSHOT_OPTIONS, withoutInheritedGitLocation } from "../util/exec.ts";
 import { createProcessScratchDirectory, removeProcessScratchDirectory } from "../util/process-scratch.ts";
 import type { CommitReceipt, PublishReceipt, PushReceipt, SideEffectReceipt } from "./delivery-bundle.ts";
+import {
+	captureRemotePushEndpointsSync,
+	hasConfiguredRemoteCollision,
+	isPushEndpointFixedPoint,
+	parseSingleConfigNullValue,
+	parseSinglePushEndpointOutput,
+	URL_REWRITE_CONFIG_PATTERN,
+} from "./delivery-intent.ts";
 
 /**
  * Git delivery subprocesses.
@@ -29,6 +44,7 @@ export interface BranchPushTarget {
 	readonly remote: string;
 	readonly ref: string;
 	readonly expectedSha: string;
+	readonly endpoint?: string;
 }
 
 export interface DeliveryProofQuery {
@@ -83,8 +99,11 @@ export function provePushReceipt(
 	target: BranchPushTarget,
 	observation: DeliveryProofObservation,
 ): SideEffectReceipt<PushReceipt> {
+	if (!isValidBranchPushRef(target.ref)) return { state: "failed", error: "push_upstream_unavailable" };
 	const remote = observation.push;
 	if (!remote || remote.remote !== target.remote) return { state: "failed", error: "push_remote_mismatch" };
+	if (target.endpoint !== undefined && remote.endpoint !== target.endpoint)
+		return { state: "failed", error: "push_remote_mismatch" };
 	if (remote.ref !== target.ref || remote.observedSha !== target.expectedSha)
 		return { state: "failed", error: "push_sha_mismatch" };
 	// A remote update already happened. Drift here cannot be retried as an undispatched candidate.
@@ -510,20 +529,61 @@ function attributableResidue(porcelain: string, candidateUntrackedPaths: readonl
 	return residue;
 }
 
+const HEX_SHA_RE = /^[0-9a-f]{40,64}$/iu;
+
+async function assertDirectPushEndpointSafe(
+	repoRoot: string,
+	endpoint: string,
+	driftError: string,
+	signal?: AbortSignal,
+): Promise<void> {
+	if (!isValidPushEndpoint(endpoint)) throw new Error(driftError);
+	const remotesRaw = await gitRawOutput(repoRoot, ["remote"], { signal });
+	const remotes = remotesRaw.split(/\r?\n/u).filter((name) => name.length > 0);
+	if (hasConfiguredRemoteCollision(endpoint, remotes)) throw new Error(driftError);
+	const cfg = await gitExec(repoRoot, ["config", "--null", "--get-regexp", URL_REWRITE_CONFIG_PATTERN], { signal });
+	throwIfGitResultAbnormal(cfg);
+	if (cfg.code !== 0 && cfg.code !== 1) throw new Error(driftError);
+	if (cfg.code === 0 && !isPushEndpointFixedPoint(endpoint, cfg.stdout)) throw new Error(driftError);
+}
+
+async function resolveLiveSinglePushEndpoint(
+	repoRoot: string,
+	remote: string,
+	driftError: string,
+	signal?: AbortSignal,
+): Promise<string> {
+	if (!isValidRemoteName(remote)) throw new Error(driftError);
+	const urlRes = await gitExec(repoRoot, ["remote", "get-url", "--push", "--all", "--", remote], { signal });
+	throwIfGitResultAbnormal(urlRes);
+	if (urlRes.code !== 0) throw new Error(driftError);
+	const endpoint = parseSinglePushEndpointOutput(urlRes.stdout);
+	if (!endpoint) throw new Error(driftError);
+	await assertDirectPushEndpointSafe(repoRoot, endpoint, driftError, signal);
+	return endpoint;
+}
+
 /** The branch's own upstream. No remote name or ref is assumed. */
-async function trackedUpstream(repoRoot: string, signal?: AbortSignal): Promise<{ remote: string; ref: string }> {
+async function trackedUpstream(
+	repoRoot: string,
+	signal?: AbortSignal,
+): Promise<{ remote: string; ref: string; endpoint: string }> {
 	const branch = await gitText(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"], { signal });
 	if (branch === "HEAD") throw new Error("Detached HEAD cannot be pushed");
-	let remote = "";
-	let ref = "";
-	try {
-		remote = await gitText(repoRoot, ["config", "--get", `branch.${branch}.remote`], { signal });
-		ref = await gitText(repoRoot, ["config", "--get", `branch.${branch}.merge`], { signal });
-	} catch {
-		throw new Error(`Branch ${branch} has no upstream`);
-	}
-	if (!remote || !ref.startsWith("refs/")) throw new Error(`Branch ${branch} has no upstream`);
-	return { remote, ref };
+	const remoteRes = await gitExec(repoRoot, ["config", "--null", "--get-all", `branch.${branch}.remote`], { signal });
+	const mergeRes = await gitExec(repoRoot, ["config", "--null", "--get-all", `branch.${branch}.merge`], { signal });
+	throwIfGitResultAbnormal(remoteRes);
+	throwIfGitResultAbnormal(mergeRes);
+	if (remoteRes.code === 1 || mergeRes.code === 1) throw new Error(`Branch ${branch} has no upstream`);
+	const remote = remoteRes.code === 0 ? parseSingleConfigNullValue(remoteRes.stdout) : undefined;
+	const ref = mergeRes.code === 0 ? parseSingleConfigNullValue(mergeRes.stdout) : undefined;
+	if (!remote || !ref || !isValidRemoteName(remote) || !isValidBranchPushRef(ref))
+		throw new Error("push_upstream_drift");
+	const checkRef = await gitExec(repoRoot, ["check-ref-format", ref], { signal });
+	throwIfGitResultAbnormal(checkRef);
+	if (checkRef.code !== 0) throw new Error("push_upstream_drift");
+	const endpoint = await resolveLiveSinglePushEndpoint(repoRoot, remote, "push_upstream_drift", signal);
+	return { remote, ref, endpoint };
 }
 
 async function porcelainPaths(repoRoot: string, signal?: AbortSignal): Promise<string[]> {
@@ -587,17 +647,22 @@ function execFileText(repoRoot: string, args: readonly string[]): string {
 	}).replace(/\n$/, "");
 }
 
+function parseRemoteRefSha(listed: string, exactRef: string): string | undefined {
+	let found: string | undefined;
+	for (const line of listed.split(/\r?\n/u)) {
+		const cols = line.split("\t");
+		if (cols.length !== 2 || cols[1] !== exactRef) continue;
+		if (!HEX_SHA_RE.test(cols[0]!) || found !== undefined) return undefined;
+		found = cols[0];
+	}
+	return found;
+}
+
 function parseRemoteTagShas(listed: string, name: string): { objectSha: string; commitSha: string } {
 	const ref = `refs/tags/${name}`;
-	const lines = listed
-		.split(/\r?\n/u)
-		.map((line) => line.trim())
-		.filter((line) => line.length > 0);
-	const peeled = lines.find((line) => line.endsWith(`\t${ref}^{}`));
-	const exact = lines.find((line) => line.endsWith(`\t${ref}`));
-	const objectSha = (exact?.split(/\s+/u)[0] ?? "").trim();
-	const commitSha = ((peeled ?? exact)?.split(/\s+/u)[0] ?? "").trim();
-	return { objectSha, commitSha };
+	const exact = parseRemoteRefSha(listed, ref) ?? "";
+	const peeled = parseRemoteRefSha(listed, `${ref}^{}`);
+	return { objectSha: exact, commitSha: peeled ?? exact };
 }
 
 export interface DeliveryGitExecutor {
@@ -606,7 +671,7 @@ export interface DeliveryGitExecutor {
 		target: BranchPushTarget,
 		signal?: AbortSignal,
 		beforeWrite?: () => void,
-	): Promise<{ ref: string; remote?: string } | undefined>;
+	): Promise<{ ref: string; remote?: string; endpoint?: string } | undefined>;
 	tag?(
 		name: string,
 		signal: AbortSignal | undefined,
@@ -619,10 +684,13 @@ export interface DeliveryGitExecutor {
 			readonly name: string;
 			readonly expectedSha: string;
 			readonly expectedObjectSha?: string;
+			readonly endpoint?: string;
 		},
 		signal?: AbortSignal,
 		beforeWrite?: () => void,
-	): Promise<{ remote: string; tag: string; observedSha: string; observedObjectSha: string } | undefined>;
+	): Promise<
+		{ remote: string; endpoint?: string; tag: string; observedSha: string; observedObjectSha: string } | undefined
+	>;
 	proveDelivery?(query: DeliveryProofQuery, signal?: AbortSignal): Promise<DeliveryProofObservation>;
 	proveTag?(tag: string, signal?: AbortSignal): Promise<TagProofObservation>;
 	certifyOwnedCandidate?(paths: readonly string[], signal?: AbortSignal): Promise<ApprovedCandidateTree>;
@@ -733,6 +801,15 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 		? captureBaseline(deliveryRoot)
 		: { readable: false, paths: [], head: "" };
 	const baselinePaths = new Set(baseline.paths);
+	const admittedRemoteEndpoints = identityValid
+		? captureRemotePushEndpointsSync(deliveryRoot)
+		: new Map<string, string>();
+
+	function resolvePinnedEndpoint(remote: string, targetEndpoint: string | undefined, missingError: string): string {
+		const pinned = targetEndpoint ?? admittedRemoteEndpoints.get(remote);
+		if (!pinned || !isValidPushEndpoint(pinned)) throw new Error(missingError);
+		return pinned;
+	}
 
 	function assertVerifiedWorktree(): void {
 		if (!identityValid || !resolved.gitDir || !common) throw new Error("delivery_repository_unverified");
@@ -829,18 +906,27 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			const remote = typeof target?.remote === "string" ? target.remote : "";
 			const ref = typeof target?.ref === "string" ? target.ref : "";
 			const expectedSha = typeof target?.expectedSha === "string" ? target.expectedSha : "";
-			if (!remote || !ref.startsWith("refs/")) throw new Error("push_upstream_unavailable");
-			const live = await trackedUpstream(deliveryRoot, signal);
-			if (live.remote !== remote || live.ref !== ref) throw new Error("push_upstream_drift");
-			await requireCleanHead(expectedSha, signal);
+			const targetEndpoint =
+				target?.endpoint === undefined ? undefined : typeof target.endpoint === "string" ? target.endpoint : "";
+			const targetErr = validateExactBranchPushTarget({ remote, ref, endpoint: targetEndpoint });
+			if (targetErr) throw new Error(targetErr);
+			const pinnedEndpoint = resolvePinnedEndpoint(remote, targetEndpoint, "push_upstream_unavailable");
+			const verifyPushTarget = async () => {
+				const live = await trackedUpstream(deliveryRoot, signal);
+				if (live.remote !== remote || live.ref !== ref || live.endpoint !== pinnedEndpoint) {
+					throw new Error("push_upstream_drift");
+				}
+				await requireCleanHead(expectedSha, signal);
+			};
+			await verifyPushTarget();
 			assertReadyToWrite(signal, beforeWrite);
-			await requireCleanHead(expectedSha, signal);
+			await verifyPushTarget();
 			assertReadyToWrite(signal, beforeWrite);
-			await gitText(deliveryRoot, ["push", "--no-follow-tags", "--", remote, `${expectedSha}:${ref}`], {
+			await gitText(deliveryRoot, ["push", "--no-follow-tags", "--", pinnedEndpoint, `${expectedSha}:${ref}`], {
 				signal,
 				network: true,
 			});
-			return { remote, ref };
+			return { remote, ref, endpoint: pinnedEndpoint };
 		},
 		async tag(name, signal, targetSha, beforeWrite) {
 			assertVerifiedWorktree();
@@ -894,33 +980,60 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			const expectedSha = typeof request?.expectedSha === "string" ? request.expectedSha : "";
 			const expectedObject =
 				typeof request?.expectedObjectSha === "string" ? request.expectedObjectSha.trim() || undefined : undefined;
+			const targetEndpoint =
+				request?.endpoint === undefined ? undefined : typeof request.endpoint === "string" ? request.endpoint : "";
 			if (!name) throw new Error("tag_name_required");
-			if (!remote) throw new Error("tag_push_upstream_unavailable");
+			const targetErr = validateExactTagPushTarget({ remote, name, endpoint: targetEndpoint });
+			if (targetErr) throw new Error(targetErr);
+			const pinnedEndpoint = resolvePinnedEndpoint(remote, targetEndpoint, "tag_push_upstream_unavailable");
 			const ref = `refs/tags/${name}`;
+			const verifyTagEndpoint = async () => {
+				const liveEndpoint = await resolveLiveSinglePushEndpoint(
+					deliveryRoot,
+					remote,
+					"tag_push_upstream_drift",
+					signal,
+				);
+				if (liveEndpoint !== pinnedEndpoint) throw new Error("tag_push_upstream_drift");
+			};
+			await verifyTagEndpoint();
 			const { objectSha: object, commitSha: commit } = await readDirectTagRef(deliveryRoot, ref, signal);
 			if (expectedObject && object !== expectedObject) throw new Error("tag_object_mismatch");
 			if (commit !== expectedSha) throw new Error("tag_commit_mismatch");
 			assertReadyToWrite(signal, beforeWrite);
+			await verifyTagEndpoint();
 			const { objectSha: objectNow, commitSha: commitNow } = await readDirectTagRef(deliveryRoot, ref, signal);
 			if (objectNow !== (expectedObject ?? object)) throw new CandidateChangedBeforeDispatch("tag_object_mismatch");
 			if (commitNow !== expectedSha) throw new CandidateChangedBeforeDispatch("tag_commit_mismatch");
 			assertReadyToWrite(signal, beforeWrite);
-			await gitText(deliveryRoot, ["push", "--no-follow-tags", "--", remote, `${objectNow}:${ref}`], {
+			await gitText(deliveryRoot, ["push", "--no-follow-tags", "--", pinnedEndpoint, `${objectNow}:${ref}`], {
 				signal,
 				network: true,
 			});
-			const listed = await gitText(deliveryRoot, ["ls-remote", remote, ref, `${ref}^{}`], {
+			await assertDirectPushEndpointSafe(deliveryRoot, pinnedEndpoint, "tag_push_upstream_drift", signal);
+			const listed = await gitText(deliveryRoot, ["ls-remote", "--", pinnedEndpoint, ref, `${ref}^{}`], {
 				signal,
 				network: true,
 			});
 			const { objectSha: observedObjectSha, commitSha: observedSha } = parseRemoteTagShas(listed, name);
 			if (!observedObjectSha || observedObjectSha !== objectNow) throw new Error("tag_push_object_mismatch");
 			if (!observedSha || observedSha !== expectedSha) throw new Error("tag_push_sha_mismatch");
-			return { remote, tag: name, observedSha, observedObjectSha };
+			return { remote, endpoint: pinnedEndpoint, tag: name, observedSha, observedObjectSha };
 		},
 		async proveDelivery(query, signal) {
 			assertVerifiedWorktree();
-			const pushTarget = query.push ? { remote: query.push.remote, ref: query.push.ref } : undefined;
+			const pushTarget = query.push
+				? {
+						remote: typeof query.push.remote === "string" ? query.push.remote : "",
+						ref: typeof query.push.ref === "string" ? query.push.ref : "",
+						endpoint:
+							query.push.endpoint === undefined
+								? undefined
+								: typeof query.push.endpoint === "string"
+									? query.push.endpoint
+									: "",
+					}
+				: undefined;
 			const candidateUntrackedPaths = [...query.candidateUntrackedPaths];
 			const head = await gitText(deliveryRoot, ["rev-parse", "HEAD"], { signal });
 			const tree = await gitText(deliveryRoot, ["rev-parse", `${head}^{tree}`], { signal });
@@ -932,14 +1045,18 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			}
 			let push: PushReceipt | undefined;
 			if (pushTarget) {
+				const targetErr = validateExactBranchPushTarget(pushTarget);
+				if (targetErr) throw new Error(targetErr);
 				const { remote, ref } = pushTarget;
-				const listed = await gitText(deliveryRoot, ["ls-remote", remote, ref], { signal, network: true });
-				const observedSha = listed
-					.split(/\r?\n/u)
-					.find((line) => line.endsWith(`\t${ref}`))
-					?.split("\t")[0];
+				const pinnedEndpoint = resolvePinnedEndpoint(remote, pushTarget.endpoint, "push_upstream_unavailable");
+				await assertDirectPushEndpointSafe(deliveryRoot, pinnedEndpoint, "push_upstream_drift", signal);
+				const listed = await gitText(deliveryRoot, ["ls-remote", "--", pinnedEndpoint, ref], {
+					signal,
+					network: true,
+				});
+				const observedSha = parseRemoteRefSha(listed, ref);
 				if (!observedSha) throw new Error(`Remote ${remote} has no observed SHA for ${ref}`);
-				push = { remote, ref, observedSha };
+				push = { remote, ref, endpoint: pinnedEndpoint, observedSha };
 			}
 			const porcelain = await gitOutput(deliveryRoot, ["status", "--porcelain", "--untracked-files=all"], {
 				signal,

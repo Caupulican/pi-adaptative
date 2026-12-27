@@ -238,19 +238,16 @@ export class ToolExecutionState {
 	args: unknown;
 	private readonly name: string;
 	private readonly history: boolean;
-
 	constructor(name: string, args: unknown, options: ToolExecutionOptions) {
 		this.name = name;
 		this.history = options.deferResultUntilExpanded ?? false;
 		this.args = args;
 		this.repair = options.repair;
 	}
-
 	attach(view: ToolExecutionComponent): void {
 		this.views = this.views.filter((current) => current.deref());
 		this.views.push(new WeakRef(view));
 	}
-
 	private refresh(options?: Parameters<ToolExecutionComponent["refreshExecutionView"]>[0]): void {
 		let retained = 0;
 		for (const reference of this.views) {
@@ -261,20 +258,17 @@ export class ToolExecutionState {
 		}
 		this.views.length = retained;
 	}
-
 	updateArgs(args: unknown, repair?: ToolCallRepairInfo): void {
 		this.args = args;
 		this.repair = repair;
 		this.refresh();
 	}
-
 	markExecutionStarted(repair?: ToolCallRepairInfo): void {
 		this.repair = repair;
 		this.executionStarted = true;
 		this.timing.start();
 		this.refresh({ repaint: true, immediate: true });
 	}
-
 	setArgsComplete(): void {
 		this.argsComplete = true;
 		this.refresh({ repaint: true, immediate: true });
@@ -285,7 +279,6 @@ export class ToolExecutionState {
 		if (!this.isPartial) return;
 		this.updateResult({ content: [{ type: "text", text }], isError, [DISPLAY_NOTICE]: true }, false, call);
 	}
-
 	updateResult(
 		result: ToolExecutionResult,
 		isPartial = false,
@@ -307,7 +300,6 @@ export class ToolExecutionState {
 		this.isPartial = isPartial;
 		this.refresh({ result: true });
 	}
-
 	mustDeferResultPayload(result: ToolExecutionResult): boolean {
 		return (
 			this.history &&
@@ -315,7 +307,6 @@ export class ToolExecutionState {
 				typeof Object.getOwnPropertyDescriptor(result, "details")?.get === "function")
 		);
 	}
-
 	getWorkbenchPreview(by?: PreviewAttribution, cwd?: string): Component | undefined {
 		if (!this.result || this.result[DISPLAY_NOTICE] || this.isPartial || this.history) return undefined;
 		return createWorkbenchToolPreview("finished", this.name, this.args, this.result, { by, cwd });
@@ -352,7 +343,6 @@ export class ToolExecutionComponent extends Container {
 	private questionView?: Component;
 	private questionText?: Text;
 	private questionRevision = 0;
-
 	constructor(
 		toolName: string,
 		toolCallId: string,
@@ -376,7 +366,6 @@ export class ToolExecutionComponent extends Container {
 		this.imageWidthCells = options.imageWidthCells ?? DEFAULT_IMAGE_WIDTH_CELLS;
 		this.ui = ui;
 		this.cwd = cwd;
-
 		this.addChild(new Spacer(1));
 
 		// Always create all shell variants. contentBox is used for default renderer-based composition.
@@ -385,16 +374,13 @@ export class ToolExecutionComponent extends Container {
 		this.contentBox = new Box(1, 1, (text: string) => theme.bg("toolPendingBg", text));
 		this.contentText = new Text("", 1, 1, (text: string) => theme.bg("toolPendingBg", text));
 		this.selfRenderContainer = new Container();
-
 		if (this.hasRendererDefinition()) {
 			this.addChild(this.getRenderShell() === "self" ? this.selfRenderContainer : this.contentBox);
 		} else {
 			this.addChild(this.contentText);
 		}
-
 		this.updateDisplay();
 	}
-
 	private getCallRenderer(): ToolDefinition<any, any>["renderCall"] | undefined {
 		if (!this.builtInToolDefinition) {
 			return this.toolDefinition?.renderCall;
@@ -404,7 +390,6 @@ export class ToolExecutionComponent extends Container {
 		}
 		return this.toolDefinition.renderCall ?? this.builtInToolDefinition.renderCall;
 	}
-
 	private getResultRenderer(): ToolDefinition<any, any>["renderResult"] | undefined {
 		if (!this.builtInToolDefinition) {
 			return this.toolDefinition?.renderResult;
@@ -414,11 +399,9 @@ export class ToolExecutionComponent extends Container {
 		}
 		return this.toolDefinition.renderResult ?? this.builtInToolDefinition.renderResult;
 	}
-
 	private hasRendererDefinition(): boolean {
 		return this.builtInToolDefinition !== undefined || this.toolDefinition !== undefined;
 	}
-
 	private getRenderShell(): "default" | "self" {
 		if (!this.builtInToolDefinition) {
 			return this.toolDefinition?.renderShell ?? "default";
@@ -428,7 +411,6 @@ export class ToolExecutionComponent extends Container {
 		}
 		return this.toolDefinition.renderShell ?? this.builtInToolDefinition.renderShell ?? "default";
 	}
-
 	private getRenderContext(lastComponent: Component | undefined): ToolRenderContext {
 		return {
 			args: this.executionState.args,
@@ -449,7 +431,6 @@ export class ToolExecutionComponent extends Container {
 			repair: this.executionState.repair,
 		};
 	}
-
 	private humanizeToolName(name: string): string {
 		const words = name
 			.replace(/[_-]+/g, " ")
@@ -460,34 +441,29 @@ export class ToolExecutionComponent extends Container {
 		if (words.length === 0) return name;
 		return words.map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
 	}
-
 	getDisplayLabel(): string {
 		const label = (this.toolDefinition?.label ?? this.builtInToolDefinition?.label)?.trim();
 		if (this.builtInToolDefinition) return label || this.humanizeToolName(this.toolName);
 		if (!label || label === this.toolName) return this.humanizeToolName(this.toolName);
 		return label;
 	}
-
 	private titleBadgeStatus(): "pending" | "running" | "success" | "error" | "muted" {
 		if (this.isToolError()) return "error";
 		if (this.executionState.isPartial) return this.executionState.executionStarted ? "running" : "pending";
 		const outcome = this.executionState.receiptOutcome;
 		return outcome === "running" || outcome === "success" ? outcome : "muted";
 	}
-
 	private createCallFallback(): Component {
 		return titleBadge(theme, {
 			label: this.getDisplayLabel(),
 			status: this.titleBadgeStatus(),
 		});
 	}
-
 	private createRepairMarker(): Component | undefined {
 		return this.executionState.repair?.repaired
 			? new Text(theme.fg("dim", interfaceText().conversation.repairedArguments), 0, 0)
 			: undefined;
 	}
-
 	private createResultFallback(result: ToolExecutionResult): Component | undefined {
 		const output = this.getTextOutput(result);
 		if (!output) {
@@ -502,7 +478,6 @@ export class ToolExecutionComponent extends Container {
 		const note = theme.fg("dim", interfaceText().conversation.outputTruncatedForDisplay(truncation.outputLines));
 		return new Text(`${theme.fg("toolOutput", truncation.content)}\n${note}`, 0, 0);
 	}
-
 	private createCollapsedResultHint(result: ToolExecutionResult): Component | undefined {
 		if (this.executionState.mustDeferResultPayload(result)) {
 			return new Text(formatCollapsedToolOutputHint(theme), 0, 0);
@@ -510,11 +485,9 @@ export class ToolExecutionComponent extends Container {
 		const resultPreview = this.createRenderedResult(result, false);
 		return resultPreview ? new CollapsedToolResultHintComponent(resultPreview) : undefined;
 	}
-
 	private createRenderedResult(result: ToolExecutionResult, expanded: boolean): Component | undefined {
 		const resultRenderer = this.getResultRenderer();
 		if (!resultRenderer || this.executionState.result?.[DISPLAY_NOTICE]) return this.createResultFallback(result);
-
 		try {
 			const component = resultRenderer(
 				{ content: result.content as (TextContent | ImageContent)[], details: result.details },
@@ -529,7 +502,6 @@ export class ToolExecutionComponent extends Container {
 			return this.createResultFallback(result);
 		}
 	}
-
 	updateArgs(args: unknown, repair?: ToolCallRepairInfo): void {
 		this.executionState.updateArgs(args, repair);
 	}
@@ -549,15 +521,12 @@ export class ToolExecutionComponent extends Container {
 	get actionRevision(): number {
 		return this.questionRevision;
 	}
-
 	markExecutionStarted(repair?: ToolCallRepairInfo): void {
 		this.executionState.markExecutionStarted(repair);
 	}
-
 	setArgsComplete(): void {
 		this.executionState.setArgsComplete();
 	}
-
 	updateResult(
 		result: ToolExecutionResult,
 		isPartial = false,
@@ -565,7 +534,6 @@ export class ToolExecutionComponent extends Container {
 	): void {
 		this.executionState.updateResult(result, isPartial, call);
 	}
-
 	refreshExecutionView(options?: { result?: boolean; repaint?: boolean; immediate?: boolean }): void {
 		if (options?.result) {
 			this.materializedResult = undefined;
@@ -576,11 +544,9 @@ export class ToolExecutionComponent extends Container {
 		if (options?.result && this.shouldMaterializeResult()) this.maybeConvertImagesForKitty();
 		if (options?.repaint) this.ui.requestRender();
 	}
-
 	private shouldMaterializeResult(): boolean {
 		return this.executionState.result !== undefined && this.expanded;
 	}
-
 	private getMaterializedResult(): ToolExecutionResult | undefined {
 		if (!this.shouldMaterializeResult() || !this.executionState.result) return undefined;
 		if (!this.materializedResult) {
@@ -595,21 +561,18 @@ export class ToolExecutionComponent extends Container {
 		}
 		return this.materializedResult;
 	}
-
 	private maybeConvertImagesForKitty(): void {
 		const result = this.getMaterializedResult();
 		if (!result) return;
 		const caps = getCapabilities();
 		if (caps.images !== "kitty") return;
 		const conversions = this.convertedImages;
-
 		const imageBlocks = result.content.filter((c) => c.type === "image");
 		for (let i = 0; i < imageBlocks.length; i++) {
 			const img = imageBlocks[i];
 			if (!img.data || !img.mimeType) continue;
 			if (img.mimeType === "image/png") continue;
 			if (this.convertedImages.has(i)) continue;
-
 			const index = i;
 			conversions.set(index, null);
 			convertToPng(img.data, img.mimeType).then((converted) => {
@@ -624,13 +587,11 @@ export class ToolExecutionComponent extends Container {
 			});
 		}
 	}
-
 	private resetImageConversions(): void {
 		// Release cached pixels and fence pending callbacks, even when a tool reuses its result object.
 		this.convertedImages.clear();
 		this.convertedImages = new Map();
 	}
-
 	setExpanded(expanded: boolean): void {
 		if (this.expanded === expanded) return;
 		this.expanded = expanded;
@@ -643,31 +604,26 @@ export class ToolExecutionComponent extends Container {
 		this.updateDisplay();
 		if (expanded) this.maybeConvertImagesForKitty();
 	}
-
 	setShowImages(show: boolean): void {
 		if (this.showImages === show) return;
 		this.showImages = show;
 		this.refreshExecutionView();
 	}
-
 	setImageWidthCells(width: number): void {
 		const next = clampImageWidthCells(width);
 		if (this.imageWidthCells === next) return;
 		this.imageWidthCells = next;
 		this.refreshExecutionView();
 	}
-
 	getBackgroundColor(): ThemeBg {
 		const status = this.titleBadgeStatus();
 		if (status === "error") return "toolErrorBg";
 		if (status === "success") return "toolSuccessBg";
 		return status === "muted" ? "workbenchSurface" : "toolPendingBg";
 	}
-
 	isToolPartial(): boolean {
 		return this.executionState.isPartial;
 	}
-
 	isToolError(): boolean {
 		return this.executionState.result?.isError === true || this.executionState.receiptOutcome === "error";
 	}
@@ -676,7 +632,6 @@ export class ToolExecutionComponent extends Container {
 	getWorkbenchPreview(by?: PreviewAttribution, cwd?: string): Component | undefined {
 		return this.executionState.getWorkbenchPreview(by, cwd);
 	}
-
 	getConversationComponent(): Component | undefined {
 		if (this.toolName !== "ask_question" && !ORCHESTRATION_TOOLS.has(this.toolName)) return undefined;
 		const action = this;
@@ -704,12 +659,10 @@ export class ToolExecutionComponent extends Container {
 		};
 		return this.questionView;
 	}
-
 	override invalidate(): void {
 		super.invalidate();
 		this.refreshExecutionView();
 	}
-
 	override render(width: number): string[] {
 		if (this.displayDirty) {
 			this.displayDirty = false;
@@ -721,13 +674,11 @@ export class ToolExecutionComponent extends Container {
 		const lines = super.render(width);
 		return lines.every((line) => line.trim().length === 0) ? [] : lines;
 	}
-
 	private updateDisplay(): void {
 		this.questionText = undefined;
 		this.questionRevision++;
 		const bgFn = (text: string) => theme.bg(this.getBackgroundColor(), text);
 		const materializedResult = this.getMaterializedResult();
-
 		let hasContent = false;
 		this.hideComponent = false;
 		if (this.hasRendererDefinition()) {
@@ -736,7 +687,6 @@ export class ToolExecutionComponent extends Container {
 				renderContainer.setBgFn(bgFn);
 			}
 			renderContainer.clear();
-
 			const callRenderer = this.getCallRenderer();
 			if (!callRenderer) {
 				renderContainer.addChild(this.createCallFallback());
@@ -757,13 +707,11 @@ export class ToolExecutionComponent extends Container {
 					hasContent = true;
 				}
 			}
-
 			const repairMarker = this.createRepairMarker();
 			if (repairMarker) {
 				renderContainer.addChild(repairMarker);
 				hasContent = true;
 			}
-
 			if (this.executionState.result && !this.expanded) {
 				const collapsedResultHint = this.createCollapsedResultHint(this.executionState.result);
 				if (collapsedResultHint) {
@@ -771,7 +719,6 @@ export class ToolExecutionComponent extends Container {
 					hasContent = true;
 				}
 			}
-
 			if (materializedResult) {
 				const component = this.createRenderedResult(materializedResult, this.expanded);
 				if (component) {
@@ -788,7 +735,6 @@ export class ToolExecutionComponent extends Container {
 			this.contentText.setText(this.formatToolExecution(materializedResult));
 			hasContent = true;
 		}
-
 		for (const img of this.imageComponents) {
 			this.removeChild(img);
 		}
@@ -797,7 +743,6 @@ export class ToolExecutionComponent extends Container {
 			this.removeChild(spacer);
 		}
 		this.imageSpacers = [];
-
 		if (materializedResult) {
 			const imageBlocks = materializedResult.content.filter((c) => c.type === "image");
 			const caps = getCapabilities();
@@ -808,7 +753,6 @@ export class ToolExecutionComponent extends Container {
 					const imageData = converted?.data ?? img.data;
 					const imageMimeType = converted?.mimeType ?? img.mimeType;
 					if (caps.images === "kitty" && imageMimeType !== "image/png") continue;
-
 					const spacer = new Spacer(1);
 					this.addChild(spacer);
 					this.imageSpacers.push(spacer);
@@ -823,16 +767,13 @@ export class ToolExecutionComponent extends Container {
 				}
 			}
 		}
-
 		if (this.hasRendererDefinition() && !hasContent && this.imageComponents.length === 0) {
 			this.hideComponent = true;
 		}
 	}
-
 	private getTextOutput(result: ToolExecutionResult): string {
 		return toolFailureText(result.details) ?? getRenderedTextOutput(result, this.showImages);
 	}
-
 	private formatToolExecution(result: ToolExecutionResult | undefined): string {
 		const words = interfaceText().conversation;
 		let text = renderTitleBadge(theme, {

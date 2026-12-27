@@ -19,7 +19,7 @@ import { createBoundModelRegistryView, type ModelRegistryContract } from "../mod
 import { assertToolResultProofUnchanged } from "../proof/proof-sheet.ts";
 import type { KeybindingsConfig } from "../util/keybindings.ts";
 import { runRuntimeCandidateHandler } from "../util/runtime-generation-admission.ts";
-import { applyPendingProviders, extensionSetupSessionManager } from "./factory-runtime.ts";
+import { applyPendingProviders, assertActiveProviderOwner, extensionSetupSessionManager } from "./factory-runtime.ts";
 import { isExtensionGenerationInactive } from "./lifecycle.ts";
 import { resolveExtensionShortcuts } from "./shortcut-resolution.ts";
 import { DEFAULT_STALE_EXTENSION_CONTEXT_MESSAGE } from "./stale-context.ts";
@@ -324,6 +324,7 @@ export class ExtensionRunner {
 		this.contextActions = contextActions;
 		this.setProviderModelScopeAction = providerActions?.setProviderModelScope;
 
+		this.runtime.activeGenerationOwners = new Set(this.extensions.map((e) => e.disposers));
 		const applyRegisterProvider = applyPendingProviders(
 			this.runtime,
 			this.extensions,
@@ -334,14 +335,14 @@ export class ExtensionRunner {
 			},
 			(path, error) => this.reportHandlerError(path, "register_provider", error),
 		);
-		this.runtime.registerProvider = (name, config, extensionPath) => {
-			if (!extensionPath) throw new Error("Model registry writes require an active extension owner.");
-			applyRegisterProvider(name, config, extensionPath);
+		this.runtime.registerProvider = (name, config, extensionPath, owner) => {
+			assertActiveProviderOwner(this.runtime, extensionPath, owner);
+			applyRegisterProvider(name, config, extensionPath!, owner);
 		};
-		this.runtime.unregisterProvider = (name, extensionPath) => {
-			if (!extensionPath) throw new Error("Model registry writes require an active extension owner.");
+		this.runtime.unregisterProvider = (name, extensionPath, owner) => {
+			assertActiveProviderOwner(this.runtime, extensionPath, owner);
 			const entry = this.runtime.providerRegistrations.get(name);
-			if (!entry || entry.extensionPath !== extensionPath) return;
+			if (!entry || entry.extensionPath !== extensionPath || (owner && entry.owner !== owner)) return;
 			let applied = true;
 			if (entry.generation !== undefined) {
 				if (providerActions?.unregisterProviderIfGenerationMatches)
@@ -635,7 +636,7 @@ export class ExtensionRunner {
 				throw new Error(`Extension generation is no longer active: ${capturedOwner.path}`);
 			}
 		};
-		const assertWriteOwner = (): string => {
+		const assertWriteOwner = (): Extension => {
 			assertViewActive();
 			const owner = capturedOwner ?? this.resolveExtensionOwner(extensionPath);
 			if (!owner || isExtensionGenerationInactive(owner)) {
@@ -645,16 +646,21 @@ export class ExtensionRunner {
 						: "Model registry writes require an active extension owner.",
 				);
 			}
-			return owner.path;
+			assertActiveProviderOwner(this.runtime, owner.path, owner.disposers);
+			return owner;
 		};
 		return createBoundModelRegistryView(this.modelRegistry, assertViewActive, {
-			registerProvider: (name, config) =>
-				// ProviderConfigInput allows optional contextWindow/maxTokens which ModelRegistry defaults.
-				this.runtime.registerProvider(name, config as ProviderConfig, assertWriteOwner()),
-			unregisterProvider: (name) => this.runtime.unregisterProvider(name, assertWriteOwner()),
+			registerProvider: (name, config) => {
+				const owner = assertWriteOwner();
+				this.runtime.registerProvider(name, config as ProviderConfig, owner.path, owner.disposers);
+			},
+			unregisterProvider: (name) => {
+				const owner = assertWriteOwner();
+				this.runtime.unregisterProvider(name, owner.path, owner.disposers);
+			},
 			unregisterProviders: (names) => {
-				const ownerPath = assertWriteOwner();
-				for (const name of names) this.runtime.unregisterProvider(name, ownerPath);
+				const owner = assertWriteOwner();
+				for (const name of names) this.runtime.unregisterProvider(name, owner.path, owner.disposers);
 			},
 			setProviderModelScope: (provider, modelIds) => {
 				assertWriteOwner();

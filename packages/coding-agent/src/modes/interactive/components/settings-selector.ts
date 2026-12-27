@@ -89,23 +89,18 @@ export { SelectSubmenu };
 
 const MODEL_ROUTER_UNSET_MODEL_VALUE = "__unset_model_router_model__";
 const MODEL_ROUTER_INHERIT_THINKING_VALUE = "__inherit_model_router_thinking__";
-
 const AUTONOMY_MODES = Object.keys(AUTONOMY_AUTO_LEARN_PRESETS);
 const AUTONOMY_GOAL_CONTINUE_TURN_VALUES = ["0", "1", "3", "5", "10", "20"];
 const AUTONOMY_MAX_STALL_TURN_VALUES = ["0", "5", "10", "20", "30", "50", "100"];
 const AUTONOMY_GOAL_CONTINUE_MAX_WALL_CLOCK_MINUTE_VALUES = ["0", "15", "30", "60", "120", "240", "480", "1440"];
 const AUTONOMY_GOAL_AUTO_CONTINUE_DELAY_MS_VALUES = ["0", "250", "1000", "5000", "30000", "60000"];
-
 const RESEARCH_LANE_MAX_USD_VALUES = ["0.05", "0.1", "0.25", "0.5", "1", "2"];
 const RESEARCH_LANE_MAX_WALL_CLOCK_MS_VALUES = ["0", "30000", "60000", "120000", "300000", "600000"];
 const RESEARCH_LANE_IDLE_DELAY_MS_VALUES = ["0", "250", "1000", "5000", "30000", "60000"];
 const RESEARCH_LANE_MAX_RUNS_PER_SESSION_VALUES = ["0", "1", "3", "5", "10", "25", "50"];
-
 const CONTEXT_POLICY_PRESERVE_RECENT_MESSAGES_VALUES = ["2", "4", "8", "16", "24", "32"];
 const CONTEXT_POLICY_MIN_CHARS_VALUES = ["300", "600", "1200", "2400", "4800"];
-
 const CONTEXT_MEMORY_RETRIEVAL_MAX_RESULTS_VALUES = ["1", "3", "5", "10", "20"];
-
 function routerTierValue(
 	model: string | undefined,
 	thinking: ThinkingLevel | undefined,
@@ -116,7 +111,6 @@ function routerTierValue(
 		thinking ?? screenText().values.inherit,
 	);
 }
-
 function selfModificationSummary(settings: SelfModificationSettings): string {
 	if (!(settings.enabled ?? false)) return screenText().summaries.disabled;
 	const hasPath =
@@ -124,17 +118,14 @@ function selfModificationSummary(settings: SelfModificationSettings): string {
 		(Array.isArray(settings.sourcePaths) && settings.sourcePaths.some((candidate) => Boolean(candidate?.trim())));
 	return screenText().summaries.selfModification(hasPath);
 }
-
 function costGuardSummary(settings: CostGuardSettings): string {
 	if (!settings.enabled) return screenText().summaries.disabled;
 	const action = screenText().valueLabels.costGuardAction[settings.action] ?? settings.action;
 	return screenText().summaries.costGuard(action, interfaceText().reports.formats.amount(settings.maxTurnUsd, 2));
 }
-
 function autonomyModeValue(settings: AutonomySettings): AutonomyMode {
 	return settings.mode && AUTONOMY_MODES.includes(settings.mode) ? settings.mode : "off";
 }
-
 function autonomySummary(settings: AutonomySettings): string {
 	const mode = autonomyModeValue(settings);
 	const turns = settings.goalContinueTurns ?? defaults.autonomy.goalContinueTurns;
@@ -145,14 +136,12 @@ function autonomySummary(settings: AutonomySettings): string {
 	const autoContinueLabel = autoContinue ? text.values.onLower : text.values.offLower;
 	return text.summaries.autonomy(modeLabel, text.summaries.turns(turns), stall, autoContinueLabel);
 }
-
 function researchLaneSummary(settings: ResearchLaneSettings): string {
 	if (!(settings.enabled ?? defaults.researchLane.enabled)) return screenText().summaries.disabled;
 	const maxUsd = settings.maxUsd ?? defaults.researchLane.maxUsd;
 	const maxRuns = settings.maxRunsPerSession ?? defaults.researchLane.maxRunsPerSession;
 	return screenText().summaries.researchLane(String(maxUsd), maxRuns);
 }
-
 function contextCurationSummary(settings: ContextCurationSettings): string {
 	if (!settings.enabled) return screenText().summaries.disabled;
 	return screenText().summaries.contextCuration(
@@ -160,7 +149,6 @@ function contextCurationSummary(settings: ContextCurationSettings): string {
 		settings.maxJobsPerTurn ?? 4,
 	);
 }
-
 function learningPolicySummary(settings: LearningPolicySettings): string {
 	const text = screenText();
 	if (!(settings.enabled ?? defaults.learningPolicy.enabled)) return text.summaries.disabledLegacyDirectApply;
@@ -168,14 +156,12 @@ function learningPolicySummary(settings: LearningPolicySettings): string {
 	const confidence = settings.confidenceThreshold ?? defaults.learningPolicy.confidenceThreshold;
 	return text.summaries.learningPolicy(autoApply ? text.values.onLower : text.values.offLower, confidence);
 }
-
 function modelCapabilitySummary(settings: ModelCapabilitySettings): string {
 	const mode = settings.mode ?? "auto";
 	return mode === "auto"
 		? screenText().summaries.modelCapabilityAuto
 		: (screenText().valueLabels.modelCapability[mode] ?? mode);
 }
-
 function workerDelegationSummary(settings: WorkerDelegationSettings): string {
 	if (!(settings.enabled ?? DEFAULT_WORKER_DELEGATION_ENABLED)) return screenText().summaries.disabled;
 	const maxUsd = settings.maxUsd ?? DEFAULT_WORKER_DELEGATION_MAX_USD;
@@ -183,19 +169,16 @@ function workerDelegationSummary(settings: WorkerDelegationSettings): string {
 		? screenText().summaries.workerDelegationBudget(String(maxUsd))
 		: screenText().summaries.enabledUnbounded;
 }
-
 function autoLearnSummary(settings: AutoLearnSettings, autonomyMode: AutonomyMode): string {
 	const effective = resolveAutoLearnSettings(autonomyMode, settings);
 	return effective.enabled ? screenText().summaries.autoLearn(effective.model) : screenText().summaries.disabled;
 }
-
 function contextPolicyEnforcementSummary(settings: ContextPromptEnforcementSettings): string {
 	if (!(settings.enabled ?? defaults.contextPolicyEnforcement.enabled)) return screenText().summaries.disabled;
 	const preserve = settings.preserveRecentMessages ?? defaults.contextPolicyEnforcement.preserveRecentMessages;
 	const minChars = settings.minChars ?? defaults.contextPolicyEnforcement.minChars;
 	return screenText().summaries.contextPolicy(preserve, minChars);
 }
-
 function contextMemoryRetrievalSummary(settings: MemoryRetrievalSettings): string {
 	const text = screenText();
 	const externalEgress = settings.allowExternalEgress ?? defaults.contextMemoryRetrieval.allowExternalEgress;
@@ -230,16 +213,13 @@ export interface ModelRouterPoolView {
 	/** Refs whose router evidence is missing or stale. */
 	needsCalibration: string[];
 }
-
 function modelRouterPoolSummary(pool: ModelRouterPoolView | undefined): string {
 	return pool ? pool.summary : screenText().values.unknown;
 }
-
 function modelRouterTierLabel(model: string | undefined, mode: ModelRouterSelectionMode | undefined): string {
 	if (model) return model;
 	return mode === "auto" || mode === "hybrid" ? screenText().values.auto : screenText().values.notSet;
 }
-
 function modelRouterSummary(settings: ModelRouterSettings, pool?: ModelRouterPoolView): string {
 	const text = screenText();
 	const state = settings.enabled ? text.summaries.enabled : text.summaries.disabled;
@@ -260,7 +240,6 @@ function modelRouterSummary(settings: ModelRouterSettings, pool?: ModelRouterPoo
 		learn: learn === DEFAULT_AUTO_LEARN_SETTINGS.model ? text.values.active : learn,
 	});
 }
-
 function activeModelOption(currentModelPattern: string | undefined): SelectItem {
 	return {
 		value: DEFAULT_AUTO_LEARN_SETTINGS.model,
@@ -270,7 +249,6 @@ function activeModelOption(currentModelPattern: string | undefined): SelectItem 
 			: screenText().modelPicker.activeOption,
 	};
 }
-
 function routerModelOptions(configured: SelectItem[], pool?: ModelRouterPoolView): SelectItem[] {
 	if (!pool) return configured;
 	const favorites = new Set(pool.favoriteRefs);
@@ -284,7 +262,6 @@ function routerModelOptions(configured: SelectItem[], pool?: ModelRouterPoolView
 		return marks.length ? { ...option, description: `${option.description} · ${marks.join(" · ")}` } : option;
 	});
 }
-
 function buildModelRouterThinkingOptions(
 	inheritDescription: string,
 	availableLevels: ThinkingLevel[] = Object.keys(THINKING_LEVEL_DESCRIPTIONS) as ThinkingLevel[],
@@ -439,13 +416,11 @@ export interface SettingsCallbacks {
 	onModelRouterAction?: (action: string) => void;
 	onCancel: () => void;
 }
-
 function projectContextFilesSummary(mode: "off" | "on-demand", scope: SettingsScope | undefined): string {
 	const words = interfaceText().settingsScreen.projectContextScope;
 	if (mode !== "on-demand") return words.globalOnly;
 	return scope === "project" ? words.thisProject : scope === "global" ? words.allProjects : words.thisDirectory;
 }
-
 interface ScopedRows {
 	items: SettingItem[];
 	onChange(id: string, raw: string): void;
@@ -492,7 +467,6 @@ class ScopedSettingsSubmenu extends SettingsListSubmenu {
 		mount(initial);
 	}
 }
-
 type ScopedValues = Pick<
 	SettingsConfig,
 	| "costGuard"
@@ -603,7 +577,6 @@ function scopedSetting<K extends keyof ScopedValues>(
 		},
 	};
 }
-
 function modelRouterRows(
 	settings: ModelRouterSettings,
 	currentModelPattern: string | undefined,
@@ -660,7 +633,6 @@ function modelRouterRows(
 	const learningModelOptions = [activeModelOption(currentModelPattern), ...candidates];
 	const routedTierThinkingOptions = (modelPattern: string | undefined) =>
 		buildModelRouterThinkingOptions(screenText().modelRouter.inheritThinking, levelsForModel(modelPattern));
-
 	const teamOptions = [
 		["model-router-hmoe-preset", "hmoePreset", "hmoePreset", "balanced", HMOE_PRESETS],
 		["model-router-hmoe-team", "hmoeTeamStrategy", "hmoeTeam", "single", HMOE_TEAM_STRATEGIES],
@@ -953,7 +925,6 @@ function modelRouterRows(
 			}),
 		),
 	];
-
 	const publishChange = () => {
 		for (const tier of ["cheap", "medium", "expensive", "executor"] as const) {
 			const model = state[`${tier}Model`];
@@ -966,7 +937,6 @@ function modelRouterRows(
 		}
 		onChange({ ...state });
 	};
-
 	return {
 		items,
 		heading: screenText().rows.modelRouter.label,
@@ -990,12 +960,9 @@ function modelRouterRows(
  */
 class WarningSettingsSubmenu extends SettingsListSubmenu {
 	private state: WarningSettings;
-
 	constructor(warnings: WarningSettings, onChange: (warnings: WarningSettings) => void, onCancel: () => void) {
 		super();
-
 		this.state = { ...warnings };
-
 		const items: SettingItem[] = [
 			{
 				id: "anthropic-extra-usage",
@@ -1006,7 +973,6 @@ class WarningSettingsSubmenu extends SettingsListSubmenu {
 				valueLabels: screenText().valueLabels.onOff,
 			},
 		];
-
 		this.mountSettingsList(
 			items,
 			(id, newValue) => {
@@ -1024,10 +990,8 @@ class WarningSettingsSubmenu extends SettingsListSubmenu {
 
 export class SettingsSelectorComponent extends Container {
 	private settingsList: SettingsList;
-
 	constructor(config: SettingsConfig, callbacks: SettingsCallbacks) {
 		super();
-
 		const supportsImages = getCapabilities().images;
 		const followUpKey = keyDisplayText("app.message.followUp");
 		let currentWarnings = { ...config.warnings };
@@ -1642,18 +1606,15 @@ export class SettingsSelectorComponent extends Container {
 					),
 			},
 		];
-
 		const externalRoots = config.externalResourceRoots ?? [];
 		const hasSources = externalRoots.length > 0;
 		const hasProfiles = (config.profileOptions ?? []).filter((o) => o.value !== "(none)").length > 0;
-
 		items.push({
 			id: "resources",
 			...words.rows.resources,
 			currentValue: config.activeProfileName ?? screenText().values.none,
 			submenu: (_currentValue, done) => {
 				const options: SelectItem[] = [];
-
 				if (!hasSources && !hasProfiles) {
 					options.push({
 						value: "nudge-add-source",
@@ -1661,7 +1622,6 @@ export class SettingsSelectorComponent extends Container {
 						description: screenText().resourcesMenu.addCatalog.description,
 					});
 				}
-
 				options.push({
 					value: "active-profile",
 					label: screenText().resourcesMenu.profile.label,
@@ -1669,25 +1629,21 @@ export class SettingsSelectorComponent extends Container {
 						config.activeProfileName ?? screenText().values.none,
 					),
 				});
-
 				options.push({
 					value: "manage-library",
 					label: screenText().resourcesMenu.library.label,
 					description: screenText().resourcesMenu.library.description,
 				});
-
 				options.push({
 					value: "manage-profiles",
 					label: screenText().resourcesMenu.profiles.label,
 					description: screenText().resourcesMenu.profiles.description,
 				});
-
 				options.push({
 					value: "sources",
 					label: screenText().resourcesMenu.sources.label,
 					description: screenText().resourcesMenu.sources.description(externalRoots.length),
 				});
-
 				return new SelectSubmenu(
 					screenText().resourcesMenu.title,
 					screenText().resourcesMenu.description,
@@ -1701,7 +1657,6 @@ export class SettingsSelectorComponent extends Container {
 				);
 			},
 		});
-
 		this.addChild(new DynamicBorder());
 		this.settingsList = new SettingsList(
 			items,
@@ -1711,17 +1666,13 @@ export class SettingsSelectorComponent extends Container {
 			callbacks.onCancel,
 			{ enableSearch: true },
 		);
-
 		this.addChild(this.settingsList);
 		this.addChild(new DynamicBorder());
-
 		if (config.initialItemId) this.settingsList.openItem(config.initialItemId);
 	}
-
 	getSettingsList(): SettingsList {
 		return this.settingsList;
 	}
-
 	renderInViewport(width: number, height: number): string[] {
 		return this.settingsList.renderInViewport(width, height);
 	}

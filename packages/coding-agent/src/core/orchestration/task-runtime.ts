@@ -172,13 +172,10 @@ export interface DurableTaskRuntimeOptions {
 	/** Dynamic outstanding-work ceiling, supplied by the owning host. */
 	treeCeiling?: () => number;
 }
-
 type AttemptUsageHandle = Pick<AttemptLease, "attemptId" | "leaseId" | "fencingToken">;
-
 function usageGenerationIdentity({ leaseId, fencingToken }: AttemptUsageHandle) {
 	return usageGenerationIdentityFromValue({ leaseId, fencingToken }, "usage generation");
 }
-
 function leaseDeadline(now: number, ttlMs: number): number {
 	if (!Number.isFinite(ttlMs) || ttlMs <= 0) throw new DurableTaskRuntimeError("Lease TTL must be positive.");
 	return now + Math.min(ttlMs, MAX_DATE_EPOCH_MS - now);
@@ -194,7 +191,6 @@ export class DurableTaskRuntime {
 	/** Immutable once adopted: every assignment deep-freezes it, so getSnapshot() shares it. */
 	private state: TaskRuntimeProjection;
 	private readonly admission = new TaskRuntimeAdmission();
-
 	constructor(options: DurableTaskRuntimeOptions) {
 		this.store = options.store;
 		this.now = options.now ?? (() => Date.now());
@@ -257,7 +253,6 @@ export class DurableTaskRuntime {
 		this.refresh();
 		return assertObjectiveEvidenceHeadroom(this.state, objectiveId, evidenceIds);
 	}
-
 	registerAgent(input: RegisterAgentInput): AgentBindingContract {
 		this.refresh();
 		const now = this.nowIso();
@@ -322,7 +317,6 @@ export class DurableTaskRuntime {
 		});
 		return structuredClone(this.state.agents[normalizedAgentId]!);
 	}
-
 	createObjective(input: CreateObjectiveInput): ObjectiveContract {
 		this.refresh();
 		const riskBudget = parseInputRiskBudget(input.riskBudget, "objective.riskBudget");
@@ -384,7 +378,6 @@ export class DurableTaskRuntime {
 			riskBudget: current.objective.riskBudget,
 		};
 		if (isDeepStrictEqual(currentFields, nextFields)) return structuredClone(current.objective);
-
 		assertReferencedAcceptanceCriteriaRetained(this.state.tasks, current, acceptanceCriteria);
 		assertEvidenceCriteriaRetained(acceptanceCriteria, current.evidence);
 		const objective: ObjectiveContract = {
@@ -400,7 +393,6 @@ export class DurableTaskRuntime {
 		});
 		return structuredClone(objective);
 	}
-
 	recordObjectiveEvidence(objectiveId: string, evidence: EvidenceContract): EvidenceContract {
 		const event = objectiveEvidenceRecordEvent(this.getSnapshot(), objectiveId, evidence);
 		if (event) this.commit(event);
@@ -417,7 +409,6 @@ export class DurableTaskRuntime {
 		const event = goalObjectiveReconciliationEvent(this.state, input, evidence, source, this.nowIso());
 		if (event) this.commit(event);
 	}
-
 	createTask(input: CreateTaskInput): TaskContract {
 		this.refresh();
 		const task = this.buildTask(input);
@@ -441,7 +432,6 @@ export class DurableTaskRuntime {
 		const attempt = this.enqueueAttempt(input, dispatch, grantId, expectedLastOrdinal);
 		return { task: structuredClone(this.state.tasks[attempt.taskId]!.task), attempt };
 	}
-
 	queueAttempt(
 		taskId: string,
 		dispatch: OrchestrationDispatchRequest,
@@ -452,7 +442,6 @@ export class DurableTaskRuntime {
 		harnessLog.info("workers", "a worker attempt was queued", { taskId, attemptId: attempt.attemptId });
 		return attempt;
 	}
-
 	private enqueueAttempt(
 		target: string | CreateTaskInput,
 		dispatch: OrchestrationDispatchRequest,
@@ -501,7 +490,6 @@ export class DurableTaskRuntime {
 		const attempt = this.refreshAttempt(attemptId);
 		return structuredClone(attemptDispatchReadiness(this.state, attempt));
 	}
-
 	bindAttemptGrant(attemptId: string, grant: ExecutionGrant): AttemptRuntimeState {
 		this.refresh();
 		const normalizedGrant = executionGrantFromValue(grant, "grant");
@@ -516,7 +504,6 @@ export class DurableTaskRuntime {
 		});
 		return structuredClone(this.state.attempts[attemptId]!);
 	}
-
 	leaseAttempt(attemptId: string, ownerId: string, ttlMs: number, agentId?: string): AttemptLease {
 		const attempt = this.refreshAttempt(attemptId);
 		assertVerificationDependenciesReady(this.state, attempt);
@@ -531,7 +518,6 @@ export class DurableTaskRuntime {
 		});
 		return structuredClone(lease);
 	}
-
 	startAttempt(attemptId: string, leaseId: string, fencingToken: number): AttemptRuntimeState {
 		const attempt = this.refreshAttempt(attemptId);
 		assertVerificationDependenciesReady(this.state, attempt);
@@ -545,7 +531,6 @@ export class DurableTaskRuntime {
 		});
 		return structuredClone(this.state.attempts[attemptId]!);
 	}
-
 	renewAttemptLease(attemptId: string, leaseId: string, fencingToken: number, ttlMs: number): AttemptLease {
 		const attempt = this.refreshLiveLease(attemptId, leaseId, fencingToken);
 		const expiresAtMs = leaseDeadline(this.now(), ttlMs);
@@ -596,7 +581,6 @@ export class DurableTaskRuntime {
 		if (!turnOrigin.thirdParty) throw new DurableTaskRuntimeError("Only third-party words taint an attempt.");
 		this.recordLeaseUpdate(attemptId, leaseId, fencingToken, { turnOrigin });
 	}
-
 	private recordLeaseUpdate(
 		attemptId: string,
 		leaseId: string,
@@ -621,7 +605,6 @@ export class DurableTaskRuntime {
 			(at) => assertAttemptLeaseMatches(attempt, leaseId, fencingToken, at),
 		);
 	}
-
 	checkpointAttempt(args: AttemptUsageHandle & WorkerCheckpointInput): AttemptCheckpoint {
 		const { leaseId, attemptId, fencingToken } = args;
 		const checkpoint = checkpointFromValue(
@@ -715,7 +698,6 @@ export class DurableTaskRuntime {
 			payload: toJsonObject({ attemptId, receiptId: receipt }),
 		});
 	}
-
 	acknowledgeWorkerReceipts(attemptId: string, input: WorkerReceiptAcknowledgement): void {
 		const attempt = this.refreshAttempt(attemptId);
 		const acknowledgement = workerReceiptAcknowledgementFor(this.state, attempt, input);
@@ -753,7 +735,6 @@ export class DurableTaskRuntime {
 			payload: toJsonObject({ attemptId, writeId }),
 		});
 	}
-
 	finishAttempt(result: WorkerResultContract): AttemptRuntimeState {
 		this.refresh();
 		assertAttemptFinishTransition(this.state, result.attemptId, result, this.nowIso());
@@ -766,7 +747,6 @@ export class DurableTaskRuntime {
 		});
 		return structuredClone(this.state.attempts[result.attemptId]!);
 	}
-
 	finishVerification(args: VerificationTransitionInput): TaskRuntimeState {
 		this.refresh();
 		const { subject, settled, reasonCode } = assertVerificationTransition(this.state, args.taskId, args);
@@ -841,11 +821,9 @@ export class DurableTaskRuntime {
 		const key = planReleaseKey(payload.planId, payload.nodeId, payload.version);
 		this.commitPlanEvent("plan.node_released", payload.planId, key, payload);
 	}
-
 	settlePlanNode(payload: PlanNodeSettledPayload): void {
 		this.commitStepEvent("plan.node_settled", payload, `settled:${payload.generation}`);
 	}
-
 	holdPlanNode(payload: PlanNodeHeldPayload): void {
 		this.commitStepEvent("plan.node_held", payload, `held:${payload.reason}:${payload.generation}`);
 	}
@@ -869,7 +847,6 @@ export class DurableTaskRuntime {
 			payload,
 		);
 	}
-
 	closePlan(payload: PlanClosedPayload): void {
 		this.commitPlanEvent("plan.closed", payload.planId, `plan:${payload.planId}:closed`, payload);
 	}
@@ -891,7 +868,6 @@ export class DurableTaskRuntime {
 		});
 		return true;
 	}
-
 	private commitPlanEvent(type: PlanEventType, planId: string, key: string | (() => string), payload: object): void {
 		this.refresh();
 		const idempotencyKey = typeof key === "string" ? key : key();
@@ -925,7 +901,6 @@ export class DurableTaskRuntime {
 		}
 		return structuredClone(this.state.attempts[attemptId]!);
 	}
-
 	cancelAttempt(
 		attemptId: string,
 		reasonCode: string,
@@ -995,7 +970,6 @@ export class DurableTaskRuntime {
 		});
 		return structuredClone(this.state.attempts[args.attemptId]!);
 	}
-
 	failTask(taskId: string, reason: string): TaskContract {
 		this.refresh();
 		const task = requireTask(this.state, taskId);
@@ -1054,7 +1028,6 @@ export class DurableTaskRuntime {
 			});
 		return recovered;
 	}
-
 	requestAgentResume(agentId: string, attemptId: string): AgentBindingContract {
 		this.refresh();
 		const agent = agentForResumeRequest(this.state, agentId, attemptId, this.now);
@@ -1075,7 +1048,6 @@ export class DurableTaskRuntime {
 		assertVerificationDependenciesReady(this.state, attempt);
 		assertRetryBackoffElapsedAt(attempt, this.now());
 	}
-
 	resumeAttempt(attemptId: string, agentId: string, ttlMs: number, ownerId = agentId): AttemptLease {
 		this.refresh();
 		const { attempt } = resumingAttempt(this.state, attemptId, agentId);
@@ -1091,31 +1063,25 @@ export class DurableTaskRuntime {
 		});
 		return structuredClone(lease);
 	}
-
 	pauseObjective(objectiveId: string, actor: OrchestrationActorKind = "human"): void {
 		this.transitionObjective(objectiveId, "objective.paused", "paused", {}, actor);
 	}
-
 	resumeObjective(objectiveId: string): void {
 		this.transitionObjective(objectiveId, "objective.resumed", "active");
 	}
-
 	cancelObjective(objectiveId: string): void {
 		this.transitionObjective(objectiveId, "objective.cancelled", "cancelled");
 	}
-
 	completeObjective(objectiveId: string): void {
 		this.transitionObjective(objectiveId, "objective.completed", "completed", {
 			completionPolicy: "task_evidence",
 		});
 	}
-
 	completeObjectiveFromOwner(objectiveId: string, acceptanceOverride: boolean): void {
 		this.transitionObjective(objectiveId, "objective.completed", "completed", {
 			completionPolicy: acceptanceOverride ? "owner_override" : "owner_evidence",
 		});
 	}
-
 	requestApproval(approval: ApprovalRequestContract): ApprovalRuntimeState {
 		this.refresh();
 		const normalized = approvalFromPayload(toJsonObject({ approval }));
@@ -1135,7 +1101,6 @@ export class DurableTaskRuntime {
 		});
 		return structuredClone(this.state.approvals[normalized.approvalId]!);
 	}
-
 	resolveApproval(approvalId: string, outcome: ApprovalOutcome, reasonCode: string): ApprovalRuntimeState {
 		this.refresh();
 		const approval = this.state.approvals[approvalId];
@@ -1163,7 +1128,6 @@ export class DurableTaskRuntime {
 		});
 		return structuredClone(this.state.approvals[approvalId]!);
 	}
-
 	enqueueNotification(args: {
 		notificationId?: string;
 		objectiveId: string;
@@ -1193,7 +1157,6 @@ export class DurableTaskRuntime {
 		});
 		return structuredClone(this.state.notifications[notificationId]!);
 	}
-
 	markNotificationDelivered(notificationId: string): NotificationRuntimeState {
 		this.refresh();
 		const notification = this.state.notifications[notificationId];
@@ -1208,7 +1171,6 @@ export class DurableTaskRuntime {
 		});
 		return structuredClone(this.state.notifications[notificationId]!);
 	}
-
 	private buildTask(input: CreateTaskInput): TaskContract {
 		if (input.verificationOfTaskId && !input.verificationOfAttemptId) {
 			throw new DurableTaskRuntimeError("A new verifier requires an exact subject attempt.");
@@ -1244,7 +1206,6 @@ export class DurableTaskRuntime {
 		validateTaskContractForState(this.state, task);
 		return task;
 	}
-
 	private transitionObjective(
 		objectiveId: string,
 		type: "objective.paused" | "objective.resumed" | "objective.cancelled" | "objective.completed",
@@ -1279,12 +1240,10 @@ export class DurableTaskRuntime {
 			payload,
 		});
 	}
-
 	private refreshAttempt(attemptId: string, lockOptions?: Readonly<AtomicFileLockOptions>): AttemptRuntimeState {
 		this.refresh(lockOptions);
 		return requireAttempt(this.state, attemptId);
 	}
-
 	private issueLease(attempt: AttemptRuntimeState, ownerId: string, ttlMs: number): AttemptLease {
 		const issuedAtMs = this.now();
 		const expiresAtMs = leaseDeadline(issuedAtMs, ttlMs);
@@ -1297,7 +1256,6 @@ export class DurableTaskRuntime {
 			expiresAt: new Date(expiresAtMs).toISOString(),
 		};
 	}
-
 	private refreshLiveLease(attemptId: string, leaseId: string, fencingToken: number): AttemptRuntimeState {
 		const attempt = this.refreshAttempt(attemptId);
 		assertAttemptLeaseMatches(attempt, leaseId, fencingToken, this.now());
@@ -1318,7 +1276,6 @@ export class DurableTaskRuntime {
 		this.commit(retentionPruneEventInput(payload));
 		this.compactCurrentProjection(undefined, true);
 	}
-
 	private refresh(lockOptions?: Readonly<AtomicFileLockOptions>, expectedLastOrdinal?: number): void {
 		this.admission.assertIndependent();
 		this.state = deepFreeze(readTaskRuntimeProjection(this.store, this.state));
@@ -1326,7 +1283,6 @@ export class DurableTaskRuntime {
 			throw new OrchestrationConcurrencyError(expectedLastOrdinal, this.state.lastOrdinal);
 		this.compactCurrentProjection(lockOptions);
 	}
-
 	private commit(
 		input: AppendOrchestrationEventInput,
 		lockOptions?: Readonly<AtomicFileLockOptions>,
@@ -1351,12 +1307,10 @@ export class DurableTaskRuntime {
 		if (event.ordinal > this.state.lastOrdinal) this.refresh(lockOptions);
 		if (event.ordinal > this.state.lastOrdinal) this.state = deepFreeze(reduceOrchestrationEvent(this.state, event));
 	}
-
 	private compactCurrentProjection(lockOptions?: Readonly<AtomicFileLockOptions>, force = false): void {
 		if (this.state.lastOrdinal > 0)
 			this.store.compactIfNeeded(this.state.lastOrdinal, carriedPlansFold(this.state), lockOptions, force);
 	}
-
 	private transactHostEvents<T>(operation: (transaction: HostEventRuntimeTransaction) => T): T {
 		this.refresh();
 		return this.store.transact(this.state.lastOrdinal, (transaction) =>
@@ -1376,7 +1330,6 @@ export class DurableTaskRuntime {
 			),
 		);
 	}
-
 	private nowIso(): string {
 		return new Date(this.now()).toISOString();
 	}

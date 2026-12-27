@@ -105,7 +105,7 @@ import {
 	type ToolInfo,
 	wrapRegisteredTools,
 } from "./extensions/index.ts";
-import { assertNoExtensionReloadErrors, disposeExtensionEventSubscriptions } from "./extensions/lifecycle.ts";
+import { assertNoExtensionReloadErrors } from "./extensions/lifecycle.ts";
 import { emitSessionShutdownEvent } from "./extensions/runner.ts";
 import { sessionClarificationWriter } from "./goals/goal-clarification-log.ts";
 import type { GoalCompletionSources } from "./goals/goal-completion-admission.ts";
@@ -404,6 +404,7 @@ export interface RuntimeBuilderDeps
 	profileFilter(): Pick<
 		ProfileFilterController,
 		| "deriveToolProfileFilter"
+		| "getToolProfileFilters"
 		| "areToolProfileFiltersEqual"
 		| "isExtensionPathAllowed"
 		| "filterExtensionsForRuntime"
@@ -432,7 +433,8 @@ export interface RuntimeBuilderDeps
 		| "extendResourcesFromExtensions"
 		| "setReloadProviderTransaction"
 		| "setRetiringProviderRunner"
-		| "unregisterExtensionProviders"
+		| "retireLoadedExtension"
+		| "runLiveExtensionLoad"
 	>;
 	/** Notify extensions-changed listeners after a single-extension live op. */
 	notifyExtensionsChanged(): void;
@@ -596,7 +598,7 @@ type ToolDecisionReason = Omit<ToolDecision, "tool">;
 
 interface RuntimeToolAccessPolicy {
 	allowedToolNames: ReadonlySet<string> | undefined;
-	toolProfileFilter: Required<ResourceProfileFilterSettings> | undefined;
+	toolProfileFilters: readonly Required<ResourceProfileFilterSettings>[];
 	allows(name: string): boolean;
 }
 
@@ -793,13 +795,11 @@ export class RuntimeBuilder {
 			if (!excludedToolNames?.has("zoom")) allowedToolNames.add("zoom");
 			if (!excludedToolNames?.has("date")) allowedToolNames.add("date");
 		}
-		const configuredToolProfileFilter = this.deps.getToolProfileFilter();
-		const toolProfileFilter = configuredToolProfileFilter
-			? {
-					allow: mapToolNamesForPlatform(configuredToolProfileFilter.allow),
-					block: mapToolNamesForPlatform(configuredToolProfileFilter.block),
-				}
-			: undefined;
+		const toolProfileFilters = this.deps
+			.profileFilter()
+			.getToolProfileFilters()
+			.map((f) => ({ allow: mapToolNamesForPlatform(f.allow), block: mapToolNamesForPlatform(f.block) }));
+		const matches = matchesResourceProfilePattern;
 		const selection = (owner: string, detail: string): ToolDecisionReason => ({
 			code: "tool-selection",
 			owner,
@@ -810,31 +810,22 @@ export class RuntimeBuilder {
 			// allow-listed surface, so catalogue and extension tools are never inherited by default.
 			if (isWorkerSession() && !isWorkerProcessToolAllowed(name, grantedExtensionTools))
 				return { code: "capability-ceiling", owner: "worker tool ceiling", detail: "outside the worker surface" };
-			const isRootMemoryCompanion = historyCompanions && (name === "zoom" || name === "date");
+			const isMem = historyCompanions && (name === "zoom" || name === "date");
 			if (allowedToolNames && !allowedToolNames.has(name))
 				return selection("allowed tool names", "not among the session's allowed tools");
-			if (excludedToolNames?.has(name) || (isRootMemoryCompanion && excludedToolNames?.has("memory"))) {
+			if (excludedToolNames?.has(name) || (isMem && excludedToolNames?.has("memory")))
 				return selection("excluded tool names", "excluded from the session");
-			}
-			if (!toolProfileFilter) return undefined;
-			if (
-				toolProfileFilter.allow.length > 0 &&
-				!matchesResourceProfilePattern(name, toolProfileFilter.allow) &&
-				!(isRootMemoryCompanion && matchesResourceProfilePattern("memory", toolProfileFilter.allow))
-			) {
-				return selection("tool profile filter", "outside the tool profile's allow list");
-			}
-			if (
-				matchesResourceProfilePattern(name, toolProfileFilter.block) ||
-				(isRootMemoryCompanion && matchesResourceProfilePattern("memory", toolProfileFilter.block))
-			) {
-				return selection("tool profile filter", "blocked by the tool profile");
+			for (const f of toolProfileFilters) {
+				if (f.allow.length > 0 && !matches(name, f.allow) && !(isMem && matches("memory", f.allow)))
+					return selection("tool profile filter", "outside the tool profile's allow list");
+				if (matches(name, f.block) || (isMem && matches("memory", f.block)))
+					return selection("tool profile filter", "blocked by the tool profile");
 			}
 			return undefined;
 		};
 		return {
 			allowedToolNames,
-			toolProfileFilter,
+			toolProfileFilters,
 			allows: (name) => {
 				const refused = refusal(name);
 				// The generation's decisions are kept for the run tool manifest; nothing reads them to decide.
@@ -1111,7 +1102,7 @@ export class RuntimeBuilder {
 		const previousRegistryNames = new Set(this._toolRegistry.keys());
 		const previousActiveToolNames = mapToolNamesForPlatform(this.requestedTools);
 		const toolAccess = this._createToolAccessPolicy();
-		const { allowedToolNames, toolProfileFilter } = toolAccess;
+		const { allowedToolNames, toolProfileFilters } = toolAccess;
 		const isAllowedTool = toolAccess.allows;
 		// Lane tools follow their lanes, which change at runtime (a channel policy is added or removed).
 		if (!this.deps.getBaseToolsOverride()) this._applyBackgroundLaneTools(toolAccess);
@@ -1249,7 +1240,9 @@ export class RuntimeBuilder {
 		for (const name of persistentAutoActivated) nextActiveToolNames.push(name);
 
 		// Under strict UAC, explicitly named profile tools activate from the registry; "*" stays grant-only.
-		const explicitAllowPatterns = toolProfileFilter?.allow.filter((pattern) => pattern !== "*") ?? [];
+		const explicitAllowPatterns = [
+			...new Set(toolProfileFilters.flatMap((f) => f.allow).filter((pattern) => pattern !== "*")),
+		];
 		if (explicitAllowPatterns.length > 0) {
 			const boundPatterns = new Set<string>();
 			const historyCompanions = this.deps.standing.ownsHistory && !this.deps.getOrchestrationProfile?.();
@@ -2180,7 +2173,7 @@ export class RuntimeBuilder {
 			this._explicitLiveExtensionPaths.add(path);
 			try {
 				options?.beforeReload?.();
-				await this._reloadOnce(writer);
+				await this._reloadOnce(writer, path);
 			} catch (error) {
 				if (!alreadyGranted) this._explicitLiveExtensionPaths.delete(path);
 				throw error;
@@ -2257,7 +2250,7 @@ export class RuntimeBuilder {
 		assertReloadQuiescent(this.deps.getAgentDir(), this.deps.isStreaming(), this.deps.isCompacting(), action);
 	}
 
-	private async _reloadOnce(writer: RuntimeMutationLease): Promise<void> {
+	private async _reloadOnce(writer: RuntimeMutationLease, requiredExtensionPath?: string): Promise<void> {
 		writer.assertCurrent();
 		const candidateAttempt = writer.beginCandidateAttempt();
 		const deps = this.deps;
@@ -2285,11 +2278,18 @@ export class RuntimeBuilder {
 				// recreate it without a profile, so restore only those approved paths into the new runtime
 				// generation before binding it.
 				for (const extPath of this._explicitLiveExtensionPaths) {
-					const scope = loader.getLoadedExtension(extPath)?.sourceInfo.scope;
-					const allowed =
-						deps.profileFilter().isExtensionPathAllowed(extPath, "explicit", deps.getCwd()) &&
-						(loader.isExtensionPathAdmitted?.(extPath, scope) ?? true);
-					if (allowed && !loader.getLoadedExtension(extPath)) await this._importExtension(extPath, writer);
+					const required = extPath === requiredExtensionPath;
+					const loaded = loader.getLoadedExtension(extPath);
+					if (!deps.profileFilter().isExtensionPathAllowed(extPath, "explicit", deps.getCwd())) {
+						if (required) this._assertExtensionLoadAllowed(extPath, "explicit", deps.getCwd());
+						continue;
+					}
+					if (!(loader.isExtensionPathAdmitted?.(extPath, loaded?.sourceInfo.scope) ?? true)) {
+						if (!required) continue;
+						await this._importExtension(extPath, writer);
+						throw new Error(`Extension path is not admitted: ${extPath}`);
+					}
+					if (!loaded) await this._importExtension(extPath, writer);
 				}
 				// Replace the previous extension-owned provider generation before binding the new one. The
 				// bulk refresh also preserves API/OAuth streams for surviving non-extension providers.
@@ -2301,6 +2301,13 @@ export class RuntimeBuilder {
 				});
 				const candidateRunner = deps.getExtensionRunner();
 				newRunner = candidateRunner;
+				if (requiredExtensionPath !== undefined) {
+					const req = loader.getLoadedExtension(requiredExtensionPath);
+					if (!req || !candidateRunner.activeExtensions.some((e) => e.disposers === req.disposers)) {
+						this._assertExtensionLoadAllowed(requiredExtensionPath, "explicit", deps.getCwd());
+						throw new Error(`Extension reload was denied for: ${requiredExtensionPath}`);
+					}
+				}
 				// Extensions are now bound and their queued providers/models are registered, so a profile may
 				// safely select a model contributed by an extension granted in that same profile generation.
 				await deps.profileFilter().reapplyActiveProfileModelSettings(writer.assertCurrent);
@@ -2502,48 +2509,36 @@ export class RuntimeBuilder {
 		const candidateAttempt = writer.beginCandidateAttempt();
 		let addedGrant: string | undefined;
 		try {
-			if (ext) {
-				// Run shutdown, host provider cleanup, and disposal under the retiring-runner guard
-				const binding = this.deps.extensionBinding();
-				const runtime = this.deps.getResourceLoader().getExtensions().runtime;
-				const ownedMemoryProviders = runtime.memoryProvidersByExtension.get(ext.path) ?? new Set();
-				const ownedContextMemoryProviders = runtime.contextMemoryProvidersByExtension.get(ext.path) ?? new Set();
-				binding.setRetiringProviderRunner(previousRunner);
-				try {
-					await writer.runCandidateCallback(previousRunner, () =>
-						previousRunner.emitToExtension(ext, { type: "session_shutdown", reason: "unload" }),
-					);
-					writer.runCandidateConstruction(previousRunner, () =>
-						binding.unregisterExtensionProviders(runtime, ext.path),
-					);
-					await writer.runCandidateCallback(previousRunner, () => disposeExtensionEventSubscriptions([ext]));
-				} finally {
-					binding.setRetiringProviderRunner(undefined);
-				}
-				this.deps.getResourceLoader().removeLoadedExtension(extensionPath);
-				this.buildRuntime(this._extensionRebuildOptions(previousRunner, writer));
+			const binding = this.deps.extensionBinding();
+			const runtime = this.deps.getResourceLoader().getExtensions().runtime;
+			const pruneMemory = (ownedMem: ReadonlySet<unknown>, ownedCtxMem: ReadonlySet<unknown>) => {
 				const mem = this.deps.memory.createReloadSnapshot();
 				this.deps.memory.restoreReloadSnapshot({
 					...mem,
-					pendingMemoryProviders: mem.pendingMemoryProviders.filter((p) => !ownedMemoryProviders.has(p)),
-					pendingContextMemoryProviders: mem.pendingContextMemoryProviders.filter(
-						(p) => !ownedContextMemoryProviders.has(p),
-					),
+					pendingMemoryProviders: mem.pendingMemoryProviders.filter((p) => !ownedMem.has(p)),
+					pendingContextMemoryProviders: mem.pendingContextMemoryProviders.filter((p) => !ownedCtxMem.has(p)),
 				});
-				runtime.memoryProvidersByExtension.delete(ext.path);
-				runtime.contextMemoryProvidersByExtension.delete(ext.path);
-			} else {
-				const extension = await this._importExtension(extensionPath, writer, metadata);
-				if (action === "explicit" && !this._explicitLiveExtensionPaths.has(extension.path)) {
-					addedGrant = extension.path;
-					this._explicitLiveExtensionPaths.add(addedGrant);
-				}
-				// Rebuild runtime to aggregate tools/commands/handlers/providers
+			};
+			if (ext) {
+				await binding.retireLoadedExtension(previousRunner, runtime, ext, writer, { pruneMemory });
+				this.deps.getResourceLoader().removeLoadedExtension(extensionPath);
 				this.buildRuntime(this._extensionRebuildOptions(previousRunner, writer));
-				// Run session_start lifecycle for the new extension only
-				await writer.runCandidateCallback(this.deps.getExtensionRunner(), () =>
-					this.deps.getExtensionRunner().emitToExtension(extension, { type: "session_start", reason: "load" }),
-				);
+			} else {
+				const snapshot = this._createReloadRuntimeSnapshot();
+				const rebuild = this._extensionRebuildOptions(previousRunner, writer);
+				await binding.runLiveExtensionLoad(previousRunner, runtime, writer, {
+					importExtension: async () => {
+						const loaded = await this._importExtension(extensionPath, writer, metadata);
+						if (action === "explicit" && !this._explicitLiveExtensionPaths.has(loaded.extension.path)) {
+							addedGrant = loaded.extension.path;
+							this._explicitLiveExtensionPaths.add(addedGrant);
+						}
+						return loaded;
+					},
+					buildCandidate: (_ext, onError) => this.buildRuntime({ ...rebuild, onError }),
+					restoreSnapshot: () => this._restoreReloadRuntimeSnapshot(snapshot, { skipProviders: true }),
+					pruneMemory,
+				});
 			}
 			await writer.runCandidateCallback(this.deps.getExtensionRunner(), () => this.deps.memory.initialize());
 			previousRunner.retire();
@@ -2561,14 +2556,14 @@ export class RuntimeBuilder {
 		extensionPath: string,
 		writer: RuntimeMutationLease,
 		metadata?: PathMetadata,
-	): Promise<Extension> {
+	): Promise<{ extension: Extension; displaced: Extension[] }> {
 		const baseDir = this.deps.getCwd();
 		const meta: PathMetadata = metadata ?? { source: "local", scope: "temporary", origin: "top-level", baseDir };
-		const { extension, error } = await writer.runCandidateCallback(this.deps.getExtensionRunner(), () =>
+		const { extension, error, displaced } = await writer.runCandidateCallback(this.deps.getExtensionRunner(), () =>
 			this.deps.getResourceLoader().loadSingleExtension(extensionPath, { exact: true, metadata: meta }),
 		);
 		if (error || !extension) throw new Error(error || `Failed to load extension: ${extensionPath}`);
-		return extension;
+		return { extension, displaced: displaced ?? [] };
 	}
 	private _assertExtensionLoadAllowed(extensionPath: string, authority: ExtensionImportAuthority, baseDir = ""): void {
 		if (!this.deps.profileFilter().isExtensionPathAllowed(extensionPath, authority, baseDir)) {

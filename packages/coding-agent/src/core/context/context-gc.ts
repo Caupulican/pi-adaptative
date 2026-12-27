@@ -138,7 +138,6 @@ export function packSupersededHostRecords(messages: readonly AgentMessage[]): Ag
 		};
 	});
 }
-
 const DEFAULT_SEMANTIC_MEMORY_GC_SETTINGS: Required<SemanticMemoryGcSettings> = {
 	enabled: true,
 	preserveRecentPages: 1,
@@ -195,7 +194,6 @@ export const DEFAULT_CONTEXT_GC_SETTINGS: NormalizedContextGcSettings = {
 	],
 	semanticMemory: DEFAULT_SEMANTIC_MEMORY_GC_SETTINGS,
 };
-
 type ToolCallMeta = {
 	id: string;
 	name: string;
@@ -204,7 +202,6 @@ type ToolCallMeta = {
 	/** The call's `path` argument resolved against the working directory, once, at plan time. */
 	path?: string;
 };
-
 function normalizeSemanticMemoryGcSettings(settings?: SemanticMemoryGcSettings): Required<SemanticMemoryGcSettings> {
 	return {
 		enabled: settings?.enabled ?? DEFAULT_SEMANTIC_MEMORY_GC_SETTINGS.enabled,
@@ -237,7 +234,6 @@ export function getContextGcSettings(settings?: ContextGcSettings): NormalizedCo
 		semanticMemory: normalizeSemanticMemoryGcSettings(settings?.semanticMemory),
 	};
 }
-
 function textContentParts(content: unknown): string[] | undefined {
 	if (typeof content === "string") return [content];
 	if (!Array.isArray(content)) return undefined;
@@ -251,19 +247,16 @@ function textContentParts(content: unknown): string[] | undefined {
 	}
 	return parts;
 }
-
 function joinTextParts(parts: readonly string[]): string {
 	if (parts.length === 0) return "";
 	if (parts.length === 1) return parts[0];
 	return parts.join("\n");
 }
-
 function contentText(content: unknown): string | undefined {
 	if (typeof content === "string") return content;
 	const parts = textContentParts(content);
 	return parts ? joinTextParts(parts) : undefined;
 }
-
 function toolResultParts(message: ToolResultMessage): string[] {
 	const parts: string[] = [];
 	for (const part of message.content) {
@@ -272,7 +265,6 @@ function toolResultParts(message: ToolResultMessage): string[] {
 	}
 	return parts;
 }
-
 function toolResultText(message: ToolResultMessage): string {
 	return joinTextParts(toolResultParts(message));
 }
@@ -287,12 +279,10 @@ function packableCodeModeResult(message: ToolResultMessage, tools: ReadonlySet<s
 		return isPlainRecord(message.details) && message.details.kind === "codemode_search";
 	return tools.has("bash") && hasSuccessfulCodeModeChildren(message.details, "bash");
 }
-
 function smallStringSlice(value: string, start?: number, end?: number): string {
 	const sliced = value.slice(start, end);
 	return sliced ? ` ${sliced}`.slice(1) : "";
 }
-
 function joinedPartsContainMarker(parts: string[], marker: string): boolean {
 	if (marker.length === 0) return true;
 	const tailLength = marker.length - 1;
@@ -308,7 +298,6 @@ function joinedPartsContainMarker(parts: string[], marker: string): boolean {
 	}
 	return false;
 }
-
 function joinedPartsContainAnyMarker(parts: string[], markers: readonly string[]): boolean {
 	return markers.some((marker) => joinedPartsContainMarker(parts, marker));
 }
@@ -330,7 +319,6 @@ function isSemanticMemoryCustomMessage(message: AgentMessage): boolean {
 		customType === "pipeline_context"
 	);
 }
-
 function agentMessageText(message: AgentMessage): string | undefined {
 	if (message.role === "toolResult") return toolResultText(message);
 	if (isSemanticMemoryCustomMessage(message)) return contentText((message as { content?: unknown }).content);
@@ -347,9 +335,7 @@ function getMarkersKey(markers: readonly string[]): string {
 	}
 	return key;
 }
-
 const semanticMarkerScans = new WeakMap<AgentMessage, { readonly markersKey: string; readonly result: boolean }>();
-
 function semanticMessageHasMarker(message: AgentMessage, settings: Required<SemanticMemoryGcSettings>): boolean {
 	if (message.role !== "toolResult" && !isSemanticMemoryCustomMessage(message)) return false;
 	// Text printed by a script cannot bypass its receipt and retrieval checks.
@@ -370,7 +356,6 @@ function semanticMessageHasMarker(message: AgentMessage, settings: Required<Sema
 	semanticMarkerScans.set(message, { markersKey, result });
 	return result;
 }
-
 interface ContextGcPlan {
 	calls: Map<string, ToolCallMeta>;
 	latestReadByPath: Map<string, string>;
@@ -378,7 +363,6 @@ interface ContextGcPlan {
 	/** Index of the newest replaceable host transient per kind. */
 	lastRecordIndexByKind: Map<string, number>;
 }
-
 function normalizeToolPath(cwd: string, value: unknown): string | undefined {
 	if (typeof value !== "string" || value.trim() === "") return undefined;
 	const path = value.trim();
@@ -391,9 +375,7 @@ interface GcPlanFold {
 	readonly markersKey: string;
 	readonly fold: PrefixFold<AgentMessage, ContextGcPlan>;
 }
-
 const gcPlanFolds = new WeakMap<AgentMessage, GcPlanFold>();
-
 const semanticMarkerKeyCache = new WeakMap<readonly string[], string>();
 function semanticMarkerKey(semanticSettings: Required<SemanticMemoryGcSettings>): string {
 	let markersPart = semanticMarkerKeyCache.get(semanticSettings.markers);
@@ -403,7 +385,6 @@ function semanticMarkerKey(semanticSettings: Required<SemanticMemoryGcSettings>)
 	}
 	return `[${semanticSettings.enabled},${markersPart}]`;
 }
-
 function createGcPlanFold(cwd: string, semanticSettings: Required<SemanticMemoryGcSettings>): GcPlanFold {
 	const fold = new PrefixFold<AgentMessage, ContextGcPlan>(
 		() => ({ calls: new Map(), latestReadByPath: new Map(), semanticIndexes: [], lastRecordIndexByKind: new Map() }),
@@ -429,7 +410,6 @@ function createGcPlanFold(cwd: string, semanticSettings: Required<SemanticMemory
 	);
 	return { cwd, markersKey: semanticMarkerKey(semanticSettings), fold };
 }
-
 function collectContextGcPlan(
 	messages: AgentMessage[],
 	cwd: string,
@@ -445,7 +425,6 @@ function collectContextGcPlan(
 	}
 	return planFold.fold.fold(messages);
 }
-
 function retrievedContextKey(details: unknown): string | undefined {
 	const key =
 		typeof details === "object" && details !== null
@@ -453,7 +432,6 @@ function retrievedContextKey(details: unknown): string | undefined {
 			: undefined;
 	return typeof key === "string" && CONTEXT_ORIGINAL_KEY.test(key) ? key : undefined;
 }
-
 function storagePathFor(storageDir: string | undefined, key: string): string | undefined {
 	if (!storageDir || !isAbsolute(storageDir)) return undefined;
 	return resolve(storageDir, `${key}.txt`);
@@ -462,7 +440,6 @@ function storagePathFor(storageDir: string | undefined, key: string): string | u
 /** Originals this process has already stored, grouped by resolved storage dir so lease disposal or retention pruning can invalidate positive availability without statting active-lease hits. */
 type StoredOriginals = { paths: Set<string>; epoch: number; staging?: "retry" | "held" };
 const storedOriginalsByDir = new Map<string, StoredOriginals>();
-
 function storedOriginals(dir: string): StoredOriginals {
 	let entry = storedOriginalsByDir.get(dir);
 	if (!entry) {
@@ -483,14 +460,12 @@ export function invalidateStoredContextOriginals(targetDir: string): void {
 		entry.epoch++;
 	}
 }
-
 function contextOriginalAvailable(storagePath: string | undefined): boolean {
 	return Boolean(
 		storagePath &&
 			(storedOriginalsByDir.get(dirname(storagePath))?.paths.has(storagePath) || existsSync(storagePath)),
 	);
 }
-
 function storeOriginal(options: ContextGcOptions, record: ContextGcPackedRecord, original: string): boolean {
 	try {
 		const key = record.key ?? "";
@@ -542,9 +517,7 @@ interface PackedMemo {
 	/** The record the packed form was rendered from; re-emitted while the message stays frozen. */
 	readonly record: ContextGcPackedRecord;
 }
-
 const packedMemos = new WeakMap<AgentMessage, PackedMemo>();
-
 interface AcceptedGcProjection {
 	readonly messages: readonly AgentMessage[];
 	readonly policy: string;
@@ -552,9 +525,7 @@ interface AcceptedGcProjection {
 	readonly projectedVersion?: MessageHistoryVersion;
 	readonly packed: readonly (readonly [index: number, memo: PackedMemo])[];
 }
-
 const acceptedGcProjections = new WeakMap<AgentMessage, AcceptedGcProjection>();
-
 let cachedPolicy:
 	| {
 			settings: NormalizedContextGcSettings;
@@ -564,7 +535,6 @@ let cachedPolicy:
 			policy: string;
 	  }
 	| undefined;
-
 function getCompressionPolicy(
 	settings: NormalizedContextGcSettings,
 	cwd: string,
@@ -584,7 +554,6 @@ function getCompressionPolicy(
 	cachedPolicy = { settings, cwd, storageDir, hasDigest, policy };
 	return policy;
 }
-
 function acceptedPack(message: AgentMessage, policy: string, work: object): PackedMemo | undefined {
 	const memo = packedMemos.get(message);
 	if (!memo || memo.policy !== policy) return undefined;
@@ -604,7 +573,6 @@ function emitMemoizedPack(pass: PackingPass, messageIndex: number, memo: PackedM
 	const record: ContextGcPackedRecord = { ...memo.record, messageIndex, retrievalAvailable };
 	writePacked(pass, messageIndex, memo, record);
 }
-
 interface PackDecision {
 	readonly index: number;
 	readonly message: AgentMessage;
@@ -614,11 +582,9 @@ interface PackDecision {
 	readonly record: ContextGcPackedRecord;
 	readonly source: AgentMessage;
 }
-
 function packedShape(record: ContextGcPackedRecord): string {
 	return `${record.reason}\0${record.storagePath ?? ""}\0${record.digest ?? ""}\0${record.path ?? ""}\0${record.command ?? ""}`;
 }
-
 function reasonText(record: ContextGcPackedRecord): string {
 	if (record.reason === "superseded-read") return "superseded by later same-file read";
 	if (record.reason === "superseded-transient-record") return "superseded by a later record of the same kind";
@@ -627,7 +593,6 @@ function reasonText(record: ContextGcPackedRecord): string {
 	}
 	return "stale bulky tool output outside recent window";
 }
-
 function buildSummary(record: ContextGcPackedRecord): string {
 	const semantic = record.reason === "stale-semantic-memory";
 	const supersededRecord = record.reason === "superseded-transient-record";
@@ -687,7 +652,6 @@ function makePacked(message: AgentMessage, record: ContextGcPackedRecord): Agent
 		details: message.role === "custom" ? transientRecordPackedDetails(details, "context_gc") : details,
 	} as AgentMessage;
 }
-
 interface PackingPass {
 	readonly options: ContextGcOptions;
 	readonly report: ContextGcReport;
@@ -705,7 +669,6 @@ interface PackingPass {
 		availabilityOwner: ContextGcPackedRecord;
 	}>;
 }
-
 function writePacked(pass: PackingPass, index: number, memo: PackedMemo, record: ContextGcPackedRecord): void {
 	if (!pass.nextMessages) {
 		const prefix = pass.prefix;
@@ -722,7 +685,6 @@ function writePacked(pass: PackingPass, index: number, memo: PackedMemo, record:
 	pass.report.packedTokens += record.packedTokens;
 	pass.pending.push({ record, originalText: memo.originalText, availabilityOwner: memo.record });
 }
-
 function commitPackedMessage(pass: PackingPass, decision: PackDecision): void {
 	const { index: messageIndex, message, source, memo, originalText, key, record } = decision;
 	record.digest = pass.options.curation?.resolveDigest?.(key);
@@ -758,7 +720,6 @@ function commitPackedMessage(pass: PackingPass, decision: PackDecision): void {
 	}
 	writePacked(pass, messageIndex, accepted, record);
 }
-
 function noEffectResult(messages: AgentMessage[], report: ContextGcReport): ContextGcResult {
 	return { messages, report, isCurrent: () => true, commit: () => {} };
 }
@@ -781,7 +742,6 @@ export function applyContextGc(
 	const settings = getContextGcSettings(rawSettings);
 	const baseReport = emptyContextGcReport(settings.enabled);
 	if (!settings.enabled) return { ...noEffectResult(messages, baseReport), compressionPolicy: "disabled" };
-
 	const options: ContextGcOptions = {
 		...settings,
 		cwd: rawSettings.cwd ?? process.cwd(),
@@ -902,7 +862,6 @@ export function applyContextGc(
 		}
 		decisions.push({ index, message, memo, originalText, key, record, source });
 	};
-
 	for (let index = unchangedFrozen; index < messages.length; index++) {
 		const message = messages[index];
 		let memo = acceptedPack(message, memoPolicy, messages);
@@ -963,14 +922,11 @@ export function applyContextGc(
 				continue;
 			}
 		}
-
 		if (message.role !== "toolResult") continue;
 		if (!eligibleTools.has(message.toolName)) continue;
 		if (index >= recentStart) continue;
-
 		const originalText = memo?.originalText ?? toolResultText(message);
 		if (originalText.length < options.minToolResultChars) continue;
-
 		const call = plan.calls.get(message.toolCallId);
 		if (
 			isCodeModeTool(message.toolName) &&
@@ -1038,7 +994,6 @@ export function applyContextGc(
 		}
 		commitPackedMessage(pass, decision);
 	}
-
 	const projectedVersion =
 		version && pass.nextMessages
 			? registerProjectedMessageHistory(

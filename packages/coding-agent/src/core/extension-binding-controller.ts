@@ -47,12 +47,13 @@ import type {
 	ShutdownHandler,
 	ToolInfo,
 } from "./extensions/index.ts";
+import { disposeExtensionEventSubscriptions } from "./extensions/lifecycle.ts";
 import {
 	type ManagedLaneEvent,
 	type ManagedLaneHostFacts,
 	NO_MANAGED_LANE_HOST_FACTS,
 } from "./extensions/managed-lane-records.ts";
-import type { MemoryProvider } from "./extensions/types.ts";
+import type { Extension, MemoryProvider } from "./extensions/types.ts";
 import { blockedKnowledgeHandoff, type HandoffKnowledgePort } from "./memory/knowledge-projection.ts";
 import type { ModelRegistry } from "./models/model-registry.ts";
 import type { ResourceExtensionPaths, ResourceLoader } from "./resource-loader.ts";
@@ -63,7 +64,11 @@ import type {
 } from "./settings/settings-schema.ts";
 import { RESOURCE_PROFILE_KINDS } from "./settings/settings-schema.ts";
 import { assertExtensionCustomType } from "./turn-origin.ts";
-import { type RuntimeWorkLease, runtimeGenerationAdmission } from "./util/runtime-generation-admission.ts";
+import {
+	type RuntimeMutationLease,
+	type RuntimeWorkLease,
+	runtimeGenerationAdmission,
+} from "./util/runtime-generation-admission.ts";
 
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface ExtensionBindingControllerSettingsSource {
@@ -214,16 +219,147 @@ export class ExtensionBindingController {
 	}
 
 	/** Host-only provider cleanup for an unloading extension generation. */
-	unregisterExtensionProviders(runtime: ExtensionRuntime, extensionPath: string): void {
+	unregisterExtensionProviders(runtime: ExtensionRuntime, extensionPath: string, owner?: object, tx?: symbol): void {
 		const registry = this.deps.getModelRegistry();
-		const names = runtime.getProvidersForExtension(extensionPath);
+		const names = runtime.getProvidersForExtension(extensionPath, owner);
 		const entries = names.map((name) => ({
 			name,
 			generation: runtime.providerRegistrations.get(name)?.generation ?? registry.getProviderGeneration(name),
 		}));
-		if (entries.length > 0) registry.unregisterProvidersIfGenerationMatches(entries, this.reloadProviderTx);
-		for (const name of names) runtime.providerRegistrations.delete(name);
+		if (entries.length > 0) registry.unregisterProvidersIfGenerationMatches(entries, tx ?? this.reloadProviderTx);
+		for (const name of names) {
+			const reg = runtime.providerRegistrations.get(name);
+			if (!reg || reg.extensionPath !== extensionPath || (owner && reg.owner !== owner)) continue;
+			runtime.providerRegistrations.delete(name);
+		}
 		this.deps.refreshCurrentModelFromRegistry();
+	}
+
+	/** Shut down, unregister generation-owned providers, dispose listeners, and prune snapshotted memory providers. */
+	async retireLoadedExtension(
+		runner: ExtensionRunner,
+		runtime: ExtensionRuntime,
+		ext: Extension,
+		writer: RuntimeMutationLease,
+		options?: {
+			tx?: symbol;
+			ownedMemoryProviders?: ReadonlySet<MemoryProvider>;
+			ownedContextMemoryProviders?: ReadonlySet<ContextMemoryProvider>;
+			pruneMemory?: (
+				ownedMemory: ReadonlySet<MemoryProvider>,
+				ownedContextMemory: ReadonlySet<ContextMemoryProvider>,
+			) => void;
+		},
+	): Promise<void> {
+		const ownedMem = options?.ownedMemoryProviders ?? new Set(runtime.memoryProvidersByExtension.get(ext.path));
+		const ownedCtxMem =
+			options?.ownedContextMemoryProviders ?? new Set(runtime.contextMemoryProvidersByExtension.get(ext.path));
+		const prevTx = this.reloadProviderTx;
+		if (options?.tx !== undefined) this.reloadProviderTx = options.tx;
+		this.setRetiringProviderRunner(runner);
+		try {
+			await writer.runCandidateCallback(runner, () =>
+				runner.emitToExtension(ext, { type: "session_shutdown", reason: "unload" }),
+			);
+			writer.runCandidateConstruction(runner, () =>
+				this.unregisterExtensionProviders(runtime, ext.path, ext.disposers, options?.tx),
+			);
+			await writer.runCandidateCallback(runner, () => disposeExtensionEventSubscriptions([ext]));
+		} finally {
+			this.setRetiringProviderRunner(undefined);
+			if (options?.tx !== undefined) this.reloadProviderTx = prevTx;
+		}
+		options?.pruneMemory?.(ownedMem, ownedCtxMem);
+		const pruneSet = <T>(map: Map<string, Set<T>>, owned: ReadonlySet<T>) => {
+			const set = map.get(ext.path);
+			if (!set) return;
+			for (const p of owned) set.delete(p);
+			if (set.size === 0) map.delete(ext.path);
+		};
+		pruneSet(runtime.memoryProvidersByExtension, ownedMem);
+		pruneSet(runtime.contextMemoryProvidersByExtension, ownedCtxMem);
+	}
+
+	/** Load/replace one extension in a provider tx, retiring displaced generations only after validation. */
+	async runLiveExtensionLoad(
+		previousRunner: ExtensionRunner,
+		runtime: ExtensionRuntime,
+		writer: RuntimeMutationLease,
+		hooks: {
+			importExtension(): Promise<{ extension: Extension; displaced: Extension[] }>;
+			buildCandidate(extension: Extension, onError: ExtensionErrorListener): (() => void) | undefined;
+			restoreSnapshot(): void;
+			pruneMemory(
+				ownedMemory: ReadonlySet<MemoryProvider>,
+				ownedContextMemory: ReadonlySet<ContextMemoryProvider>,
+			): void;
+		},
+	): Promise<void> {
+		const registry = this.deps.getModelRegistry();
+		const loader = this.deps.getResourceLoader();
+		const savedProviders = new Map(runtime.providerRegistrations);
+		const copySets = <T>(map: Map<string, Set<T>>) => new Map(Array.from(map, ([k, v]) => [k, new Set(v)]));
+		const restoreSets = <T>(target: Map<string, Set<T>>, snap: Map<string, Set<T>>) => {
+			target.clear();
+			for (const [k, v] of snap) target.set(k, v);
+		};
+		const savedMem = copySets(runtime.memoryProvidersByExtension);
+		const savedCtxMem = copySets(runtime.contextMemoryProvidersByExtension);
+		const tx = registry.beginProviderTransaction();
+		const errors: string[] = [];
+		const onError: ExtensionErrorListener = (e) => errors.push(`${e.extensionPath} ${e.event}: ${e.error}`);
+		let loaded: { extension: Extension; displaced: Extension[] } | undefined;
+		let newRunner: ExtensionRunner | undefined;
+		let offErrors: (() => void) | undefined;
+		let committed = false;
+		this.setReloadProviderTransaction(tx);
+		try {
+			loaded = await hooks.importExtension();
+			offErrors = hooks.buildCandidate(loaded.extension, onError);
+			newRunner = this.deps.getExtensionRunner();
+			const candidateRunner = newRunner;
+			await writer.runCandidateCallback(candidateRunner, () =>
+				candidateRunner.emitToExtension(loaded!.extension, { type: "session_start", reason: "load" }),
+			);
+			offErrors?.();
+			offErrors = undefined;
+			if (errors.length > 0) throw new Error(`Extension load failed: ${errors.slice(0, 6).join("; ")}`);
+			for (const oldExt of loaded.displaced) {
+				await this.retireLoadedExtension(previousRunner, runtime, oldExt, writer, {
+					tx,
+					ownedMemoryProviders: savedMem.get(oldExt.path),
+					ownedContextMemoryProviders: savedCtxMem.get(oldExt.path),
+					pruneMemory: hooks.pruneMemory,
+				});
+			}
+			this.setReloadProviderTransaction(undefined);
+			registry.commitProviderTransaction(tx);
+			committed = true;
+		} catch (error) {
+			offErrors?.();
+			this.setReloadProviderTransaction(undefined);
+			if (!committed) registry.rollbackProviderTransaction(tx);
+			runtime.providerRegistrations.clear();
+			for (const [k, v] of savedProviders) runtime.providerRegistrations.set(k, v);
+			restoreSets(runtime.memoryProvidersByExtension, savedMem);
+			restoreSets(runtime.contextMemoryProvidersByExtension, savedCtxMem);
+			const activeRunner = newRunner ?? this.deps.getExtensionRunner();
+			if (activeRunner && activeRunner !== previousRunner) activeRunner.retire();
+			if (loaded) {
+				this.setRetiringProviderRunner(activeRunner ?? previousRunner);
+				try {
+					await writer.runCandidateCallback(activeRunner ?? previousRunner, () =>
+						disposeExtensionEventSubscriptions([loaded!.extension]),
+					);
+				} finally {
+					this.setRetiringProviderRunner(undefined);
+				}
+				loader.restoreDisplacedExtensions?.(loaded.extension, loaded.displaced);
+			}
+			hooks.restoreSnapshot();
+			writer.runCandidateConstruction(previousRunner, () => this.bindExtensionCore(previousRunner));
+			throw error;
+		}
 	}
 
 	async bindExtensions(bindings: ExtensionBindings): Promise<void> {

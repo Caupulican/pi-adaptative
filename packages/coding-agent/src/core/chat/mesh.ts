@@ -91,7 +91,6 @@ export type ChatMeshStatus = {
 	/** Why the broker last refused this session's id, until a retry registers. */
 	refused?: string;
 };
-
 type WireMessage =
 	| { type: "hello"; peer: PeerRecord; protocol?: number; credential?: string; proof?: string }
 	| { type: "registered"; credential: string }
@@ -148,7 +147,6 @@ const CREDENTIAL_PROTOCOL = 2;
 
 /** Why the broker refused a session's id; absent from a frame an older broker sent. */
 type RefusalCode = "id_in_use" | "credential_bound";
-
 type PendingServerSend = {
 	messageId: string;
 	sender: Socket;
@@ -156,7 +154,6 @@ type PendingServerSend = {
 	waiting: Set<string>;
 	timer: ReturnType<typeof setTimeout>;
 };
-
 type PendingClientSend = {
 	resolvers: Array<(result: AgentSendResult) => void>;
 	timer: ReturnType<typeof setTimeout>;
@@ -173,9 +170,7 @@ export type ChatMeshOptions = {
 	 */
 	onExpired?: (expired: readonly InboxExpiredUnread[]) => boolean;
 };
-
 const SECRET_HEX = /^[0-9a-f]{64}$/;
-
 function isOptionalSecret(value: unknown): boolean {
 	return value === undefined || (typeof value === "string" && SECRET_HEX.test(value));
 }
@@ -184,7 +179,6 @@ function isOptionalSecret(value: unknown): boolean {
 function sessionProof(secret: string, peerId: string): string {
 	return createHmac("sha256", secret).update(`pi-chat-session-v1:${peerId}`).digest("hex");
 }
-
 function secretsEqual(expected: string | undefined, presented: string | undefined): boolean {
 	if (expected === undefined || presented === undefined) return false;
 	const left = createHmac("sha256", "pi-chat-compare").update(expected).digest();
@@ -274,7 +268,6 @@ function readWire(socket: Socket, receive: (message: WireMessage) => void): void
 		}
 	});
 }
-
 function writeWire(socket: Socket, message: WireMessage): void {
 	if (socket.destroyed || !socket.writable) return;
 	const frame = `${JSON.stringify(message)}\n`;
@@ -285,21 +278,16 @@ function writeWire(socket: Socket, message: WireMessage): void {
 	const accepted = socket.write(frame);
 	if (!accepted && socket.writableLength > MAX_SOCKET_BUFFER_BYTES) socket.destroy();
 }
-
 type SelfIdentity = Pick<RuntimeIdentity, "id" | "name">;
-
 function matchesSelf(target: string, self: SelfIdentity): boolean {
 	return (
 		target === self.id || target === self.name || target === `local:${self.id}` || target === `local:${self.name}`
 	);
 }
-
 type ReplyChain = { hops: number; at: number };
-
 function nextHop(inbound: ReplyChain | undefined, now: number): number {
 	return inbound && now - inbound.at <= REPLY_CHAIN_WINDOW_MS ? inbound.hops + 1 : 1;
 }
-
 function resolveTargets(
 	to: string | string[],
 	self: SelfIdentity,
@@ -337,7 +325,6 @@ function resolveTargets(
 	}
 	return { targets: resolved, broadcast: false };
 }
-
 function offlineResult(id: string, targets: PeerRecord[], expectReply: boolean): AgentSendResult {
 	return {
 		id,
@@ -348,10 +335,8 @@ function offlineResult(id: string, targets: PeerRecord[], expectReply: boolean):
 		})),
 	};
 }
-
 const HELD_REPLY =
 	"Held for this peer: it is delivered when its session is next on the mesh, within 24 hours. Send again with the same messageId to learn its fate.";
-
 function fateTarget(target: string, fate: InboxFate): DeliveryTarget {
 	switch (fate.state) {
 		case "pending":
@@ -368,7 +353,6 @@ function fateTarget(target: string, fate: InboxFate): DeliveryTarget {
 			return { target, status: "failed", reply: "The held message expired undelivered; send a new one." };
 	}
 }
-
 function heldTarget(target: string, held: InboxEnqueueResult): DeliveryTarget {
 	switch (held.status) {
 		case "queued":
@@ -433,7 +417,6 @@ export class ChatMesh {
 	/** Peers this process saw on the mesh, newest last: the ones mail can still be held for after they leave. */
 	private readonly seenPeers = new Map<string, { peer: PeerRecord; at: number }>();
 	private refused?: string;
-
 	constructor(options: ChatMeshOptions) {
 		this.onIncoming = options.onIncoming;
 		this.onExpired = options.onExpired;
@@ -443,15 +426,12 @@ export class ChatMesh {
 		this.inbox = this.socketPath ? openChatInbox(options.stateRoot) : undefined;
 		this.self = this.buildSelf(options.self);
 	}
-
 	get supported(): boolean {
 		return this.socketPath !== undefined;
 	}
-
 	get brokerActive(): boolean {
 		return Boolean(this.server?.listening);
 	}
-
 	status(): ChatMeshStatus {
 		return {
 			supported: this.supported,
@@ -501,7 +481,6 @@ export class ChatMesh {
 		this.self = { ...this.self, busy };
 		this.pushHello();
 	}
-
 	async start(): Promise<void> {
 		if (!this.supported || this.stopping) return;
 		if (this.startPromise) return this.startPromise;
@@ -510,7 +489,6 @@ export class ChatMesh {
 		});
 		return this.startPromise;
 	}
-
 	private async startUnlocked(): Promise<void> {
 		if (!this.socketPath || this.stopping) return;
 		if (this.started && this.shouldRejoinCanonicalBroker()) await this.disconnect(false);
@@ -537,7 +515,6 @@ export class ChatMesh {
 		this.watchInbox();
 		if (connected) await this.awaitFirstPeersFrame();
 	}
-
 	async stop(): Promise<void> {
 		this.stopping = true;
 		this.generation += 1;
@@ -577,7 +554,6 @@ export class ChatMesh {
 		await this.disconnect(true);
 		this.stopping = false;
 	}
-
 	private shouldRejoinCanonicalBroker(): boolean {
 		if (!this.socketPath) return false;
 		const current = socketIdentity(this.socketPath);
@@ -590,7 +566,6 @@ export class ChatMesh {
 				current !== this.clientSocketIdentity,
 		);
 	}
-
 	private async disconnect(unlinkOwnedSocket: boolean): Promise<void> {
 		this.peers.clear();
 		this.stopReconnectTimer();
@@ -631,7 +606,6 @@ export class ChatMesh {
 			this.peersFrameWaiters.push(done);
 		});
 	}
-
 	private noteFirstPeersFrame(): void {
 		this.peersFrameSeen = true;
 		for (const waiter of this.peersFrameWaiters.splice(0)) waiter();
@@ -650,12 +624,10 @@ export class ChatMesh {
 		else byId.delete(this.self.id);
 		return [...byId.values()];
 	}
-
 	peerState(peer: PeerRecord): string {
 		if (peer.id !== this.self.id && !this.peers.has(peer.id)) return "offline (mail is held)";
 		return peer.busy ? "busy" : "idle/unknown";
 	}
-
 	async send(input: AgentSendInput, inboundHops: ReadonlyMap<string, ReplyChain>): Promise<AgentSendResult> {
 		const generation = this.generation;
 		await this.start();
@@ -678,7 +650,6 @@ export class ChatMesh {
 		// A broadcast is a live announcement; a message to named peers is held for the ones that are away.
 		return broadcast || generation !== this.generation ? live : this.holdForAbsent(live, id, input, targets);
 	}
-
 	private sendLive(id: string, input: AgentSendInput, targets: PeerRecord[]): Promise<AgentSendResult> {
 		const client = this.client;
 		if (!client || client.destroyed) return Promise.resolve(offlineResult(id, targets, true));
@@ -731,7 +702,6 @@ export class ChatMesh {
 			),
 		};
 	}
-
 	private hold(inbox: MessageInbox, recipient: string, id: string, input: AgentSendInput): DeliveryTarget {
 		try {
 			const hops = typeof input.metadata?.hops === "number" ? input.metadata.hops : 1;
@@ -759,7 +729,6 @@ export class ChatMesh {
 			};
 		}
 	}
-
 	private noteSeen(peer: PeerRecord): void {
 		if (peer.id === this.self.id) return;
 		this.seenPeers.delete(peer.id);
@@ -770,7 +739,6 @@ export class ChatMesh {
 			this.seenPeers.delete(oldest);
 		}
 	}
-
 	private noteInboxFault(error: unknown): void {
 		try {
 			appendChatAudit(this.stateRoot, {
@@ -788,7 +756,6 @@ export class ChatMesh {
 		this.stopInboxWake = this.inbox.subscribe(this.self.id, () => void this.drainInbox());
 		void this.drainInbox();
 	}
-
 	private async drainInbox(): Promise<void> {
 		const inbox = this.inbox;
 		if (!inbox || !this.onIncoming) return;
@@ -872,13 +839,11 @@ export class ChatMesh {
 		if (!outcome.failed && current()) this.settleHeld(incoming);
 		return outcome;
 	}
-
 	private async deliver(incoming: IncomingPeerMessage): Promise<IncomingOutcome> {
 		// Mail this session already took before a restart is not delivered again.
 		if (this.heldFate(incoming)?.state === "delivered") return { failed: false };
 		return { failed: false, reply: await this.onIncoming?.(incoming) };
 	}
-
 	private heldFate(incoming: IncomingPeerMessage): InboxFate | undefined {
 		try {
 			return this.inbox?.fate(this.self.id, incoming.from.id, incoming.id);
@@ -897,7 +862,6 @@ export class ChatMesh {
 			this.noteInboxFault(error);
 		}
 	}
-
 	private scheduleReconnect(): void {
 		if (this.stopping || !this.supported || this.reconnectTimer) return;
 		this.reconnectTimer = setInterval(() => {
@@ -911,12 +875,10 @@ export class ChatMesh {
 		}, RECONNECT_INTERVAL_MS);
 		this.reconnectTimer.unref?.();
 	}
-
 	private stopReconnectTimer(): void {
 		if (this.reconnectTimer) clearInterval(this.reconnectTimer);
 		this.reconnectTimer = undefined;
 	}
-
 	private buildSelf(identity: RuntimeIdentity): PeerRecord {
 		return {
 			id: identity.id,
@@ -927,7 +889,6 @@ export class ChatMesh {
 			lastSeen: new Date().toISOString(),
 		};
 	}
-
 	private helloMessage(): Extract<WireMessage, { type: "hello" }> {
 		return {
 			type: "hello",
@@ -944,7 +905,6 @@ export class ChatMesh {
 		process.env[CHAT_CREDENTIAL_ENV] = credential;
 		process.env[CHAT_SESSION_ID_ENV] = this.self.id;
 	}
-
 	private withdrawCredential(): void {
 		if (this.credential !== undefined && process.env[CHAT_CREDENTIAL_ENV] === this.credential) {
 			delete process.env[CHAT_CREDENTIAL_ENV];
@@ -952,7 +912,6 @@ export class ChatMesh {
 		}
 		this.credential = undefined;
 	}
-
 	private async connectClient(): Promise<boolean> {
 		if (this.client && !this.client.destroyed) return true;
 		if (this.connectPromise) return this.connectPromise;
@@ -961,7 +920,6 @@ export class ChatMesh {
 		});
 		return this.connectPromise;
 	}
-
 	private async connectClientUnlocked(): Promise<boolean> {
 		const socketPath = this.socketPath;
 		if (!socketPath || this.stopping) return false;
@@ -1022,7 +980,6 @@ export class ChatMesh {
 			socket.once("close", fail);
 		});
 	}
-
 	private handleServerConnection(socket: Socket): void {
 		this.serverConnections.set(socket, { socket, seq: this.serverSeq++ });
 		const gone = () => {
@@ -1035,12 +992,10 @@ export class ChatMesh {
 			readWire(socket, (message) => this.handleServerMessage(socket, message));
 		});
 	}
-
 	private refuse(socket: Socket, message: string, code?: RefusalCode): void {
 		writeWire(socket, { type: "error", message, ...(code ? { code } : {}) });
 		socket.end();
 	}
-
 	private handleServerMessage(socket: Socket, message: WireMessage): void {
 		const connection = this.serverConnections.get(socket);
 		if (!connection) return;
@@ -1154,7 +1109,6 @@ export class ChatMesh {
 			writeWire(socket, { type: "registered", credential: connection.credential });
 		this.broadcastPeerList();
 	}
-
 	private handleServerSend(senderSocket: Socket, message: Extract<WireMessage, { type: "send" }>): void {
 		const connected = this.connectedPeers();
 		const sender = connected.find((entry) => entry.socket === senderSocket)?.peer;
@@ -1232,7 +1186,6 @@ export class ChatMesh {
 				timer,
 			});
 	}
-
 	private handleDeliveryAck(socket: Socket, message: Extract<WireMessage, { type: "delivery_ack" }>): void {
 		// An acknowledgement is only the acknowledging peer's own: the broker never takes another's word for it.
 		const ackerConnection = this.serverConnections.get(socket);
@@ -1251,7 +1204,6 @@ export class ChatMesh {
 			return;
 		}
 	}
-
 	private broadcastPeerList(): void {
 		const connected = this.connectedPeers();
 		const peers = connected.map((entry) => entry.peer);
@@ -1296,7 +1248,6 @@ export class ChatMesh {
 			peer: { ...peer, name: names.get(peer.id) ?? peer.name },
 		}));
 	}
-
 	private async handleClientMessage(socket: Socket, message: WireMessage): Promise<void> {
 		if (message.type === "error") {
 			// The broker refuses an id that is held elsewhere or bound to another credential; status says so until a retry registers.

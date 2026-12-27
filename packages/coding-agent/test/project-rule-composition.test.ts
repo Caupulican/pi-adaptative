@@ -26,9 +26,11 @@ import {
 	deliveryCandidateIdentityLost,
 	executeDelivery,
 } from "../src/core/objective-execution/delivery-coordinator.ts";
+import { observeDeliveryAdmission } from "../src/core/objective-execution/delivery-intent.ts";
 import {
 	CandidateChangedBeforeDispatch,
 	createRepoGitDelivery,
+	provePushReceipt,
 	proveTagReceipt,
 	resolvePhysicalDeliveryRoot,
 } from "../src/core/objective-execution/delivery-proof.ts";
@@ -3257,7 +3259,7 @@ it("closes R11 fenced-code compilation, header budget, identifier truncation, po
 				pushTarget.ref = "refs/heads/wrong";
 				pushTarget.expectedSha = "0".repeat(40);
 			});
-			expect(pushReceipt).toEqual({ remote: "origin", ref: "refs/heads/main" });
+			expect(pushReceipt).toEqual({ remote: "origin", ref: "refs/heads/main", endpoint: bareRepo });
 			expect(runGit(bareRepo, "rev-parse", "refs/heads/main").trim()).toBe(secondSha);
 
 			runGit(pushRepo, "tag", "-m", "v1.0.0", "v1.0.0", secondSha);
@@ -3270,6 +3272,7 @@ it("closes R11 fenced-code compilation, header budget, identifier truncation, po
 			});
 			expect(tagReceipt).toEqual({
 				remote: "origin",
+				endpoint: bareRepo,
 				tag: "v1.0.0",
 				observedSha: secondSha,
 				observedObjectSha: expectedTagObj,
@@ -3804,6 +3807,26 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 			(r) => r.text,
 		),
 	).toEqual(["Active rule"]);
+
+	// R20 #11: plain YAML keys (including spaces and anchors) after a blank line still scan to paths:, while prose breaks cleanly.
+	for (const header of [
+		"---\ntitle: Example\n\nrelease notes:\n  |-\n  ~~~\n  ~~~\npaths: src/**\n- Never use inline import\n",
+		"---\ntitle: Example\n\nrelease notes: |-\n  ~~~\n  ~~~\npaths: src/**\n- Never use inline import\n",
+		"---\ntitle: Example\n\nrelease notes: short\npaths: src/**\n- Never use inline import\n",
+		"---\ntitle: Example\n\n&k release notes:\n  |-\n  ~~~\n  ~~~\npaths: src/**\n- Never use inline import\n",
+	]) {
+		expect(splitRuleFrontmatter(header).invalidScope).toBe(true);
+		expect(compileRulesFromText(header, ".pi/rules/plain-key-after-blank.md")).toEqual([]);
+	}
+	const proseUrlDoc = "---\ntitle: Example\n\nSee https://example.com for details.\n\npaths: src/**\n- Active rule\n";
+	expect(splitRuleFrontmatter(proseUrlDoc).invalidScope).toBeUndefined();
+	expect(compileRulesFromText(proseUrlDoc, ".pi/rules/prose-url.md").map((r) => r.text)).toEqual(["Active rule"]);
+	const proseColonDoc =
+		"---\n# Heading\n\nImportant note: see below.\n\n```yaml\npaths:\n  - src/**\n```\n- Active rule\n";
+	expect(splitRuleFrontmatter(proseColonDoc).invalidScope).toBeUndefined();
+	expect(compileRulesFromText(proseColonDoc, ".pi/rules/prose-colon-fence.md").map((r) => r.text)).toEqual([
+		"Active rule",
+	]);
 });
 
 it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution", () => {
@@ -3948,21 +3971,118 @@ it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution"
 	expect(r19WsMatched.failures.some((f) => f.id === "account_suppression_unaccounted:other/my  widget.ts")).toBe(
 		false,
 	);
+
+	// R20 Later (#12): extensionless spaced relative paths reserve their full span up to suppression verbs.
+	expect([...resolveClaimedPaths("./other/my  Dockerfile suppresses a warning", ["src/Dockerfile"])]).toEqual([]);
+	expect([
+		...resolveClaimedPaths("./other/my  Dockerfile suppresses a warning", ["other/my  Dockerfile", "src/Dockerfile"]),
+	]).toEqual(["other/my  Dockerfile"]);
+	expect([
+		...resolveClaimedPaths("./other/my  Dockerfile suppresses a warning", ["other/my Dockerfile", "src/Dockerfile"]),
+	]).toEqual([]);
+	expect([
+		...resolveClaimedPaths("./other/my  Dockerfile suppresses a warning", ["other/my", "src/Dockerfile"]),
+	]).toEqual([]);
+	expect([...resolveClaimedPaths("./other/my\t Dockerfile disables a warning", ["src/Dockerfile"])]).toEqual([]);
+	expect([
+		...resolveClaimedPaths("./other/my  and Dockerfile suppress warnings", ["other/my", "src/Dockerfile"]),
+	]).toEqual(["other/my", "src/Dockerfile"]);
+	expect([...resolveClaimedPaths("./other/my\nDockerfile suppresses a warning", ["src/Dockerfile"])]).toEqual([
+		"src/Dockerfile",
+	]);
+	const r20Unmatched = checkSpacedSuppressions(["src/Dockerfile"], "./other/my  Dockerfile suppresses a warning");
+	expect(r20Unmatched.failures.some((f) => f.id === "account_suppression_unaccounted:src/Dockerfile")).toBe(true);
+	const r20Matched = checkSpacedSuppressions(
+		["other/my  Dockerfile", "src/Dockerfile"],
+		"./other/my  Dockerfile suppresses a warning",
+	);
+	expect(r20Matched.failures.some((f) => f.id === "account_suppression_unaccounted:src/Dockerfile")).toBe(true);
+	expect(r20Matched.failures.some((f) => f.id === "account_suppression_unaccounted:other/my  Dockerfile")).toBe(false);
 });
 
-it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact object swap rejection", async () => {
+const FAKE_PGP_BEGIN = ["-----BEGIN PGP", " SIGNATURE-----"].join("");
+const FAKE_PGP_END = ["-----END PGP", " SIGNATURE-----"].join("");
+
+function initDeliveryTagFixture(
+	dir: string,
+	runGit: (cwd: string, ...args: string[]) => string,
+	configureRepoLocalGit: (cwd: string) => void,
+) {
+	const mainRepo = join(dir, "main-repo");
+	const bareRemote = join(dir, "tag-remote.git");
+	const tagRepo = join(dir, "tag-repo");
+	mkdirSync(mainRepo, { recursive: true });
+	runGit(mainRepo, "init");
+	configureRepoLocalGit(mainRepo);
+	writeFileSync(join(mainRepo, "owned.txt"), "base\n", "utf-8");
+	runGit(mainRepo, "add", ".");
+	runGit(mainRepo, "commit", "-m", "initial");
+	mkdirSync(bareRemote, { recursive: true });
+	runGit(bareRemote, "init", "--bare");
+	configureRepoLocalGit(bareRemote);
+	cpSync(mainRepo, tagRepo, { recursive: true });
+	runGit(tagRepo, "remote", "add", "origin", bareRemote);
+	const tagSha = runGit(tagRepo, "rev-parse", "HEAD").trim();
+	const tagDelivery = createRepoGitDelivery(tagRepo);
+	return { mainRepo, bareRemote, tagRepo, tagSha, tagDelivery };
+}
+
+function createNodeFakeGpgHelper(dir: string, tagRepo: string, runGit: (cwd: string, ...args: string[]) => string) {
+	const writeNodeFakeGpg = (name: string, sideEffectJs: string): string => {
+		const helperPath = join(dir, `${name}.mjs`);
+		writeFileSync(
+			helperPath,
+			[
+				'import { execFileSync } from "node:child_process";',
+				'import { readFileSync, writeFileSync } from "node:fs";',
+				"readFileSync(0);",
+				sideEffectJs,
+				'process.stderr.write("[GNUPG:] SIG_CREATED D 1 8 00 0 0\\n");',
+				`process.stdout.write(${JSON.stringify(`${FAKE_PGP_BEGIN}\n\nfake\n${FAKE_PGP_END}\n`)});`,
+				"",
+			].join("\n"),
+			"utf-8",
+		);
+		const wrapperPath = join(dir, process.platform === "win32" ? `${name}.cmd` : `${name}.sh`);
+		if (process.platform === "win32") {
+			writeFileSync(wrapperPath, `@"${process.execPath}" "${helperPath}" %*\r\n`, "utf-8");
+		} else {
+			writeFileSync(wrapperPath, `#!/bin/sh\nexec "${process.execPath}" "${helperPath}" "$@"\n`, "utf-8");
+			chmodSync(wrapperPath, 0o755);
+		}
+		return wrapperPath.replaceAll("\\", "/");
+	};
+	const clearGitLocationJs = [
+		"const cleanEnv = { ...process.env };",
+		'for (const k of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"]) delete cleanEnv[k];',
+	].join("\n");
+	const runWithSigner = async (gpgProgram: string, fn: () => Promise<void>) => {
+		try {
+			runGit(tagRepo, "config", "tag.gpgSign", "true");
+			runGit(tagRepo, "config", "gpg.program", gpgProgram);
+			await fn();
+		} finally {
+			for (const key of ["tag.gpgSign", "gpg.program"]) {
+				try {
+					runGit(tagRepo, "config", "--unset", key);
+				} catch {}
+			}
+		}
+	};
+	return { writeNodeFakeGpg, clearGitLocationJs, runWithSigner };
+}
+
+it("closes R13-D/R14-D/R15-D/R16-D delivery commondir, beforeWrite, pushTag swap, and tag object proof", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-r13d-"));
 	try {
 		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
-			const mainRepo = join(dir, "main-repo");
+			const { mainRepo, bareRemote, tagRepo, tagSha, tagDelivery } = initDeliveryTagFixture(
+				dir,
+				runGit,
+				configureRepoLocalGit,
+			);
 			const otherRepo = join(dir, "other-repo");
 			const linkedWt = join(dir, "linked-wt");
-			mkdirSync(mainRepo, { recursive: true });
-			runGit(mainRepo, "init");
-			configureRepoLocalGit(mainRepo);
-			writeFileSync(join(mainRepo, "owned.txt"), "base\n", "utf-8");
-			runGit(mainRepo, "add", ".");
-			runGit(mainRepo, "commit", "-m", "initial");
 			cpSync(mainRepo, otherRepo, { recursive: true });
 			runGit(mainRepo, "worktree", "add", linkedWt, "-b", "wt-branch");
 			const wtHead = runGit(linkedWt, "rev-parse", "HEAD").trim();
@@ -3998,16 +4118,6 @@ it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact o
 			).rejects.toThrow(CandidateChangedBeforeDispatch);
 
 			// pushTag must reject annotated->lightweight and different-annotation swaps pointing at the same commit.
-			const bareRemote = join(dir, "tag-remote.git");
-			const tagRepo = join(dir, "tag-repo");
-			mkdirSync(bareRemote, { recursive: true });
-			runGit(bareRemote, "init", "--bare");
-			configureRepoLocalGit(bareRemote);
-			cpSync(mainRepo, tagRepo, { recursive: true });
-			runGit(tagRepo, "remote", "add", "origin", bareRemote);
-			const tagSha = runGit(tagRepo, "rev-parse", "HEAD").trim();
-			const tagDelivery = createRepoGitDelivery(tagRepo);
-
 			runGit(tagRepo, "tag", "-m", "annotated original", "v-swap-lw", tagSha);
 			await expect(
 				tagDelivery.pushTag({ name: "v-swap-lw", remote: "origin", expectedSha: tagSha }, undefined, () => {
@@ -4116,6 +4226,21 @@ it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact o
 					}),
 				).toMatchObject({ state: "failed", error: "tag_object_mismatch" });
 			}
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("closes R17-D symbolic/signed tag guards and R18-D #7 nested refs/tags lookup", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r17d-"));
+	try {
+		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
+			const { bareRemote, tagRepo, tagSha, tagDelivery } = initDeliveryTagFixture(
+				dir,
+				runGit,
+				configureRepoLocalGit,
+			);
 
 			// R17-D #7: reject dangling symbolic tag refs without dereferencing, and honor tag signing configuration.
 			runGit(tagRepo, "symbolic-ref", "refs/tags/v-r17-sym", "refs/heads/r17-sym-target");
@@ -4137,8 +4262,6 @@ it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact o
 				}
 			}
 
-			const sigBegin = ["-----BEGIN PGP", " SIGNATURE-----"].join("");
-			const sigEnd = ["-----END PGP", " SIGNATURE-----"].join("");
 			const fakeGpgPath = join(dir, process.platform === "win32" ? "fake-gpg.cmd" : "fake-gpg.sh");
 			if (process.platform === "win32") {
 				writeFileSync(
@@ -4146,10 +4269,10 @@ it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact o
 					[
 						"@echo off",
 						">&2 echo [GNUPG:] SIG_CREATED D 1 8 00 0 0",
-						`echo ${sigBegin}`,
+						`echo ${FAKE_PGP_BEGIN}`,
 						"echo.",
 						"echo fake",
-						`echo ${sigEnd}`,
+						`echo ${FAKE_PGP_END}`,
 						"",
 					].join("\r\n"),
 					"utf-8",
@@ -4161,7 +4284,7 @@ it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact o
 						"#!/bin/sh",
 						"cat >/dev/null",
 						'echo "[GNUPG:] SIG_CREATED D 1 8 00 0 0" >&2',
-						`printf '%s\\n\\nfake\\n%s\\n' '${sigBegin}' '${sigEnd}'`,
+						`printf '%s\\n\\nfake\\n%s\\n' '${FAKE_PGP_BEGIN}' '${FAKE_PGP_END}'`,
 						"",
 					].join("\n"),
 					"utf-8",
@@ -4183,48 +4306,41 @@ it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact o
 				}
 			}
 
-			// R18-D #6, #7, Later: signing-time drift/guard invalidation, nested refs/tags/refs/tags lookup, and committer identity.
-			const writeNodeFakeGpg = (name: string, sideEffectJs: string): string => {
-				const helperPath = join(dir, `${name}.mjs`);
-				writeFileSync(
-					helperPath,
-					[
-						'import { execFileSync } from "node:child_process";',
-						'import { readFileSync, writeFileSync } from "node:fs";',
-						"readFileSync(0);",
-						sideEffectJs,
-						'process.stderr.write("[GNUPG:] SIG_CREATED D 1 8 00 0 0\\n");',
-						`process.stdout.write(${JSON.stringify(`${sigBegin}\n\nfake\n${sigEnd}\n`)});`,
-						"",
-					].join("\n"),
-					"utf-8",
-				);
-				const wrapperPath = join(dir, process.platform === "win32" ? `${name}.cmd` : `${name}.sh`);
-				if (process.platform === "win32") {
-					writeFileSync(wrapperPath, `@"${process.execPath}" "${helperPath}" %*\r\n`, "utf-8");
-				} else {
-					writeFileSync(wrapperPath, `#!/bin/sh\nexec "${process.execPath}" "${helperPath}" "$@"\n`, "utf-8");
-					chmodSync(wrapperPath, 0o755);
-				}
-				return wrapperPath.replaceAll("\\", "/");
-			};
-			const clearGitLocationJs = [
-				"const cleanEnv = { ...process.env };",
-				'for (const k of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"]) delete cleanEnv[k];',
-			].join("\n");
-			const runWithSigner = async (gpgProgram: string, fn: () => Promise<void>) => {
-				try {
-					runGit(tagRepo, "config", "tag.gpgSign", "true");
-					runGit(tagRepo, "config", "gpg.program", gpgProgram);
-					await fn();
-				} finally {
-					for (const key of ["tag.gpgSign", "gpg.program"]) {
-						try {
-							runGit(tagRepo, "config", "--unset", key);
-						} catch {}
-					}
-				}
-			};
+			// R18-D #7: nested refs/tags/refs/tags/<name> must not satisfy exact refs/tags/<name> lookups or block creation.
+			runGit(tagRepo, "update-ref", "refs/tags/refs/tags/v-r18-nested", tagSha);
+			await expect(tagDelivery.proveTag!("v-r18-nested")).rejects.toThrow();
+			await expect(
+				tagDelivery.pushTag!({ name: "v-r18-nested", remote: "origin", expectedSha: tagSha }),
+			).rejects.toThrow();
+			const nestedCreated = await tagDelivery.tag!("v-r18-nested", undefined, tagSha);
+			expect(nestedCreated?.objectSha).toBe(runGit(tagRepo, "rev-parse", "refs/tags/v-r18-nested").trim());
+
+			runGit(tagRepo, "tag", "-m", "exact tag to move", "v-r18-moved", tagSha);
+			const movedObjSha = runGit(tagRepo, "rev-parse", "refs/tags/v-r18-moved").trim();
+			runGit(tagRepo, "update-ref", "refs/tags/refs/tags/v-r18-moved", movedObjSha);
+			runGit(tagRepo, "update-ref", "-d", "refs/tags/v-r18-moved");
+			await expect(tagDelivery.proveTag!("v-r18-moved")).rejects.toThrow();
+			await expect(
+				tagDelivery.pushTag!({
+					name: "v-r18-moved",
+					remote: "origin",
+					expectedSha: tagSha,
+					expectedObjectSha: movedObjSha,
+				}),
+			).rejects.toThrow();
+			expect(() => runGit(bareRemote, "rev-parse", "--verify", "refs/tags/v-r18-moved")).toThrow();
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("closes R18-D #6/Later and R19-D #9 signing-time drift, guard invalidation, committer identity, and untracked files", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r18d-sign-"));
+	try {
+		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
+			const { tagRepo, tagSha, tagDelivery } = initDeliveryTagFixture(dir, runGit, configureRepoLocalGit);
+			const { writeNodeFakeGpg, clearGitLocationJs, runWithSigner } = createNodeFakeGpgHelper(dir, tagRepo, runGit);
 
 			// #6a: signer dirties checkout (writes + stages file) before returning.
 			const dirtyFilePath = join(tagRepo, "r18-dirty-during-sign.txt");
@@ -4292,30 +4408,6 @@ it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact o
 			});
 			expect(() => runGit(tagRepo, "rev-parse", "--verify", "refs/tags/v-r18-guard-sign")).toThrow();
 
-			// #7: nested refs/tags/refs/tags/<name> must not satisfy exact refs/tags/<name> lookups or block creation.
-			runGit(tagRepo, "update-ref", "refs/tags/refs/tags/v-r18-nested", tagSha);
-			await expect(tagDelivery.proveTag!("v-r18-nested")).rejects.toThrow();
-			await expect(
-				tagDelivery.pushTag!({ name: "v-r18-nested", remote: "origin", expectedSha: tagSha }),
-			).rejects.toThrow();
-			const nestedCreated = await tagDelivery.tag!("v-r18-nested", undefined, tagSha);
-			expect(nestedCreated?.objectSha).toBe(runGit(tagRepo, "rev-parse", "refs/tags/v-r18-nested").trim());
-
-			runGit(tagRepo, "tag", "-m", "exact tag to move", "v-r18-moved", tagSha);
-			const movedObjSha = runGit(tagRepo, "rev-parse", "refs/tags/v-r18-moved").trim();
-			runGit(tagRepo, "update-ref", "refs/tags/refs/tags/v-r18-moved", movedObjSha);
-			runGit(tagRepo, "update-ref", "-d", "refs/tags/v-r18-moved");
-			await expect(tagDelivery.proveTag!("v-r18-moved")).rejects.toThrow();
-			await expect(
-				tagDelivery.pushTag!({
-					name: "v-r18-moved",
-					remote: "origin",
-					expectedSha: tagSha,
-					expectedObjectSha: movedObjSha,
-				}),
-			).rejects.toThrow();
-			expect(() => runGit(bareRemote, "rev-parse", "--verify", "refs/tags/v-r18-moved")).toThrow();
-
 			// Later: committer.name/committer.email take precedence over user.name/user.email for tagger and default -u signing key.
 			const argvLogPath = join(dir, "r18-gpg-argv.json");
 			const argvGpg = writeNodeFakeGpg(
@@ -4370,7 +4462,41 @@ it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact o
 				}
 			}
 
-			// R19-D #2: push.followTags=true never leaks unapproved tags, and mid-read beforeWrite invalidation blocks push/pushTag.
+			// R19-D #9: status.showUntrackedFiles=no must not hide an untracked file created during signing.
+			const untrackedFilePath = join(tagRepo, "r19-untracked-during-sign.txt");
+			const untrackedGpg = writeNodeFakeGpg(
+				"r19-gpg-untracked",
+				`writeFileSync(${JSON.stringify(untrackedFilePath)}, "untracked\\n", "utf-8");`,
+			);
+			try {
+				runGit(tagRepo, "config", "--local", "status.showUntrackedFiles", "no");
+				await runWithSigner(untrackedGpg, async () => {
+					await expect(tagDelivery.tag!("v-r19-untracked-sign", undefined, tagSha)).rejects.toThrow(
+						CandidateChangedBeforeDispatch,
+					);
+				});
+				expect(() => runGit(tagRepo, "rev-parse", "--verify", "refs/tags/v-r19-untracked-sign")).toThrow();
+			} finally {
+				try {
+					runGit(tagRepo, "config", "--local", "--unset", "status.showUntrackedFiles");
+				} catch {}
+				rmSync(untrackedFilePath, { force: true });
+			}
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("closes R19-D #2 push.followTags suppression and mid-read beforeWrite guard invalidation", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r19d-follow-"));
+	try {
+		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
+			const { bareRemote, tagRepo, tagSha, tagDelivery } = initDeliveryTagFixture(
+				dir,
+				runGit,
+				configureRepoLocalGit,
+			);
 			const prevTagBranch = runGit(tagRepo, "rev-parse", "--abbrev-ref", "HEAD").trim();
 			const followBranch = "r19-follow-tags";
 			const followFile = join(tagRepo, "r19-follow.txt");
@@ -4401,7 +4527,7 @@ it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact o
 
 				await expect(
 					tagDelivery.push({ remote: "origin", ref: `refs/heads/${followBranch}`, expectedSha: c1Sha }),
-				).resolves.toEqual({ remote: "origin", ref: `refs/heads/${followBranch}` });
+				).resolves.toEqual({ remote: "origin", ref: `refs/heads/${followBranch}`, endpoint: bareRemote });
 				expect(runGit(bareRemote, "rev-parse", `refs/heads/${followBranch}`).trim()).toBe(c1Sha);
 				expect(() => runGit(bareRemote, "rev-parse", "--verify", "refs/tags/v-r19-unapproved-follow")).toThrow();
 
@@ -4441,6 +4567,7 @@ it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact o
 					}),
 				).resolves.toEqual({
 					remote: "origin",
+					endpoint: bareRemote,
 					tag: "v-r19-approved-tag",
 					observedSha: c2Sha,
 					observedObjectSha: approvedObjSha,
@@ -4476,27 +4603,366 @@ it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact o
 					runGit(bareRemote, "update-ref", "-d", `refs/heads/${followBranch}`);
 				} catch {}
 			}
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
 
-			// R19-D #9: status.showUntrackedFiles=no must not hide an untracked file created during signing.
-			const untrackedFilePath = join(tagRepo, "r19-untracked-during-sign.txt");
-			const untrackedGpg = writeNodeFakeGpg(
-				"r19-gpg-untracked",
-				`writeFileSync(${JSON.stringify(untrackedFilePath)}, "untracked\\n", "utf-8");`,
-			);
-			try {
-				runGit(tagRepo, "config", "--local", "status.showUntrackedFiles", "no");
-				await runWithSigner(untrackedGpg, async () => {
-					await expect(tagDelivery.tag!("v-r19-untracked-sign", undefined, tagSha)).rejects.toThrow(
-						CandidateChangedBeforeDispatch,
-					);
-				});
-				expect(() => runGit(tagRepo, "rev-parse", "--verify", "refs/tags/v-r19-untracked-sign")).toThrow();
-			} finally {
-				try {
-					runGit(tagRepo, "config", "--local", "--unset", "status.showUntrackedFiles");
-				} catch {}
-				rmSync(untrackedFilePath, { force: true });
+it("closes R20 #1 branch ref validation, effective push endpoint pinning, rewrite/collision defenses, and drift rejection", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r20-delivery-"));
+	try {
+		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
+			const bareA = join(dir, "bare-a.git").replaceAll("\\", "/");
+			const bareB = join(dir, "bare-b.git").replaceAll("\\", "/");
+			const repo = join(dir, "repo");
+			for (const bare of [bareA, bareB]) {
+				mkdirSync(bare, { recursive: true });
+				runGit(bare, "init", "--bare");
+				configureRepoLocalGit(bare);
 			}
+			mkdirSync(repo, { recursive: true });
+			runGit(repo, "init");
+			configureRepoLocalGit(repo);
+			runGit(repo, "checkout", "-B", "main");
+			writeFileSync(join(repo, "file.txt"), "base\n", "utf-8");
+			runGit(repo, "add", ".");
+			runGit(repo, "commit", "-m", "base");
+			const baseSha = runGit(repo, "rev-parse", "HEAD").trim();
+			runGit(repo, "remote", "add", "origin", bareA);
+			runGit(repo, "push", "-u", "origin", "main");
+
+			writeFileSync(join(repo, "file.txt"), "next\n", "utf-8");
+			runGit(repo, "add", ".");
+			runGit(repo, "commit", "-m", "next");
+			const nextSha = runGit(repo, "rev-parse", "HEAD").trim();
+			runGit(repo, "tag", "-m", "r20 tag", "v-r20-drift", nextSha);
+			const driftTagObj = runGit(repo, "rev-parse", "refs/tags/v-r20-drift").trim();
+			const unsetConfig = (key: string) => {
+				try {
+					runGit(repo, "config", "--local", "--unset-all", key);
+				} catch {}
+			};
+
+			// 1. branch.main.merge = refs/tags/release rejected at admission, charter, push, and proveDelivery.
+			const repoDelivery = createRepoGitDelivery(repo);
+			try {
+				runGit(repo, "config", "--local", "branch.main.merge", "refs/tags/release");
+				const badAdmission = observeDeliveryAdmission(repo);
+				expect(badAdmission.upstream).toBeNull();
+				const badCharter = compileExecutionCharter({
+					objectiveId: "r20-bad-merge",
+					initialGrants: { git: { push: true } },
+					admission: badAdmission,
+				});
+				expect(badCharter.delivery.git.push).toBe(false);
+				expect(badCharter.delivery.unresolved).toContainEqual({
+					action: "push",
+					error: "push_upstream_unavailable",
+				});
+				await expect(
+					repoDelivery.push({ remote: "origin", ref: "refs/tags/release", expectedSha: nextSha }),
+				).rejects.toThrow("push_upstream_unavailable");
+				await expect(
+					repoDelivery.proveDelivery({
+						candidateUntrackedPaths: [],
+						push: { remote: "origin", ref: "refs/tags/release", expectedSha: nextSha },
+					}),
+				).rejects.toThrow("push_upstream_unavailable");
+				expect(() => runGit(bareA, "rev-parse", "--verify", "refs/tags/release")).toThrow();
+			} finally {
+				runGit(repo, "config", "--local", "branch.main.merge", "refs/heads/main");
+			}
+
+			// 2. Explicit invalid/malformed push_ref values rejected across charter, coordinator, receipt, push, and proof.
+			const validAdmission = observeDeliveryAdmission(repo);
+			expect(validAdmission.upstream).toEqual({ remote: "origin", ref: "refs/heads/main", endpoint: bareA });
+			for (const badRef of [
+				"refs/tags/release",
+				"refs/heads/",
+				"refs/heads/a..b",
+				"refs/heads/a:refs/tags/b",
+				"refs/heads/foo.lock",
+			]) {
+				const badCharter = compileExecutionCharter({
+					objectiveId: "r20-bad-explicit-ref",
+					initialGrants: { git: { push: true, push_remote: "origin", push_ref: badRef } },
+					admission: validAdmission,
+				});
+				expect(badCharter.delivery.git.push).toBe(false);
+				expect(badCharter.delivery.unresolved).toContainEqual({
+					action: "push",
+					error: "push_upstream_unavailable",
+				});
+				const executed = await executeDelivery({
+					charter: badCharter,
+					git: repoDelivery,
+					candidateRevision: nextSha,
+					candidateUntrackedPaths: [],
+					attributedPaths: [],
+					worktreeClean: true,
+				});
+				expect(executed.push).toEqual({ state: "failed", error: "push_upstream_unavailable" });
+				expect(
+					provePushReceipt(
+						{ remote: "origin", ref: badRef, expectedSha: nextSha, endpoint: bareA },
+						{
+							head: nextSha,
+							parent: baseSha,
+							tree: "t",
+							attributableResidue: [],
+							push: { remote: "origin", ref: badRef, endpoint: bareA, observedSha: nextSha },
+						},
+					),
+				).toEqual({ state: "failed", error: "push_upstream_unavailable" });
+				await expect(repoDelivery.push({ remote: "origin", ref: badRef, expectedSha: nextSha })).rejects.toThrow(
+					"push_upstream_unavailable",
+				);
+				await expect(
+					repoDelivery.proveDelivery({
+						candidateUntrackedPaths: [],
+						push: { remote: "origin", ref: badRef, expectedSha: nextSha },
+					}),
+				).rejects.toThrow("push_upstream_unavailable");
+			}
+
+			// 3. Post-admission mutation of branch.main.merge to refs/tags/release (direct and inside beforeWrite).
+			try {
+				runGit(repo, "config", "--local", "branch.main.merge", "refs/tags/release");
+				await expect(
+					repoDelivery.push({ remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint: bareA }),
+				).rejects.toThrow("push_upstream_drift");
+			} finally {
+				runGit(repo, "config", "--local", "branch.main.merge", "refs/heads/main");
+			}
+			try {
+				let calls = 0;
+				await expect(
+					repoDelivery.push(
+						{ remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint: bareA },
+						undefined,
+						() => {
+							calls += 1;
+							if (calls === 1) runGit(repo, "config", "--local", "branch.main.merge", "refs/tags/release");
+						},
+					),
+				).rejects.toThrow("push_upstream_drift");
+				expect(calls).toBe(1);
+				expect(runGit(bareA, "rev-parse", "refs/heads/main").trim()).toBe(baseSha);
+				expect(() => runGit(bareA, "rev-parse", "--verify", "refs/tags/release")).toThrow();
+			} finally {
+				runGit(repo, "config", "--local", "branch.main.merge", "refs/heads/main");
+			}
+
+			// 4. Multi-pushurl and multi-url at admission yield upstream: null and unresolved push/tag_push.
+			try {
+				runGit(repo, "config", "--local", "--add", "remote.origin.pushurl", bareA);
+				runGit(repo, "config", "--local", "--add", "remote.origin.pushurl", bareB);
+				const multiAdmission = observeDeliveryAdmission(repo);
+				expect(multiAdmission.upstream).toBeNull();
+				const multiCharter = compileExecutionCharter({
+					objectiveId: "r20-multi-pushurl",
+					initialGrants: { git: { push: true, tag_name: "v-r20-multi", tag_push: true } },
+					admission: multiAdmission,
+				});
+				expect(multiCharter.delivery.unresolved).toContainEqual({
+					action: "push",
+					error: "push_upstream_unavailable",
+				});
+				expect(multiCharter.delivery.unresolved).toContainEqual({
+					action: "tag_push",
+					error: "tag_push_upstream_unavailable",
+				});
+			} finally {
+				unsetConfig("remote.origin.pushurl");
+			}
+			try {
+				runGit(repo, "config", "--local", "--add", "remote.origin.url", bareB);
+				const multiUrlAdmission = observeDeliveryAdmission(repo);
+				expect(multiUrlAdmission.upstream).toBeNull();
+				const multiUrlCharter = compileExecutionCharter({
+					objectiveId: "r20-multi-url",
+					initialGrants: { git: { push: true, tag_name: "v-r20-multi-url", tag_push: true } },
+					admission: multiUrlAdmission,
+				});
+				expect(multiUrlCharter.delivery.unresolved).toContainEqual({
+					action: "push",
+					error: "push_upstream_unavailable",
+				});
+				expect(multiUrlCharter.delivery.unresolved).toContainEqual({
+					action: "tag_push",
+					error: "tag_push_upstream_unavailable",
+				});
+			} finally {
+				runGit(repo, "config", "--local", "--replace-all", "remote.origin.url", bareA);
+			}
+
+			// 5. Post-admission drift (second pushurl, single pushurl redirect, pushInsteadOf) including inside beforeWrite.
+			const assertDriftRejectsBoth = async (mutate: () => void, restore: () => void, duringBeforeWrite: boolean) => {
+				try {
+					if (!duringBeforeWrite) mutate();
+					let pushCalls = 0;
+					await expect(
+						repoDelivery.push(
+							{ remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint: bareA },
+							undefined,
+							duringBeforeWrite
+								? () => {
+										pushCalls += 1;
+										if (pushCalls === 1) mutate();
+									}
+								: undefined,
+						),
+					).rejects.toThrow("push_upstream_drift");
+					if (duringBeforeWrite) expect(pushCalls).toBe(1);
+					expect(runGit(bareA, "rev-parse", "refs/heads/main").trim()).toBe(baseSha);
+					expect(() => runGit(bareB, "rev-parse", "--verify", "refs/heads/main")).toThrow();
+				} finally {
+					restore();
+				}
+				try {
+					if (!duringBeforeWrite) mutate();
+					let tagCalls = 0;
+					await expect(
+						repoDelivery.pushTag(
+							{
+								remote: "origin",
+								name: "v-r20-drift",
+								expectedSha: nextSha,
+								expectedObjectSha: driftTagObj,
+								endpoint: bareA,
+							},
+							undefined,
+							duringBeforeWrite
+								? () => {
+										tagCalls += 1;
+										if (tagCalls === 1) mutate();
+									}
+								: undefined,
+						),
+					).rejects.toThrow("tag_push_upstream_drift");
+					if (duringBeforeWrite) expect(tagCalls).toBe(1);
+					expect(() => runGit(bareA, "rev-parse", "--verify", "refs/tags/v-r20-drift")).toThrow();
+					expect(() => runGit(bareB, "rev-parse", "--verify", "refs/tags/v-r20-drift")).toThrow();
+				} finally {
+					restore();
+				}
+			};
+			const driftCases: ReadonlyArray<[() => void, () => void]> = [
+				[
+					() => {
+						runGit(repo, "config", "--local", "--add", "remote.origin.pushurl", bareA);
+						runGit(repo, "config", "--local", "--add", "remote.origin.pushurl", bareB);
+					},
+					() => unsetConfig("remote.origin.pushurl"),
+				],
+				[
+					() => runGit(repo, "config", "--local", "--replace-all", "remote.origin.pushurl", bareB),
+					() => unsetConfig("remote.origin.pushurl"),
+				],
+				[
+					() => runGit(repo, "config", "--local", `url.${bareB}.pushInsteadOf`, bareA),
+					() => unsetConfig(`url.${bareB}.pushInsteadOf`),
+				],
+				// 6. Chained rewrite attack: explicit pushurl = bareA, then url.<bareB>.pushInsteadOf = bareA.
+				[
+					() => {
+						runGit(repo, "config", "--local", "--replace-all", "remote.origin.pushurl", bareA);
+						runGit(repo, "config", "--local", `url.${bareB}.pushInsteadOf`, bareA);
+					},
+					() => {
+						unsetConfig("remote.origin.pushurl");
+						unsetConfig(`url.${bareB}.pushInsteadOf`);
+					},
+				],
+				// 7. Remote-name collision attack: [remote "<bareA>"] with pushurl bareA + bareB.
+				[
+					() => {
+						runGit(repo, "config", "--local", "--add", `remote.${bareA}.pushurl`, bareA);
+						runGit(repo, "config", "--local", "--add", `remote.${bareA}.pushurl`, bareB);
+					},
+					() => unsetConfig(`remote.${bareA}.pushurl`),
+				],
+			];
+			for (let i = 0; i < driftCases.length; i += 1) {
+				const [mutate, restore] = driftCases[i]!;
+				await assertDriftRejectsBoth(mutate, restore, false);
+				if (i < 3) await assertDriftRejectsBoth(mutate, restore, true);
+			}
+
+			// 8. provePushReceipt endpoint mismatch & proveDelivery collision / insteadOf injection.
+			expect(
+				provePushReceipt(
+					{ remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint: bareA },
+					{
+						head: nextSha,
+						parent: baseSha,
+						tree: "t",
+						attributableResidue: [],
+						push: { remote: "origin", ref: "refs/heads/main", endpoint: bareB, observedSha: nextSha },
+					},
+				),
+			).toEqual({ state: "failed", error: "push_remote_mismatch" });
+			try {
+				runGit(repo, "config", "--local", `remote.${bareA}.url`, bareB);
+				await expect(
+					repoDelivery.proveDelivery({
+						candidateUntrackedPaths: [],
+						push: { remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint: bareA },
+					}),
+				).rejects.toThrow("push_upstream_drift");
+			} finally {
+				unsetConfig(`remote.${bareA}.url`);
+			}
+			try {
+				runGit(repo, "config", "--local", `url.${bareB}.insteadOf`, bareA);
+				await expect(
+					repoDelivery.proveDelivery({
+						candidateUntrackedPaths: [],
+						push: { remote: "origin", ref: "refs/heads/main", expectedSha: nextSha, endpoint: bareA },
+					}),
+				).rejects.toThrow("push_upstream_drift");
+			} finally {
+				unsetConfig(`url.${bareB}.insteadOf`);
+			}
+
+			// 9. Separate remote.origin.url = bareA + remote.origin.pushurl = bareB pins and proves bareB only.
+			runGit(repo, "config", "--local", "--replace-all", "remote.origin.pushurl", bareB);
+			const sepAdmission = observeDeliveryAdmission(repo);
+			expect(sepAdmission.upstream).toEqual({ remote: "origin", ref: "refs/heads/main", endpoint: bareB });
+			const sepCharter = compileExecutionCharter({
+				objectiveId: "r20-separate-pushurl",
+				initialGrants: { git: { push: true, tag_name: "v-r20-sep", tag_push: true } },
+				admission: sepAdmission,
+			});
+			const sepDelivery = createRepoGitDelivery(repo);
+			const sepEffects = await executeDelivery({
+				charter: sepCharter,
+				git: sepDelivery,
+				candidateRevision: nextSha,
+				candidateUntrackedPaths: [],
+				attributedPaths: [],
+				worktreeClean: true,
+			});
+			const sepTagObj = runGit(repo, "rev-parse", "refs/tags/v-r20-sep").trim();
+			expect(sepEffects.push).toEqual({
+				state: "proven",
+				detail: { remote: "origin", ref: "refs/heads/main", endpoint: bareB, observedSha: nextSha },
+			});
+			expect(sepEffects.tag_push).toEqual({
+				state: "proven",
+				detail: {
+					remote: "origin",
+					endpoint: bareB,
+					tag: "v-r20-sep",
+					observedSha: nextSha,
+					observedObjectSha: sepTagObj,
+				},
+			});
+			expect(runGit(bareB, "rev-parse", "refs/heads/main").trim()).toBe(nextSha);
+			expect(runGit(bareB, "rev-parse", "refs/tags/v-r20-sep").trim()).toBe(sepTagObj);
+			expect(runGit(bareA, "rev-parse", "refs/heads/main").trim()).toBe(baseSha);
+			expect(() => runGit(bareA, "rev-parse", "--verify", "refs/tags/v-r20-sep")).toThrow();
 		});
 	} finally {
 		rmSync(dir, { recursive: true, force: true });

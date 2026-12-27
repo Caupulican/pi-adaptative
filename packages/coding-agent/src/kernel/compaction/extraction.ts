@@ -43,7 +43,6 @@ export interface CompactionFacts {
 	/** Mandatory Rules bullets of the previous checkpoint; vetted when they entered it. */
 	carriedRules?: string[];
 }
-
 interface ToolCallFact {
 	id: string | undefined;
 	name: string;
@@ -55,7 +54,6 @@ interface ToolCallFact {
 	failed: boolean;
 	discardedFailure: boolean;
 }
-
 const PROHIBITION_PATTERN = /\b(do not|don't|never|avoid|stop (?:doing|using|changing)|no more)\b/i;
 // Deliberately narrow: a bare "stop" ("stop the server and rerun") is everyday phrasing, not a
 // reversal of the prior work — matching it marked whole turns cancelled and made the
@@ -88,7 +86,6 @@ const FILE_KIND_PRIORITY: Record<NonNullable<ToolCallFact["finalKind"]>, number>
 	created: 2,
 	modified: 3,
 };
-
 const TOOL_KIND_BY_NAME: Record<string, "modified" | "created" | "read" | null> = {
 	read: "read",
 	grep: "read",
@@ -97,7 +94,6 @@ const TOOL_KIND_BY_NAME: Record<string, "modified" | "created" | "read" | null> 
 	edit: "modified",
 	bash: null,
 };
-
 const TOOL_VERB_BY_NAME: Record<string, string> = {
 	write: "WRITE",
 	edit: "EDIT",
@@ -106,7 +102,6 @@ const TOOL_VERB_BY_NAME: Record<string, string> = {
 	grep: "READ",
 	find: "READ",
 };
-
 function messageToText(message: AgentMessage): string {
 	const rawContent = (message as { content?: unknown }).content;
 	if (typeof rawContent === "string") {
@@ -115,26 +110,22 @@ function messageToText(message: AgentMessage): string {
 	if (!Array.isArray(rawContent)) {
 		return "";
 	}
-
 	const parts: string[] = [];
 	for (const block of rawContent) {
 		if (!block || typeof block !== "object") {
 			continue;
 		}
-
 		if ((block as { type?: unknown }).type === "text" && typeof (block as { text?: unknown }).text === "string") {
 			parts.push((block as { text: string }).text);
 		}
 	}
 	return (parts.length === 1 ? parts[0] : parts.join(" ")).trim();
 }
-
 function assistantToolCallTarget(name: string, rawArgs: unknown): string | undefined {
 	if (!rawArgs || typeof rawArgs !== "object") {
 		return undefined;
 	}
 	const args = rawArgs as Record<string, unknown>;
-
 	if (
 		(name === "read" || name === "grep" || name === "find" || name === "write" || name === "edit") &&
 		typeof args.path === "string" &&
@@ -142,18 +133,15 @@ function assistantToolCallTarget(name: string, rawArgs: unknown): string | undef
 	) {
 		return args.path;
 	}
-
 	if (name === "bash" && typeof args.command === "string" && args.command.length > 0) {
 		return args.command;
 	}
-
 	return undefined;
 }
 
 export function clampText(text: string, maxLen: number): string {
 	return text.length > maxLen ? text.slice(0, maxLen) : text;
 }
-
 function normalizeDelegatedWorkerText(text: string, maxLen: number): string {
 	let normalized = "";
 	for (const match of text.matchAll(/\S+/g)) {
@@ -165,13 +153,11 @@ function normalizeDelegatedWorkerText(text: string, maxLen: number): string {
 	}
 	return normalized;
 }
-
 function extractDelegatedWorkerFact(entry: SessionEntry): CompactionDelegatedWorkerFact | undefined {
 	if (entry.type !== "custom" || entry.customType !== "worker_result" || !isPlainRecord(entry.data)) {
 		return undefined;
 	}
 	if (entry.data.version !== 1 || !isPlainRecord(entry.data.result)) return undefined;
-
 	const result = entry.data.result;
 	if (typeof result.requestId !== "string" || typeof result.summary !== "string") return undefined;
 	if (typeof result.status !== "string" || !["completed", "blocked", "failed", "cancelled"].includes(result.status)) {
@@ -180,7 +166,6 @@ function extractDelegatedWorkerFact(entry: SessionEntry): CompactionDelegatedWor
 	if (!Array.isArray(result.changedFiles) || !result.changedFiles.every((file) => typeof file === "string")) {
 		return undefined;
 	}
-
 	const request = entry.data.request;
 	const instructions =
 		isPlainRecord(request) && typeof request.instructions === "string" ? request.instructions : undefined;
@@ -189,14 +174,12 @@ function extractDelegatedWorkerFact(entry: SessionEntry): CompactionDelegatedWor
 		DELEGATED_WORKER_TASK_MAX_CHARS,
 	);
 	const summary = normalizeDelegatedWorkerText(result.summary, DELEGATED_WORKER_SUMMARY_MAX_CHARS);
-
 	return {
 		trust: "UNTRUSTED",
 		task: task || "(empty task)",
 		summary: summary || "(empty summary)",
 	};
 }
-
 function extractDelegatedWorkerFacts(
 	entries: readonly SessionEntry[],
 	start: number,
@@ -209,22 +192,18 @@ function extractDelegatedWorkerFacts(
 	}
 	return facts;
 }
-
 function appearsCreated(message: AgentMessage): boolean {
 	if (message.role !== "toolResult") {
 		return false;
 	}
-
 	const text = messageToText(message).toLowerCase();
 	if (/(\bnew file\b|\bcreated\b|\bcreated file\b)/.test(text)) {
 		return true;
 	}
-
 	const details = (message as { details?: unknown }).details;
 	if (!details || typeof details !== "object") {
 		return false;
 	}
-
 	if (typeof (details as { created?: unknown }).created === "boolean") {
 		return (details as { created: boolean }).created;
 	}
@@ -234,7 +213,6 @@ function appearsCreated(message: AgentMessage): boolean {
 	if (typeof (details as { isNewFile?: unknown }).isNewFile === "boolean") {
 		return (details as { isNewFile: boolean }).isNewFile;
 	}
-
 	return false;
 }
 
@@ -256,7 +234,6 @@ export function getMessageFromEntryForCompaction(entry: SessionEntry): AgentMess
 	if (entry.type === "branch_summary") return createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp);
 	return undefined;
 }
-
 function isToolCallBlock(block: unknown): block is { type: "toolCall"; id?: string; name: string; arguments: unknown } {
 	if (!block || typeof block !== "object") {
 		return false;
@@ -272,11 +249,9 @@ function isToolCallBlock(block: unknown): block is { type: "toolCall"; id?: stri
 	}
 	return true;
 }
-
 function toolCallVerb(name: string): string {
 	return TOOL_VERB_BY_NAME[name] ?? name.toUpperCase();
 }
-
 function isHarnessPlumbingTarget(target: string | undefined): boolean {
 	if (!target) return false;
 	return (
@@ -285,21 +260,17 @@ function isHarnessPlumbingTarget(target: string | undefined): boolean {
 		/\/tmp\/pi-bash-[^\s]+\.log\b/.test(target)
 	);
 }
-
 function normalizeOperationTarget(toolName: string, path: string | undefined): string {
 	if (!path) return "(unknown)";
 	if (toolName !== "bash") return path;
 	return clampText(path.replace(/\s+/g, " ").trim(), COMMAND_PREFIX_MAX_CHARS);
 }
-
 function operationKey(toolName: string, path: string | undefined): string {
 	return `${toolName}:${normalizeOperationTarget(toolName, path)}`;
 }
-
 function operationLabel(toolName: string, path: string | undefined): string {
 	return `${toolCallVerb(toolName)} ${normalizeOperationTarget(toolName, path)}`;
 }
-
 function resultExitCode(message: AgentMessage): number | undefined {
 	const details = (message as { details?: unknown }).details;
 	if (!details || typeof details !== "object") return undefined;
@@ -308,22 +279,18 @@ function resultExitCode(message: AgentMessage): number | undefined {
 	if (typeof raw === "string" && /^\d+$/.test(raw)) return Number(raw);
 	return undefined;
 }
-
 function isOutcomeBearingTool(toolName: string | undefined): boolean {
 	return toolName === "bash";
 }
-
 function isOpenProblemTool(toolName: string | undefined): boolean {
 	return toolName === "bash" || toolName === "edit" || toolName === "write";
 }
-
 function failureSignalLine(text: string): string | undefined {
 	return text
 		.split(/\r?\n/)
 		.map((part) => part.trim())
 		.find((line) => /exited with code [1-9]\d*/i.test(line) || /^(error|fatal|✗|FAIL)\b/i.test(line));
 }
-
 function firstErrorLine(text: string): string {
 	const line =
 		failureSignalLine(text) ??
@@ -333,7 +300,6 @@ function firstErrorLine(text: string): string {
 			.find(Boolean);
 	return clampText(line ?? "failed", ERROR_LINE_MAX_CHARS);
 }
-
 function isFailureToolResult(message: AgentMessage, text: string): boolean {
 	if (message.role !== "toolResult") return false;
 	if ((message as { isError?: unknown }).isError === true) return true;
@@ -342,7 +308,6 @@ function isFailureToolResult(message: AgentMessage, text: string): boolean {
 	const toolName = (message as { toolName?: unknown }).toolName;
 	return typeof toolName === "string" && isOutcomeBearingTool(toolName) && failureSignalLine(text) !== undefined;
 }
-
 function hasOneTurnFailureDirective(message: AgentMessage): boolean {
 	if (message.role !== "toolResult") return false;
 	const details = (message as { details?: unknown }).details;
@@ -368,7 +333,6 @@ export function extractCompactionFacts(
 ): CompactionFacts {
 	const rangeStart = Math.max(0, start);
 	const rangeEnd = Math.min(entries.length, Math.max(rangeStart, end));
-
 	if (rangeStart >= rangeEnd) {
 		return {
 			files: [],
@@ -383,14 +347,12 @@ export function extractCompactionFacts(
 		};
 	}
 	const delegatedWorkerFacts = extractDelegatedWorkerFacts(entries, rangeStart, Math.min(rangeEnd, factEnd));
-
 	const filesByPath = new Map<string, CompactionFileFact & { lastTouch: number }>();
 	const filesNotes = new Map<string, string>();
 	const seenProhibitions = new Set<string>();
 	const actionFacts: ToolCallFact[] = [];
 	const pendingById = new Map<string, number[]>();
 	const pendingByOrder: number[] = [];
-
 	const actions: string[] = [];
 	const openErrors = new Map<string, CompactionErrorFact & { lastTouch: number }>();
 	const prohibitions: string[] = [];
@@ -398,20 +360,17 @@ export function extractCompactionFacts(
 	let activeTaskSource = "";
 	const cancelledParts: string[] = [];
 	const sinceLastUser: string[] = [];
-
 	for (let i = rangeStart; i < rangeEnd; i++) {
 		const message = getMessageFromEntryForCompaction(entries[i]);
 		if (!message) {
 			continue;
 		}
-
 		if (message.role === "user") {
 			const userText = messageToText(message);
 			if (isCompactionReversal(userText)) {
 				cancelledParts.push(...sinceLastUser);
 			}
 			sinceLastUser.length = 0;
-
 			if (userText && i < factEnd) {
 				activeTaskSource = clampText(userText, ACTIVE_TASK_SOURCE_MAX_CHARS);
 				// Mandatory Rules exist for SPOKEN durable prohibitions ("do not touch X"), not for
@@ -436,16 +395,13 @@ export function extractCompactionFacts(
 			}
 			continue;
 		}
-
 		if (message.role === "assistant" || message.role === "toolResult") {
 			const messageText = messageToText(message);
 			if (messageText) {
 				sinceLastUser.push(messageText);
 			}
 		}
-
 		if (i >= factEnd) continue;
-
 		if (message.role === "assistant" && Array.isArray(message.content)) {
 			for (const block of message.content) {
 				if (!isToolCallBlock(block)) {
@@ -476,12 +432,10 @@ export function extractCompactionFacts(
 				}
 			}
 		}
-
 		if (message.role === "toolResult") {
 			const toolCallId = (message as { toolCallId?: string }).toolCallId;
 			const toolName = (message as { toolName?: string }).toolName;
 			let matchedIndex: number | undefined;
-
 			if (toolCallId) {
 				const bucket = pendingById.get(toolCallId);
 				if (bucket && bucket.length > 0) {
@@ -491,7 +445,6 @@ export function extractCompactionFacts(
 					}
 				}
 			}
-
 			if (matchedIndex === undefined && toolName) {
 				for (const index of pendingByOrder) {
 					const candidate = actionFacts[index];
@@ -501,7 +454,6 @@ export function extractCompactionFacts(
 					}
 				}
 			}
-
 			if (matchedIndex !== undefined) {
 				const fact = actionFacts[matchedIndex];
 				const resultText = messageToText(message);
@@ -513,7 +465,6 @@ export function extractCompactionFacts(
 				if (!failed && fact.baseKind === "modified" && appearsCreated(message)) {
 					fact.finalKind = "created";
 				}
-
 				if (!failed && fact.path && fact.finalKind && !isHarnessPlumbingTarget(fact.path)) {
 					const existing = filesByPath.get(fact.path);
 					const nextKind = fact.finalKind;
@@ -527,7 +478,6 @@ export function extractCompactionFacts(
 						existing.lastTouch = i;
 					}
 				}
-
 				const key = operationKey(fact.name, fact.path);
 				if (failed && !discardedFailure && isOpenProblemTool(fact.name)) {
 					openErrors.set(key, {
@@ -538,7 +488,6 @@ export function extractCompactionFacts(
 				} else if (!failed) {
 					openErrors.delete(key);
 				}
-
 				const pendingPos = pendingByOrder.indexOf(matchedIndex);
 				if (pendingPos >= 0) {
 					pendingByOrder.splice(pendingPos, 1);
@@ -558,7 +507,6 @@ export function extractCompactionFacts(
 			}
 		}
 	}
-
 	for (const action of actionFacts) {
 		if (isHarnessPlumbingTarget(action.path)) {
 			continue;
@@ -577,10 +525,8 @@ export function extractCompactionFacts(
 				lastTouch: actionFacts.indexOf(action),
 			});
 		}
-
 		actions.push(`${action.verb} ${action.path ?? "(unknown)"}`);
 	}
-
 	for (const file of filesByPath.values()) {
 		if (!file.note && filesNotes.has(file.path)) {
 			continue;
@@ -592,14 +538,12 @@ export function extractCompactionFacts(
 			filesNotes.set(file.path, file.note);
 		}
 	}
-
 	for (const file of filesByPath.values()) {
 		const suffix = filesNotes.get(file.path);
 		if (suffix) {
 			file.note = suffix;
 		}
 	}
-
 	const files = Array.from(filesByPath.values())
 		.sort(
 			(a, b) =>
@@ -608,7 +552,6 @@ export function extractCompactionFacts(
 				a.path.localeCompare(b.path),
 		)
 		.map(({ lastTouch: _lastTouch, ...file }) => file);
-
 	return {
 		files,
 		workingSet: files.slice(0, MAX_WORKING_SET_FILES),
@@ -648,14 +591,12 @@ export function mergePersistentCompactionUserFacts(
 		if (prohibitions.length === MAX_PROHIBITIONS) break;
 	}
 	prohibitions.reverse();
-
 	return {
 		...current,
 		activeTaskSource: current.activeTaskSource || clampText(previous.activeTaskSource, ACTIVE_TASK_SOURCE_MAX_CHARS),
 		prohibitions,
 	};
 }
-
 function dedupeMostRecent(values: string[]): string[] {
 	const seen = new Set<string>();
 	const kept: string[] = [];

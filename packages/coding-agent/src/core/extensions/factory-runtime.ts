@@ -73,23 +73,29 @@ export function createExtensionRuntime(): ExtensionRuntime {
 		projectKnowledgeForHandoff: notInitialized,
 		flagValues: new Map(),
 		pendingProviderRegistrations: [],
+		loadingGenerationOwners: new Set<object>(),
 		assertActive,
 		invalidate: (message) => {
 			state.staleMessage ??= message ?? DEFAULT_STALE_EXTENSION_CONTEXT_MESSAGE;
 		},
-		registerProvider: (name, config, extensionPath = "<unknown>") => {
-			runtime.pendingProviderRegistrations.push({ name, config, extensionPath });
+		registerProvider: (name, config, extensionPath = "<unknown>", owner) => {
+			runtime.pendingProviderRegistrations.push({ name, config, extensionPath, ...(owner ? { owner } : {}) });
 		},
-		unregisterProvider: (name) => {
+		unregisterProvider: (name, extensionPath, owner) => {
 			runtime.pendingProviderRegistrations = runtime.pendingProviderRegistrations.filter(
-				(entry) => entry.name !== name,
+				(entry) =>
+					entry.name !== name ||
+					(owner !== undefined
+						? entry.owner !== owner
+						: extensionPath !== undefined && entry.extensionPath !== extensionPath),
 			);
 		},
 		providerRegistrations,
-		getProvidersForExtension: (extensionPath) => {
+		getProvidersForExtension: (extensionPath, owner) => {
 			const names: string[] = [];
 			for (const [name, registration] of providerRegistrations)
-				if (registration.extensionPath === extensionPath) names.push(name);
+				if (registration.extensionPath === extensionPath && (!owner || registration.owner === owner))
+					names.push(name);
 			return names;
 		},
 		memoryProvidersByExtension,
@@ -97,6 +103,25 @@ export function createExtensionRuntime(): ExtensionRuntime {
 		extensionStorageOwners,
 	};
 	return runtime;
+}
+
+export function isExtensionOwnerActive(runtime: ExtensionRuntime, owner: object): boolean {
+	return (
+		!runtime.activeGenerationOwners ||
+		runtime.activeGenerationOwners.has(owner) ||
+		Boolean(runtime.loadingGenerationOwners?.has(owner))
+	);
+}
+
+export function assertActiveProviderOwner(
+	runtime: ExtensionRuntime,
+	extensionPath: string | undefined,
+	owner?: object,
+): void {
+	if (!extensionPath) throw new Error("Model registry writes require an active extension owner.");
+	if (owner && !isExtensionOwnerActive(runtime, owner)) {
+		throw new Error(`Extension generation is no longer active: ${extensionPath}`);
+	}
 }
 
 /** Startup needs models before bindCore. Both phases admit only the selected generation
@@ -107,20 +132,22 @@ export function applyPendingProviders(
 	register: (name: string, config: ProviderConfig) => number | undefined,
 	report: (path: string, error: unknown) => void,
 ): ExtensionRuntime["registerProvider"] {
-	const apply: ExtensionRuntime["registerProvider"] = (name, config, extensionPath) => {
+	const apply: ExtensionRuntime["registerProvider"] = (name, config, extensionPath, owner) => {
 		const generation = register(name, config);
 		runtime.providerRegistrations.set(name, {
 			config,
 			extensionPath,
+			...(owner ? { owner } : {}),
 			...(generation !== undefined ? { generation } : {}),
 		});
 	};
 	if (runtime.pendingProviderRegistrations.length) {
 		const allowed = new Set(extensions.map((extension) => extension.path));
-		for (const { name, config, extensionPath } of runtime.pendingProviderRegistrations) {
-			if (!allowed.has(extensionPath)) continue;
+		const allowedOwners = new Set<object>(extensions.map((extension) => extension.disposers));
+		for (const { name, config, extensionPath, owner } of runtime.pendingProviderRegistrations) {
+			if (!allowed.has(extensionPath) || (owner && !allowedOwners.has(owner))) continue;
 			try {
-				apply(name, config, extensionPath);
+				apply(name, config, extensionPath, owner);
 			} catch (error) {
 				report(extensionPath, error);
 			}
@@ -166,7 +193,7 @@ function createExtensionAPI(
 			if (property === "assertActive") {
 				return () => {
 					target.assertActive();
-					if (isExtensionGenerationInactive(extension)) {
+					if (isExtensionGenerationInactive(extension) || !isExtensionOwnerActive(target, extension.disposers)) {
 						throw new Error(`Extension generation is no longer active: ${extension.path}`);
 					}
 				};
@@ -389,11 +416,11 @@ function createExtensionAPI(
 		},
 		registerProvider(name, config): void {
 			runtime.assertActive();
-			runtime.registerProvider(name, config, extension.path);
+			runtime.registerProvider(name, config, extension.path, extension.disposers);
 		},
 		unregisterProvider(name): void {
 			runtime.assertActive();
-			runtime.unregisterProvider(name, extension.path);
+			runtime.unregisterProvider(name, extension.path, extension.disposers);
 		},
 		onDispose(disposer): void {
 			runtime.assertActive();
@@ -453,6 +480,7 @@ export async function runExtensionFactory(
 	}: { factoryTimeoutMs?: number; toolOnly?: readonly string[] } = {},
 ): Promise<void> {
 	const snapshot = snapshotExtensionLoadRuntime(runtime, extension);
+	runtime.loadingGenerationOwners?.add(extension.disposers);
 	try {
 		const api = createFactoryAPI(extension, runtime, cwd, eventBus, agentDir, toolOnly);
 		const completion = Promise.resolve().then(() => factory(api));
@@ -467,6 +495,8 @@ export async function runExtensionFactory(
 		restoreExtensionLoadRuntime(runtime, extension, snapshot);
 		if (!extension.lazy) runtime.refreshTools?.();
 		throw error;
+	} finally {
+		runtime.loadingGenerationOwners?.delete(extension.disposers);
 	}
 }
 
@@ -503,17 +533,27 @@ function restoreExtensionLoadRuntime(
 ): void {
 	for (const [name, current] of runtime.providerRegistrations) {
 		const previous = snapshot.providerRegistrations.get(name);
-		if (!previous || previous.config !== current.config || previous.extensionPath !== current.extensionPath) {
+		if (
+			!previous ||
+			previous.config !== current.config ||
+			previous.extensionPath !== current.extensionPath ||
+			previous.owner !== current.owner
+		) {
 			try {
-				runtime.unregisterProvider(name, current.extensionPath);
+				runtime.unregisterProvider(name, current.extensionPath, current.owner);
 			} catch {}
 		}
 	}
 	for (const [name, previous] of snapshot.providerRegistrations) {
 		const current = runtime.providerRegistrations.get(name);
-		if (current?.config === previous.config && current.extensionPath === previous.extensionPath) continue;
+		if (
+			current?.config === previous.config &&
+			current.extensionPath === previous.extensionPath &&
+			current.owner === previous.owner
+		)
+			continue;
 		try {
-			runtime.registerProvider(name, previous.config, previous.extensionPath);
+			runtime.registerProvider(name, previous.config, previous.extensionPath, previous.owner);
 		} catch {}
 	}
 	runtime.pendingProviderRegistrations = snapshot.pendingProviderRegistrations;

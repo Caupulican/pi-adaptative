@@ -67,7 +67,6 @@ const optionSchema = Type.Object(
 	},
 	{ additionalProperties: false },
 );
-
 const questionSchema = Type.Object(
 	{
 		id: Type.String({ minLength: 1, maxLength: 80 }),
@@ -82,7 +81,6 @@ const questionSchema = Type.Object(
 	},
 	{ additionalProperties: false },
 );
-
 const askQuestionSchema = Type.Object(
 	{
 		questions: Type.Array(questionSchema, {
@@ -103,7 +101,6 @@ const askQuestionSchema = Type.Object(
 	},
 	{ additionalProperties: false },
 );
-
 const ANSWER_PREVIEW_CHARS = 240;
 const ANSWER_EDITOR_VIEWPORT_LINES = 8;
 
@@ -185,57 +182,44 @@ export type CreateAskQuestionAnswerEditor = () => AskQuestionAnswerEditor;
 class SingleLineAnswerEditor implements AskQuestionAnswerEditor {
 	private readonly input = new Input();
 	onSubmit?: (text: string) => void;
-
 	constructor() {
 		this.input.onSubmit = (value) => this.onSubmit?.(value);
 	}
-
 	get focused(): boolean {
 		return this.input.focused;
 	}
-
 	set focused(value: boolean) {
 		this.input.focused = value;
 	}
-
 	getText(): string {
 		return this.input.getValue();
 	}
-
 	setText(text: string): void {
 		this.input.setValue("");
 		this.insertTextAtCursor(text);
 	}
-
 	insertTextAtCursor(text: string): void {
 		this.input.pasteText(text);
 	}
-
 	handleInput(data: string): void {
 		this.input.handleInput(data);
 	}
-
 	render(width: number): string[] {
 		return this.input.render(width);
 	}
-
 	invalidate(): void {
 		this.input.invalidate();
 	}
 }
-
 interface QuestionSelection {
 	optionIndexes: Set<number>;
 	custom?: string;
 	skipped: boolean;
 }
-
 type AskQuestionDialogResult = HumanInputPresentationResult;
-
 function normalizedIdentity(value: string): string {
 	return value.trim().toLowerCase();
 }
-
 function validateQuestions(questions: readonly AskQuestion[]): string | undefined {
 	if (questions.length < 1 || questions.length > 4) return "Provide between one and four questions.";
 	const ids = new Set<string>();
@@ -268,11 +252,9 @@ function validateQuestions(questions: readonly AskQuestion[]): string | undefine
 	}
 	return undefined;
 }
-
 function displayKeys(keybindings: KeybindingsManager, keybinding: Keybinding, limit = 2): string {
 	return formatKeyText(keybindings.getKeys(keybinding).slice(0, limit).join("/"), { capitalize: true });
 }
-
 function answerFor(
 	question: AskQuestion,
 	selection: QuestionSelection,
@@ -296,12 +278,10 @@ function answerFor(
 		skipped: selection.skipped,
 	};
 }
-
 function previewAnswer(value: string): string {
 	if (value.length <= ANSWER_PREVIEW_CHARS) return value;
 	return `${value.slice(0, ANSWER_PREVIEW_CHARS)}… (${value.length} characters)`;
 }
-
 function isResolved(selection: QuestionSelection): boolean {
 	return selection.skipped || selection.optionIndexes.size > 0 || selection.custom !== undefined;
 }
@@ -334,7 +314,6 @@ export class AskQuestionDialog implements Component {
 	private readonly maxRows: (() => number) | undefined;
 	/** Line index of the active row in the last full render; the row window keeps it in view. */
 	private activeLine = 0;
-
 	constructor(options: {
 		questions: readonly AskQuestion[];
 		theme: Theme;
@@ -363,12 +342,10 @@ export class AskQuestionDialog implements Component {
 		this.selections = options.questions.map(() => ({ optionIndexes: new Set(), skipped: false }));
 		this.cursors = options.questions.map(() => 0);
 	}
-
 	private refresh(): void {
 		this.invalidate();
 		this.requestRender();
 	}
-
 	private result(cancelled: boolean, reason?: AskQuestionStopReason): AskQuestionDialogResult {
 		const answers = this.questions.map((question, index) =>
 			answerFor(question, this.selections[index]!, this.clipboardQueue.pendingClipboardImages),
@@ -385,24 +362,20 @@ export class AskQuestionDialog implements Component {
 			...(reason ? { reason } : {}),
 		};
 	}
-
 	private complete(result: AskQuestionDialogResult): void {
 		if (this.settled) return;
 		this.settled = true;
 		if (this.input) this.input.focused = false;
 		this.finish(result);
 	}
-
 	cancel(reason: Extract<AskQuestionStopReason, "user_cancelled" | "interrupted">): void {
 		this.complete(this.result(true, reason));
 	}
-
 	private move(delta: -1 | 1): void {
 		const lastIndex = this.questions.length;
 		this.currentIndex = Math.max(0, Math.min(lastIndex, this.currentIndex + delta));
 		this.refresh();
 	}
-
 	private advanceAfterSingleSelection(): void {
 		if (this.questions.length === 1) {
 			this.complete(this.result(false));
@@ -411,7 +384,6 @@ export class AskQuestionDialog implements Component {
 		this.currentIndex = Math.min(this.questions.length, this.currentIndex + 1);
 		this.refresh();
 	}
-
 	private beginCustomAnswer(): void {
 		const questionIndex = this.currentIndex;
 		const question = this.questions[questionIndex];
@@ -435,7 +407,6 @@ export class AskQuestionDialog implements Component {
 		this.input = input;
 		this.refresh();
 	}
-
 	private async pasteIntoCustomAnswer(): Promise<void> {
 		const input = this.input;
 		if (!input || this.pasteInFlight) return;
@@ -487,7 +458,6 @@ export class AskQuestionDialog implements Component {
 			}
 		}
 	}
-
 	private selectCurrent(): void {
 		const question = this.questions[this.currentIndex];
 		const selection = this.selections[this.currentIndex];
@@ -516,7 +486,6 @@ export class AskQuestionDialog implements Component {
 		selection.custom = undefined;
 		this.advanceAfterSingleSelection();
 	}
-
 	private submitReview(): void {
 		const unresolved = this.selections.findIndex((selection) => !isResolved(selection));
 		if (unresolved >= 0) {
@@ -526,7 +495,6 @@ export class AskQuestionDialog implements Component {
 		}
 		this.complete(this.result(false));
 	}
-
 	handleInput(data: string): void {
 		if (this.settled) return;
 		if (this.input) {
@@ -593,7 +561,6 @@ export class AskQuestionDialog implements Component {
 			this.selectCurrent();
 		}
 	}
-
 	private addWrapped(lines: string[], text: string, width: number, indent = ""): void {
 		const safeIndent = truncateToWidth(indent, Math.max(0, width - 1), "");
 		const contentWidth = Math.max(1, width - visibleWidth(safeIndent));
@@ -601,7 +568,6 @@ export class AskQuestionDialog implements Component {
 			lines.push(truncateToWidth(`${safeIndent}${line}`, width, ""));
 		}
 	}
-
 	private renderProgress(lines: string[], width: number): void {
 		if (this.questions.length === 1 && !this.questions[0]?.multiSelect) return;
 		const chips = this.questions.map((question, index) => {
@@ -620,7 +586,6 @@ export class AskQuestionDialog implements Component {
 		lines.push(truncateToWidth(chips.join(" "), width, ""));
 		lines.push("");
 	}
-
 	private renderQuestion(lines: string[], width: number, question: AskQuestion): void {
 		const questionIndex = this.currentIndex;
 		const selection = this.selections[questionIndex]!;
@@ -630,7 +595,6 @@ export class AskQuestionDialog implements Component {
 			lines.push(this.theme.fg("muted", interfaceText().dialogs.askQuestion.chooseOneOrMore));
 		}
 		lines.push("");
-
 		const otherIndex = question.options.length;
 		const otherActive = cursor === otherIndex;
 		const dialog = interfaceText().dialogs.askQuestion;
@@ -660,7 +624,6 @@ export class AskQuestionDialog implements Component {
 			this.addWrapped(lines, chip(numbered, choice.active, choice.tone), width);
 			if (choice.description) this.addWrapped(lines, this.theme.fg("muted", choice.description), width, "        ");
 		});
-
 		if (this.input) {
 			lines.push("");
 			lines.push(this.theme.fg("muted", dialog.yourAnswer));
@@ -682,7 +645,6 @@ export class AskQuestionDialog implements Component {
 			if (this.inputStatus) this.addWrapped(lines, this.theme.fg("success", this.inputStatus), width, "  ");
 		}
 	}
-
 	private renderReview(lines: string[], width: number): void {
 		lines.push(this.theme.bold(interfaceText().dialogs.askQuestion.reviewTitle));
 		lines.push("");
@@ -708,7 +670,6 @@ export class AskQuestionDialog implements Component {
 			);
 		}
 	}
-
 	private renderHelp(lines: string[], width: number): void {
 		const cancel = displayKeys(this.keybindings, "tui.select.cancel", 1);
 		let help: string;
@@ -741,7 +702,6 @@ export class AskQuestionDialog implements Component {
 		}
 		this.addWrapped(lines, this.theme.fg("dim", help), width);
 	}
-
 	render(width: number): string[] {
 		if (this.cachedWidth === width && this.cachedLines) return this.cachedLines;
 		const safeWidth = Math.max(1, width);
@@ -795,13 +755,11 @@ export class AskQuestionDialog implements Component {
 			...lines.slice(bodyEnd),
 		];
 	}
-
 	invalidate(): void {
 		this.cachedWidth = undefined;
 		this.cachedLines = undefined;
 	}
 }
-
 function questionPanelModel(details: AskQuestionToolDetails | undefined): OrchestrationPanelModel {
 	if (!details) {
 		return {
@@ -861,7 +819,6 @@ function questionPanelModel(details: AskQuestionToolDetails | undefined): Orches
 		rows,
 	};
 }
-
 function stoppedResult(
 	questions: readonly AskQuestion[],
 	reason: AskQuestionStopReason,
@@ -913,7 +870,6 @@ function followUpResult(
 	const text = `ask_question recorded as an owner follow-up (${path}). The owner handed this work off: do not wait. Continue with everything that does not depend on this decision. If nothing independent remains, stop quietly without claiming completion.`;
 	return { content: [{ type: "text", text }], details: { questions, answers: [], cancelled: true, error: text } };
 }
-
 function unansweredResult(
 	questions: readonly AskQuestion[],
 	path: string | undefined,
@@ -956,7 +912,6 @@ export function createAskQuestionToolDefinition(options: AskQuestionToolOptions 
 			const validationError = validateQuestions(input.questions);
 			if (validationError) return stoppedResult(input.questions, "invalid_questions", validationError);
 			if (signal?.aborted) return stoppedResult(input.questions, "interrupted");
-
 			const objectiveId = options.getObjectiveId?.();
 			const category: GoalClarificationCategory = input.category ?? "information";
 			let verdict: ClarificationVerdict | undefined;
@@ -1001,7 +956,6 @@ export function createAskQuestionToolDefinition(options: AskQuestionToolOptions 
 			if (!ctx.hasUI) {
 				return stoppedResult(input.questions, "ui_unavailable", "ask_question requires interactive UI.");
 			}
-
 			phase("waiting");
 			const request = createHumanInputRequest({
 				source: "tool",
@@ -1042,7 +996,6 @@ export function createAskQuestionToolDefinition(options: AskQuestionToolOptions 
 				});
 				return unansweredResult(input.questions, followUp);
 			}
-
 			const details: AskQuestionToolDetails = {
 				questions: input.questions,
 				answers: resolved.snapshot.answers,
@@ -1066,7 +1019,6 @@ export function createAskQuestionToolDefinition(options: AskQuestionToolOptions 
 					details,
 				};
 			}
-
 			return {
 				content: [
 					{ type: "text" as const, text: formatHumanInputAnswerText(resolved.snapshot) },

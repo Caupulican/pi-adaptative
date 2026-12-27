@@ -44,7 +44,6 @@ const TARGET_KIND_PATTERN = /^[a-z0-9][a-z0-9._:-]*$/;
 const MAX_BOUND_ESCALATIONS_PER_EPISODE = 2;
 /** A bound must at least double to count as a repair; +1ms increments must buy nothing. */
 const MIN_BOUND_ESCALATION_FACTOR = 2;
-
 interface EnvelopeBound {
 	/** Null identifies the executor-owned timeout in milliseconds, never an argument alias. */
 	field: string | null;
@@ -101,24 +100,19 @@ export interface ToolFailureRecoveryReservation {
 	/** Refund only credit whose executor has not started. Safe after commit or cancellation. */
 	cancel(): void;
 }
-
 type ReservedAdmission =
 	| { kind: "allowed"; reservation: ToolFailureRecoveryReservation }
 	| Extract<ToolFailureRecoveryAdmission, { kind: "blocked" }>;
-
 const UNCHARGED_RESERVATION: ToolFailureRecoveryReservation = Object.freeze({
 	commit() {},
 	cancel() {},
 });
-
 interface RetryBudget {
 	unchangedRetriesRemaining: number;
 	/** A timeout may buy only two material bound increases in one failure episode. */
 	boundEscalationsRemaining: number;
 }
-
 type RetryDebit = keyof RetryBudget;
-
 interface PendingRetry {
 	budget: RetryBudget;
 	debit: RetryDebit;
@@ -148,7 +142,6 @@ interface OperationState {
 	 */
 	envelopeBound?: EnvelopeBound;
 }
-
 interface AvailableRecoveryAction {
 	toolName: string;
 	kind: "correct" | "repair";
@@ -166,29 +159,24 @@ interface AvailableRecoveryAction {
 class SeenExecutionFilter {
 	private readonly bits = new Uint8Array(SEEN_EXECUTION_FILTER_BYTES);
 	private populated = false;
-
 	copyFrom(other: SeenExecutionFilter): void {
 		if (other.populated) this.bits.set(other.bits);
 		this.populated = other.populated;
 	}
-
 	add(executionKey: string): void {
 		this.populated = true;
 		for (const hash of getToolExecutionKeyHashParts(executionKey)) this.set(hash);
 	}
-
 	mightContain(executionKey: string): boolean {
 		for (const hash of getToolExecutionKeyHashParts(executionKey)) {
 			if (!this.has(hash)) return false;
 		}
 		return true;
 	}
-
 	private set(hash: number): void {
 		const bit = (hash >>> 0) % (SEEN_EXECUTION_FILTER_BYTES * 8);
 		this.bits[bit >>> 3] |= 1 << (bit & 7);
 	}
-
 	private has(hash: number): boolean {
 		const bit = (hash >>> 0) % (SEEN_EXECUTION_FILTER_BYTES * 8);
 		return (this.bits[bit >>> 3] & (1 << (bit & 7))) !== 0;
@@ -224,11 +212,9 @@ export class ToolFailureRecoveryGate {
 	private transcriptTail: AgentMessage | undefined;
 	private restoredFromTranscript = false;
 	private worldCursor = 0;
-
 	isEmpty(): boolean {
 		return this.statesByExecutionKey.size === 0;
 	}
-
 	restoreFromMessages(
 		messages: readonly AgentMessage[],
 		tools: readonly AgentTool<any>[] = [],
@@ -267,7 +253,6 @@ export class ToolFailureRecoveryGate {
 			walk,
 		);
 	}
-
 	copyBaseline(other: ToolFailureRecoveryGate): void {
 		for (const [key, state] of other.statesByExecutionKey) {
 			this.statesByExecutionKey.set(key, { ...state, budget: { ...state.budget } });
@@ -275,7 +260,6 @@ export class ToolFailureRecoveryGate {
 		this.seenUnproductiveExecutions.copyFrom(other.seenUnproductiveExecutions);
 		this.worldCursor = other.worldCursor;
 	}
-
 	private exhaustRestoredUnchangedRetries(): void {
 		// Transcript replay reconstructs the budget before the conservative new-run clamp.
 		for (const state of this.statesByExecutionKey.values()) state.budget.unchangedRetriesRemaining = 0;
@@ -288,7 +272,6 @@ export class ToolFailureRecoveryGate {
 	noteWorldAdvance(): void {
 		this.worldCursor++;
 	}
-
 	planFailure(
 		failedTool: AgentTool<any>,
 		args: unknown,
@@ -334,7 +317,6 @@ export class ToolFailureRecoveryGate {
 				: state.budget.unchangedRetriesRemaining;
 		return remaining > 0 ? "available" : "spent";
 	}
-
 	admit(
 		tool: AgentTool<any>,
 		args: unknown,
@@ -414,7 +396,6 @@ export class ToolFailureRecoveryGate {
 			this.statesByExecutionKey.delete(executionKey);
 			return { kind: "allowed", reservation: UNCHARGED_RESERVATION };
 		}
-
 		if (this.worldCursor > state.worldCursorAtLastExecution) {
 			return { kind: "allowed", reservation: UNCHARGED_RESERVATION };
 		}
@@ -448,7 +429,6 @@ export class ToolFailureRecoveryGate {
 		}
 		return { kind: "blocked", record: state.record, envelopeOnlyChange: rawArgumentsDiffer };
 	}
-
 	apply(effect: ToolFailureRecoveryGateEffect | undefined): void {
 		if (!effect) return;
 		if (effect.kind === "success") {
@@ -457,7 +437,6 @@ export class ToolFailureRecoveryGate {
 		}
 		this.observeUnproductive(effect.record, effect.args, effect.tool, effect.timeoutMs);
 	}
-
 	private observeUnproductive(
 		record: ToolFailureMemoryRecord,
 		args: unknown,
@@ -474,7 +453,6 @@ export class ToolFailureRecoveryGate {
 			observeFailureState(record, readEnvelopeBound(args, tool, timeoutMs), this.worldCursor, previous),
 		);
 	}
-
 	private observeSuccess(tool: AgentTool<any>, args: unknown, executionScope?: string): void {
 		const executionKey = getToolExecutionKey(tool.name, args, executionScope);
 		// Tool results are appended to the transcript after the current execution batch completes.
@@ -484,7 +462,6 @@ export class ToolFailureRecoveryGate {
 		this.statesByExecutionKey.delete(executionKey);
 		this.worldCursor++;
 	}
-
 	private trackTranscript(messages: readonly AgentMessage[]): void {
 		const tail = messages[messages.length - 1];
 		if (
@@ -500,7 +477,6 @@ export class ToolFailureRecoveryGate {
 		this.transcriptLength = messages.length;
 		this.transcriptTail = tail;
 	}
-
 	private getHotState(executionKey: string): OperationState | undefined {
 		const state = this.statesByExecutionKey.get(executionKey);
 		if (!state) return undefined;
@@ -508,20 +484,17 @@ export class ToolFailureRecoveryGate {
 		this.statesByExecutionKey.set(executionKey, state);
 		return state;
 	}
-
 	private retainState(executionKey: string, state: OperationState): void {
 		this.statesByExecutionKey.delete(executionKey);
 		this.statesByExecutionKey.set(executionKey, state);
 		this.trimStates();
 	}
-
 	private trimStates(): void {
 		for (const key of this.statesByExecutionKey.keys()) {
 			if (this.statesByExecutionKey.size <= MAX_TRACKED_OPERATIONS) break;
 			if (!this.pendingRetries.has(key)) this.statesByExecutionKey.delete(key);
 		}
 	}
-
 	private restoreOperationFromTranscript(executionKey: string, tool: AgentTool<any>): OperationState | undefined {
 		let restored: OperationState | undefined;
 		countHistoryWork(this.transcriptMessages, "oldRowsRead", this.transcriptMessages.length);
@@ -541,7 +514,6 @@ export class ToolFailureRecoveryGate {
 		return restored;
 	}
 }
-
 type TranscriptEvent =
 	| { kind: "resolved"; executionKey: string; worldCursor: number }
 	| {
@@ -594,7 +566,6 @@ function greaterMatchingBound(
 		? candidate
 		: current;
 }
-
 function observeFailureState(
 	record: ToolFailureMemoryRecord,
 	envelopeBound: EnvelopeBound | undefined,
@@ -614,7 +585,6 @@ function observeFailureState(
 			: previous.budget,
 	};
 }
-
 function restoreObservedState(
 	previous: OperationState | undefined,
 	event: Extract<TranscriptEvent, { kind: "unproductive" }>,
@@ -639,17 +609,14 @@ function restoreObservedState(
 	if (previous?.worldCursorAtLastExecution === event.worldCursor) consumeRetryAllowance(previous, event.envelopeBound);
 	return observeFailureState(event.record, event.envelopeBound, event.worldCursor, previous);
 }
-
 interface TranscriptWalk {
 	callsById: Map<string, { name: string; args: unknown }>;
 	worldCursor: number;
 	missingTimeoutEvidence: boolean;
 }
-
 function createTranscriptWalk(): TranscriptWalk {
 	return { callsById: new Map(), worldCursor: 0, missingTimeoutEvidence: false };
 }
-
 function hasLiveTimeout(tools: readonly AgentTool<any>[]): boolean {
 	try {
 		return tools.some((tool) => typeof tool.failureRecovery?.getTimeoutMs === "function");
@@ -665,7 +632,6 @@ export class ToolFailureRecoveryHistory {
 	private version: MessageHistoryVersion | undefined;
 	private length = 0;
 	private usedLiveTimeout = false;
-
 	restoreRun(
 		gate: ToolFailureRecoveryGate,
 		messages: readonly AgentMessage[],
@@ -771,7 +737,6 @@ function walkTranscript(
 	walk.worldCursor = worldCursor;
 	return worldCursor;
 }
-
 function readFailureEvidence(
 	tool: AgentTool<any>,
 	args: unknown,
@@ -787,7 +752,6 @@ function readFailureEvidence(
 		return undefined;
 	}
 }
-
 function readFailureTargets(
 	tool: AgentTool<any>,
 	args: unknown,
@@ -803,7 +767,6 @@ function readFailureTargets(
 		return [];
 	}
 }
-
 function sanitizeRecoveryTargets(value: unknown): readonly AgentToolFailureRecoveryTarget[] {
 	if (!Array.isArray(value)) return [];
 	const targets: AgentToolFailureRecoveryTarget[] = [];
@@ -819,7 +782,6 @@ function sanitizeRecoveryTargets(value: unknown): readonly AgentToolFailureRecov
 	}
 	return targets;
 }
-
 function validTargetKind(value: unknown): value is string {
 	return (
 		typeof value === "string" &&
@@ -828,13 +790,11 @@ function validTargetKind(value: unknown): value is string {
 		TARGET_KIND_PATTERN.test(value)
 	);
 }
-
 function validTargetScope(value: unknown): value is string {
 	return (
 		typeof value === "string" && value.length > 0 && value.length <= MAX_TARGET_SCOPE_CHARS && !value.includes("\0")
 	);
 }
-
 function readAvailableRecoveryActions(
 	tools: readonly AgentTool<any>[],
 	targets: readonly AgentToolFailureRecoveryTarget[],
@@ -855,7 +815,6 @@ function readAvailableRecoveryActions(
 	}
 	return actions;
 }
-
 function readDeclaredRecoveryActions(tool: AgentTool<any>): readonly unknown[] {
 	try {
 		const declared = tool.failureRecovery?.actions;
@@ -868,7 +827,6 @@ function readDeclaredRecoveryActions(tool: AgentTool<any>): readonly unknown[] {
 		return [];
 	}
 }
-
 function parseRecoveryAction(candidate: unknown, targets: readonly AgentToolFailureRecoveryTarget[]) {
 	try {
 		if (!isRecordObject(candidate)) return undefined;
@@ -887,7 +845,6 @@ function parseRecoveryAction(candidate: unknown, targets: readonly AgentToolFail
 		return undefined;
 	}
 }
-
 type TransientRetryStanding = "none" | "available" | "spent";
 
 /**
@@ -910,12 +867,10 @@ function formatRecoveryGuidance(
 	const available = actions.map((action) => `${action.toolName} ${action.kind}: ${action.instruction}`).join(" ");
 	return truncate(`${rule} Loaded actions: ${available}`, MAX_RECOVERY_GUIDANCE_CHARS);
 }
-
 function truncate(value: string, maxChars: number): string {
 	if (value.length <= maxChars) return value;
 	return `${value.slice(0, maxChars - 1)}…`;
 }
-
 function sameRecoveryTarget(left: AgentToolFailureRecoveryTarget, right: AgentToolFailureRecoveryTarget): boolean {
 	return left.authority === right.authority && left.kind === right.kind && left.scope === right.scope;
 }

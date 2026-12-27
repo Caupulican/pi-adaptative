@@ -32,14 +32,12 @@ const MUTATION_PAYLOAD_REFERENCE_PREFIX = "file-mutation:";
 const LOCAL_MUTATION_PAYLOAD_DIRECTORY_PREFIX = "pi-file-mutation-payloads-";
 const LOCAL_MUTATION_PAYLOAD_PROCESS_BYTE_LIMIT = 64 * 1024 * 1024;
 const LOCAL_MUTATION_PAYLOAD_PROCESS_FILE_LIMIT = 64;
-
 let localMutationPayloadDirectoryPromise: Promise<string> | undefined;
 let localMutationPayloadDirectory: string | undefined;
 let localMutationPayloadCleanupRegistered = false;
 let localMutationPayloadOperationTail: Promise<void> = Promise.resolve();
 let localMutationPayloadBytes = 0;
 const localMutationPayloadFiles = new Map<string, { byteLength: number; expiresAt: number }>();
-
 class MutationPayloadCapacityError extends Error {
 	constructor() {
 		super("Process mutation payload cache is full.");
@@ -136,7 +134,6 @@ export type FileMutationPreflightFailureReason = "write_collision" | "edit_missi
 
 export class FileMutationPreflightError extends Error {
 	readonly reason: FileMutationPreflightFailureReason;
-
 	constructor(reason: FileMutationPreflightFailureReason, message: string) {
 		super(message);
 		this.name = "FileMutationPreflightError";
@@ -152,7 +149,6 @@ export class FileMutationIdentityError extends Error {
 		this.name = "FileMutationIdentityError";
 	}
 }
-
 interface ContentReferenceRecord {
 	contentRef: string;
 	sourcePath: string;
@@ -160,7 +156,6 @@ interface ContentReferenceRecord {
 	byteLength: number;
 	expiresAt: number;
 }
-
 interface MutationPayloadRecord {
 	payloadRef: string;
 	kind: FileMutationKind;
@@ -187,7 +182,6 @@ export interface FileMutationIntentControllerOptions {
 	/** Session owner within a shared worktree scope; provider call ids are only unique for this owner. */
 	mutationAnnouncer?: string;
 }
-
 function positiveBound(value: number | undefined, fallback: number, label: string): number {
 	const resolvedValue = value ?? fallback;
 	if (!Number.isSafeInteger(resolvedValue) || resolvedValue < 1) {
@@ -239,7 +233,6 @@ function nanosecondFieldsMatch(left: FilePathIdentity, right: FilePathIdentity):
 	if (left.ctimeNs !== undefined && right.ctimeNs !== undefined && left.ctimeNs !== right.ctimeNs) return false;
 	return true;
 }
-
 async function inspectLocalPath(path: string, followSymlinks: boolean): Promise<FilePathInspection | undefined> {
 	try {
 		const result = followSymlinks ? await stat(path, { bigint: true }) : await lstat(path, { bigint: true });
@@ -252,7 +245,6 @@ async function inspectLocalPath(path: string, followSymlinks: boolean): Promise<
 		throw error;
 	}
 }
-
 async function hashLocalFile(path: string, signal?: AbortSignal): Promise<string> {
 	const handle = await open(path, "r");
 	try {
@@ -261,7 +253,6 @@ async function hashLocalFile(path: string, signal?: AbortSignal): Promise<string
 		await handle.close();
 	}
 }
-
 async function getLocalMutationPayloadDirectory(): Promise<string> {
 	// Recreate the scratch directory if a sweep removed it during a long-lived session.
 	if (localMutationPayloadDirectory && !existsSync(localMutationPayloadDirectory)) {
@@ -288,7 +279,6 @@ async function getLocalMutationPayloadDirectory(): Promise<string> {
 	});
 	return localMutationPayloadDirectoryPromise;
 }
-
 async function stageLocalMutationPayload(content: string, ttlMs: number): Promise<string> {
 	const byteLength = Buffer.byteLength(content, "utf8");
 	let stagedPath = "";
@@ -336,13 +326,11 @@ async function unlinkLocalMutationPayloadOrFile(path: string): Promise<void> {
 		}
 	}
 }
-
 async function removeLocalMutationPayloadOrFile(path: string): Promise<void> {
 	const operation = localMutationPayloadOperationTail.then(() => unlinkLocalMutationPayloadOrFile(path));
 	localMutationPayloadOperationTail = operation.catch(() => {});
 	await operation;
 }
-
 async function copyFileExclusiveDurable(sourcePath: string, targetPath: string): Promise<void> {
 	await copyFile(sourcePath, targetPath, constants.COPYFILE_EXCL);
 	const handle = await open(targetPath, "r+");
@@ -385,7 +373,6 @@ export class FileMutationIntentController {
 	private lastMutationPayloadExpiresAt = 0;
 	private mutationPayloadRetentionClosed = false;
 	private mutationPayloadOperationTail: Promise<void> = Promise.resolve();
-
 	constructor(options: FileMutationIntentControllerOptions = {}) {
 		this.operations = options.operations ?? localFileMutationIntentOperations;
 		this.pathOptions = Object.freeze({
@@ -427,7 +414,6 @@ export class FileMutationIntentController {
 		this.mutationAnnouncer = options.mutationAnnouncer;
 		if (this.mutationScope !== undefined) retainMutationLockScope(this.mutationScope);
 	}
-
 	assertOperationsDialect(usesCustomOperations: boolean): void {
 		if (
 			!usesCustomOperations &&
@@ -437,11 +423,9 @@ export class FileMutationIntentController {
 			throw new Error("Non-native mutation path semantics require custom operations.");
 		}
 	}
-
 	resolvePath(input: string, cwd: string): string {
 		return resolveToCwd(input, cwd, this.pathOptions);
 	}
-
 	parentPath(absolutePath: string): string {
 		return executionPathApi(this.pathOptions.flavor ?? (process.platform === "win32" ? "win32" : "posix")).dirname(
 			absolutePath,
@@ -460,7 +444,6 @@ export class FileMutationIntentController {
 			...(this.mutationAnnouncer !== undefined ? { announcer: this.mutationAnnouncer } : {}),
 		});
 	}
-
 	async prepare(
 		kind: FileMutationKind,
 		path: string,
@@ -501,10 +484,8 @@ export class FileMutationIntentController {
 			identity = existing.identity;
 		}
 		assertMutationActive(signal);
-
 		return { kind, path: absolutePath, displayPath, ...(identity ? { identity } : {}) };
 	}
-
 	async assertCurrent(lease: FileMutationLease, signal?: AbortSignal): Promise<void> {
 		assertMutationActive(signal);
 		if (lease.kind === "write") {
@@ -516,7 +497,6 @@ export class FileMutationIntentController {
 			}
 			return;
 		}
-
 		const current = await this.operations.inspect(lease.path, true);
 		if (current?.kind !== "file") {
 			throw new Error(`Could not edit file: ${lease.displayPath}. The target no longer exists after preflight.`);
@@ -576,7 +556,6 @@ export class FileMutationIntentController {
 		}
 		lease.identity = current.identity;
 	}
-
 	rememberContent(sourcePath: string, content: string | Buffer): FileContentReference {
 		const digest = sha256Hex(content);
 		return this.rememberContentDigest(sourcePath, digest, Buffer.byteLength(content, "utf8"));
@@ -591,7 +570,6 @@ export class FileMutationIntentController {
 		}
 		return false;
 	}
-
 	async retainMutationPayload(
 		kind: FileMutationKind,
 		payload: string,
@@ -635,7 +613,6 @@ export class FileMutationIntentController {
 			return { payloadRef, byteLength };
 		});
 	}
-
 	async readMutationPayload(payloadRef: string, kind: FileMutationKind, signal?: AbortSignal): Promise<string> {
 		return this.runMutationPayloadOperation(async () => {
 			const record = await this.requireMutationPayload(payloadRef, kind, signal);
@@ -647,17 +624,14 @@ export class FileMutationIntentController {
 			return payload;
 		});
 	}
-
 	async assertMutationPayload(payloadRef: string, kind: FileMutationKind, signal?: AbortSignal): Promise<void> {
 		await this.runMutationPayloadOperation(async () => {
 			await this.requireVerifiedMutationPayload(payloadRef, kind, signal);
 		});
 	}
-
 	async assertContentReference(contentRef: string, signal?: AbortSignal): Promise<void> {
 		await this.requireVerifiedContentReference(contentRef, signal);
 	}
-
 	async copyMutationPayload(
 		payloadRef: string,
 		targetPath: string,
@@ -670,7 +644,6 @@ export class FileMutationIntentController {
 			return this.rememberContentDigest(targetPath, record.digest, record.byteLength);
 		});
 	}
-
 	async discardMutationPayload(payloadRef: string): Promise<void> {
 		await this.runMutationPayloadOperation(() => this.deleteMutationPayload(payloadRef));
 	}
@@ -696,7 +669,6 @@ export class FileMutationIntentController {
 			disposeMutationLockScope(this.mutationScope);
 		}
 	}
-
 	async copyReferencedContent(
 		contentRef: string,
 		targetPath: string,
@@ -706,7 +678,6 @@ export class FileMutationIntentController {
 		await this.copyVerifiedSource(record, targetPath, signal);
 		return this.rememberContentDigest(targetPath, record.digest, record.byteLength);
 	}
-
 	private async requireVerifiedContentReference(
 		contentRef: string,
 		signal?: AbortSignal,
@@ -724,7 +695,6 @@ export class FileMutationIntentController {
 		}
 		return record;
 	}
-
 	private async requireMutationPayload(
 		payloadRef: string,
 		kind: FileMutationKind,
@@ -741,7 +711,6 @@ export class FileMutationIntentController {
 		}
 		return record;
 	}
-
 	private async requireVerifiedMutationPayload(
 		payloadRef: string,
 		kind: FileMutationKind,
@@ -756,7 +725,6 @@ export class FileMutationIntentController {
 		}
 		return record;
 	}
-
 	private async verifySource(
 		record: Pick<MutationPayloadRecord, "sourcePath" | "digest">,
 		signal: AbortSignal | undefined,
@@ -770,7 +738,6 @@ export class FileMutationIntentController {
 		}
 		if (sourceDigest !== record.digest) throw new Error(`${label} changed after it was cached.`);
 	}
-
 	private async copyVerifiedSource(
 		record: Pick<MutationPayloadRecord, "sourcePath" | "digest">,
 		targetPath: string,
@@ -789,7 +756,6 @@ export class FileMutationIntentController {
 			throw new Error("File content copy changed while it was being created; the target was removed.");
 		}
 	}
-
 	private async assertCreatableParent(path: string): Promise<void> {
 		let candidate = this.parentPath(path);
 		while (true) {
@@ -811,7 +777,6 @@ export class FileMutationIntentController {
 			candidate = parent;
 		}
 	}
-
 	private rememberContentDigest(sourcePath: string, digest: string, byteLength: number): FileContentReference {
 		this.pruneExpired();
 		for (const existing of this.contentReferences.values()) {
@@ -835,13 +800,11 @@ export class FileMutationIntentController {
 		});
 		return { contentRef, byteLength };
 	}
-
 	private touchContentReference(record: ContentReferenceRecord): void {
 		record.expiresAt = this.now() + this.contentReferenceTtlMs;
 		this.contentReferences.delete(record.contentRef);
 		this.contentReferences.set(record.contentRef, record);
 	}
-
 	private async removeFailedCopy(path: string, cause: unknown): Promise<void> {
 		try {
 			await this.operations.removeFile(path);
@@ -851,7 +814,6 @@ export class FileMutationIntentController {
 			);
 		}
 	}
-
 	private async deleteMutationPayload(payloadRef: string, strict = false): Promise<void> {
 		const record = this.mutationPayloads.get(payloadRef);
 		if (!record) return;
@@ -867,7 +829,6 @@ export class FileMutationIntentController {
 		this.mutationPayloads.delete(payloadRef);
 		this.mutationPayloadBytes -= record.byteLength;
 	}
-
 	private runMutationPayloadOperation<T>(operation: () => Promise<T>): Promise<T> {
 		const run = this.mutationPayloadOperationTail.then(operation, operation);
 		this.mutationPayloadOperationTail = run.then(
@@ -876,7 +837,6 @@ export class FileMutationIntentController {
 		);
 		return run;
 	}
-
 	private async pruneExpiredMutationPayloads(): Promise<void> {
 		const now = this.now();
 		for (const [payloadRef, record] of this.mutationPayloads) {
@@ -884,7 +844,6 @@ export class FileMutationIntentController {
 			await this.deleteMutationPayload(payloadRef, true);
 		}
 	}
-
 	private pruneExpired(): void {
 		const now = this.now();
 		for (const [contentRef, record] of this.contentReferences) {

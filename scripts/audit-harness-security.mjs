@@ -912,26 +912,42 @@ function tokenizeProducerSegment(rawSeg, segStart, insideDouble = false, budget 
 const CMD_START_KEYWORDS = new Set(["if", "then", "elif", "else", "while", "until", "do", "time", "!", "{"]);
 const SKIP_FLOW_KEYWORDS = new Set(["{", "}", "!", "if", "then", "elif", "else", "while", "until", "do"]);
 
+function isCasePatternState(state) {
+	const top = state.caseStack.at(-1);
+	return top === "pat-start" || top === "pat";
+}
+
+function resetCaseCmdStart(state) {
+	const top = state.caseStack.at(-1);
+	state.atCmdStart = top === undefined || top === "body";
+}
+
 function markCaseWord(state) {
-	if (state.caseStack.at(-1) === "hdr-word") {
+	const top = state.caseStack.at(-1);
+	if (top === "hdr-word") {
 		state.caseStack[state.caseStack.length - 1] = "hdr-in";
+	} else if (top === "pat-start") {
+		state.caseStack[state.caseStack.length - 1] = "pat";
 	}
 	state.atCmdStart = false;
 }
 
 function stepCaseWord(word, state) {
 	const top = state.caseStack.at(-1);
-	if (top === "pat") {
-		if (state.atCmdStart && word === "esac") state.caseStack.pop();
+	if (top === "pat-start") {
+		if (word === "esac") state.caseStack.pop();
+		else state.caseStack[state.caseStack.length - 1] = "pat";
 		state.atCmdStart = false;
-	} else if (state.atCmdStart && word === "case") {
-		state.caseStack.push("hdr-word");
+	} else if (top === "pat") {
 		state.atCmdStart = false;
 	} else if (top === "hdr-word") {
 		state.caseStack[state.caseStack.length - 1] = "hdr-in";
 		state.atCmdStart = false;
-	} else if (top === "hdr-in" && word === "in") {
-		state.caseStack[state.caseStack.length - 1] = "pat";
+	} else if (top === "hdr-in") {
+		if (word === "in") state.caseStack[state.caseStack.length - 1] = "pat-start";
+		state.atCmdStart = false;
+	} else if (state.atCmdStart && word === "case") {
+		state.caseStack.push("hdr-word");
 		state.atCmdStart = false;
 	} else if (state.atCmdStart && top === "body" && word === "esac") {
 		state.caseStack.pop();
@@ -949,7 +965,7 @@ function stepCaseWordBounded(src, idx, wEnd, start, limit, state) {
 }
 
 function tryStepCasePatternClose(state) {
-	if (state.caseStack[state.caseStack.length - 1] !== "pat") return false;
+	if (!isCasePatternState(state)) return false;
 	state.caseStack[state.caseStack.length - 1] = "body";
 	state.atCmdStart = true;
 	return true;
@@ -958,13 +974,13 @@ function tryStepCasePatternClose(state) {
 function tryStepCaseTerminator(src, idx, limit, state) {
 	if (src[idx] !== ";" || idx + 1 >= limit || (src[idx + 1] !== ";" && src[idx + 1] !== "&")) return 0;
 	const adv = src[idx + 1] === ";" && idx + 2 < limit && src[idx + 2] === "&" ? 2 : 1;
-	if (state.caseStack[state.caseStack.length - 1] === "body") state.caseStack[state.caseStack.length - 1] = "pat";
-	state.atCmdStart = true;
+	if (state.caseStack[state.caseStack.length - 1] === "body") state.caseStack[state.caseStack.length - 1] = "pat-start";
+	resetCaseCmdStart(state);
 	return adv;
 }
 
 function isCasePatternPipe(ch, next, state) {
-	return ch === "|" && next !== "|" && next !== "&" && state.caseStack[state.caseStack.length - 1] === "pat";
+	return ch === "|" && next !== "|" && next !== "&" && isCasePatternState(state);
 }
 
 function classifyProducerWords(words, depth = 0, budget = null) {
@@ -1120,7 +1136,7 @@ function splitSubstSegments(text, baseOffset, budget = null) {
 			if (nl > segStart) segments.push({ text: text.slice(segStart, nl), start: baseOffset + segStart });
 			i = nl;
 			segStart = nl + 1;
-			caseState.atCmdStart = true;
+			resetCaseCmdStart(caseState);
 			continue;
 		}
 		if (ch === "'" || ch === '"') {
@@ -1139,7 +1155,8 @@ function splitSubstSegments(text, baseOffset, budget = null) {
 			continue;
 		}
 		if (ch === "(") {
-			caseState.atCmdStart = true;
+			if (isCasePatternState(caseState)) markCaseWord(caseState);
+			else resetCaseCmdStart(caseState);
 			continue;
 		}
 		if (ch === ")") {
@@ -1167,7 +1184,7 @@ function splitSubstSegments(text, baseOffset, budget = null) {
 			if (i > segStart) segments.push({ text: text.slice(segStart, i), start: baseOffset + segStart });
 			if (isDoubleSep) i++;
 			segStart = i + 1;
-			caseState.atCmdStart = true;
+			resetCaseCmdStart(caseState);
 			continue;
 		}
 		if (ch === " " || ch === "\t") continue;
@@ -1282,7 +1299,7 @@ function findSubstClose(command, bodyStart, end, isBacktick, nest = 0, budget = 
 			const nl = findNewlineBounded(command, j + 1, end);
 			if (nl === -1) return end;
 			j = nl;
-			caseState.atCmdStart = true;
+			resetCaseCmdStart(caseState);
 			continue;
 		}
 		if (ch === "'" || ch === '"') {
@@ -1301,8 +1318,11 @@ function findSubstClose(command, bodyStart, end, isBacktick, nest = 0, budget = 
 			continue;
 		}
 		if (ch === "(") {
-			if (caseState.caseStack[caseState.caseStack.length - 1] !== "pat") parenDepth++;
-			caseState.atCmdStart = true;
+			if (isCasePatternState(caseState)) markCaseWord(caseState);
+			else {
+				parenDepth++;
+				resetCaseCmdStart(caseState);
+			}
 			continue;
 		}
 		if (ch === ")") {
@@ -1322,7 +1342,7 @@ function findSubstClose(command, bodyStart, end, isBacktick, nest = 0, budget = 
 			continue;
 		}
 		if (/[;\n|&]/.test(ch)) {
-			caseState.atCmdStart = true;
+			resetCaseCmdStart(caseState);
 			continue;
 		}
 		if (ch === " " || ch === "\t" || ch === "\r") continue;
@@ -1462,7 +1482,7 @@ function findSuspiciousScriptMatches(command) {
 				i = stop;
 				segStart = stop + 1;
 				segMasked = "";
-				caseState.atCmdStart = true;
+				resetCaseCmdStart(caseState);
 				continue;
 			}
 			if (ch === "'") {
@@ -1500,7 +1520,8 @@ function findSuspiciousScriptMatches(command) {
 				continue;
 			}
 			if (ch === "(") {
-				caseState.atCmdStart = true;
+				if (isCasePatternState(caseState)) markCaseWord(caseState);
+				else resetCaseCmdStart(caseState);
 				appendMasked(ch);
 				continue;
 			}
@@ -1577,7 +1598,7 @@ function findSuspiciousScriptMatches(command) {
 			}
 			segStart = i + 1;
 			segMasked = "";
-			caseState.atCmdStart = true;
+			resetCaseCmdStart(caseState);
 		}
 		return outMasked;
 	};

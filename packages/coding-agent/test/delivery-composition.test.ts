@@ -14,6 +14,7 @@ import { readPackageIdentity } from "../src/core/objective-execution/delivery-in
 import {
 	candidateTreeDigest,
 	createRepoGitDelivery,
+	type DeliveryProofObservation,
 	type DeliveryProofQuery,
 } from "../src/core/objective-execution/delivery-proof.ts";
 import { applyLocalCommitCharter } from "../src/core/objective-execution/local-commit-delivery.ts";
@@ -32,19 +33,29 @@ function fixture(commit = true) {
 	const local = { head, tree: "tree", parent: "reviewed", attributableResidue: [] };
 	const git = {
 		commit: vi.fn(async () => ({ sha: head })),
-		push: vi.fn(async () => upstream),
+		push: vi.fn(async (): Promise<{ remote: string; ref: string; endpoint?: string }> => upstream),
 		tag: vi.fn(async () => ({ tag: "v1", targetSha: head, objectSha: `tag-obj-${head}` })),
-		pushTag: vi.fn(async () => ({
-			remote: upstream.remote,
-			tag: "v1",
-			observedSha: head,
-			observedObjectSha: `tag-obj-${head}`,
-		})),
+		pushTag: vi.fn(
+			async (): Promise<{
+				remote: string;
+				endpoint?: string;
+				tag: string;
+				observedSha: string;
+				observedObjectSha: string;
+			}> => ({
+				remote: upstream.remote,
+				tag: "v1",
+				observedSha: head,
+				observedObjectSha: `tag-obj-${head}`,
+			}),
+		),
 		proveTag: vi.fn(async () => ({ tag: "v1", commitSha: head, objectSha: `tag-obj-${head}` })),
-		proveDelivery: vi.fn(async ({ push }: DeliveryProofQuery) => ({
-			...local,
-			push: push ? { ...upstream, observedSha: head } : undefined,
-		})),
+		proveDelivery: vi.fn(
+			async ({ push }: DeliveryProofQuery): Promise<DeliveryProofObservation> => ({
+				...local,
+				push: push ? { ...upstream, observedSha: head } : undefined,
+			}),
+		),
 	};
 	const input: DeliveryExecutionInput = {
 		charter,
@@ -268,4 +279,97 @@ it("checks the current manifest again before preparing a previously admitted pac
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
+});
+
+it("rejects refs/tags/release as a branch push target and enforces endpoint parity across push, proof, and pushTag", async () => {
+	const goodEndpoint = "https://good.example/repo.git";
+	const evilEndpoint = "https://evil.example/repo.git";
+	const pinnedUpstream = { ...upstream, endpoint: goodEndpoint };
+
+	for (const input of [
+		{
+			initialGrants: { git: { push: true, push_remote: "origin", push_ref: "refs/tags/release" } },
+			admission: { upstream: pinnedUpstream, baselineDirty: false, detached: false },
+		},
+		{
+			initialGrants: { git: { push: true } },
+			admission: {
+				upstream: { remote: "origin", ref: "refs/tags/release", endpoint: goodEndpoint },
+				baselineDirty: false,
+				detached: false,
+			},
+		},
+	]) {
+		const charter = compileExecutionCharter({ objectiveId: "r20-bad-branch-ref", ...input });
+		expect(charter.delivery.git.push).toBe(false);
+		expect(charter.delivery.unresolved).toContainEqual({ action: "push", error: "push_upstream_unavailable" });
+	}
+
+	const { input, git, local } = fixture(false);
+	const pushCharter = compileExecutionCharter({
+		objectiveId: "r20-endpoint-push",
+		initialGrants: { git: { push: true } },
+		admission: { upstream: pinnedUpstream, baselineDirty: false, detached: false },
+	});
+	git.push.mockResolvedValueOnce({ ...upstream, endpoint: evilEndpoint });
+	expect((await executeDelivery({ ...input, charter: pushCharter })).push).toEqual({
+		state: "failed",
+		error: "push_upstream_drift",
+	});
+	expect(git.proveDelivery).not.toHaveBeenCalled();
+
+	git.push.mockResolvedValueOnce(pinnedUpstream);
+	git.proveDelivery.mockResolvedValueOnce({
+		...local,
+		push: { ...upstream, endpoint: evilEndpoint, observedSha: local.head },
+	});
+	expect((await executeDelivery({ ...input, charter: pushCharter })).push).toEqual({
+		state: "failed",
+		error: "push_remote_mismatch",
+	});
+
+	git.push.mockResolvedValueOnce(pinnedUpstream);
+	git.proveDelivery.mockResolvedValueOnce({
+		...local,
+		push: { ...pinnedUpstream, observedSha: local.head },
+	});
+	expect((await executeDelivery({ ...input, charter: pushCharter })).push).toEqual({
+		state: "proven",
+		detail: { ...pinnedUpstream, observedSha: local.head },
+	});
+
+	const tagCharter = compileExecutionCharter({
+		objectiveId: "r20-endpoint-tag",
+		initialGrants: { git: { tag_name: "v1", tag_push: true } },
+		admission: { upstream: pinnedUpstream, baselineDirty: false, detached: false },
+	});
+	git.pushTag.mockResolvedValueOnce({
+		remote: upstream.remote,
+		endpoint: evilEndpoint,
+		tag: "v1",
+		observedSha: local.head,
+		observedObjectSha: `tag-obj-${local.head}`,
+	});
+	expect((await executeDelivery({ ...input, charter: tagCharter })).tag_push).toEqual({
+		state: "failed",
+		error: "tag_push_upstream_drift",
+	});
+
+	git.pushTag.mockResolvedValueOnce({
+		remote: upstream.remote,
+		endpoint: goodEndpoint,
+		tag: "v1",
+		observedSha: local.head,
+		observedObjectSha: `tag-obj-${local.head}`,
+	});
+	expect((await executeDelivery({ ...input, charter: tagCharter })).tag_push).toEqual({
+		state: "proven",
+		detail: {
+			remote: upstream.remote,
+			endpoint: goodEndpoint,
+			tag: "v1",
+			observedSha: local.head,
+			observedObjectSha: `tag-obj-${local.head}`,
+		},
+	});
 });

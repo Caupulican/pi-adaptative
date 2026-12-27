@@ -44,6 +44,8 @@ export interface ProfileFilterControllerDeps {
 	getExcludedToolNames(): Set<string> | undefined;
 	/** Live resource-profile tool filter (re-derived on reload; may be undefined). */
 	getToolProfileFilter(): Required<ResourceProfileFilterSettings> | undefined;
+	/** Immutable explicit SDK tool filter layered alongside the live settings filter. */
+	getExplicitToolProfileFilter?(): Required<ResourceProfileFilterSettings> | undefined;
 	/** Whether the model was set by an explicit launch flag (profile must not clobber it). */
 	isExplicitModel(): boolean;
 	/** Whether the thinking level was set by an explicit launch flag. */
@@ -152,24 +154,29 @@ export class ProfileFilterController {
 		return targetPlans;
 	}
 
+	/** Ordered active non-empty tool filter layers (`[settings, explicitSdk]`). */
+	getToolProfileFilters(): Required<ResourceProfileFilterSettings>[] {
+		return [this.deps.getToolProfileFilter(), this.deps.getExplicitToolProfileFilter?.()].filter(
+			(filter): filter is Required<ResourceProfileFilterSettings> =>
+				Boolean(filter && (filter.allow.length > 0 || filter.block.length > 0)),
+		);
+	}
+
 	isToolOrCommandAllowedByProfile(name: string): boolean {
 		const allowedToolNames = this.deps.getAllowedToolNames();
 		const excludedToolNames = this.deps.getExcludedToolNames();
 		if (allowedToolNames && !allowedToolNames.has(name)) return false;
 		if (excludedToolNames?.has(name)) return false;
-		const filter = this.deps.getToolProfileFilter();
-		if (!filter) return true;
-		if (filter.allow.length > 0 && !matchesResourceProfilePattern(name, filter.allow)) return false;
-		if (matchesResourceProfilePattern(name, filter.block)) return false;
+		for (const filter of this.getToolProfileFilters()) {
+			if (filter.allow.length > 0 && !matchesResourceProfilePattern(name, filter.allow)) return false;
+			if (matchesResourceProfilePattern(name, filter.block)) return false;
+		}
 		return true;
 	}
 
 	private _hasToolOrCommandProfileGate(): boolean {
-		const toolProfileFilter = this.deps.getToolProfileFilter();
 		return Boolean(
-			this.deps.getAllowedToolNames() ||
-				this.deps.getExcludedToolNames() ||
-				(toolProfileFilter && (toolProfileFilter.allow.length > 0 || toolProfileFilter.block.length > 0)),
+			this.deps.getAllowedToolNames() || this.deps.getExcludedToolNames() || this.getToolProfileFilters().length > 0,
 		);
 	}
 
@@ -192,9 +199,19 @@ export class ProfileFilterController {
 			// No profile in play: inline/SDK extensions and exact owner-approved CLI/live loads are the
 			// only runtime authorities. Discovery alone must never promote an extension into executable code.
 			// This baseline is not a profile denial, so it is not counted as withheld.
-			return extensions.filter((extension) =>
+			const allowedExtensions = extensions.filter((extension) =>
 				isExtensionAllowedAtRuntime(settingsManager, extension, explicitLiveExtensionPaths),
 			);
+			if (this.getToolProfileFilters().length === 0) return allowedExtensions;
+			return allowedExtensions.map((extension) => ({
+				...extension,
+				tools: new Map(
+					Array.from(extension.tools.entries()).filter(([name]) => this.isToolOrCommandAllowedByProfile(name)),
+				),
+				commands: new Map(
+					Array.from(extension.commands.entries()).filter(([name]) => this.isToolOrCommandAllowedByProfile(name)),
+				),
+			}));
 		}
 		const hasToolOrCommandGate = this._hasToolOrCommandProfileGate();
 		const allowedExtensions = extensions.filter((extension) =>

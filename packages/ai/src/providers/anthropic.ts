@@ -114,9 +114,7 @@ const claudeCodeTools = [
 	"WebSearch",
 	"ToolSearch",
 ];
-
 const ccToolLookup = new Map(claudeCodeTools.map((t) => [t.toLowerCase(), t]));
-
 const toClaudeCodeName = (name: string) => ccToolLookup.get(name.toLowerCase()) ?? name;
 
 /**
@@ -167,7 +165,6 @@ function convertContentBlocks(content: (TextContent | ImageContent)[]):
 			text: "(see attached image)",
 		});
 	}
-
 	return blocks;
 }
 
@@ -175,7 +172,6 @@ export type { AnthropicEffort, AnthropicThinkingDisplay } from "./anthropic-mode
 
 const FINE_GRAINED_TOOL_STREAMING_BETA = "fine-grained-tool-streaming-2025-05-14";
 const INTERLEAVED_THINKING_BETA = "interleaved-thinking-2025-05-14";
-
 function getAnthropicCompat(
 	model: Model<"anthropic-messages">,
 ): Required<Omit<AnthropicMessagesCompat, "forceAdaptiveThinking">> {
@@ -257,20 +253,17 @@ export interface AnthropicOptions extends StreamOptions {
 	 */
 	client?: Anthropic;
 }
-
 interface ServerSentEvent {
 	event: string | null;
 	data: string;
 	raw: string[];
 }
-
 interface SseDecoderState {
 	event: string | null;
 	data: string[];
 	raw: string[];
 	chars: number;
 }
-
 const ANTHROPIC_MESSAGE_EVENTS: ReadonlySet<string> = new Set([
 	"message_start",
 	"message_delta",
@@ -279,7 +272,6 @@ const ANTHROPIC_MESSAGE_EVENTS: ReadonlySet<string> = new Set([
 	"content_block_delta",
 	"content_block_stop",
 ]);
-
 function flushSseEvent(state: SseDecoderState): ServerSentEvent | null {
 	const event: ServerSentEvent | null =
 		!state.event && state.data.length === 0
@@ -295,12 +287,10 @@ function flushSseEvent(state: SseDecoderState): ServerSentEvent | null {
 	state.chars = 0;
 	return event;
 }
-
 function decodeSseLine(line: string, state: SseDecoderState): ServerSentEvent | null {
 	if (line === "") {
 		return flushSseEvent(state);
 	}
-
 	state.chars += line.length + 1;
 	if (state.chars > MAX_SSE_EVENT_CHARS) {
 		throw new Error(`Anthropic SSE event exceeded the ${MAX_SSE_EVENT_CHARS} character limit`);
@@ -309,25 +299,20 @@ function decodeSseLine(line: string, state: SseDecoderState): ServerSentEvent | 
 	if (line.startsWith(":")) {
 		return null;
 	}
-
 	const delimiterIndex = line.indexOf(":");
 	const fieldName = delimiterIndex === -1 ? line : line.slice(0, delimiterIndex);
 	let value = delimiterIndex === -1 ? "" : line.slice(delimiterIndex + 1);
 	if (value.startsWith(" ")) {
 		value = value.slice(1);
 	}
-
 	if (fieldName === "event") {
 		state.event = value;
 	} else if (fieldName === "data") {
 		state.data.push(value);
 	}
-
 	return null;
 }
-
 const MAX_SSE_EVENT_CHARS = 8 * 1024 * 1024;
-
 function iterateSseMessages(body: ReadableStream<Uint8Array>, signal?: AbortSignal): AsyncGenerator<ServerSentEvent> {
 	const state: SseDecoderState = { event: null, data: [], raw: [], chars: 0 };
 	return readLineEvents(body, MAX_SSE_EVENT_CHARS, (line) => decodeSseLine(line, state), {
@@ -336,7 +321,6 @@ function iterateSseMessages(body: ReadableStream<Uint8Array>, signal?: AbortSign
 		},
 	});
 }
-
 async function* iterateAnthropicEvents(
 	response: Response,
 	signal?: AbortSignal,
@@ -344,19 +328,15 @@ async function* iterateAnthropicEvents(
 	if (!response.body) {
 		throw new Error("Attempted to iterate over an Anthropic response with no body");
 	}
-
 	let sawMessageStart = false;
 	let sawMessageEnd = false;
-
 	for await (const sse of iterateSseMessages(response.body, signal)) {
 		if (sse.event === "error") {
 			throw new Error(sse.data.slice(0, 500));
 		}
-
 		if (!ANTHROPIC_MESSAGE_EVENTS.has(sse.event ?? "")) {
 			continue;
 		}
-
 		try {
 			const event = parseJsonWithRepair<RawMessageStreamEvent>(sse.data);
 			if (event.type !== sse.event) throw new Error("Anthropic SSE event discriminator mismatch");
@@ -380,12 +360,10 @@ async function* iterateAnthropicEvents(
 			);
 		}
 	}
-
 	if (!sawMessageStart || !sawMessageEnd) {
 		throw new Error("Anthropic stream ended without a complete message_start/message_stop sequence");
 	}
 }
-
 function extractAnthropicHeaderValue(
 	headers: Headers | Record<string, unknown> | undefined,
 	name: string,
@@ -405,7 +383,6 @@ function extractAnthropicHeaderValue(
 	}
 	return undefined;
 }
-
 function parseAnthropicHeaderFloat(
 	headers: Headers | Record<string, unknown> | undefined,
 	name: string,
@@ -415,7 +392,6 @@ function parseAnthropicHeaderFloat(
 	const num = Number.parseFloat(val);
 	return Number.isFinite(num) ? num : undefined;
 }
-
 function appendAnthropicSubscriptionRateLimitDiagnostics(
 	output: AssistantMessage,
 	headers: Headers | Record<string, unknown> | undefined,
@@ -436,7 +412,6 @@ function appendAnthropicSubscriptionRateLimitDiagnostics(
 		headers,
 		"anthropic-ratelimit-unified-overage-disabled-reason",
 	);
-
 	const details: Record<string, unknown> = {
 		...(status !== undefined ? { status } : {}),
 		...(reset !== undefined ? { reset, resetsAt: reset } : {}),
@@ -453,7 +428,6 @@ function appendAnthropicSubscriptionRateLimitDiagnostics(
 			: {}),
 	};
 	if (Object.keys(details).length === 0) return;
-
 	appendAssistantMessageDiagnostic(output, {
 		type: "anthropic_subscription_rate_limits",
 		timestamp: Date.now(),
@@ -468,7 +442,6 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 ): AssistantMessageEventStream => {
 	markProviderTransportPreWire(options);
 	const stream = new AssistantMessageEventStream();
-
 	(async () => {
 		const output = createAssistantMessage(model);
 		const usageAccumulator = new AnthropicUsageAccumulator(model, output.usage);
@@ -476,7 +449,6 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 		let response: Response | undefined;
 		let cacheWriteReservation: PromptCacheWriteReservation | undefined;
 		let compatibility: Promise<AnthropicCompatibilitySnapshot> | undefined;
-
 		try {
 			let apiKey = options?.apiKey;
 			let copilotDynamicHeaders: Record<string, string> | undefined;
@@ -488,11 +460,9 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 				options?.client ? { ...model, compat: { supportsToolSearch: false } } : model,
 				context.tools ?? [],
 			);
-
 			const initClient = async (key: string | undefined) => {
 				if (!key && !hasAuthorizationHeader(model.headers, options?.headers))
 					throw new Error(`No API key for provider: ${model.provider}`);
-
 				if (model.provider === "github-copilot") {
 					const hasImages = hasCopilotVisionInput(context.messages);
 					copilotDynamicHeaders = buildCopilotDynamicHeaders({
@@ -500,7 +470,6 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 						hasImages,
 					});
 				}
-
 				const created = await createClient(
 					model,
 					key,
@@ -580,7 +549,6 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 			});
 			appendAnthropicSubscriptionRateLimitDiagnostics(output, response.headers);
 			await beginAssistantResponseStream(stream, output, response, model, options?.onResponse);
-
 			type Block = (ThinkingContent | TextContent | (ToolCall & { partialJson: string })) & { index: number };
 			const blocks = output.content as Block[];
 			const startBlock = (block: Block, type: "text_start" | "thinking_start" | "toolcall_start"): void => {
@@ -599,7 +567,6 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 						});
 				}
 			};
-
 			for await (const event of iterateAnthropicEvents(response, options?.signal)) {
 				if (event.type === "message_start") {
 					output.responseId = event.message.id;
@@ -696,7 +663,6 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 					}
 				}
 			}
-
 			if (toolDisclosure.mode === "native") {
 				appendAssistantMessageDiagnostic(output, {
 					type: "tool_schema_disclosure",
@@ -724,7 +690,6 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 			await response?.body?.cancel().catch(() => {});
 		}
 	})();
-
 	return stream;
 };
 
@@ -736,7 +701,6 @@ export const streamSimpleAnthropic: StreamFunction<"anthropic-messages", SimpleS
 	const apiKey = options?.apiKey;
 	if (!apiKey && !hasAuthorizationHeader(model.headers, options?.headers))
 		throw new Error(`No API key for provider: ${model.provider}`);
-
 	const base = buildBaseOptions(model, options, apiKey);
 	let anthropicOptions: AnthropicOptions;
 	if (!options?.reasoning || options.reasoning === "off") {
@@ -765,7 +729,6 @@ export const streamSimpleAnthropic: StreamFunction<"anthropic-messages", SimpleS
 	}
 	return streamAnthropic(model, context, propagateProviderTransportGuard(options, anthropicOptions));
 };
-
 type AnthropicClientOptions = Pick<NonNullable<ConstructorParameters<typeof Anthropic>[0]>, "apiKey" | "authToken"> & {
 	baseURL: string;
 	defaultHeaders: Record<string, string | null>;
@@ -776,11 +739,9 @@ function createPlainClient(options: AnthropicClientOptions): AnthropicClient {
 	prepareCommandCodeDefaults("anthropic-messages", options.baseURL, options.defaultHeaders);
 	return { client: new Anthropic({ ...options, dangerouslyAllowBrowser: true }), isOAuthToken: false };
 }
-
 type AnthropicClient =
 	| { client: Anthropic; isOAuthToken: false }
 	| { client: Anthropic; isOAuthToken: true; attributed: boolean; compatibility: AnthropicCompatibilitySnapshot };
-
 async function createClient(
 	model: Model<"anthropic-messages">,
 	apiKey: string | undefined,
@@ -805,7 +766,6 @@ async function createClient(
 		"anthropic-dangerous-direct-browser-access": "true",
 		...(betaFeatures.length > 0 ? { "anthropic-beta": betaFeatures.join(",") } : {}),
 	};
-
 	if (!apiKey && hasAuthorizationHeader(model.headers, optionsHeaders)) {
 		return createPlainClient({
 			apiKey: null,
@@ -814,7 +774,6 @@ async function createClient(
 			defaultHeaders: { ...protocolHeaders, ...model.headers, ...optionsHeaders },
 		});
 	}
-
 	if (!apiKey) throw new Error(`No API key for provider: ${model.provider}`);
 	const createOAuthClient = async () => {
 		const { options, compatibility } = await buildAnthropicOAuthClientOptions({
@@ -837,7 +796,6 @@ async function createClient(
 	if (model.provider === "anthropic" && resolveAnthropicOAuthAuthentication(providerRequestContext, apiKey)) {
 		return createOAuthClient();
 	}
-
 	if (model.provider === "cloudflare-ai-gateway") {
 		return createPlainClient({
 			apiKey: null,
@@ -863,7 +821,6 @@ async function createClient(
 			defaultHeaders: { ...protocolHeaders, ...model.headers, ...dynamicHeaders, ...optionsHeaders },
 		});
 	}
-
 	if (resolveAnthropicOAuthAuthentication(undefined, apiKey)) return createOAuthClient();
 
 	// API key auth
@@ -878,7 +835,6 @@ async function createClient(
 		defaultHeaders: { ...protocolHeaders, ...sessionAffinityHeaders, ...model.headers, ...optionsHeaders },
 	});
 }
-
 function buildParams(
 	model: Model<"anthropic-messages">,
 	context: Context,
@@ -938,7 +894,6 @@ function buildParams(
 		max_tokens: options?.maxTokens ?? model.maxTokens,
 		stream: true,
 	};
-
 	const systemPrompt = context.systemPrompt ? sanitizeSurrogates(context.systemPrompt) : undefined;
 	const system = anthropicSystemBlocks(created, context.messages, systemPrompt, cacheControl);
 	if (system) params.system = system;
@@ -954,7 +909,6 @@ function buildParams(
 	) {
 		params.temperature = options.temperature;
 	}
-
 	if (requestTools && requestTools.length > 0) {
 		params.tools = convertTools(
 			requestTools,
@@ -999,14 +953,12 @@ function buildParams(
 			params.thinking = { type: "disabled" };
 		}
 	}
-
 	if (options?.metadata) {
 		const userId = options.metadata.user_id;
 		if (typeof userId === "string") {
 			params.metadata = { user_id: userId };
 		}
 	}
-
 	if (options?.toolChoice) {
 		if (typeof options.toolChoice === "string") {
 			params.tool_choice = { type: options.toolChoice };
@@ -1015,12 +967,10 @@ function buildParams(
 			params.tool_choice = { type: "tool", name: providerName };
 		}
 	}
-
 	const cacheBoundary = placeCacheBoundaryMarkers(params, history.rows, cacheControl, history.shared);
 	history.publish(messages);
 	return { params, cacheBoundary };
 }
-
 interface AnthropicParamsBuild {
 	params: MessageCreateParamsStreaming;
 	cacheBoundary?: AnthropicCacheBoundary;
@@ -1030,7 +980,6 @@ interface AnthropicParamsBuild {
 function normalizeToolCallId(id: string): string {
 	return id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
 }
-
 function convertMessages(
 	transformedMessages: Message[],
 	from: number,
@@ -1045,7 +994,6 @@ function convertMessages(
 	};
 	for (let i = from; i < transformedMessages.length; i++) {
 		const msg = transformedMessages[i];
-
 		if (msg.role === "user") {
 			if (typeof msg.content === "string") {
 				if (msg.content.trim().length > 0) {
@@ -1081,7 +1029,6 @@ function convertMessages(
 			}
 		} else if (msg.role === "assistant") {
 			const blocks: ContentBlockParam[] = [];
-
 			for (const block of msg.content) {
 				if (block.type === "text") {
 					if (block.text.trim().length === 0) continue;
@@ -1169,11 +1116,9 @@ function convertMessages(
 		}
 	}
 }
-
 function shouldUseFineGrainedToolStreamingBeta(model: Model<"anthropic-messages">, context: Context): boolean {
 	return !!context.tools?.length && !getAnthropicCompat(model).supportsEagerToolInputStreaming;
 }
-
 function convertToolResultContent(
 	message: ToolResultMessage,
 	toolNameMap: ToolNameMap,
@@ -1195,7 +1140,6 @@ function convertToolResultContent(
 	}
 	return convertContentBlocks(message.content);
 }
-
 function convertTools(
 	tools: Tool[],
 	toolNameMap: ToolNameMap,
@@ -1208,11 +1152,9 @@ function convertTools(
 	const deferredToolNames = new Set(toolDisclosure.mode === "native" ? toolDisclosure.deferredToolNames : []);
 	if (forcedToolName) deferredToolNames.delete(forcedToolName);
 	const cacheControlIndex = cacheControl ? tools.findLastIndex((tool) => !deferredToolNames.has(tool.name)) : -1;
-
 	return tools.map((tool, index) => {
 		const schema = tool.parameters as { properties?: unknown; required?: string[] };
 		const deferred = deferredToolNames.has(tool.name);
-
 		return {
 			name: toolNameMap.toProviderName(tool.name),
 			description: tool.description,

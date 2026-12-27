@@ -550,7 +550,6 @@ export async function openAgentSession(
 		const defaultActiveToolNames = configuredDefaultTools
 			? [...configuredDefaultTools]
 			: [...DEFAULT_ACTIVE_TOOL_NAMES, ...(settingsManager.getScoutSettings().enabled ? ["context_scout"] : [])];
-		const toolProfileFilter = options.toolProfileFilter ?? settingsManager.getResourceProfileFilter("tools");
 		const allowedToolNames = orchestrationProfile
 			? [...orchestrationProfile.toolNames]
 			: (options.tools ??
@@ -837,7 +836,7 @@ export async function openAgentSession(
 				workerTerminalDelivery: options.workerTerminalDelivery,
 				worktreeSyncEnginePorts: options.worktreeSyncEnginePorts,
 				extensionRunnerRef,
-				toolProfileFilter,
+				toolProfileFilter: options.toolProfileFilter,
 				isExplicitModel: orchestrationProfile ? true : (options.isExplicitModel ?? options.model != null),
 				isExplicitThinking: orchestrationProfile
 					? true

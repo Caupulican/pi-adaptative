@@ -39,7 +39,6 @@ import { modelOptionsWithSaved } from "./model-picker-options.ts";
 import { profileResourceKinds } from "./profile-resource-kinds.ts";
 
 type EditableProfile = NormalizedProfile | (Omit<NormalizedProfile, "source"> & { source?: undefined });
-
 function sameProfileSource(profile: EditableProfile, other: NormalizedProfile | undefined): boolean {
 	return (
 		other !== undefined &&
@@ -61,13 +60,11 @@ function profileScopeOptions(): SelectItem[] {
 		description: scopes[scope].description,
 	}));
 }
-
 interface ProfileDefinitionRollbackTarget {
 	profileName: string;
 	scope: WritableProfileScope;
 	files?: { dir: string; snapshot: ReturnType<typeof captureProfileFiles> };
 }
-
 function profileRollbackTarget(profile: EditableProfile, scope: WritableProfileScope): ProfileDefinitionRollbackTarget {
 	const dir = scope === "reusable-file" ? path.dirname(profile.sourcePath!) : undefined;
 	return {
@@ -76,7 +73,6 @@ function profileRollbackTarget(profile: EditableProfile, scope: WritableProfileS
 		files: dir ? { dir, snapshot: captureProfileFiles(dir) } : undefined,
 	};
 }
-
 function profileSelectionItems(profiles: NormalizedProfile[]): SelectItem[] {
 	return profiles.map((profile) => ({
 		value: profile.name,
@@ -107,15 +103,12 @@ export interface ProfileMenuControllerDeps extends LiveSessionServices {
 
 export class ProfileMenuController {
 	private readonly deps: ProfileMenuControllerDeps;
-
 	constructor(deps: ProfileMenuControllerDeps) {
 		this.deps = deps;
 	}
-
 	private get ui(): ProfileMenuControllerUi {
 		return this.deps.ui;
 	}
-
 	private profileChoices(writableOnly = false) {
 		const registry = this.deps.getSettingsManager().getProfileRegistry();
 		const profiles = registry
@@ -126,7 +119,6 @@ export class ProfileMenuController {
 		);
 		return { profiles, activeNames };
 	}
-
 	private readonly returnToSettings = (): void => {
 		this.ui.showSettingsSelector();
 	};
@@ -159,7 +151,6 @@ export class ProfileMenuController {
 			return { component: selector, focus: selector.getSelectList(), onSuperseded };
 		});
 	}
-
 	async handleResourcesHubAction(action: string): Promise<void> {
 		switch (action) {
 			case "nudge-add-source":
@@ -179,24 +170,19 @@ export class ProfileMenuController {
 				break;
 		}
 	}
-
 	private async openActiveProfileSelector(): Promise<void> {
 		const { profiles, activeNames } = this.profileChoices();
-
 		const text = interfaceText().profilesScreen.menu;
 		const options = [
 			{ value: "(none)", label: text.noneLabel, description: text.noActiveProfile },
 			...profileSelectionItems(profiles),
 		];
-
 		this.showProfileMenu(text.activeTitle, text.activeDescription, options, activeNames[0] || "(none)", (value) => {
 			void this.applyProfile(value === "(none)" ? "" : value).then(this.returnToSettings);
 		});
 	}
-
 	private async openManageProfilesFlow(): Promise<void> {
 		const { profiles, activeNames } = this.profileChoices();
-
 		const text = interfaceText().profilesScreen.menu;
 		const options = [
 			{
@@ -205,7 +191,6 @@ export class ProfileMenuController {
 				description: text.createProfile.description,
 			},
 		];
-
 		if (profiles.length > 0) {
 			options.push({
 				value: "edit-model",
@@ -213,7 +198,6 @@ export class ProfileMenuController {
 				description: text.editModel.description,
 			});
 		}
-
 		if (activeNames.length > 0) {
 			options.push({
 				value: "persist",
@@ -221,7 +205,6 @@ export class ProfileMenuController {
 				description: text.persistTo.description,
 			});
 		}
-
 		if (profiles.length > 0) {
 			options.push({
 				value: "delete",
@@ -229,7 +212,6 @@ export class ProfileMenuController {
 				description: text.deleteProfile.description,
 			});
 		}
-
 		this.showProfileMenu(text.manageTitle, text.manageDescription, options, "", (value) => {
 			if (value === "create") void this.createProfileFlow().then(this.returnToSettings);
 			else if (value === "edit-model") this.openEditProfileModelSelector();
@@ -237,7 +219,6 @@ export class ProfileMenuController {
 			else if (value === "delete") void this.openProfileSelector("delete");
 		});
 	}
-
 	private writableProfileScope(profile: NormalizedProfile): WritableProfileScope | undefined {
 		switch (profile.source) {
 			case "inline":
@@ -262,7 +243,6 @@ export class ProfileMenuController {
 				return undefined;
 		}
 	}
-
 	private openEditProfileModelSelector(): void {
 		const { profiles, activeNames } = this.profileChoices(true);
 		if (profiles.length === 0) {
@@ -280,7 +260,6 @@ export class ProfileMenuController {
 				profile.description || profileSourceLabel(profile),
 			),
 		}));
-
 		this.showProfileMenu(
 			text.editModelTitle,
 			text.editModelDescription,
@@ -290,7 +269,6 @@ export class ProfileMenuController {
 			() => void this.openManageProfilesFlow(),
 		);
 	}
-
 	private async editProfileModel(profileName: string): Promise<void> {
 		const text = interfaceText().profilesScreen.menu;
 		const profile = this.deps.getSettingsManager().getProfileRegistry().getProfile(profileName);
@@ -315,7 +293,6 @@ export class ProfileMenuController {
 		}
 		await this.saveProfileResources({ ...profile, model }, profile.resources, scope, true);
 	}
-
 	private async openPersistProfileSelector(): Promise<void> {
 		const text = interfaceText().profilesScreen.menu;
 		this.showProfileMenu(
@@ -330,7 +307,6 @@ export class ProfileMenuController {
 			() => void this.openManageProfilesFlow(),
 		);
 	}
-
 	private async openProfileSelector(action: "delete" | "library"): Promise<void> {
 		const editableProfiles = profileSelectionItems(this.profileChoices().profiles);
 		const text = interfaceText().profilesScreen.menu;
@@ -339,7 +315,6 @@ export class ProfileMenuController {
 			void this.createProfileFlow(true);
 			return;
 		}
-
 		this.showProfileMenu(
 			action === "delete" ? text.deleteTitle : text.selectTitle,
 			action === "delete" ? text.deleteDescription : text.selectDescription,
@@ -355,12 +330,10 @@ export class ProfileMenuController {
 			},
 		);
 	}
-
 	private async openSourcesManagerFlow(): Promise<void> {
 		const externalRoots = this.deps.getSettingsManager().getExternalResourceRoots();
 		const trustedRoots = this.deps.getSettingsManager().getTrustedResourceRoots();
 		const text = interfaceText().profilesScreen.menu;
-
 		const options = [
 			{
 				value: "add",
@@ -368,7 +341,6 @@ export class ProfileMenuController {
 				description: text.addRoot.description,
 			},
 		];
-
 		for (const r of externalRoots) {
 			const isTrusted = trustedRoots.includes(r);
 			options.push({
@@ -377,7 +349,6 @@ export class ProfileMenuController {
 				description: isTrusted ? text.trustedRoot : text.untrustedRoot,
 			});
 		}
-
 		this.showProfileMenu(text.sourcesTitle, text.sourcesDescription, options, "", (value) => {
 			if (value === "add") void this.addExternalResourceRootFlow().then(this.returnToSettings);
 			else if (value.startsWith("remove:")) {
@@ -386,10 +357,8 @@ export class ProfileMenuController {
 			}
 		});
 	}
-
 	private async openLibraryManagerFlow(): Promise<void> {
 		const activeName = this.deps.getSettingsManager().getActiveResourceProfileNames()[0];
-
 		const text = interfaceText().profilesScreen.menu;
 		if (!activeName || activeName === "(none)") {
 			this.showProfileMenu(
@@ -407,10 +376,8 @@ export class ProfileMenuController {
 			);
 			return;
 		}
-
 		await this.openLibraryEditorForProfile(activeName);
 	}
-
 	private async editProfileResource(
 		id: string,
 		pathValue: string,
@@ -432,7 +399,6 @@ export class ProfileMenuController {
 		await this.ui.handleReloadCommand();
 		reopen();
 	}
-
 	private async openLibraryEditorForProfile(
 		source: string | EditableProfile,
 		requestedScope?: WritableProfileScope,
@@ -489,7 +455,6 @@ export class ProfileMenuController {
 			return { component: editor, focus: editor };
 		});
 	}
-
 	private async saveProfileResources(
 		profile: EditableProfile,
 		resources: EditableProfile["resources"],
@@ -535,7 +500,6 @@ export class ProfileMenuController {
 			}
 			return;
 		}
-
 		const settingsSnapshot = this.deps.getSettingsManager().createReloadSnapshot();
 		const rollback = profileRollbackTarget(profile, scope);
 		let stagedRuntimeApplied = false;
@@ -552,7 +516,6 @@ export class ProfileMenuController {
 			}
 			if (!(await this.reloadStagedProfile(settingsSnapshot))) return;
 			stagedRuntimeApplied = true;
-
 			if (scope !== "session") {
 				this.deps.getSettingsManager().setProfileDefinition(profile.name, definition, scope);
 				await this.deps.getSettingsManager().flush();
@@ -561,14 +524,12 @@ export class ProfileMenuController {
 				this.deps.getSettingsManager().restoreReloadSnapshot(settingsSnapshot);
 				await this.deps.getSettingsManager().reload();
 			}
-
 			this.refreshProfileFooter();
 			this.ui.showStatus(interfaceText().profilesScreen.menu.savedTo(profile.name, scope));
 		} catch (error) {
 			await this.reportProfileMutationFailure(error, settingsSnapshot, stagedRuntimeApplied, rollback);
 		}
 	}
-
 	private async rollbackValidatedProfileMutation(
 		settingsSnapshot: SettingsReloadSnapshot,
 		definition?: ProfileDefinitionRollbackTarget,
@@ -611,7 +572,6 @@ export class ProfileMenuController {
 		}
 		return errors.length > 0 ? new Error(errors.join("; ")) : undefined;
 	}
-
 	private async reportProfileMutationFailure(
 		error: unknown,
 		settingsSnapshot: SettingsReloadSnapshot,
@@ -634,7 +594,6 @@ export class ProfileMenuController {
 				: message,
 		);
 	}
-
 	private async promptScopeChangeForProfile(profileName: string, currentScope: WritableProfileScope): Promise<void> {
 		const text = interfaceText().profilesScreen.menu;
 		this.showProfileMenu(
@@ -646,19 +605,16 @@ export class ProfileMenuController {
 			() => void this.openLibraryEditorForProfile(profileName, currentScope),
 		);
 	}
-
 	async handleProfilesCommand(profileName?: string): Promise<void> {
 		if (profileName) {
 			await this.applyProfile(profileName);
 			return;
 		}
-
 		const { profiles, activeNames } = this.profileChoices();
 		if (profiles.length === 0) {
 			this.ui.showWarning(interfaceText().profilesScreen.menu.noProfiles);
 			return;
 		}
-
 		this.ui.showSelector((done) => {
 			const selector = new ProfileSelectorComponent(
 				profiles,
@@ -675,13 +631,11 @@ export class ProfileMenuController {
 			return { component: selector, focus: selector.getSelectList() };
 		});
 	}
-
 	private async reloadStagedProfile(snapshot: SettingsReloadSnapshot): Promise<boolean> {
 		if (await this.ui.handleReloadCommand()) return true;
 		this.deps.getSettingsManager().restoreReloadSnapshot(snapshot);
 		return false;
 	}
-
 	private refreshProfileFooter(
 		name = this.deps.getSettingsManager().getActiveResourceProfileNames()[0] ?? "(none)",
 	): string {
@@ -699,7 +653,6 @@ export class ProfileMenuController {
 		const profiles = ref === undefined ? [] : [ref];
 		await manager.queueMutation(() => manager.appendCustomEntry("pi.activeResourceProfiles", { profiles }));
 	}
-
 	private async applyProfile(profileName: string, editAfterActivation = false): Promise<void> {
 		const name = profileName.trim();
 		let profile: NormalizedProfile | undefined;
@@ -710,7 +663,6 @@ export class ProfileMenuController {
 				return;
 			}
 		}
-
 		const settingsSnapshot = this.deps.getSettingsManager().createReloadSnapshot();
 		const modelRegistrySnapshot = profile?.model ? this.deps.getModelRegistry().createReloadSnapshot() : undefined;
 		let stagedRuntimeApplied = false;
@@ -762,7 +714,6 @@ export class ProfileMenuController {
 			}
 		}
 	}
-
 	private async createProfileFlow(activate = false): Promise<void> {
 		const text = interfaceText().profilesScreen.menu;
 		const settings = this.deps.getSettingsManager();
@@ -798,7 +749,6 @@ export class ProfileMenuController {
 		if (activate) await this.openLibraryManagerFlow();
 		else this.ui.requestRender();
 	}
-
 	private async selectProfileModel(profileModel?: string): Promise<string | null | undefined> {
 		const text = interfaceText().profilesScreen.menu;
 		// The value the code keeps for "no model pinned"; only its label comes from the catalogue.
@@ -811,7 +761,6 @@ export class ProfileMenuController {
 			},
 			...modelOptionsWithSaved(this.ui.getAutoLearnModelOptions(), profileModel, text.unavailableModelDescription),
 		];
-
 		return await new Promise<string | null | undefined>((resolve) => {
 			const cancel = () => resolve(undefined);
 			this.showProfileMenu(
@@ -825,7 +774,6 @@ export class ProfileMenuController {
 			);
 		});
 	}
-
 	private persistActiveProfile(scope: "session" | "directory" | "project" | "global"): void {
 		const text = interfaceText().profilesScreen.menu;
 		const active = this.deps.getSettingsManager().getActiveResourceProfileNames()[0];
@@ -840,7 +788,6 @@ export class ProfileMenuController {
 			this.ui.showError(error instanceof Error ? error.message : String(error));
 		}
 	}
-
 	private async deleteProfileFromSource(profileName: string): Promise<void> {
 		const text = interfaceText().profilesScreen.menu;
 		const registry = this.deps.getSettingsManager().getProfileRegistry();
@@ -869,7 +816,6 @@ export class ProfileMenuController {
 				if (!(await this.reloadStagedProfile(settingsSnapshot))) return;
 				switchedToNone = true;
 			}
-
 			this.deps.getSettingsManager().deleteProfile(profileName, scope);
 			const remaining = this.deps.getSettingsManager().getProfileRegistry().getProfile(profileName);
 			if (sameProfileSource(profile, remaining)) {
@@ -884,40 +830,33 @@ export class ProfileMenuController {
 			await this.reportProfileMutationFailure(error, settingsSnapshot, switchedToNone, rollback);
 		}
 	}
-
 	private async addExternalResourceRootFlow(): Promise<void> {
 		const text = interfaceText().profilesScreen.menu;
 		const rootPath = await promptForTextInput(this.ui, text.addRootTitle, text.addRootPlaceholder);
-
 		if (rootPath === undefined) {
 			this.ui.requestRender();
 			return;
 		}
-
 		const trimmed = rootPath.trim();
 		if (!trimmed) {
 			this.ui.showError(text.pathEmpty);
 			return;
 		}
-
 		const canonical = this.deps.getSettingsManager().canonicalizePath(trimmed);
 		if (!canonical) {
 			this.ui.showError(text.invalidPath(trimmed));
 			return;
 		}
-
 		const trust = await confirmResourceChange(this.ui, {
 			title: text.trustTitle,
 			description: text.trustDescription,
 			acceptDescription: text.trustAccept,
 			rejectDescription: text.trustReject,
 		});
-
 		if (!trust) {
 			this.ui.showStatus(text.trustAborted);
 			return;
 		}
-
 		try {
 			const currentRoots = this.deps.getSettingsManager().getExternalResourceRoots();
 			if (!currentRoots.includes(canonical)) {
@@ -930,18 +869,14 @@ export class ProfileMenuController {
 			this.ui.showError(error instanceof Error ? error.message : String(error));
 		}
 	}
-
 	private async removeExternalResourceRootFlow(root: string): Promise<void> {
 		try {
 			const currentRoots = this.deps.getSettingsManager().getExternalResourceRoots();
 			const currentTrusted = this.deps.getSettingsManager().getTrustedResourceRoots();
-
 			const newRoots = currentRoots.filter((r) => r !== root);
 			const newTrusted = currentTrusted.filter((r) => r !== root);
-
 			this.deps.getSettingsManager().setExternalResourceRoots(newRoots, "global");
 			this.deps.getSettingsManager().setTrustedResourceRoots(newTrusted, "global");
-
 			this.ui.showStatus(interfaceText().profilesScreen.menu.rootRemoved(root));
 			await this.ui.handleReloadCommand();
 		} catch (error) {

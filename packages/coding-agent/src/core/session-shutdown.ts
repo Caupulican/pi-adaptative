@@ -55,7 +55,10 @@ export function createRuntimeShutdownProgress<Resource>(
 export async function shutdownSessionRuntime<Resource extends { stop(): void | Promise<void> }>(
 	target: {
 		getExtensionRunner(): ExtensionRunner;
-		session: { disposeAndWait(options: { drainClosingWarnings: false }): Promise<void> };
+		session: {
+			beginExtensionShutdown?(): void;
+			disposeAndWait(options: { drainClosingWarnings: false }): Promise<void>;
+		};
 	},
 	reason: SessionShutdownEvent["reason"],
 	targetSessionFile: string | undefined,
@@ -67,6 +70,11 @@ export async function shutdownSessionRuntime<Resource extends { stop(): void | P
 ): Promise<unknown[]> {
 	const errors: unknown[] = [];
 	const progress = options.progress ?? createRuntimeShutdownProgress<Resource>();
+	try {
+		target.session.beginExtensionShutdown?.();
+	} catch (error: unknown) {
+		errors.push(error);
+	}
 	if (!progress.shutdownEventEmitted) {
 		try {
 			await emitBoundedSessionShutdown(target.getExtensionRunner(), reason, targetSessionFile);

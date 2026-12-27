@@ -79,28 +79,25 @@ function closingIndex(
 	dialect: ShellCommandDialect,
 	allowComments = false,
 ): number {
-	let depth = 1;
-	let quote: "'" | '"' | undefined;
+	let [depth, quote, dollarSingle, dollar] = [1, undefined as "'" | '"' | undefined, false, false];
 	const escapeChar = dialect === "powershell" ? "`" : "\\";
 	for (let index = start; index < input.length; index++) {
 		const char = input[index]!;
-		if (char === escapeChar && quote !== "'") {
-			index++;
-			continue;
-		}
-		if (quote) {
-			if (char === quote) quote = undefined;
-			continue;
-		}
-		if (allowComments && dialect === "posix" && char === "#") {
-			if (index === start || /[\s;&|<>()]/u.test(input[index - 1]!)) {
+		if (char === escapeChar && (quote !== "'" || dollarSingle)) {
+			[dollar, index] = [false, index + 1];
+		} else if (quote) {
+			if (char === quote) [quote, dollarSingle] = [undefined, false];
+		} else if (allowComments && dialect === "posix" && char === "#") {
+			if (index === start || /[\s;&|<>()]/u.test(input[index - 1]!))
 				while (index + 1 < input.length && input[index + 1] !== "\n") index++;
-				continue;
-			}
+			dollar = false;
+		} else if (char === "'" || char === '"') {
+			[quote, dollarSingle, dollar] = [char, dialect === "posix" && char === "'" && dollar, false];
+		} else {
+			dollar = char === "$";
+			if (char === open && open !== close) depth++;
+			else if (char === close && --depth === 0) return index;
 		}
-		if (char === "'" || char === '"') quote = char;
-		else if (char === open && open !== close) depth++;
-		else if (char === close && --depth === 0) return index;
 	}
 	return -1;
 }
@@ -210,7 +207,7 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 		-1,
 	];
 	let [expansions, groups] = [[] as ShellExpansion[], [] as ShellGroup[]];
-	let [literal, quotedWord, unquotedDollar, dollarQuotedWord] = [false, false, false, false];
+	let [literal, quotedWord, unquotedDollar, dollarQuotedWord, inDollarSingle] = [false, false, false, false, false];
 	const compound = posix && options.compound === true;
 	const pushArgument = (end = input.length) => {
 		if (argumentStarted || current.length > 0) {
@@ -224,7 +221,7 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 			tokens.push(token);
 		}
 		[current, argumentStarted, expansions, groups, tokenStart] = ["", false, [], [], -1];
-		[literal, quotedWord, unquotedDollar, dollarQuotedWord] = [false, false, false, false];
+		[literal, quotedWord, unquotedDollar, dollarQuotedWord, inDollarSingle] = [false, false, false, false, false];
 	};
 	/** Copies the construct at `index` into the word: the new index, `index` itself when none starts there, -1 when it never closes. */
 	const takeConstruct = (index: number): number => {
@@ -284,7 +281,11 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 		}
 		if (quote) {
 			if (char === quote) {
-				quote = undefined;
+				[quote, inDollarSingle] = [undefined, false];
+				continue;
+			}
+			if (inDollarSingle && char === "\\" && next !== undefined) {
+				[current, index] = [current + char + next, index + 1];
 				continue;
 			}
 			if (quote === '"') {
@@ -300,7 +301,7 @@ function tokenize(input: string, options: TokenizeOptions): ShellToken[] | null 
 		}
 		if (char === "'" || char === '"') {
 			if (tokenStart < 0) tokenStart = index;
-			if (posix && unquotedDollar) dollarQuotedWord = true;
+			if (posix && unquotedDollar) [dollarQuotedWord, inDollarSingle] = [true, char === "'"];
 			unquotedDollar = false;
 			if (current === "" && !argumentStarted) literal = true;
 			argumentStarted = true;

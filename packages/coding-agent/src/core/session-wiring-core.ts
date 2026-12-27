@@ -279,6 +279,7 @@ export abstract class SessionWiringCore {
 	protected _allowedToolNames?: Set<string>;
 	protected _excludedToolNames?: Set<string>;
 	protected _toolProfileFilter?: Required<ResourceProfileFilterSettings>;
+	protected _explicitToolProfileFilter?: Required<ResourceProfileFilterSettings>;
 	protected readonly _isExplicitModel: boolean;
 	protected readonly _isExplicitThinking: boolean;
 	protected _analytics!: SessionAnalytics;

@@ -1328,18 +1328,25 @@ export type SetLabelHandler = (entryId: string, label: string | undefined) => vo
 export interface ExtensionRuntimeState {
 	flagValues: Map<string, boolean | string>;
 	/** Provider registrations queued during extension loading, processed when runner binds */
-	pendingProviderRegistrations: Array<{ name: string; config: ProviderConfig; extensionPath: string }>;
+	pendingProviderRegistrations: Array<{ name: string; config: ProviderConfig; extensionPath: string; owner?: object }>;
+	/** Active generation tokens (`extension.disposers`) on the currently bound runner. */
+	activeGenerationOwners?: ReadonlySet<object>;
+	/** Generation tokens currently executing their factory against this shared runtime. */
+	loadingGenerationOwners?: Set<object>;
 	/** Throws when this extension instance is stale after runtime replacement. */
 	assertActive: () => void;
 	/** Marks this extension instance as stale after runtime replacement or reload. */
 	invalidate: (message?: string) => void;
 	/** Register or unregister a provider. Before bindCore(): queues registrations / removes from queue. After bindCore(): calls ModelRegistry directly for immediate effect. */
-	registerProvider: (name: string, config: ProviderConfig, extensionPath?: string) => void;
-	unregisterProvider: (name: string, extensionPath?: string) => void;
+	registerProvider: (name: string, config: ProviderConfig, extensionPath?: string, owner?: object) => void;
+	unregisterProvider: (name: string, extensionPath?: string, owner?: object) => void;
 	/** Bound provider registrations, retained so failed factory transactions can restore removals/overrides. */
-	providerRegistrations: Map<string, { config: ProviderConfig; extensionPath?: string; generation?: number }>;
+	providerRegistrations: Map<
+		string,
+		{ config: ProviderConfig; extensionPath?: string; owner?: object; generation?: number }
+	>;
 	/** Get the list of provider names owned by an extension. */
-	getProvidersForExtension: (extensionPath: string) => string[];
+	getProvidersForExtension: (extensionPath: string, owner?: object) => string[];
 	/** Memory-provider objects owned by each extension generation, for exact live unload. */
 	memoryProvidersByExtension: Map<string, Set<MemoryProvider>>;
 	contextMemoryProvidersByExtension: Map<string, Set<ContextMemoryProvider>>;

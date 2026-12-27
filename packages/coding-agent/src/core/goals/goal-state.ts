@@ -299,23 +299,18 @@ export type GoalEvent =
 			now: string;
 	  }
 	| { type: "cancel_goal"; now: string };
-
 function hasOptionalStringArray(record: Record<string, unknown>, key: string): boolean {
 	return record[key] === undefined || isStringArray(record[key]);
 }
-
 function isRequirementStatus(value: unknown): value is RequirementStatus {
 	return value === "open" || value === "satisfied" || value === "blocked";
 }
-
 function isGoalClarificationCategory(value: unknown): value is GoalClarificationCategory {
 	return value === "information" || value === "ambiguous_requirement" || value === "blocked_by_user_decision";
 }
-
 function isGoalClarificationStatus(value: unknown): value is GoalClarificationStatus {
 	return value === "pending" || value === "answered" || value === "cancelled";
 }
-
 function isGoalClarification(value: unknown): value is GoalClarification {
 	if (!isPlainRecord(value)) return false;
 	return (
@@ -328,20 +323,16 @@ function isGoalClarification(value: unknown): value is GoalClarification {
 		hasOptionalString(value, "answerSummary")
 	);
 }
-
 function isValidGoalClarifications(value: unknown): boolean {
 	if (value === undefined) return true;
 	return Array.isArray(value) && value.length <= MAX_GOAL_CLARIFICATIONS && value.every(isGoalClarification);
 }
-
 function hasOptionalString(record: Record<string, unknown>, key: string): boolean {
 	return record[key] === undefined || typeof record[key] === "string";
 }
-
 function hasOptionalBoolean(record: Record<string, unknown>, key: string): boolean {
 	return record[key] === undefined || typeof record[key] === "boolean";
 }
-
 function hasOptionalFiniteNumber(record: Record<string, unknown>, key: string): boolean {
 	return record[key] === undefined || (typeof record[key] === "number" && Number.isFinite(record[key]));
 }
@@ -356,11 +347,9 @@ export function isRequirementCheck(value: unknown): value is RequirementCheck {
 		hasOptionalString(value, "outputExcludes")
 	);
 }
-
 function hasOptionalRequirementCheck(record: Record<string, unknown>): boolean {
 	return record.check === undefined || isRequirementCheck(record.check);
 }
-
 function isRequirement(value: unknown): value is Requirement {
 	if (!isPlainRecord(value)) return false;
 	return (
@@ -381,11 +370,9 @@ function isRequirement(value: unknown): value is Requirement {
 		(value.executorRefusal === undefined || isRequirementExecutorRefusal(value.executorRefusal))
 	);
 }
-
 function isGoalStopModel(value: unknown): value is GoalStopModel {
 	return isPlainRecord(value) && typeof value.provider === "string" && typeof value.id === "string";
 }
-
 function isGoalEvidenceRef(value: unknown): value is GoalEvidenceRef {
 	return isPlainRecord(value) && typeof value.createdAt === "string" && isGoalEvidenceFields(value);
 }
@@ -536,7 +523,6 @@ export function isGoalState(value: unknown): value is GoalState {
 		(value.lastCompletionRejection === undefined || isGoalCompletionRejection(value.lastCompletionRejection))
 	);
 }
-
 function hasCompletionRejectionFields(value: Record<string, unknown>): boolean {
 	return (
 		typeof value.fingerprint === "string" &&
@@ -549,7 +535,6 @@ function hasCompletionRejectionFields(value: Record<string, unknown>): boolean {
 		(value.gateSet === undefined || isGateSet(value.gateSet))
 	);
 }
-
 function isGoalCompletionRejection(value: unknown): value is GoalCompletionRejection {
 	return (
 		isPlainRecord(value) &&
@@ -558,7 +543,6 @@ function isGoalCompletionRejection(value: unknown): value is GoalCompletionRejec
 		Number.isSafeInteger(value.count)
 	);
 }
-
 function cloneRequirement(requirement: Requirement): Requirement {
 	return {
 		...requirement,
@@ -568,7 +552,6 @@ function cloneRequirement(requirement: Requirement): Requirement {
 		...(requirement.executorRefusal ? { executorRefusal: { ...requirement.executorRefusal } } : {}),
 	};
 }
-
 function cloneGoalEvidenceRef(evidence: GoalEvidenceRef): GoalEvidenceRef {
 	return { ...evidence };
 }
@@ -664,7 +647,6 @@ export function createGoalState(
 		consumedRunawaySignatures: [],
 	};
 }
-
 function updateRequirement(state: GoalState, id: string, update: (requirement: Requirement) => Requirement): void {
 	const index = state.requirements.findIndex((requirement) => requirement.id === id);
 	if (index < 0) return;
@@ -700,7 +682,6 @@ export function applyGoalEvent(
 		updatedAt: event.now,
 		ownerActivatedAt: recordOwnerActivation(goalOwnerActivationAt(state), event),
 	};
-
 	switch (event.type) {
 		case "correct_completed_goal":
 			applyOwnerCorrection(state, newState, event);
@@ -725,7 +706,6 @@ export function applyGoalEvent(
 			newState.progressRevision = (state.progressRevision ?? 0) + 1;
 			break;
 		}
-
 		case "add_requirement": {
 			const existingIndex = newState.requirements.findIndex((requirement) => requirement.id === event.id);
 			const newRequirement: Requirement = {
@@ -754,7 +734,6 @@ export function applyGoalEvent(
 			newState.progressRevision = (state.progressRevision ?? 0) + 1;
 			break;
 		}
-
 		case "set_requirement_check": {
 			updateRequirement(newState, event.id, (requirement) => {
 				if (isDeepStrictEqual(requirement.check, event.check)) return requirement;
@@ -767,7 +746,6 @@ export function applyGoalEvent(
 			});
 			break;
 		}
-
 		case "satisfy_requirement": {
 			updateRequirement(newState, event.id, (requirement) => ({
 				...requirement,
@@ -782,7 +760,6 @@ export function applyGoalEvent(
 			newState.progressRevision = (state.progressRevision ?? 0) + 1;
 			break;
 		}
-
 		case "block_requirement": {
 			updateRequirement(newState, event.id, (requirement) => ({
 				...requirement,
@@ -792,7 +769,6 @@ export function applyGoalEvent(
 			}));
 			break;
 		}
-
 		case "reopen_requirement": {
 			updateRequirement(newState, event.id, (requirement) => reopenedRequirement(requirement, event.now));
 			newState.lastProgressAt = event.now;
@@ -800,12 +776,10 @@ export function applyGoalEvent(
 			newState.progressRevision = (state.progressRevision ?? 0) + 1;
 			break;
 		}
-
 		case "executor_refused":
 			newState.requirements = applyExecutorRefusal(newState.requirements, event);
 			applyGoalExecutorRefusal(newState, event);
 			break;
-
 		case "dispatch_worker": {
 			// Records the requirement<->lane binding ONLY -- never satisfies the requirement and never
 			// touches lastProgressAt/stallTurns. The worker's own completion later populates "worker"
@@ -821,7 +795,6 @@ export function applyGoalEvent(
 			}));
 			break;
 		}
-
 		case "add_evidence": {
 			const existingIndex = newState.evidence.findIndex((evidence) => evidence.id === event.id);
 			const existing = existingIndex >= 0 ? newState.evidence[existingIndex] : undefined;
@@ -856,19 +829,16 @@ export function applyGoalEvent(
 			}
 			break;
 		}
-
 		case "progress": {
 			newState.lastProgressAt = event.now;
 			newState.stallTurns = 0;
 			newState.progressRevision = (state.progressRevision ?? 0) + 1;
 			break;
 		}
-
 		case "no_progress": {
 			newState.stallTurns = state.stallTurns + 1;
 			break;
 		}
-
 		case "clarification_requested": {
 			const existing = (state.clarifications ?? []).map((clarification) => ({ ...clarification }));
 			const record: GoalClarification = {
@@ -886,7 +856,6 @@ export function applyGoalEvent(
 			newState.clarifications = boundGoalClarifications(existing);
 			break;
 		}
-
 		case "clarification_answered": {
 			const existing = state.clarifications ?? [];
 			const settledStatus: GoalClarificationStatus = event.cancelled ? "cancelled" : "answered";
@@ -909,7 +878,6 @@ export function applyGoalEvent(
 			newState.progressRevision = (state.progressRevision ?? 0) + 1;
 			break;
 		}
-
 		case "completion_rejected": {
 			const previous = state.lastCompletionRejection;
 			const same = previous?.fingerprint === event.fingerprint;
@@ -940,7 +908,6 @@ export function applyGoalEvent(
 			};
 			break;
 		}
-
 		case "record_continuation_budget": {
 			const expectedTurn = (state.continuationTurnsUsed ?? 0) + 1;
 			newState.continuationTurnsUsed = (state.continuationTurnsUsed ?? 0) + event.turns;
@@ -957,7 +924,6 @@ export function applyGoalEvent(
 			}
 			break;
 		}
-
 		case "complete_goal": {
 			const hasUnsatisfied = newState.requirements.some((requirement) => requirement.status !== "satisfied");
 			if (!hasUnsatisfied) {
@@ -967,7 +933,6 @@ export function applyGoalEvent(
 			}
 			break;
 		}
-
 		case "complete_goal_manually": {
 			newState.status = "completed";
 			newState.blockedReason = undefined;
@@ -976,14 +941,12 @@ export function applyGoalEvent(
 			newState.acceptanceOverride = true;
 			break;
 		}
-
 		case "block_goal": {
 			newState.status = "blocked";
 			newState.blockedReason = event.reason;
 			newState.blockedBy = "agent";
 			break;
 		}
-
 		case "reopen_unproven_completion": {
 			// A completion the trusted evidence does not support is never kept: the goal is active again, and its
 			// unproven requirements drive the continuation until evidence is produced.
@@ -992,13 +955,11 @@ export function applyGoalEvent(
 			newState.acceptanceOverride = false;
 			break;
 		}
-
 		case "pause_goal": {
 			newState.status = "paused";
 			newState.blockedReason = undefined;
 			break;
 		}
-
 		case "resume_goal": {
 			newState.status = "active";
 			newState.blockedReason = undefined;
@@ -1025,7 +986,6 @@ export function applyGoalEvent(
 			}
 			break;
 		}
-
 		case "system_stop_goal": {
 			newState.status = event.status;
 			newState.blockedReason = event.reason;
@@ -1042,16 +1002,13 @@ export function applyGoalEvent(
 			}
 			break;
 		}
-
 		case "cancel_goal": {
 			newState.status = "cancelled";
 			newState.blockedReason = undefined;
 			break;
 		}
 	}
-
 	inheritCurrentWorkerEvidence(state, newState);
-
 	if (
 		proofLifecycle === "current" &&
 		(event.type === "add_evidence" || event.type === "add_requirement" || event.type === "set_requirement_check")
@@ -1059,7 +1016,6 @@ export function applyGoalEvent(
 		reconcileGoalEvidenceChange(state, newState, event);
 		if (event.type !== "add_evidence" || event.kind === "check") compactGoalCheckEvidence(newState);
 	}
-
 	const goalChanged =
 		state.status !== newState.status ||
 		state.userGoal !== newState.userGoal ||
@@ -1071,7 +1027,6 @@ export function applyGoalEvent(
 			!isDeepStrictEqual(state.requirements.find((item) => item.id === event.id)?.check, event.check))
 	)
 		newState.executionEpoch = newState.revision;
-
 	if (event.type === "resume_goal" || (canReopenTerminalGoal(event) && goalChanged))
 		newState = { ...newState, lifecycleEpoch: (state.lifecycleEpoch ?? 0) + 1 };
 

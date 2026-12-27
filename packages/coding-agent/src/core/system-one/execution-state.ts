@@ -81,7 +81,6 @@ export interface CanonicalHydration {
 	observations: Observation[];
 	verification: VerificationRun[];
 }
-
 const VALID_ACTIONS = new Set(["inspect", "retrieve", "edit", "build", "test", "verify", "replan", "report", "none"]);
 const VALID_MATERIALITIES = new Set(["informational", "material", "completion_critical"]);
 const VALID_HYPOTHESIS_STATUSES = new Set(["candidate", "investigating", "supported", "rejected", "superseded"]);
@@ -92,7 +91,6 @@ const VALID_IMPACTS = new Set([
 	"external_side_effect",
 	"destructive",
 ]);
-
 const ALLOWED_WORKER_TURN_KEYS = new Set([
 	"run_id",
 	"step_id",
@@ -114,13 +112,11 @@ export function validateWorkerTurnResult(raw: unknown): WorkerTurnResult {
 	if (!turn) {
 		throw new TypeError("Worker turn must be a non-null object conforming to worker_turn.schema.json");
 	}
-
 	for (const key of Object.keys(turn)) {
 		if (!ALLOWED_WORKER_TURN_KEYS.has(key)) {
 			throw new TypeError(`Worker turn contains forbidden property '${key}' (schema forbids additionalProperties)`);
 		}
 	}
-
 	if (typeof turn.run_id !== "string" || !turn.run_id) {
 		throw new TypeError("Worker turn must contain a valid non-empty 'run_id' string");
 	}
@@ -150,7 +146,6 @@ export function validateWorkerTurnResult(raw: unknown): WorkerTurnResult {
 			throw new TypeError("Worker turn 'known_limitations' must be an array of strings if provided");
 		}
 	}
-
 	for (let i = 0; i < turn.claims.length; i++) {
 		const claim = turn.claims[i];
 		if (!isRecordObject(claim)) {
@@ -171,7 +166,6 @@ export function validateWorkerTurnResult(raw: unknown): WorkerTurnResult {
 			throw new TypeError(`Claim at index ${i} 'evidence_refs' must be an array of string IDs`);
 		}
 	}
-
 	for (let i = 0; i < turn.hypothesis_updates.length; i++) {
 		const update = turn.hypothesis_updates[i];
 		if (!isRecordObject(update)) {
@@ -202,7 +196,6 @@ export function validateWorkerTurnResult(raw: unknown): WorkerTurnResult {
 			throw new TypeError(`Hypothesis update at index ${i} 'next_discriminator' must be string or null`);
 		}
 	}
-
 	for (let i = 0; i < turn.requested_tools.length; i++) {
 		const tool = turn.requested_tools[i];
 		if (!isRecordObject(tool)) {
@@ -229,10 +222,8 @@ export function validateWorkerTurnResult(raw: unknown): WorkerTurnResult {
 			throw new TypeError(`Requested tool at index ${i} 'arguments' must be an object if provided`);
 		}
 	}
-
 	return raw as WorkerTurnResult;
 }
-
 function freshCompletion(): CompletionState {
 	return {
 		requested: false,
@@ -247,7 +238,6 @@ function freshCompletion(): CompletionState {
 export class ExecutionStore {
 	private state: ExecutionState;
 	private lastOwnerCorrectionEntryId?: string;
-
 	hasOwnerCorrection(entryId: string): boolean {
 		return this.lastOwnerCorrectionEntryId === entryId;
 	}
@@ -266,7 +256,6 @@ export class ExecutionStore {
 	 * Used for R-045 loop detection (two substantially identical failed strategies without new evidence).
 	 */
 	private failedStrategies: Map<string, { count: number; lastObservationCount: number }> = new Map();
-
 	constructor(options: ExecutionStoreOptions) {
 		this.usesDefaultAllowedPaths = options.repo.allowed_paths === undefined;
 		const now = new Date().toISOString();
@@ -278,7 +267,6 @@ export class ExecutionStore {
 			evidence_ids: [],
 			waiver_id: null,
 		}));
-
 		const constraints: Constraint[] = (options.objective.constraints ?? []).map((c, idx) => ({
 			id: c.id || `C-${idx + 1}`,
 			text: c.text,
@@ -286,7 +274,6 @@ export class ExecutionStore {
 			source: c.source ?? "user",
 			verified: false,
 		}));
-
 		const objective: Objective = {
 			request: options.objective.request,
 			normalized_goal: options.objective.normalized_goal,
@@ -294,7 +281,6 @@ export class ExecutionStore {
 			constraints,
 			non_goals: options.objective.non_goals ?? [],
 		};
-
 		const repo: RepoState = {
 			root: options.repo.root,
 			baseline_revision: options.repo.baseline_revision,
@@ -304,13 +290,11 @@ export class ExecutionStore {
 			protected_paths: options.repo.protected_paths ?? [],
 			languages: options.repo.languages ?? [],
 		};
-
 		const initialPlan: Plan = {
 			version: 1,
 			rationale_ref: null,
 			steps: options.initial_plan ?? [],
 		};
-
 		this.state = {
 			run_id: options.run_id,
 			schema_version: "1.0",
@@ -331,11 +315,9 @@ export class ExecutionStore {
 			completion: freshCompletion(),
 		};
 	}
-
 	get runId(): string {
 		return this.state.run_id;
 	}
-
 	get phase(): Phase {
 		return this.state.phase;
 	}
@@ -396,11 +378,9 @@ export class ExecutionStore {
 		this.transitionPhase("complete", true);
 		return { outcome: "applied" };
 	}
-
 	getObjective(): Readonly<Objective> {
 		return this.state.objective;
 	}
-
 	hasLiveObjective(): boolean {
 		return this.state.objective.request.trim().length > 0 || this.state.objective.normalized_goal.trim().length > 0;
 	}
@@ -440,16 +420,13 @@ export class ExecutionStore {
 		this.state.updated_at = new Date().toISOString();
 		return corrected;
 	}
-
 	getRepo(): Readonly<RepoState> {
 		return this.state.repo;
 	}
-
 	updateRepoRevision(currentRevision: string): void {
 		this.state.repo.current_revision = currentRevision;
 		this.state.updated_at = new Date().toISOString();
 	}
-
 	verifyConstraint(constraintId: string): void {
 		const constraint = this.state.objective.constraints.find((c) => c.id === constraintId);
 		if (constraint) {
@@ -505,7 +482,6 @@ export class ExecutionStore {
 		if (!contentHash) {
 			contentHash = sha256Hex(input.text);
 		}
-
 		const source: SourceRef = {
 			kind: input.source.kind,
 			locator: input.source.locator,
@@ -515,7 +491,6 @@ export class ExecutionStore {
 			line_end: input.source.line_end ?? null,
 			trust: input.source.trust,
 		};
-
 		const observation: Observation = {
 			id,
 			text: input.text,
@@ -524,7 +499,6 @@ export class ExecutionStore {
 			status: "observed",
 			tags: input.tags,
 		};
-
 		this.state.observations.push(observation);
 		this.state.updated_at = new Date().toISOString();
 		return observation;
@@ -544,12 +518,10 @@ export class ExecutionStore {
 			const obs = this.state.observations.find((o) => o.id === eid);
 			return obs && obs.freshness === "fresh";
 		});
-
 		let status: ClaimStatus = "proposed";
 		if (input.materiality !== "informational" && freshEvidence.length === 0) {
 			status = "unverified";
 		}
-
 		const claim: Claim = {
 			id,
 			text: input.text,
@@ -558,7 +530,6 @@ export class ExecutionStore {
 			evidence_ids: input.evidence_ids,
 			decision_ids: [],
 		};
-
 		this.state.claims.push(claim);
 		this.state.updated_at = new Date().toISOString();
 		return claim;
@@ -590,7 +561,6 @@ export class ExecutionStore {
 		this.state.updated_at = new Date().toISOString();
 		return hypothesis;
 	}
-
 	updateHypothesis(
 		hypothesisId: string,
 		update: {
@@ -636,7 +606,6 @@ export class ExecutionStore {
 		});
 		this.state.updated_at = timestamp;
 	}
-
 	recordToolTerminal(input: { call_id: string; succeeded: boolean; output?: unknown; aborted?: boolean }): void {
 		if (!input.call_id) return;
 		const event = this.state.tool_events.findLast((candidate) => candidate.call_id === input.call_id);
@@ -668,7 +637,6 @@ export class ExecutionStore {
 		if (!diff_hash && input.diff_content) {
 			diff_hash = sha256Hex(input.diff_content);
 		}
-
 		const change: Change = {
 			id,
 			path: input.path,
@@ -679,12 +647,10 @@ export class ExecutionStore {
 			related_claim_ids: input.related_claim_ids ?? [],
 			related_step_ids: input.related_step_ids ?? [],
 		};
-
 		this.state.changes.push(change);
 
 		// Invalidate dependent observations pointing to this changed path (R-011)
 		this.invalidateStaleObservationsForPath(input.path);
-
 		this.state.updated_at = new Date().toISOString();
 		return change;
 	}
@@ -745,7 +711,6 @@ export class ExecutionStore {
 			covers_acceptance_ids: input.covers_acceptance_ids ?? [],
 			observation_ids: input.observation_ids ?? [],
 		};
-
 		this.state.verification.push(run);
 
 		// If verification passed, update acceptance criterion status if linked
@@ -760,7 +725,6 @@ export class ExecutionStore {
 				}
 			}
 		}
-
 		this.state.updated_at = new Date().toISOString();
 		return run;
 	}
@@ -880,7 +844,6 @@ export class ExecutionStore {
 			this.state.completion.attempt++;
 			this.state.phase = "completion_candidate";
 		}
-
 		this.state.updated_at = new Date().toISOString();
 		return { isCompletionCandidate, loopDetected, failedStrategyCount };
 	}
@@ -924,7 +887,6 @@ export class ExecutionStore {
 		let invalidatedClaims = 0;
 		let policyPackVerified = true;
 		let policyPackMismatch: string | undefined;
-
 		if (this.state.policy_pack) {
 			if (!activePack) {
 				policyPackVerified = false;
@@ -947,7 +909,6 @@ export class ExecutionStore {
 		} else if (activePack) {
 			this.state.policy_pack = Object.freeze({ ...activePack });
 		}
-
 		if (revisionChanged) {
 			const invalidatedObsIds = new Set<string>();
 			for (const obs of this.state.observations) {
@@ -957,7 +918,6 @@ export class ExecutionStore {
 					invalidatedObservations++;
 				}
 			}
-
 			for (const claim of this.state.claims) {
 				if (claim.status === "supported" || claim.status === "partially_supported") {
 					const hasInvalidatedEvidence = claim.evidence_ids.some((id) => invalidatedObsIds.has(id));
@@ -967,11 +927,9 @@ export class ExecutionStore {
 					}
 				}
 			}
-
 			this.state.repo.current_revision = currentRevision;
 			this.state.updated_at = new Date().toISOString();
 		}
-
 		return {
 			invalidatedObservations,
 			invalidatedClaims,
@@ -1008,12 +966,10 @@ export class ExecutionStore {
 		};
 		return sha256Json(normalized);
 	}
-
 	snapshot(): ExecutionState {
 		return structuredClone(this.state);
 	}
 }
-
 const TOOL_INTENT_ARG_KEYS = ["command", "path", "file_path", "pattern", "query", "url", "action", "agentId"] as const;
 
 /**

@@ -43,14 +43,11 @@ export interface OutputPreview {
 	content: string;
 	skippedLines: number;
 }
-
 function defaultTempFilePath(directory: string, prefix: string): string {
 	const id = randomBytes(8).toString("hex");
 	return join(directory, `${prefix}-${id}.log`);
 }
-
 const MAX_APPEND_CHUNK_BYTES = 64 * 1024;
-
 function formatIoError(error: unknown): string {
 	if (error instanceof Error) {
 		const code = (error as NodeJS.ErrnoException).code;
@@ -82,7 +79,6 @@ export class OutputAccumulator {
 	/** The file's own decoder and mask stream; absent outside a mask scope. */
 	private readonly persistedMask: { decoder: ShellOutputDecoder; stream: MaskedOutputStream } | undefined;
 	private persistedMaskEnded = false;
-
 	private rawChunks: Buffer[] = [];
 	private headLines: string[] = [];
 	private headStoredBytes = 0;
@@ -102,13 +98,11 @@ export class OutputAccumulator {
 	private hasOpenLine = false;
 	private finished = false;
 	private outputSignature: string | undefined;
-
 	private tempFilePath: string | undefined;
 	private tempFileFd: number | undefined;
 	private tempFileError: string | undefined;
 	private persistedOutputBytes = 0;
 	private persistedOutputTruncated = false;
-
 	constructor(options: OutputAccumulatorOptions = {}) {
 		this.maxLines = options.maxLines ?? DEFAULT_MAX_LINES;
 		this.maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
@@ -128,18 +122,15 @@ export class OutputAccumulator {
 				}
 			: undefined;
 	}
-
 	append(data: Buffer): void {
 		if (this.finished) {
 			throw new Error("Cannot append to a finished output accumulator");
 		}
 		this.outputHash.update(data);
-
 		for (let offset = 0; offset < data.length; offset += MAX_APPEND_CHUNK_BYTES) {
 			this.appendBlock(data.subarray(offset, offset + MAX_APPEND_CHUNK_BYTES));
 		}
 	}
-
 	finish(): void {
 		if (this.finished) {
 			return;
@@ -152,17 +143,13 @@ export class OutputAccumulator {
 		}
 		this.endPersistedMask();
 	}
-
 	snapshot(options: { persistIfTruncated?: boolean; persistAlways?: boolean } = {}): OutputSnapshot {
 		const snapshot = this.buildModelSnapshot(this.maxLines, this.maxBytes);
-
 		if (options.persistAlways || (options.persistIfTruncated && snapshot.truncation.truncated)) {
 			this.tryEnsureTempFile();
 		}
-
 		return this.withPersistenceState(snapshot);
 	}
-
 	preview(maxLines: number, maxBytes = this.maxBytes): OutputPreview {
 		const snapshot = this.previewSnapshot(maxLines, maxBytes);
 		return {
@@ -170,7 +157,6 @@ export class OutputAccumulator {
 			skippedLines: Math.max(0, this.totalLines - snapshot.truncation.outputLines),
 		};
 	}
-
 	previewSnapshot(
 		maxLines: number,
 		maxBytes = this.maxBytes,
@@ -182,7 +168,6 @@ export class OutputAccumulator {
 		}
 		return this.withPersistenceState(snapshot);
 	}
-
 	private withPersistenceState(snapshot: OutputSnapshot): OutputSnapshot {
 		return {
 			...snapshot,
@@ -201,7 +186,6 @@ export class OutputAccumulator {
 		await this.closeTempFile();
 		return this.snapshot();
 	}
-
 	async closeTempFile(): Promise<void> {
 		const fd = this.tempFileFd;
 		if (fd === undefined) {
@@ -220,22 +204,18 @@ export class OutputAccumulator {
 		await this.closeTempFile();
 		this.removeTempFile();
 	}
-
 	getLastLineBytes(): number {
 		return this.hasOpenLine ? this.currentLineBytes : this.lastCompletedLineBytes;
 	}
-
 	getOutputSignature(): string {
 		if (!this.finished || this.outputSignature === undefined) {
 			throw new Error("Output signature is unavailable before finish");
 		}
 		return this.outputSignature;
 	}
-
 	private appendBlock(data: Buffer): void {
 		this.totalRawBytes += data.length;
 		this.appendDecodedText(this.decoder.decode(data, { stream: true }));
-
 		if (this.tempFileFd !== undefined || this.shouldUseTempFile()) {
 			if (this.tryEnsureTempFile() && this.tempFileFd !== undefined) {
 				try {
@@ -249,14 +229,11 @@ export class OutputAccumulator {
 			this.rawChunks.push(Buffer.from(data));
 		}
 	}
-
 	private appendDecodedText(text: string): void {
 		if (text.length === 0) {
 			return;
 		}
-
 		this.totalDecodedBytes += Buffer.byteLength(text);
-
 		let segmentStart = 0;
 		for (
 			let newlineIndex = text.indexOf("\n");
@@ -267,23 +244,18 @@ export class OutputAccumulator {
 			this.pushCompletedCurrentLine();
 			segmentStart = newlineIndex + 1;
 		}
-
 		if (segmentStart < text.length) {
 			this.appendToCurrentLine(text.slice(segmentStart));
 		}
-
 		this.totalLines = this.completedLines + (this.hasOpenLine ? 1 : 0);
 	}
-
 	private appendToCurrentLine(segment: string): void {
 		if (segment.length === 0) {
 			return;
 		}
-
 		const segmentBytes = Buffer.byteLength(segment);
 		this.currentLineBytes += segmentBytes;
 		this.hasOpenLine = true;
-
 		if (this.currentLineStoredBytes + segmentBytes <= this.maxBytes) {
 			this.currentLineText += segment;
 			this.currentLineStoredBytes += segmentBytes;
@@ -296,7 +268,6 @@ export class OutputAccumulator {
 		this.currentLineText = tail.text;
 		this.currentLineStoredBytes = tail.bytes;
 	}
-
 	private pushCompletedCurrentLine(): void {
 		this.completedLines++;
 		this.lastCompletedLineBytes = this.currentLineBytes;
@@ -311,7 +282,6 @@ export class OutputAccumulator {
 		this.hasOpenLine = false;
 		this.trimStoredTail();
 	}
-
 	private recordHeadLine(text: string, storedBytes: number): void {
 		if (this.headLines.length >= this.maxLines) return;
 		const separatorBytes = this.headLines.length > 0 ? 1 : 0;
@@ -319,13 +289,11 @@ export class OutputAccumulator {
 		this.headLines.push(text);
 		this.headStoredBytes += storedBytes + separatorBytes;
 	}
-
 	private trimStoredTail(): void {
 		while (this.completedTailLineCount() > this.maxLines || this.tailStoredBytes > this.maxBytes) {
 			this.tailStoredBytes -= this.tailLineStoredBytes[this.tailStart] ?? 0;
 			this.tailStart++;
 		}
-
 		if (this.tailStart > 1024 && this.tailStart * 2 > this.tailLines.length) {
 			this.tailLines = this.tailLines.slice(this.tailStart);
 			this.tailLineBytes = this.tailLineBytes.slice(this.tailStart);
@@ -333,23 +301,19 @@ export class OutputAccumulator {
 			this.tailStart = 0;
 		}
 	}
-
 	private completedTailLineCount(): number {
 		return this.tailLines.length - this.tailStart;
 	}
-
 	private retainedTailLines(): string[] {
 		const lines = this.tailLines.slice(this.tailStart);
 		if (this.hasOpenLine) lines.push(this.currentLineText);
 		return lines;
 	}
-
 	private buildModelSnapshot(maxLines: number, maxBytes: number): OutputSnapshot {
 		const tailSnapshot = this.buildSnapshot(maxLines, maxBytes);
 		if (!tailSnapshot.truncation.truncated || this.headLines.length === 0) {
 			return tailSnapshot;
 		}
-
 		const truncation = truncateKnownHeadTail(
 			this.headLines,
 			this.retainedTailLines(),
@@ -363,7 +327,6 @@ export class OutputAccumulator {
 			fullOutputError: this.tempFileError,
 		};
 	}
-
 	private buildSnapshot(maxLines: number, maxBytes: number): OutputSnapshot {
 		const truncated = this.totalLines > maxLines || this.totalDecodedBytes > maxBytes;
 		const outputLines: string[] = [];
@@ -373,7 +336,6 @@ export class OutputAccumulator {
 		let lastLinePartial = false;
 		let readCurrent = this.hasOpenLine;
 		let completedIndex = this.tailLines.length - 1;
-
 		while (outputLineCount < maxLines) {
 			let line: string;
 			let lineBytes: number;
@@ -390,7 +352,6 @@ export class OutputAccumulator {
 				storedBytes = this.tailLineStoredBytes[completedIndex] ?? 0;
 				completedIndex--;
 			}
-
 			const separatorBytes = outputLineCount > 0 ? 1 : 0;
 			const fullLineBytes = lineBytes + separatorBytes;
 			if (outputBytes + fullLineBytes > maxBytes) {
@@ -405,18 +366,15 @@ export class OutputAccumulator {
 				}
 				break;
 			}
-
 			outputLines.unshift(line);
 			outputBytes += storedBytes + separatorBytes;
 			outputLineCount++;
 		}
-
 		let content = outputLines.join("\n");
 		if (!truncated && !this.hasOpenLine && this.totalLines > 0) {
 			content += "\n";
 			outputBytes += 1;
 		}
-
 		const effectiveTruncatedBy = truncated ? truncatedBy : null;
 		const truncation: TruncationResult = {
 			content,
@@ -431,7 +389,6 @@ export class OutputAccumulator {
 			maxLines,
 			maxBytes,
 		};
-
 		return {
 			content,
 			truncation,
@@ -439,7 +396,6 @@ export class OutputAccumulator {
 			fullOutputError: this.tempFileError,
 		};
 	}
-
 	private shouldUseTempFile(): boolean {
 		return (
 			this.persistAllOutput ||
@@ -448,11 +404,9 @@ export class OutputAccumulator {
 			this.totalLines > this.maxLines
 		);
 	}
-
 	private fullOutputPath(): string | undefined {
 		return this.tempFileError === undefined ? this.tempFilePath : undefined;
 	}
-
 	private tryEnsureTempFile(): boolean {
 		if (this.tempFileError !== undefined) {
 			return false;
@@ -497,7 +451,6 @@ export class OutputAccumulator {
 			this.recordTempFileError(error);
 		}
 	}
-
 	private writePersisted(data: Buffer): void {
 		if (this.tempFileFd === undefined || data.length === 0) return;
 		const remaining = Math.max(0, this.maxPersistedBytes - this.persistedOutputBytes);
@@ -515,7 +468,6 @@ export class OutputAccumulator {
 		}
 		if (bounded.length < data.length) this.persistedOutputTruncated = true;
 	}
-
 	private recordTempFileError(error: unknown): void {
 		this.tempFileError ??= formatIoError(error);
 		const fd = this.tempFileFd;
@@ -529,7 +481,6 @@ export class OutputAccumulator {
 		}
 		this.removeTempFile();
 	}
-
 	private removeTempFile(): void {
 		const path = this.tempFilePath;
 		this.tempFilePath = undefined;

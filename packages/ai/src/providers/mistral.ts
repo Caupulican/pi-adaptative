@@ -67,11 +67,9 @@ export const streamMistral: StreamFunction<"mistral-conversations", MistralOptio
 ): AssistantMessageEventStream => {
 	markProviderTransportPreWire(options);
 	const stream = new AssistantMessageEventStream();
-
 	(async () => {
 		const output = createAssistantMessage(model);
 		const toolNameMap = createToolNameMap(context.tools ?? []);
-
 		try {
 			const apiKey = requireProviderApiKey(model.provider, options?.apiKey);
 
@@ -83,9 +81,7 @@ export const streamMistral: StreamFunction<"mistral-conversations", MistralOptio
 					fetcher: wrapProviderWireFetch(options, boundedResponseFetch(MISTRAL_RESPONSE_BOUNDS)),
 				}),
 			});
-
 			const transformedMessages = transformMessages(context.messages, model, mistralHistoryIds);
-
 			const payload = await applyProviderPayloadHook(
 				buildChatPayload(model, context, transformedMessages, toolNameMap, options),
 				model,
@@ -95,7 +91,6 @@ export const streamMistral: StreamFunction<"mistral-conversations", MistralOptio
 			const mistralStream = await mistral.chat.stream(payload, buildRequestOptions(model, options));
 			stream.push({ type: "start", partial: output });
 			await consumeChatStream(model, output, stream, mistralStream, toolNameMap);
-
 			completeAssistantStream(stream, output, options?.signal);
 		} catch (error) {
 			terminateAssistantStreamWithError(
@@ -111,7 +106,6 @@ export const streamMistral: StreamFunction<"mistral-conversations", MistralOptio
 			);
 		}
 	})();
-
 	return stream;
 };
 
@@ -126,7 +120,6 @@ export const streamSimpleMistral: StreamFunction<"mistral-conversations", Simple
 	const { base, clampedReasoning } = buildClampedSimpleOptions(model, options);
 	const reasoning = clampedReasoning === "off" ? undefined : clampedReasoning;
 	const shouldUseReasoning = model.reasoning && reasoning !== undefined;
-
 	return streamMistral(
 		model,
 		context,
@@ -138,17 +131,13 @@ export const streamSimpleMistral: StreamFunction<"mistral-conversations", Simple
 		} satisfies MistralOptions),
 	);
 };
-
 const mistralHistoryIds = { create: createMistralToolCallIdNormalizer };
-
 function createMistralToolCallIdNormalizer(): (id: string) => string {
 	const idMap = new Map<string, string>();
 	const reverseMap = new Map<string, string>();
-
 	return (id: string): string => {
 		const existing = idMap.get(id);
 		if (existing) return existing;
-
 		let attempt = 0;
 		while (true) {
 			const candidate = deriveMistralToolCallId(id, attempt);
@@ -162,7 +151,6 @@ function createMistralToolCallIdNormalizer(): (id: string) => string {
 		}
 	};
 }
-
 function deriveMistralToolCallId(id: string, attempt: number): string {
 	const normalized = id.replace(/[^a-zA-Z0-9]/g, "");
 	if (attempt === 0 && normalized.length === MISTRAL_TOOL_CALL_ID_LENGTH) return normalized;
@@ -172,11 +160,9 @@ function deriveMistralToolCallId(id: string, attempt: number): string {
 		.replace(/[^a-zA-Z0-9]/g, "")
 		.slice(0, MISTRAL_TOOL_CALL_ID_LENGTH);
 }
-
 function formatMistralError(error: unknown): string {
 	return formatProviderError(normalizeProviderError(error), "Mistral API error");
 }
-
 function buildRequestOptions(model: Model<"mistral-conversations">, options?: MistralOptions) {
 	const requestOptions: {
 		signal?: AbortSignal;
@@ -186,7 +172,6 @@ function buildRequestOptions(model: Model<"mistral-conversations">, options?: Mi
 		retries: { strategy: "none" },
 	};
 	if (options?.signal) requestOptions.signal = options.signal;
-
 	const headers: Record<string, string> = {};
 	if (model.headers) Object.assign(headers, model.headers);
 	if (options?.headers) Object.assign(headers, options.headers);
@@ -196,14 +181,11 @@ function buildRequestOptions(model: Model<"mistral-conversations">, options?: Mi
 	if (options?.sessionId && !headers["x-affinity"]) {
 		headers["x-affinity"] = options.sessionId;
 	}
-
 	if (Object.keys(headers).length > 0) {
 		requestOptions.headers = headers;
 	}
-
 	return requestOptions;
 }
-
 function buildChatPayload(
 	model: Model<"mistral-conversations">,
 	context: Context,
@@ -216,21 +198,18 @@ function buildChatPayload(
 		stream: true,
 		messages: toChatMessages(messages, model.input.includes("image"), toolNameMap),
 	};
-
 	if (context.tools?.length) payload.tools = toFunctionTools(context.tools, toolNameMap);
 	if (options?.temperature !== undefined) payload.temperature = options.temperature;
 	if (options?.maxTokens !== undefined) payload.maxTokens = options.maxTokens;
 	if (options?.toolChoice) payload.toolChoice = mapToolChoice(options.toolChoice, toolNameMap);
 	if (options?.promptMode) payload.promptMode = options.promptMode;
 	if (options?.reasoningEffort) payload.reasoningEffort = options.reasoningEffort;
-
 	if (context.systemPrompt) {
 		payload.messages.unshift({
 			role: "system",
 			content: sanitizeSurrogates(context.systemPrompt),
 		});
 	}
-
 	return payload;
 }
 
@@ -243,13 +222,11 @@ export async function consumeChatStream(
 ): Promise<void> {
 	const blocks = new SequentialContent(stream, output);
 	const toolBlocksByKey = new Map<string | number, number>();
-
 	for await (const event of mistralStream) {
 		const chunk = event.data;
 		// Mistral's streamed CompletionChunk carries an id field. Keep the first non-empty one,
 		// mirroring how OpenAI-style streaming exposes a stable response identifier per stream.
 		output.responseId ||= chunk.id;
-
 		if (chunk.usage) {
 			output.usage.input = chunk.usage.promptTokens || 0;
 			output.usage.output = chunk.usage.completionTokens || 0;
@@ -258,14 +235,11 @@ export async function consumeChatStream(
 			output.usage.totalTokens = chunk.usage.totalTokens || output.usage.input + output.usage.output;
 			calculateCost(model, output.usage);
 		}
-
 		const choice = chunk.choices[0];
 		if (!choice) continue;
-
 		if (choice.finishReason) {
 			output.stopReason = mapChatStopReason(choice.finishReason);
 		}
-
 		const delta = choice.delta;
 		if (delta.content !== null && delta.content !== undefined) {
 			const contentItems = typeof delta.content === "string" ? [delta.content] : delta.content;
@@ -274,7 +248,6 @@ export async function consumeChatStream(
 					blocks.append("text", sanitizeSurrogates(item));
 					continue;
 				}
-
 				if (item.type === "thinking") {
 					const deltaText = item.thinking
 						.map((part) => ("text" in part ? part.text : ""))
@@ -285,13 +258,11 @@ export async function consumeChatStream(
 					blocks.append("thinking", thinkingDelta);
 					continue;
 				}
-
 				if (item.type === "text") {
 					blocks.append("text", sanitizeSurrogates(item.text));
 				}
 			}
 		}
-
 		const toolCalls = delta.toolCalls || [];
 		for (const toolCall of toolCalls) {
 			blocks.close();
@@ -302,14 +273,12 @@ export async function consumeChatStream(
 			const key = toolCall.index ?? callId;
 			const existingIndex = toolBlocksByKey.get(key);
 			let block: (ToolCall & { partialArgs?: string }) | undefined;
-
 			if (existingIndex !== undefined) {
 				const existing = output.content[existingIndex];
 				if (existing?.type === "toolCall") {
 					block = existing as ToolCall & { partialArgs?: string };
 				}
 			}
-
 			if (!block) {
 				block = {
 					type: "toolCall",
@@ -322,7 +291,6 @@ export async function consumeChatStream(
 				toolBlocksByKey.set(key, output.content.length - 1);
 				stream.push({ type: "toolcall_start", contentIndex: output.content.length - 1, partial: output });
 			}
-
 			const argsDelta =
 				typeof toolCall.function?.arguments === "string"
 					? toolCall.function.arguments
@@ -339,7 +307,6 @@ export async function consumeChatStream(
 			});
 		}
 	}
-
 	blocks.close();
 	for (const index of toolBlocksByKey.values()) {
 		const block = output.content[index];
@@ -352,7 +319,6 @@ export async function consumeChatStream(
 		finishContentBlock(stream, output, toolBlock, index);
 	}
 }
-
 function toFunctionTools(tools: Tool[], toolNameMap: ToolNameMap): Array<FunctionTool & { type: "function" }> {
 	return tools.map((tool) => ({
 		type: "function",
@@ -364,12 +330,10 @@ function toFunctionTools(tools: Tool[], toolNameMap: ToolNameMap): Array<Functio
 		},
 	}));
 }
-
 function stripSymbolKeys(value: unknown): unknown {
 	if (Array.isArray(value)) {
 		return value.map((item) => stripSymbolKeys(item));
 	}
-
 	if (value && typeof value === "object") {
 		const result: Record<string, unknown> = {};
 		for (const [key, entry] of Object.entries(value)) {
@@ -377,17 +341,14 @@ function stripSymbolKeys(value: unknown): unknown {
 		}
 		return result;
 	}
-
 	return value;
 }
-
 function toChatMessages(
 	messages: readonly Message[],
 	supportsImages: boolean,
 	toolNameMap: ToolNameMap,
 ): ChatCompletionStreamRequestMessage[] {
 	const result: ChatCompletionStreamRequestMessage[] = [];
-
 	for (const msg of messages) {
 		if (msg.role === "user") {
 			if (typeof msg.content === "string") {
@@ -410,11 +371,9 @@ function toChatMessages(
 			}
 			continue;
 		}
-
 		if (msg.role === "assistant") {
 			const contentParts: ContentChunk[] = [];
 			const toolCalls: Array<{ id: string; type: "function"; function: { name: string; arguments: string } }> = [];
-
 			for (const block of msg.content) {
 				if (block.type === "text") {
 					if (block.text.trim().length > 0) {
@@ -440,14 +399,12 @@ function toChatMessages(
 					},
 				});
 			}
-
 			const assistantMessage: ChatCompletionStreamRequestMessage = { role: "assistant" };
 			if (contentParts.length > 0) assistantMessage.content = contentParts;
 			if (toolCalls.length > 0) assistantMessage.toolCalls = toolCalls;
 			if (contentParts.length > 0 || toolCalls.length > 0) result.push(assistantMessage);
 			continue;
 		}
-
 		const toolContent: ContentChunk[] = [];
 		const textResult = sanitizeSurrogates(joinTextContent(msg.content));
 		const hasImages = msg.content.some((part) => part.type === "image");
@@ -468,19 +425,15 @@ function toChatMessages(
 			content: toolContent,
 		});
 	}
-
 	return result;
 }
-
 function buildToolResultText(text: string, hasImages: boolean, supportsImages: boolean, isError: boolean): string {
 	const trimmed = text.trim();
 	const errorPrefix = isError ? "[tool error] " : "";
-
 	if (trimmed.length > 0) {
 		const imageSuffix = hasImages && !supportsImages ? "\n[tool image omitted: model does not support images]" : "";
 		return `${errorPrefix}${trimmed}${imageSuffix}`;
 	}
-
 	if (hasImages) {
 		if (supportsImages) {
 			return isError ? "[tool error] (see attached image)" : "(see attached image)";
@@ -489,25 +442,20 @@ function buildToolResultText(text: string, hasImages: boolean, supportsImages: b
 			? "[tool error] (image omitted: model does not support images)"
 			: "(image omitted: model does not support images)";
 	}
-
 	return isError ? "[tool error] (no tool output)" : "(no tool output)";
 }
-
 function usesReasoningEffort(model: Model<"mistral-conversations">): boolean {
 	return model.id === "mistral-small-2603" || model.id === "mistral-small-latest" || model.id === "mistral-medium-3.5";
 }
-
 function usesPromptModeReasoning(model: Model<"mistral-conversations">): boolean {
 	return model.reasoning && !usesReasoningEffort(model);
 }
-
 function mapReasoningEffort(
 	model: Model<"mistral-conversations">,
 	level: Exclude<SimpleStreamOptions["reasoning"], undefined>,
 ): MistralReasoningEffort {
 	return (model.thinkingLevelMap?.[level] ?? "high") as MistralReasoningEffort;
 }
-
 function mapToolChoice(
 	choice: MistralOptions["toolChoice"],
 	toolNameMap: ToolNameMap,
@@ -521,7 +469,6 @@ function mapToolChoice(
 		function: { name: toolNameMap.toProviderName(choice.function.name) },
 	};
 }
-
 function mapChatStopReason(reason: string | null): StopReason {
 	if (reason === null) return "stop";
 	switch (reason) {
