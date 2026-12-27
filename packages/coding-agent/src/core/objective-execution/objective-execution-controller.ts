@@ -78,6 +78,7 @@ import {
 	deliveryCandidateIdentityLost,
 	deliveryHasRecordedReceipt,
 	executeDelivery,
+	type PreparedPackageArtifact,
 } from "./delivery-coordinator.ts";
 import type { ApprovedCandidateTree, DeliveryGitExecutor } from "./delivery-proof.ts";
 import { finalizeDelivery } from "./finalization-coordinator.ts";
@@ -1495,57 +1496,61 @@ export class ObjectiveExecutionController {
 								};
 							}
 						}
-						let packageArtifact: ReturnType<typeof preparePreparedPackageArtifact> | undefined;
-						if (activeCharter?.release.package_publish && this.deps.releaseExecutor?.preparePublish) {
-							try {
-								packageArtifact = preparePreparedPackageArtifact(
-									await this.deps.releaseExecutor.preparePublish(),
-								);
-							} catch (error) {
-								return this.refuseDelivery(objectiveId, runtime, sanitizeDeliveryFailureText(error), "publish");
+						let staged: PreparedPackageArtifact | undefined,
+							sideEffects: DeliverySideEffects,
+							hasReceipt: boolean;
+						try {
+							const rules = activeCharter?.release;
+							let packageArtifact: ReturnType<typeof preparePreparedPackageArtifact> | undefined;
+							if (rules?.package_publish && this.deps.releaseExecutor?.preparePublish) {
+								try {
+									staged = await this.deps.releaseExecutor.preparePublish();
+									packageArtifact = preparePreparedPackageArtifact(staged);
+								} catch (error) {
+									const message = sanitizeDeliveryFailureText(error);
+									return this.refuseDelivery(objectiveId, runtime, message, "publish");
+								}
 							}
-						}
-						if (activeCharter) {
-							const needsPublishOrDeploy =
-								activeCharter.release.package_publish || activeCharter.release.deploy_targets.length > 0;
-							if (needsPublishOrDeploy && this.deps.steeringPlane) {
-								const j28 = await judgeTransition(
-									this.deps.steeringPlane,
-									"JEV-028",
-									{
-										objectiveId,
-										...correctionScope,
-										publishRequested: Boolean(activeCharter.release.package_publish),
-										deployTargets: activeCharter.release.deploy_targets,
-										releaseRules: activeCharter.release,
-										...(packageArtifact !== undefined ? { packageArtifact: packageArtifact.display } : {}),
-									},
-									proofScope,
-								);
+							const plane = this.deps.steeringPlane;
+							if (plane && (rules?.package_publish || rules?.deploy_targets.length)) {
+								const readiness = {
+									objectiveId,
+									...correctionScope,
+									publishRequested: rules.package_publish,
+									deployTargets: rules.deploy_targets,
+									releaseRules: rules,
+									...(packageArtifact && { packageArtifact: packageArtifact.display }),
+								};
+								const j28 = await judgeTransition(plane, "JEV-028", readiness, proofScope);
 								const stop = settleTransition(j28, "release_readiness_rejected");
 								if (stop) return stop;
 							}
+							sideEffects = await executeDelivery({
+								beforeEffect: () => {
+									if (this.deps.localCommitBranch?.() !== localBranch)
+										throw new Error("delivery_policy_changed");
+									admission?.assertCurrent();
+									this.assertExecutionCurrent(objectiveId, signal);
+									assertVerificationResolved(this.deps.systemOne?.peekControlDirective?.());
+								},
+								charter: activeCharter,
+								git: this.deps.gitExecutor,
+								release: this.deps.releaseExecutor,
+								signal,
+								candidateUntrackedPaths: candidateSnapshot?.untracked.map((file) => file.path) ?? [],
+								attributedPaths: frozenPaths,
+								candidateRevision: candidateSnapshot?.candidateRevision,
+								approvedCandidate: frozenGit,
+								worktreeClean,
+								expectedArtifactDigest: packageArtifact?.expectedIntegrity,
+							});
+							hasReceipt = deliveryHasRecordedReceipt(sideEffects);
+							if (hasReceipt) this.deliveryRecoveryReceipts.record(objectiveId, sideEffects);
+						} finally {
+							try {
+								staged?.discard?.();
+							} catch {}
 						}
-						const sideEffects = await executeDelivery({
-							beforeEffect: () => {
-								if (this.deps.localCommitBranch?.() !== localBranch) throw new Error("delivery_policy_changed");
-								admission?.assertCurrent();
-								this.assertExecutionCurrent(objectiveId, signal);
-								assertVerificationResolved(this.deps.systemOne?.peekControlDirective?.());
-							},
-							charter: activeCharter,
-							git: this.deps.gitExecutor,
-							release: this.deps.releaseExecutor,
-							signal,
-							candidateUntrackedPaths: candidateSnapshot?.untracked.map((file) => file.path) ?? [],
-							attributedPaths: frozenPaths,
-							candidateRevision: candidateSnapshot?.candidateRevision,
-							approvedCandidate: frozenGit,
-							worktreeClean,
-							expectedArtifactDigest: packageArtifact?.expectedIntegrity,
-						});
-						const hasReceipt = deliveryHasRecordedReceipt(sideEffects);
-						if (hasReceipt) this.deliveryRecoveryReceipts.record(objectiveId, sideEffects);
 						let interrupted = false;
 						try {
 							this.assertExecutionCurrent(objectiveId, signal);
@@ -1826,6 +1831,11 @@ export class ObjectiveExecutionController {
 			});
 		}
 	}
+	private _evidenceParts(evidence: readonly EvidenceContract[]) {
+		return evidence
+			.map((e) => [e.evidenceId, e.kind, e.summary, e.artifactIds])
+			.sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+	}
 	private _snapshotFingerprint(
 		objectiveId: string,
 		snap: TaskRuntimeProjection,
@@ -1833,10 +1843,7 @@ export class ObjectiveExecutionController {
 		artifacts: readonly DeliveryArtifact[] = [],
 	): string {
 		const rec = snap.objectives[objectiveId];
-		const trusted = evidence
-			.filter((e) => e.trusted === true)
-			.map((e) => [e.evidenceId, e.kind, e.summary, e.artifactIds])
-			.sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+		const trusted = this._evidenceParts(evidence.filter((e) => e.trusted === true));
 		const artifactParts = artifacts
 			.map((a) => [
 				a.artifactId ?? "",
@@ -1897,9 +1904,7 @@ export class ObjectiveExecutionController {
 			evidenceRevision = externalRevision;
 		} else if (canonical) {
 			const baseMarker = evidenceMarkerOf(snapshot, objectiveId, this.deps.getGoalProgress?.());
-			const evidenceDigest = acceptanceEvidence
-				.map((e) => [e.evidenceId, e.kind, e.summary, e.artifactIds])
-				.sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+			const evidenceDigest = this._evidenceParts(acceptanceEvidence);
 			evidenceRevision =
 				2 ** 48 + sha256Prefix(JSON.stringify([baseMarker, acceptanceEvidence.length, evidenceDigest]), 6);
 		} else {

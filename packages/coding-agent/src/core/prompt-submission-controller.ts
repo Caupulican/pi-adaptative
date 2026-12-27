@@ -160,7 +160,7 @@ export interface PromptSubmissionControllerDeps extends OwnerGoalIntentPorts {
 		"clearAdmittedRecall" | "shouldAttemptRecall" | "prefetchRecall" | "takeAdmittedRecall" | "recordRecallOutcome"
 	>;
 	readonly pendingNextTurnMessages: CustomMessage[];
-	readonly systemPromptBuilder: Pick<SystemPromptBuilder, "getBaseSystemPromptOptions">;
+	readonly systemPromptBuilder: Pick<SystemPromptBuilder, "getBaseSystemPromptOptions" | "promptRevocations">;
 	readonly runtimeBuilder: Pick<RuntimeBuilderPort, "withTaskDirectoryContext">;
 	getExtensionRunner(): Pick<ExtensionRunner, "hasHandlers" | "emitInput" | "emitBeforeAgentStart">;
 	getBaseSystemPrompt(): string;
@@ -1042,32 +1042,18 @@ export class PromptSubmissionController {
 							timestamp: turnTimestamp,
 						});
 			if (pipelineContextMessage) messages.push(pipelineContextMessage);
-			// Emit before_agent_start extension event
+			// A safety rebuild invalidates both an outstanding hook and its deferred prompt.
 			const baseSystemPrompt = this.deps.getBaseSystemPrompt();
-			const result = await this.deps
+			const builder = this.deps.systemPromptBuilder;
+			const revision = builder.promptRevocations;
+			const current = () => builder.promptRevocations === revision;
+			const hook = await this.deps
 				.getExtensionRunner()
-				.emitBeforeAgentStart(
-					expandedText,
-					currentImages,
-					baseSystemPrompt,
-					this.deps.systemPromptBuilder.getBaseSystemPromptOptions(),
-				);
-			// Add all custom messages from extensions
-			if (result?.messages) {
-				for (const msg of result.messages) {
-					messages.push({
-						role: "custom",
-						customType: msg.customType,
-						content: msg.content,
-						display: msg.display,
-						details: msg.details,
-						timestamp: Date.now(),
-					});
-				}
-			}
-			// The extension-modified system prompt, or the base (in case an earlier turn had modifications),
-			// through the cache custody gate: a change waits for a cold moment unless the extension asked for
-			// it now. A cold turn start is itself that moment.
+				.emitBeforeAgentStart(expandedText, currentImages, baseSystemPrompt, builder.getBaseSystemPromptOptions());
+			const result = current() ? hook : undefined;
+			for (const { customType, content, display, details } of result?.messages ?? [])
+				messages.push({ role: "custom", customType, content, display, details, timestamp: Date.now() });
+			// Only an urgent extension prompt may replace a warm prefix.
 			const systemPromptCold = this.deps.isSystemPromptCold();
 			if (systemPromptCold) this.deps.atColdMoment("no warm cache at turn start");
 			const nextSystemPrompt = result?.systemPrompt || this.deps.getBaseSystemPrompt();
@@ -1079,7 +1065,7 @@ export class PromptSubmissionController {
 					reason: result?.systemPrompt ? "an extension changed the system prompt" : "the extension prompt ended",
 					mandatory: result?.systemPromptUrgency === "now" || systemPromptCold,
 					apply: () => {
-						this.deps.agent.state.systemPrompt = nextSystemPrompt;
+						if (current()) this.deps.agent.state.systemPrompt = nextSystemPrompt;
 					},
 				});
 			}

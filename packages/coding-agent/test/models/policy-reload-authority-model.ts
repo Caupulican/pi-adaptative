@@ -232,9 +232,14 @@ export const policyReloadAuthorityModel = defineModel<PolicyReloadAuthorityState
 			brokenVariant: "skipRollbackReconcile",
 		},
 		{
-			name: "deleted canonical target never retains policy and partial alias drift re-projects survivor",
-			holds: (s) => !s.deletedTargetRetained,
+			name: "deleted canonical target never retains policy",
+			holds: (s) => !s.deletedTargetRetained && (s.aliasState !== "deleted" || !s.aliasPolicyActive),
 			brokenVariant: "retainDeletedTarget",
+		},
+		{
+			name: "partial alias drift re-projects the surviving spelling",
+			holds: (s) => s.aliasState !== "partial_drift" || s.survivorProjected,
+			brokenVariant: "dropSurvivingAlias",
 		},
 		{
 			name: "non-AGENTS alias discovery is history-independent across trust tiers",
@@ -303,6 +308,15 @@ export const policyReloadAuthorityModel = defineModel<PolicyReloadAuthorityState
 					aliasPolicyActive: true,
 					survivorProjected: false,
 					deletedTargetRetained: true,
+				}),
+			}),
+		dropSurvivingAlias: (spec) =>
+			replaceModelStep(spec, aliasPartialDriftStep.name, {
+				apply: (s) => ({
+					...s,
+					aliasState: "partial_drift",
+					survivorProjected: false,
+					aliasPolicyActive: s.trustTier === "trusted",
 				}),
 			}),
 		leakTrustHistory: (spec) =>

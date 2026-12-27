@@ -108,6 +108,9 @@ export function sha256FileRangeSync(fd: number, start: number, length: number, i
 	return hash.digest("hex");
 }
 
+/** Process-local cache key for ordinary Stats. Descriptor validation still uses sameFileVersion. */
+export const fileVersionKey = (s: Stats) => `${s.dev}\0${s.ino}\0${s.size}\0${s.mtimeMs}\0${s.ctimeMs}`;
+
 /** Compare the filesystem identity and mutation-sensitive metadata captured around a bounded read. */
 export function sameFileVersion(left: Stats | BigIntStats, right: Stats | BigIntStats): boolean {
 	const sameMutationTimes =

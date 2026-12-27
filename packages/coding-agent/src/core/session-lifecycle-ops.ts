@@ -737,11 +737,22 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 	backgroundRunningToolCalls(toolCallId?: string): number {
 		return this.getActiveToolNames().includes("tool_task") ? this._backgroundToolTasks.requestHandoff(toolCallId) : 0;
 	}
-	protected override _refreshBaseSystemPrompt(): boolean {
+	protected override _refreshBaseSystemPrompt(revoke = false): boolean {
 		const previous = this._baseSystemPrompt;
-		this._baseSystemPrompt = this._systemPromptBuilder.rebuildSystemPrompt(this.getActiveToolNames());
-		if (this.agent.state.systemPrompt === previous) this.agent.state.systemPrompt = this._baseSystemPrompt;
-		return this._baseSystemPrompt !== previous;
+		const live = this.agent.state.systemPrompt;
+		if (revoke) {
+			this._baseSystemPrompt = "";
+			this.agent.state.systemPrompt = "";
+			this._systemPromptBuilder.revokePromptOptions();
+		}
+		try {
+			this._baseSystemPrompt = this._systemPromptBuilder.rebuildSystemPrompt(this.getActiveToolNames());
+		} catch (error) {
+			if (!revoke) throw error;
+			this._foregroundLifecycle.warn(String(error));
+		}
+		if (revoke || this.agent.state.systemPrompt === previous) this.agent.state.systemPrompt = this._baseSystemPrompt;
+		return this._baseSystemPrompt !== previous || this.agent.state.systemPrompt !== live;
 	}
 	protected override _refreshCurrentModelFromRegistry(): void {
 		const current = this.model;

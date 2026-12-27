@@ -151,6 +151,7 @@ function collectPromptGuidelines(
 export class SystemPromptBuilder {
 	private readonly deps: SystemPromptBuilderDeps;
 	private _baseSystemPromptOptions!: BuildSystemPromptOptions;
+	private _promptRevocations = 0;
 	/** The date every prompt this session builds states, pinned until `advancePromptDate` at a cold moment. */
 	private _promptDate: string | undefined;
 	private _agentIdentity: AgentIdentity | undefined;
@@ -180,6 +181,13 @@ export class SystemPromptBuilder {
 	/** The options used to render the last base prompt — read by a before_agent_start extension hook. */
 	getBaseSystemPromptOptions(): BuildSystemPromptOptions {
 		return this._baseSystemPromptOptions;
+	}
+	get promptRevocations(): number {
+		return this._promptRevocations;
+	}
+	revokePromptOptions(): void {
+		this._promptRevocations++;
+		this._baseSystemPromptOptions = { cwd: this.deps.getCwd() };
 	}
 
 	/** Recheck the final prompt after extension and routed-turn overrides, immediately before use. */
@@ -477,15 +485,21 @@ export class SystemPromptBuilder {
 		return options;
 	}
 
+	private renderPrompt(toolNames: string[], updateBase: boolean): string {
+		const revision = this._promptRevocations;
+		const options = this._buildSystemPromptOptionsForToolNames(toolNames);
+		const prompt = (updateBase ? this.deps.getSystemPromptOverride?.() : undefined) ?? buildSystemPrompt(options);
+		if (revision !== this._promptRevocations) throw new Error("Project trust changed during prompt construction");
+		if (updateBase) this._baseSystemPromptOptions = options;
+		return prompt;
+	}
 	rebuildSystemPrompt(toolNames: string[]): string {
-		// The options stay current for extension hooks even while an owner override replaces the text.
-		this._baseSystemPromptOptions = this._buildSystemPromptOptionsForToolNames(toolNames);
-		return this.deps.getSystemPromptOverride?.() ?? buildSystemPrompt(this._baseSystemPromptOptions);
+		return this.renderPrompt(toolNames, true);
 	}
 
 	/** The generated prompt for a tool surface, ignoring any owner override and leaving the session's base prompt state untouched. This is what an owner edits from when starting a session override over. */
 	renderGeneratedSystemPrompt(toolNames: string[]): string {
-		return buildSystemPrompt(this._buildSystemPromptOptionsForToolNames(toolNames));
+		return this.renderPrompt(toolNames, false);
 	}
 
 	/** Build a system prompt for a specific tool surface WITHOUT touching the session's base prompt state. Used for a router-swapped turn (G4): the routed model runs against a filtered tool set, so it must also receive a system prompt whose tool guidelines/snippets match that filtered surface — but the change is per-turn, so it must not mutate `_baseSystemPromptOptions` (which later turns and extension events read). */

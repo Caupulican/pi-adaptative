@@ -1408,6 +1408,9 @@ it("redacts private registry URLs, strips query/control chars, and preserves bar
 });
 
 it("sanitizes custom releaseExecutor.preparePublish() before JEV-028 in ObjectiveExecutionController (R30 #5)", async () => {
+	const discard = vi.fn(() => {
+		throw new Error("discard_cleanup_boom");
+	});
 	const rawRelReg = ["//", "u", ":", "p", "@reg.invalid/pkg?tok=secret#frag"].join("");
 	const cleanRelReg = "//reg.invalid/pkg";
 	const runtime = emptyProjection();
@@ -1447,6 +1450,7 @@ it("sanitizes custom releaseExecutor.preparePublish() before JEV-028 in Objectiv
 		steeringPlane,
 		releaseExecutor: {
 			preparePublish: async () => ({
+				discard,
 				id: "r30-pkg@1.0.0",
 				packageName: "r30\u2028pkg\u200b",
 				version: "1.0.0\u0085",
@@ -1475,6 +1479,7 @@ it("sanitizes custom releaseExecutor.preparePublish() before JEV-028 in Objectiv
 		reason_codes: [],
 	});
 	await controller.runCycles("r30-j28", 1, new AbortController().signal);
+	expect(discard).toHaveBeenCalledOnce();
 	const j28Call = requireCert.mock.calls.find(([id]) => id === "JEV-028");
 	expect(j28Call).toBeDefined();
 	const payload = j28Call![1] as { packageArtifact?: Record<string, unknown> };
@@ -2794,6 +2799,18 @@ it("R37 redacts whole SCP spans across query, fragment, commas and nested scheme
 			}
 		}
 	}
+	const embedded = scp("alpha::beta");
+	expect(sanitizeDeliveryEndpoint(embedded)).toBe("host:repo");
+	expect(sanitizeDeliveryErrorText(embedded, [embedded])).toBe("host:repo");
+	expect(sanitizeDeliveryEndpoint(`helper::${embedded}`)).toBe("helper::host:repo");
+	const ipv6 = scp("alpha", "[::1]:repo");
+	expect(sanitizeDeliveryErrorText(ipv6)).toBe("[::1]:repo");
+	expect(sanitizeDeliveryEndpoint(ipv6)).toBe("[::1]:repo");
+	for (const zoneHost of ["[fe80::1%eth0]:repo", "[fe80::1%25eth0]:repo"]) {
+		const zoned = scp("alpha", zoneHost);
+		expect(sanitizeDeliveryErrorText(`push failed ${zoned}`)).toBe(`push failed ${zoneHost}`);
+		expect(sanitizeDeliveryEndpoint(zoned)).toBe(zoneHost);
+	}
 	const multi = scp("alpha@beta:gamma,delta:epsilon");
 	for (const out of [
 		sanitizeDeliveryEndpoint(multi),
@@ -2818,6 +2835,9 @@ it("R37 redacts whole SCP spans across query, fragment, commas and nested scheme
 });
 
 it("R37 scans repeated closing-bracket username candidates with bounded work", () => {
+	const prefixText = `${"a".repeat(40_000)} 7.-`;
+	const url = ["https://", "u", ":", "p", "@host.invalid/repo"].join("");
+	expect(sanitizeDeliveryErrorText(prefixText + url)).toBe(`${prefixText}https://host.invalid/repo`);
 	for (const prefix of ["https://", ""]) {
 		const raw = [prefix, "a]".repeat(4000), "a", ":", "v", "@host:repo"].join("");
 		const start = Date.now();
@@ -2855,6 +2875,9 @@ it("R37 binds deployment and single-use proof to the selected adapter registrati
 		b = adapter("B");
 	const mutable = [adapter("static")];
 	const staticRelease = createRepoReleaseDelivery(tmpdir(), { adapters: mutable })!;
+	const ambiguous = createRepoReleaseDelivery(tmpdir(), { adapters: [a, { ...a }] })!;
+	await expect(ambiguous.deploy!("staging", "A")).rejects.toThrow("deploy_adapter_unavailable");
+	expect(calls.get("A")).toEqual([0, 0]);
 	mutable.push(b);
 	await staticRelease.deploy!("staging");
 	expect(await staticRelease.proveDeploy!("staging")).toMatchObject({ deploymentId: "deployment" });
@@ -2951,7 +2974,7 @@ it("R37 releases package staging directories after pack or publish while retaini
 				'else if (args[0] === "view") process.stdout.write(JSON.stringify({ shasum: createHash("sha1").update("artifact").digest("hex"), integrity: "sha512-" + createHash("sha512").update("artifact").digest("base64") }));',
 			].join("\n"),
 		);
-		for (const mode of ["success", "pack-fail", "publish-fail"]) {
+		for (const mode of ["success", "pack-fail", "publish-fail", "discard"]) {
 			writeFileSync(join(root, "mode"), mode);
 			const release = createRepoReleaseDelivery(root, {
 				packageIntent: { packageName: "r37-fixture", version: "1.0.0", registry: "https://registry.invalid" },
@@ -2961,9 +2984,18 @@ it("R37 releases package staging directories after pack or publish while retaini
 			else {
 				const prepared = await release.preparePublish!();
 				expect(existsSync(readFileSync(marker, "utf8"))).toBe(true);
-				if (mode === "publish-fail") await expect(release.publish!()).rejects.toThrow();
+				if (mode === "discard") {
+					const original = readFileSync(marker, "utf8");
+					prepared.discard!();
+					expect(existsSync(original)).toBe(false);
+					const retry = await release.preparePublish!();
+					prepared.discard!();
+					expect(existsSync(readFileSync(marker, "utf8"))).toBe(true);
+					retry.discard!();
+				} else if (mode === "publish-fail") await expect(release.publish!()).rejects.toThrow();
 				else {
 					expect(await release.publish!()).toMatchObject({ id: prepared.id });
+					await expect(release.publish!()).rejects.toThrow("package_artifact_unavailable");
 					expect(await release.provePublish!(prepared.id)).toMatchObject({
 						publicationId: prepared.id,
 						integrity: prepared.integrity,

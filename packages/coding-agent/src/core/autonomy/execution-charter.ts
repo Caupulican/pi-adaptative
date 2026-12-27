@@ -123,22 +123,24 @@ export interface CompileExecutionCharterInput {
 const TAG_MOD_SRC = "(?:(?:the|a|an|this|that|new)\\s+)?(?:git\\s+)?";
 const TAG_TOKEN_SEP_SRC = "(?:[ \\t\\r\\n]+|[^\\S \\t\\r\\n]+[ \\t\\r\\n]*)";
 const TAG_TOKEN_SRC = "((?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|`[^`\\r\\n]*`)(?=[.,;)]?(?:\\s|$))|[^ \\t\\r\\n]+)";
-const COMPOUND_TAG_VERB_SRC =
-	"(?:(?:creat(?:e|ing)(?:\\s*,\\s*|\\s+(?:and|or|&)\\s+))?tag(?:ging)?\\s+(?:and|or|&)\\s+push(?:ing)?)";
-const SIMPLE_TAG_VERB_SRC =
-	"(?:create(?:\\s+(?:and|or|&)\\s+push)?|creating(?:\\s+(?:and|or|&)\\s+pushing)?|push|pushing)";
+const TAG_JOIN_SRC = "and/or|and|or|&";
+const TAG_AND_PUSH_SRC = `tag(?:ging)?\\s+(${TAG_JOIN_SRC})\\s+push(?:ing)?`;
+const COMPOUND_TAG_VERB_SRC = `(?:creat(?:e|ing)(?:\\s*,\\s*|\\s+(?:${TAG_JOIN_SRC})\\s+))?tag(?:ging)?\\s+(?:${TAG_JOIN_SRC})\\s+push(?:ing)?`;
+const SIMPLE_TAG_VERB_SRC = `(?:create(?:\\s+(?:${TAG_JOIN_SRC})\\s+push)?|creating(?:\\s+(?:${TAG_JOIN_SRC})\\s+pushing)?|push|pushing)`;
 const TAG_DIRECTIVE_RE = new RegExp(
 	`\\b(?:(${COMPOUND_TAG_VERB_SRC})(?:${TAG_TOKEN_SEP_SRC}${TAG_MOD_SRC}tag${TAG_TOKEN_SEP_SRC}${TAG_TOKEN_SRC}|(?!${TAG_TOKEN_SEP_SRC}(?:${TAG_MOD_SRC})?tags?(?:\\s|$))${TAG_TOKEN_SEP_SRC}${TAG_TOKEN_SRC})|(?:(${SIMPLE_TAG_VERB_SRC})\\s+)?(?:${TAG_MOD_SRC})tag${TAG_TOKEN_SEP_SRC}${TAG_TOKEN_SRC})`,
 	"gi",
 );
+const TAG_NOUN_SRC = `${TAG_MOD_SRC}tags?\\b`;
+const TAG_JOIN_RE = new RegExp(`\\s(${TAG_JOIN_SRC})\\s`, "i");
 const UNNAMED_TAG_PUSH_RE = new RegExp(
-	`\\b(?:(?:create|creating)\\s+(?:and|or|&)\\s+)?push(?:ing)?\\s+${TAG_MOD_SRC}tags?\\b`,
+	`\\b(?:(?:create|creating)\\s+(?:${TAG_JOIN_SRC})\\s+)?push(?:ing)?\\s+${TAG_NOUN_SRC}`,
 	"gi",
 );
 const TAG_ACTION_PLACEHOLDER = "__pi_tag_action__";
 const DEPLOY_TARGET_WORD_SRC = "(?!(?:when|after|if|only|and|or|to)(?![a-z0-9_-]))[a-z0-9_-]+";
 const DEPLOY_TARGET_RE = new RegExp(`\\bdeploy(?:ing)?\\s+(?:to\\s+)?(${DEPLOY_TARGET_WORD_SRC})\\b`, "gi");
-const TAG_STOPWORDS = new Set(["and", "or", "&", "to", "when", "the", "a"]);
+const TAG_STOPWORDS = new Set([...TAG_JOIN_SRC.split("|"), "to", "when", "the", "a"]);
 const ARTICLES = new Set(["the", "a", "an", "this", "that", "new"]);
 const DEST_STOP_WORDS = new Set(
 	"and or nor to onto when after before if only unless until while then but yet please never no not without do don't dont commit committing push pushing tag tagging deploy deploying publish publishing release releasing create creating build building".split(
@@ -199,25 +201,19 @@ function tokenizeNegText(text: string): NegToken[] {
 	return tokens;
 }
 const isDeployTarget = (tok: NegToken) => DEPLOY_TOKEN_RE.test(tok.lower) && !DEPLOY_STOP_WORDS.has(tok.lower);
+const continuesDest = (t: readonly NegToken[], i: number): boolean =>
+	i + 2 < t.length &&
+	t[i + 1]!.lower === "/" &&
+	t[i + 1]!.start === t[i]!.end &&
+	t[i + 2]!.start === t[i + 1]!.end &&
+	DEST_TOKEN_RE.test(t[i + 2]!.lower);
 function readSlashDestEnd(tokens: readonly NegToken[], idx: number): number {
-	let end = idx + 1;
-	while (
-		end + 1 < tokens.length &&
-		tokens[end]!.lower === "/" &&
-		tokens[end]!.start === tokens[end - 1]!.end &&
-		tokens[end + 1]!.start === tokens[end]!.end &&
-		DEST_TOKEN_RE.test(tokens[end + 1]!.lower)
-	)
-		end += 2;
-	return end;
+	let last = idx;
+	while (continuesDest(tokens, last)) last += 2;
+	return last + 1;
 }
 const isAndOrAt = (t: readonly NegToken[], i: number): boolean =>
-	i + 2 < t.length &&
-	t[i]!.lower === "and" &&
-	t[i + 1]!.lower === "/" &&
-	t[i + 2]!.lower === "or" &&
-	t[i + 1]!.start === t[i]!.end &&
-	t[i + 2]!.start === t[i + 1]!.end;
+	t[i]!.lower === "and" && continuesDest(t, i) && t[i + 2]!.lower === "or";
 function readDestEnd(tokens: readonly NegToken[], idx: number): number {
 	if (idx >= tokens.length || !tokens[idx]!.wsOnly || !DEST_TOKEN_RE.test(tokens[idx]!.lower)) return -1;
 	const end = readSlashDestEnd(tokens, idx);
@@ -226,12 +222,7 @@ function readDestEnd(tokens: readonly NegToken[], idx: number): number {
 		: end;
 }
 function readOptArticleDestEnd(tokens: readonly NegToken[], idx: number): number {
-	if (
-		idx < tokens.length &&
-		tokens[idx]!.wsOnly &&
-		ARTICLES.has(tokens[idx]!.lower) &&
-		readSlashDestEnd(tokens, idx) === idx + 1
-	) {
+	if (idx < tokens.length && tokens[idx]!.wsOnly && ARTICLES.has(tokens[idx]!.lower) && !continuesDest(tokens, idx)) {
 		const next = readDestEnd(tokens, idx + 1);
 		if (next > 0) return next;
 	}
@@ -260,11 +251,13 @@ function matchNegItem(tokens: readonly NegToken[], i: number): number {
 	if (first === TAG_ACTION_PLACEHOLDER) return readToDest(tokens, i + 1);
 	const adj = (k: number) => k < len && (k === i || tokens[k]!.wsOnly);
 	const isCreate = first === "create" || first === "creating";
-	let k = isCreate || first === "push" || first === "pushing" ? i + 1 : i;
+	const isPush = first === "push" || first === "pushing";
+	let k = isCreate || isPush ? i + 1 : i;
 	if (adj(k) && ARTICLES.has(tokens[k]!.lower)) k++;
 	if (adj(k) && tokens[k]!.lower === "git") k++;
-	if (adj(k) && (tokens[k]!.lower === "tag" || tokens[k]!.lower === "tags")) return readToDest(tokens, k + 1);
-	if (first === "push" || first === "pushing") {
+	if (adj(k) && /^tags?$/.test(tokens[k]!.lower) && (!isPush || !continuesDest(tokens, k)))
+		return readToDest(tokens, k + 1);
+	if (isPush) {
 		const toEnd = readToDest(tokens, i + 1);
 		if (toEnd > i + 1) return toEnd;
 		const destEnd = readOptArticleDestEnd(tokens, i + 1);
@@ -352,13 +345,7 @@ function normalizePromptTagToken(
 	rawToken: string,
 	hasOpenParen: boolean,
 ): { readonly token: string; readonly quoted: boolean; readonly invalid: boolean; readonly trailingLength: number } {
-	const first = rawToken[0];
-	const last = rawToken[rawToken.length - 1];
 	const isQuote = (c: string | undefined) => c === '"' || c === "'" || c === "`";
-	if (rawToken.length >= 2 && isQuote(first) && last === first) {
-		const unwrapped = rawToken.slice(1, -1);
-		return { token: unwrapped, quoted: true, invalid: unwrapped.length === 0, trailingLength: 0 };
-	}
 	let token = rawToken;
 	let trailingLength = 0;
 	if (token.endsWith(",") || token.endsWith(";")) {
@@ -416,7 +403,7 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 		}
 		const parsed = normalizePromptTagToken(rawToken, parenDepth > 0);
 		if (!parsed.quoted && TAG_STOPWORDS.has(parsed.token.toLowerCase())) continue;
-		const conj = /\s+(and|or|&)\s+/i.exec(verb)?.[1];
+		const conj = TAG_JOIN_RE.exec(verb)?.[1];
 		directives.push({
 			start: match.index,
 			end: match.index + match[0].length - parsed.trailingLength,
@@ -460,10 +447,7 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 	}
 	const branchPushPrompt = negScopePrompt
 		.replace(UNNAMED_TAG_PUSH_RE, TAG_ACTION_PLACEHOLDER)
-		.replace(
-			/\btag(?:ging)?\s+(and|or|&)\s+push(?:ing)?\b/gi,
-			`${TAG_ACTION_PLACEHOLDER} $1 ${TAG_ACTION_PLACEHOLDER}`,
-		);
+		.replace(new RegExp(`\\b${TAG_AND_PUSH_SRC}\\b`, "gi"), `${TAG_ACTION_PLACEHOLDER} $1 ${TAG_ACTION_PLACEHOLDER}`);
 	const branchNegSpans = collectNegatedSpans(branchPushPrompt);
 
 	// Check explicit denials on maximal negated spans; strip unnamed tag pushes before testing tag creation.
@@ -471,14 +455,16 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 	const denyPublish = denyInSpans(negSpans, "publish(?:ing)?");
 	const denyGithubRelease = denyInSpans(negSpans, "(?:github\\s+)?releas(?:e|ing)");
 	const denyCreateBranch = denyInSpans(negSpans, "branch(?:es|ing)?");
-	const tagCreateRe = new RegExp(`\\b(?:(?:create|creating)\\s+)?${TAG_MOD_SRC}tags?\\b`, "i");
+	const tagCreateRe = new RegExp(`\\b(?:(?:create|creating)\\s+)?${TAG_NOUN_SRC}`, "i");
 	denyTagCreate ||=
-		denyInSpans(negSpans, `(?:create|creating)\\s+(?:and|or|&)\\s+push(?:ing)?\\s+${TAG_MOD_SRC}tags?`) ||
+		denyInSpans(negSpans, `(?:create|creating)\\s+(?:${TAG_JOIN_SRC})\\s+push(?:ing)?\\s+${TAG_NOUN_SRC}`) ||
 		negSpans.some((s) => tagCreateRe.test(s.body.replace(UNNAMED_TAG_PUSH_RE, TAG_ACTION_PLACEHOLDER)));
-	denyTagPush ||=
-		denyInSpans(negSpans, `push(?:ing)?\\s+${TAG_MOD_SRC}tags?`) ||
-		denyInSpans(negSpans, "tag(?:ging)?\\s+(?:and|or|&)\\s+push(?:ing)?");
-	const denyPush = denyInSpans(branchNegSpans, "push(?:ing)?");
+	denyTagPush ||= denyInSpans(negSpans, `push(?:ing)?\\s+${TAG_NOUN_SRC}`) || denyInSpans(negSpans, TAG_AND_PUSH_SRC);
+	// A tag/v1 destination can deny a branch push even though an ambiguous tag push cannot grant one.
+	const denyPush =
+		denyInSpans(branchNegSpans, "push(?:ing)?") ||
+		denyInSpans(negSpans, `push(?:ing)?\\s+${TAG_NOUN_SRC}/[a-z0-9][\\w-]*`) ||
+		denyInSpans(negSpans, TAG_AND_PUSH_SRC);
 
 	// Check authorizations. Work verbs do not grant commit: fix, implement, repair, refactor, build.
 	const grantPush = !denyPush && (/\bpush\b/i.test(branchPushPrompt) || Boolean(input.initialGrants?.git?.push));

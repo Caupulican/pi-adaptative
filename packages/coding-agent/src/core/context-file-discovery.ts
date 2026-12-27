@@ -7,6 +7,7 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import chalk from "chalk";
+import { fileVersionKey } from "../kernel/storage/bounded-file.ts";
 import { canonicalizePath, resolvePath } from "../utils/paths.ts";
 import {
 	collectProjectInstructionRoots,
@@ -99,7 +100,7 @@ export function readSanitizedContextFileCached(
 			cache.delete(path);
 			return undefined;
 		}
-		const sig = `${target}\0${s.mtimeMs}\0${s.ctimeMs}\0${s.size}\0${s.ino}`;
+		const sig = `${target}\0${fileVersionKey(s)}`;
 		const hit = cache.get(path);
 		if (hit?.sig === sig) return hit.content;
 		const content = sanitizeContextFileContent(path, readFileSync(target, "utf-8"));

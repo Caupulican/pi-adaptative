@@ -25,6 +25,7 @@ import {
 } from "../src/core/extensions/virtual-modules.ts";
 import type { ModelRegistryContract } from "../src/core/models/model-registry-contract.ts";
 import { DefaultPackageManager } from "../src/core/package-manager.ts";
+import { isAlwaysTrustedInstructionRootPath } from "../src/core/project-instruction-boundary.ts";
 import { isGlobalAgentsFile, type ResourceLoader } from "../src/core/resource-loader.ts";
 import { SessionLifecycleOps } from "../src/core/session-lifecycle-ops.ts";
 import type { CreateAgentSessionResultPort } from "../src/core/session-runtime-ports.ts";
@@ -10955,7 +10956,7 @@ describe("round 37 policy custody", () => {
 		expect(result).toEqual({ denied: new Set([first.disposers, second.disposers]), hasError: true, error });
 	});
 
-	it.each(["reload", "reconcile", "prompt", "unchanged"] as const)(
+	it.each(["reload", "reconcile", "prompt", "owner inspection", "unchanged"] as const)(
 		"respects live revocation across a failed %s",
 		async (mode) => {
 			const root = makeTempDir("pi-sdk-r37-owner-budget-");
@@ -10979,8 +10980,10 @@ describe("round 37 policy custody", () => {
 			);
 			const settings = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
 			let fail = false;
+			let ownerFailed = false;
 			class FailingPlanLoader extends DefaultResourceLoader {
 				override getAgentsFiles() {
+					if (ownerFailed) settings.setRuntimeResourceProfiles(["narrow"]);
 					if (fail && mode === "prompt") throw new Error("persistent prompt source failure");
 					return super.getAgentsFiles();
 				}
@@ -11042,6 +11045,27 @@ describe("round 37 policy custody", () => {
 				session.setActiveToolsByName(["read", "ext_a_tool"]);
 				expect(session.agent.state.systemPrompt).toContain("R37 extension marker");
 				fail = true;
+				if (mode === "owner inspection") {
+					const inspection = vi
+						.spyOn(session["_extensionRunner"], "inspectDeniedExtensionOwners")
+						.mockImplementationOnce(() =>
+							collectDeniedExtensionOwners(loader.getExtensions().extensions, () => {
+								ownerFailed = true;
+								throw new Error("rollback owner admission failed");
+							}),
+						);
+					try {
+						await expect(session.reload()).rejects.toThrow("rollback owner admission failed");
+						expect(settings.getActiveResourceProfileNames()).toEqual(["allowed"]);
+						expect(session.agent.state.systemPrompt).toBe("");
+						expect(session.getToolDefinition("ext_a_tool")).toBeUndefined();
+						expect(session.agent.state.tools.map((tool) => tool.name)).not.toContain("ext_a_tool");
+					} finally {
+						ownerFailed = false;
+						inspection.mockRestore();
+					}
+					return;
+				}
 				if (mode !== "unchanged") settings.setRuntimeResourceProfiles([mode === "reload" ? "revoked" : "narrow"]);
 				if (mode === "reconcile")
 					await expect(session.reconcileLoadedExtensions()).rejects.toThrow(/failed reconciliation plan/);
@@ -11325,6 +11349,58 @@ describe("round 37 policy custody", () => {
 		}
 	});
 
+	it("withdraws cached project skills and prompts after overrides remove their user aliases", async ({ skip }) => {
+		const root = makeTempDir("pi-sdk-project-alias-");
+		const cwd = join(root, "project"),
+			agentDir = join(root, "agent");
+		mkdirSync(cwd);
+		mkdirSync(join(agentDir, "skills"), { recursive: true });
+		mkdirSync(join(agentDir, "prompts"), { recursive: true });
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ projectContextFiles: "on-demand" }));
+		const skill = join(agentDir, "skills", "linked-skill.md");
+		const prompt = join(agentDir, "prompts", "linked-prompt.md");
+		writeFileSync(join(cwd, "skill.md"), "---\nname: linked-skill\ndescription: Project skill\n---\n");
+		writeFileSync(join(cwd, "prompt.md"), "Project prompt.");
+		try {
+			symlinkSync(join(cwd, "skill.md"), skill);
+			symlinkSync(join(cwd, "prompt.md"), prompt);
+		} catch (error) {
+			if (["EPERM", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? ""))
+				return skip("Symlink permission denied");
+			throw error;
+		}
+		const settings = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager: settings,
+			noExtensions: true,
+			noThemes: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			additionalSkillPaths: [skill],
+			additionalPromptTemplatePaths: [prompt],
+			skillsOverride(base) {
+				unlinkSync(skill);
+				return base;
+			},
+			promptsOverride(base) {
+				unlinkSync(prompt);
+				return base;
+			},
+		});
+		try {
+			await loader.reload();
+			expect(loader.getActiveSkills().map((s) => s.description)).toEqual(["Project skill"]);
+			expect(loader.getActivePrompts().map((p) => p.content)).toEqual(["Project prompt."]);
+			settings.setProjectTrusted(false);
+			expect(loader.getActiveSkills()).toEqual([]);
+			expect(loader.getActivePrompts()).toEqual([]);
+		} finally {
+			await loader.dispose();
+		}
+	});
+
 	it("withdraws cached project context and prompt overrides immediately on untrust", async () => {
 		const root = makeTempDir("pi-sdk-r37-live-context-");
 		const cwd = join(root, "project"),
@@ -11368,6 +11444,152 @@ describe("round 37 policy custody", () => {
 			expect(loader.getActivePrompts().some((p) => p.name === "local-prompt")).toBe(false);
 		} finally {
 			await loader.dispose();
+		}
+	});
+
+	it.each(["trust", "instructions", "failure", "routed", "rollback", "refresh"])(
+		"revokes live and deferred extension prompts on %s",
+		async (mode) => {
+			const fail = mode === "failure";
+			const root = makeTempDir("pi-sdk-r38-revoke-prompt-");
+			const cwd = join(root, "project");
+			const agentDir = join(root, "agent");
+			mkdirSync(join(cwd, ".pi"), { recursive: true });
+			mkdirSync(agentDir);
+			const marker = "Project prompt before withdrawal.";
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ projectContextFiles: "on-demand" }));
+			writeFileSync(join(cwd, ".pi", "SYSTEM.md"), marker);
+			const settings = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+			const authStorage = AuthStorage.inMemory();
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir,
+				settingsManager: settings,
+				authStorage,
+				modelRegistry: ModelRegistry.inMemory(authStorage),
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+				systemOneEnabled: false,
+				executionLoopMode: "legacy_goal",
+			});
+			try {
+				const cache = session["_cache"];
+				const builder = session["_systemPromptBuilder"];
+				const revision = builder.promptRevocations;
+				expect(session.systemPrompt).toContain(marker);
+				const extensionPrompt = `${session.systemPrompt}\nExtension amendment.`;
+				session.agent.state.systemPrompt = extensionPrompt;
+				cache.refreshSettingsPrompt();
+				expect(session.systemPrompt).toBe(extensionPrompt);
+				expect(builder.promptRevocations).toBe(revision);
+				const stale = vi.fn(() => {
+					session.agent.state.systemPrompt = extensionPrompt;
+				});
+				cache.custody.request({ kind: "extension_system_prompt", reason: "pending hook", apply: stale });
+				vi.spyOn(cache, "isSystemPromptCold").mockReturnValue(false);
+				const sanction = vi.spyOn(cache.custody, "sanction");
+				if (fail)
+					vi.spyOn(builder, "rebuildSystemPrompt").mockImplementationOnce(() => {
+						throw new Error("prompt unavailable");
+					});
+				const loader = session["_resourceLoader"];
+				if (mode === "rollback") {
+					vi.spyOn(loader, "reload").mockImplementationOnce(async () => {
+						settings.setProjectTrusted(false);
+						throw new Error("reload after revocation");
+					});
+					await expect(session.reload()).rejects.toThrow("reload after revocation");
+				} else if (mode === "routed" || mode === "refresh") {
+					const original = loader.getAgentsFiles.bind(loader);
+					vi.spyOn(loader, "getAgentsFiles").mockImplementationOnce(() => {
+						settings.setProjectTrusted(false);
+						return original();
+					});
+					const runtime = session["_runtimeBuilder"] as { refreshToolRegistry(): void };
+					expect(() =>
+						mode === "routed" ? builder.buildSystemPromptForToolNames(["read"]) : runtime.refreshToolRegistry(),
+					).toThrow("Project trust changed during prompt construction");
+				} else if (mode === "instructions") settings.setProjectContextFiles("off", "global");
+				else settings.setProjectTrusted(false);
+				expect(builder.promptRevocations).toBeGreaterThan(revision);
+				expect(builder.getBaseSystemPromptOptions().customPrompt).toBeUndefined();
+				expect(session.systemPrompt).not.toContain(marker);
+				expect(session.systemPrompt).toBe(session["_baseSystemPrompt"]);
+				if (fail) expect(session.systemPrompt).toBe("");
+				else expect(session.systemPrompt).not.toBe("");
+				expect(sanction).toHaveBeenCalledWith(
+					"safety_removal",
+					mode === "instructions" ? "project instructions disabled" : "project trust revoked",
+				);
+				cache.custody.flushColdMoment("compaction");
+				expect(stale).not.toHaveBeenCalled();
+				expect(session.systemPrompt).not.toContain(marker);
+			} finally {
+				await session.disposeAndWait();
+			}
+		},
+	);
+
+	it("admits canonicalized always-trusted roots on win32 short paths while rejecting project symlinks", () => {
+		const root = "C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\d\\skills";
+		const canonRoot = "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\d\\skills";
+		const cwd = "C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\d";
+		const canonCwd = "C:\\Users\\runneradmin\\AppData\\Local\\Temp\\d";
+		const map = (p: string) => p.replace("RUNNER~1", "runneradmin").replace("\\proj-link\\", "\\skills\\");
+		const opts = {
+			resolvedCwd: cwd,
+			projectRoots: [cwd, canonCwd],
+			canonicalCwd: canonCwd,
+			canonicalProjectRoots: [canonCwd],
+			alwaysTrustedRoots: [root],
+			canonicalize: map,
+			platform: "win32" as const,
+		};
+		expect(isAlwaysTrustedInstructionRootPath(`${canonRoot}\\a\\SKILL.md`, opts)).toBe(true);
+		expect(isAlwaysTrustedInstructionRootPath(`${cwd}\\proj-link\\SKILL.md`, opts)).toBe(false);
+	});
+
+	it("does not revoke global extension prompts when disabling instructions on an untrusted project", async () => {
+		const root = makeTempDir("pi-sdk-r38-untrusted-off-");
+		const cwd = join(root, "project"),
+			agentDir = join(root, "agent");
+		mkdirSync(cwd);
+		mkdirSync(agentDir);
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ projectContextFiles: "on-demand" }));
+		const settings = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager: settings,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+		});
+		const auth = AuthStorage.inMemory();
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			settingsManager: settings,
+			resourceLoader: loader,
+			authStorage: auth,
+			modelRegistry: ModelRegistry.inMemory(auth),
+			sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+			systemOneEnabled: false,
+			executionLoopMode: "legacy_goal",
+		});
+		try {
+			const cache = session["_cache"] as { custody: { sanction: (...args: unknown[]) => void } };
+			const sanction = vi.spyOn(cache.custody, "sanction");
+			const builder = session["_systemPromptBuilder"] as { promptRevocations: number };
+			const before = builder.promptRevocations;
+			const marker = "GLOBAL-EXT-PROMPT-MARKER";
+			session.agent.state.systemPrompt = marker;
+			settings.setProjectContextFiles("off", "global");
+			expect(builder.promptRevocations).toBe(before);
+			expect(session.agent.state.systemPrompt).toBe(marker);
+			expect(sanction).not.toHaveBeenCalledWith("safety_removal", "project trust revoked");
+		} finally {
+			await session.disposeAndWait();
 		}
 	});
 });

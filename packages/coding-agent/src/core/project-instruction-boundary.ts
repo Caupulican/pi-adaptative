@@ -20,7 +20,6 @@ export const PROJECT_ROOT_MARKERS = [
 export function normalizeBoundaryPath(value: string, platform: NodeJS.Platform = process.platform): string {
 	return platform === "win32" ? value.toLowerCase() : value;
 }
-
 export function isPathWithin(
 	candidatePath: string,
 	rootPath: string,
@@ -31,7 +30,6 @@ export function isPathWithin(
 		undefined
 	);
 }
-
 export function collectProjectInstructionRoots(cwd: string): string[] {
 	const roots = new Set<string>();
 	for (const start of [cwd, canonicalizePath(cwd)]) {
@@ -47,7 +45,6 @@ export function collectProjectInstructionRoots(cwd: string): string[] {
 	}
 	return [...roots];
 }
-
 export interface ProjectInstructionBoundaryOptions {
 	cwd: string;
 	projectRoots: readonly string[];
@@ -56,7 +53,6 @@ export interface ProjectInstructionBoundaryOptions {
 	canonicalize?: (path: string) => string;
 	platform?: NodeJS.Platform;
 }
-
 export function isAlwaysTrustedInstructionRootPath(
 	candidatePath: string,
 	options: {
@@ -83,7 +79,11 @@ export function isAlwaysTrustedInstructionRootPath(
 		const canonicalRoot = canon(resolvedRoot);
 		const normResolvedRoot = normalizeBoundaryPath(resolvedRoot, platform);
 		const normRoot = normalizeBoundaryPath(canonicalRoot, platform);
-		if (!isPathWithin(candidatePath, resolvedRoot, platform)) return false;
+		if (
+			!isPathWithin(candidatePath, resolvedRoot, platform) &&
+			normalizeBoundaryPath(candidatePath, platform) !== normalizeBoundaryPath(canonicalCandidate, platform)
+		)
+			return false;
 		if (!isPathWithin(canonicalCandidate, canonicalRoot, platform)) return false;
 		// A nested checkout inside a trusted root must never inherit that root's exemption (lexically or canonically).
 		const nestedLexicalProjectRoots = [options.resolvedCwd, ...options.projectRoots].filter(

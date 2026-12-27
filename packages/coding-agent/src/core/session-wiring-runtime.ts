@@ -933,7 +933,16 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 				this._extensionRunner = runner;
 				if (this._extensionRunnerRef) this._extensionRunnerRef.current = runner;
 			},
-			getBaseSystemPrompt: () => this._baseSystemPrompt,
+			capturePromptRestore: () => {
+				const revision = this._systemPromptBuilder.promptRevocations;
+				const base = this._baseSystemPrompt,
+					live = this.agent.state.systemPrompt;
+				return () => {
+					if (revision !== this._systemPromptBuilder.promptRevocations) return;
+					this.setBaseSystemPrompt(base);
+					this.agent.state.systemPrompt = live;
+				};
+			},
 			setBaseSystemPrompt: this.setBaseSystemPrompt,
 			getCustomTools: () => this._customTools,
 			getRuntimeUpdateTool: () => (this._caps.ownsProcessSingletons ? this.runtimeUpdates.createTool() : undefined),

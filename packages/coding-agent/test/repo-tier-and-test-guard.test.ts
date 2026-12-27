@@ -128,6 +128,29 @@ describe("repo-tier two-tier approval policy", () => {
 		}
 	});
 
+	it("preserves higher-priority repo tiers when an unused glob is malformed", () => {
+		const agentDir = mkdtempSync(join(tmpdir(), "pi-tier-precedence-"));
+		try {
+			const shared = join(agentDir, "shared");
+			const restricted = join(agentDir, "restricted");
+			writeFileSync(
+				join(agentDir, "repo-tiers.json"),
+				JSON.stringify({
+					schemaVersion: 1,
+					defaultTier: "personal",
+					precedence: [],
+					overrides: [{ path: shared, tier: "shared" }],
+					rules: [{ tier: "client", matchPaths: [restricted, "[z-a]"] }],
+				}),
+			);
+			expect(resolveRepoTier({ agentDir, cwd: shared, remotes: [] })).toBe("shared");
+			expect(resolveRepoTier({ agentDir, cwd: restricted, remotes: [] })).toBe("client");
+			expect(() => resolveRepoTier({ agentDir, cwd: join(agentDir, "other"), remotes: [] })).toThrow(SyntaxError);
+		} finally {
+			rmSync(agentDir, { recursive: true, force: true });
+		}
+	});
+
 	it("returns undefined when neither repo-tiers.json nor explicit setting exists", () => {
 		const root = mkdtempSync(join(tmpdir(), "pi-no-repo-tiers-"));
 		try {
@@ -3072,7 +3095,17 @@ describe("repo-tier base-directory rules and owner grants", () => {
 it("separates shell option uncertainty from expansion argument counts", () => {
 	const arg = (raw: string) => ({ value: raw, ...tokenPosixExpansion({ kind: "arg", value: raw, raw }) });
 	const mode = (...argv: string[]) => classifyPosixShellInvocation(argv.map(arg));
-	for (const raw of ["$e", '"$@"', `"\${arr[@]}"`, `"\${e:-$@}"`, "*", "{a,b}"]) {
+	for (const raw of [
+		"$e",
+		'"$@"',
+		`"\${arr[@]}"`,
+		`"\${!prefix@}"`,
+		`"\${!arr[@]}"`,
+		`"\${!ref}"`,
+		`"\${e:-$@}"`,
+		"*",
+		"{a,b}",
+	]) {
 		expect(arg(raw).wordCountUncertain, raw).toBe(true);
 		expect(mode("bash", "-c", "--", raw, "payload"), raw).toMatchObject({
 			kind: "inline",
@@ -3086,7 +3119,17 @@ it("separates shell option uncertainty from expansion argument counts", () => {
 			scriptIndexEnd: 4,
 		});
 	}
-	for (const raw of ['"$e"', `"\${e:-"hi"}"`, '"$(echo "hi")"', `"\${#arr[@]}"`, "$'literal'", "<(echo hi)"]) {
+	for (const raw of [
+		'"$e"',
+		`"\${!}"`,
+		`"\${!prefix*}"`,
+		`"\${!arr[*]}"`,
+		`"\${e:-"hi"}"`,
+		'"$(echo "hi")"',
+		`"\${#arr[@]}"`,
+		"$'literal'",
+		"<(echo hi)",
+	]) {
 		expect(arg(raw).wordCountUncertain, raw).toBe(false);
 		const result = mode("bash", "-c", "--", raw, "payload");
 		expect(result, raw).toMatchObject({ kind: "inline", scriptIndex: 3 });

@@ -144,8 +144,7 @@ export function createRepoReleaseDelivery(
 		readonly signal?: AbortSignal;
 	},
 ): RepoReleaseDelivery | undefined {
-	const intent = options?.packageIntent;
-	const grantedIntent = intent === false || intent === undefined ? undefined : intent;
+	const grantedIntent = options?.packageIntent || undefined;
 	const publishIdentity =
 		grantedIntent?.packageName && grantedIntent.version && grantedIntent.registry
 			? { name: grantedIntent.packageName, version: grantedIntent.version, registry: grantedIntent.registry }
@@ -181,16 +180,18 @@ export function createRepoReleaseDelivery(
 		{ adapter: TrustedDeployAdapter; adapterId: string; explicitAdapterId?: string; phase: DeployBindingPhase }
 	>();
 	function resolveAdapter(target: string, adapterId?: string): TrustedDeployAdapter | undefined {
-		if (adapterId !== undefined)
-			return liveRegistry
-				? liveRegistry.find(adapterId, target)
-				: staticAdapters.find((a) => a.id === adapterId && a.targets.includes(target));
-		const matches = (liveRegistry ? liveRegistry.list() : staticAdapters).filter((a) => a.targets.includes(target));
+		if (adapterId !== undefined && liveRegistry) return liveRegistry.find(adapterId, target);
+		const matches = (liveRegistry?.list() ?? staticAdapters).filter(
+			(a) => (adapterId === undefined || a.id === adapterId) && a.targets.includes(target),
+		);
 		return matches.length === 1 ? matches[0] : undefined;
 	}
 	function clearPreparedDirectory(): void {
-		if (preparedDir) rmSync(preparedDir, { recursive: true, force: true });
+		const dir = preparedDir;
 		preparedDir = undefined;
+		try {
+			if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+		} catch {}
 	}
 
 	function assertPackageIdentity(name: string, version: string): void {
@@ -202,6 +203,7 @@ export function createRepoReleaseDelivery(
 	async function prepare(): Promise<PreparedPackageArtifact> {
 		if (!publishIdentity) throw new Error("package_identity_unavailable");
 		if (prepared) return prepared;
+		if (preparedDir) throw new Error("package_preparation_in_progress");
 		assertPackageIdentity(publishIdentity.name, publishIdentity.version);
 		const npm = getNpmCommand();
 		const directory = mkdtempSync(join(tmpdir(), "pi-publish-"));
@@ -215,16 +217,17 @@ export function createRepoReleaseDelivery(
 			);
 			const filename = packedTarballName(packed);
 			if (!filename) throw new Error("package_artifact_unavailable");
-			const tarball = join(directory, filename);
-			const bytes = readFileSync(tarball);
-			const identity = artifactIdentity(bytes);
 			prepared = {
 				id: `${publishIdentity.name}@${publishIdentity.version}`,
 				packageName: publishIdentity.name,
 				version: publishIdentity.version,
 				...(publicRegistry ? { registry: publicRegistry } : {}),
-				integrity: identity.integrity,
-				shasum: identity.shasum,
+				...artifactIdentity(readFileSync(join(directory, filename))),
+				discard() {
+					if (preparedDir !== directory) return;
+					prepared = undefined;
+					clearPreparedDirectory();
+				},
 			};
 			return prepared;
 		} catch (error) {
@@ -238,30 +241,22 @@ export function createRepoReleaseDelivery(
 			? {
 					preparePublish: prepare,
 					async publish() {
+						const artifact = await prepare();
+						if (!preparedDir) throw new Error("package_artifact_unavailable");
 						let published = false;
 						try {
-							const artifact = await prepare();
 							assertPackageIdentity(artifact.packageName, artifact.version);
-							if (!preparedDir) throw new Error("package_artifact_unavailable");
 							const packedName = findPackedTarball(preparedDir);
 							if (!packedName) throw new Error("package_artifact_unavailable");
-							const bytes = readFileSync(join(preparedDir, packedName));
-							const identity = artifactIdentity(bytes);
+							const tarball = join(preparedDir, packedName);
+							const identity = artifactIdentity(readFileSync(tarball));
 							if (identity.integrity !== artifact.integrity || identity.shasum !== artifact.shasum) {
 								throw new Error("package_artifact_mismatch");
 							}
-							await runRegistry(
-								["publish", join(preparedDir, packedName), "--ignore-scripts"],
-								publishIdentity.registry,
-							);
+							await runRegistry(["publish", tarball, "--ignore-scripts"], publishIdentity.registry);
 							published = true;
-							return {
-								id: artifact.id,
-								integrity: artifact.integrity,
-								packageName: artifact.packageName,
-								version: artifact.version,
-								registry: publicRegistry ?? "",
-							};
+							const { id, integrity, packageName, version } = artifact;
+							return { id, integrity, packageName, version, registry: publicRegistry ?? "" };
 						} finally {
 							clearPreparedDirectory();
 							if (!published) prepared = undefined;

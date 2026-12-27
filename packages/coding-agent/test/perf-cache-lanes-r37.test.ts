@@ -130,8 +130,15 @@ describe("CacheCustody conversation isolation", () => {
 		});
 		expect(target.classification).toBe("sanctioned");
 
+		custody.sanction("gc", "pending pack", { conversation: "conv-a", lane: "other" });
 		custody.evictConversation("conv-a");
-		expect(custody.admitReasoning("conv-a", "main", "low", "low", () => false)).toBe("low");
+		expect(custody.admitReasoning("conv-a", "main", "high", "low", () => false)).toBe("low");
+		expect(custody.classify({ conversation: "conv-a", lane: "main", prefixIntact: "unknown" }).classification).toBe(
+			"first",
+		);
+		expect(custody.classify({ conversation: "conv-a", lane: "other", prefixIntact: false }).classification).toBe(
+			"unsanctioned",
+		);
 		expect(custody.admitReasoning("conv-b", "main", "medium", "high", () => false)).toBe("low");
 	});
 });

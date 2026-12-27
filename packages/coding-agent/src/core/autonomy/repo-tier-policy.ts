@@ -13,6 +13,7 @@ import {
 	safeRealpathSync,
 } from "../../kernel/path-scope.ts";
 import type { SessionManager } from "../../kernel/session/session-manager.ts";
+import { fileVersionKey } from "../../kernel/storage/bounded-file.ts";
 import { argvExecutions, parseGitInlineAlias } from "../../kernel/tool-contracts/read-only-shell-policy.ts";
 import {
 	parseShellCompound,
@@ -94,14 +95,14 @@ import { createLocalTestExecutionChecker } from "./test-execution-guard.ts";
 export type { RepoTier, RepoTierOverride, RepoTierRule, RepoTiersManifest };
 
 const REPO_TIERS = new Set<RepoTier>(["personal", "shared", "client"]);
+const DEFAULT_PRECEDENCE = ["overrides", "client", "shared", "personal", "defaultTier"] as const;
 export const isRepoTier = (v: unknown): v is RepoTier => typeof v === "string" && REPO_TIERS.has(v as RepoTier);
-const fileStatSig = (s: { mtimeMs: number; ctimeMs: number; size: number; ino: number }) =>
-	`${s.mtimeMs}\0${s.ctimeMs}\0${s.size}\0${s.ino}`;
 type CachedManifest = {
 	path: string;
 	sig: string;
 	manifest?: RepoTiersManifest;
-	compiled: Array<{ tier: RepoTier; paths: RegExp[]; remotes: RegExp[] }>;
+	paths: Map<string, RegExp>;
+	remotes: Map<string, RegExp>;
 };
 let cachedManifest: CachedManifest | undefined;
 function expandRepoPatternPath(pattern: string): string {
@@ -109,7 +110,11 @@ function expandRepoPatternPath(pattern: string): string {
 	if (t === "~") return normalizeSlashes(homedir());
 	return normalizeSlashes(t.startsWith("~/") || t.startsWith("~\\") ? nodePath.join(homedir(), t.slice(2)) : t);
 }
-function compilePatternRegex(pattern: string, isPath: boolean): RegExp {
+// Compile on first use so an invalid lower-priority glob cannot discard a matching override.
+function patternRegex(cache: CachedManifest, pattern: string, isPath: boolean): RegExp {
+	const patterns = isPath ? cache.paths : cache.remotes;
+	const hit = patterns.get(pattern);
+	if (hit) return hit;
 	let normalized = isPath ? expandRepoPatternPath(pattern) : pattern.trim();
 	const coversBase = normalized.endsWith("/**");
 	if (coversBase) normalized = normalized.slice(0, -3);
@@ -128,12 +133,9 @@ function compilePatternRegex(pattern: string, isPath: boolean): RegExp {
 			i = end;
 		} else regex += ch.replace(/[.+^${}()|\\]/g, "\\$&");
 	}
-	return new RegExp(`${regex}${coversBase ? "(?:/.*)?$" : "$"}`, "i");
-}
-function pathPrefixMatches(basePath: string, candidatePath: string): boolean {
-	const exp = expandRepoPatternPath(basePath).replace(/\/+$/, "").toLowerCase();
-	const norm = normalizeSlashes(candidatePath).replace(/\/+$/, "").toLowerCase();
-	return norm === exp || norm.startsWith(`${exp}/`);
+	const compiled = new RegExp(`${regex}${coversBase ? "(?:/.*)?$" : "$"}`, "i");
+	patterns.set(pattern, compiled);
+	return compiled;
 }
 function isValidManifest(raw: unknown): raw is RepoTiersManifest {
 	if (!raw || typeof raw !== "object") return false;
@@ -143,16 +145,11 @@ function isValidManifest(raw: unknown): raw is RepoTiersManifest {
 function loadCachedManifest(agentDir: string) {
 	const filePath = configFile(agentDir, REPO_TIERS_FILE_NAME);
 	try {
-		const sig = fileStatSig(statSync(filePath));
+		const sig = fileVersionKey(statSync(filePath));
 		if (cachedManifest?.path === filePath && cachedManifest.sig === sig) return cachedManifest;
 		const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"));
 		const manifest = isValidManifest(parsed) ? parsed : undefined;
-		const compiled = (manifest?.rules ?? []).map((r) => ({
-			tier: r.tier,
-			paths: (r.matchPaths ?? []).map((p) => compilePatternRegex(p, true)),
-			remotes: (r.matchRemotes ?? []).map((p) => compilePatternRegex(p, false)),
-		}));
-		cachedManifest = { path: filePath, sig, manifest, compiled };
+		cachedManifest = { path: filePath, sig, manifest, paths: new Map(), remotes: new Map() };
 		return cachedManifest;
 	} catch {
 		cachedManifest = undefined;
@@ -195,7 +192,7 @@ export function readGitRemoteUrls(cwd: string): string[] {
 	for (const dir of common && common !== gitDir ? [gitDir, common] : [gitDir]) {
 		const cfg = nodePath.join(dir, "config");
 		try {
-			sig += `${cfg}\0${fileStatSig(statSync(cfg))}\n`;
+			sig += `${cfg}\0${fileVersionKey(statSync(cfg))}\n`;
 			cfgs.push([cfg, true]);
 		} catch {
 			sig += `${cfg}\0missing\n`;
@@ -235,30 +232,31 @@ export function resolveRepoTier(input: {
 	if (input.explicitTier) return input.explicitTier;
 	const loaded = loadCachedManifest(input.agentDir);
 	if (!loaded?.manifest) return undefined;
-	const { manifest, compiled } = loaded;
+	const { manifest } = loaded;
 	const resolvedCwd = nodePath.resolve(input.cwd);
 	const normCwd = normalizeSlashes(resolvedCwd);
 	const remotes = input.remotes ?? readGitRemoteUrls(resolvedCwd);
-	const order =
-		manifest.precedence.length > 0
-			? manifest.precedence
-			: ["overrides", "client", "shared", "personal", "defaultTier"];
+	const order = manifest.precedence.length > 0 ? manifest.precedence : DEFAULT_PRECEDENCE;
 	for (const slot of order) {
 		if (slot === "overrides") {
+			const norm = normCwd.replace(/\/+$/, "").toLowerCase();
 			let bestMatch: { tier: RepoTier; length: number } | undefined;
 			for (const override of manifest.overrides) {
-				if (!pathPrefixMatches(override.path, resolvedCwd)) continue;
-				const len = expandRepoPatternPath(override.path).length;
+				const expanded = expandRepoPatternPath(override.path);
+				const prefix = expanded.replace(/\/+$/, "").toLowerCase();
+				if (norm !== prefix && !norm.startsWith(`${prefix}/`)) continue;
+				const len = expanded.length;
 				if (!bestMatch || len > bestMatch.length) bestMatch = { tier: override.tier, length: len };
 			}
 			if (bestMatch) return bestMatch.tier;
 			continue;
 		}
 		if (slot === "defaultTier") return manifest.defaultTier;
-		for (const rule of compiled)
+		for (const rule of manifest.rules)
 			if (
 				rule.tier === slot &&
-				(rule.paths.some((re) => re.test(normCwd)) || rule.remotes.some((re) => remotes.some((r) => re.test(r))))
+				(rule.matchPaths?.some((p) => patternRegex(loaded, p, true).test(normCwd)) ||
+					rule.matchRemotes?.some((p) => remotes.some((r) => patternRegex(loaded, p, false).test(r))))
 			)
 				return slot;
 	}

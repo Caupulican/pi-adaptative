@@ -85,8 +85,7 @@ import {
 import type { Extension, ExtensionFactory, ExtensionRuntime, LoadExtensionsResult } from "./extensions/types.ts";
 import { DefaultPackageManager, type ResolvedResource } from "./package-manager.ts";
 import { collectProjectInstructionRoots, isProjectInstructionDenied } from "./project-instruction-boundary.ts";
-import type { PromptTemplate } from "./prompt-templates.ts";
-import { loadPromptTemplates } from "./prompt-templates.ts";
+import { loadPromptTemplates, type PromptTemplate } from "./prompt-templates.ts";
 import type {
 	PackageSource,
 	ResourceProfileFilterSettings,
@@ -304,20 +303,15 @@ export interface DefaultResourceLoaderOptions {
 	appendSystemPrompt?: string[];
 	extensionsOverride?: (base: LoadExtensionsResult) => LoadExtensionsResult;
 	skillsOverride?: (base: LoadSkillsResult) => LoadSkillsResult;
-	promptsOverride?: (base: { prompts: PromptTemplate[]; diagnostics: ResourceDiagnostic[] }) => {
-		prompts: PromptTemplate[];
-		diagnostics: ResourceDiagnostic[];
-	};
-	themesOverride?: (base: { themes: Theme[]; diagnostics: ResourceDiagnostic[] }) => {
-		themes: Theme[];
-		diagnostics: ResourceDiagnostic[];
-	};
-	agentsFilesOverride?: (base: { agentsFiles: Array<{ path: string; content?: string }> }) => {
-		agentsFiles: Array<{ path: string; content?: string }>;
-	};
+	promptsOverride?: ResourceOverride<"getPrompts">;
+	themesOverride?: ResourceOverride<"getThemes">;
+	agentsFilesOverride?: ResourceOverride<"getAgentsFiles">;
 	systemPromptOverride?: (base: string | undefined) => string | undefined;
 	appendSystemPromptOverride?: (base: string[]) => string[];
 }
+type ResourceOverride<K extends "getPrompts" | "getThemes" | "getAgentsFiles"> = (
+	base: ReturnType<ResourceLoader[K]>,
+) => ReturnType<ResourceLoader[K]>;
 export class DefaultResourceLoader implements ResourceLoader {
 	private cwd: string;
 	private agentDir: string;
@@ -418,12 +412,13 @@ export class DefaultResourceLoader implements ResourceLoader {
 	getSkills(): LoadSkillsResult {
 		return { skills: this.skills, diagnostics: this.skillDiagnostics };
 	}
-	private getActive<T extends { filePath: string; sourceInfo?: SourceInfo }>(k: "skills" | "prompts", list: T[]): T[] {
-		return this.filterByProfile(
-			list.filter((x) => this.isInstructionPathAdmitted(x.filePath, x.sourceInfo?.scope)),
-			k,
-			(x) => x.filePath,
-		);
+	private readonly instructionTargets = new WeakMap<Skill | PromptTemplate, string>();
+	private getActive<T extends Skill | PromptTemplate>(k: "skills" | "prompts", list: T[]): T[] {
+		return this.filterByProfile(list, k, (item) => {
+			if (!this.isInstructionPathAdmitted(item.filePath, item.sourceInfo?.scope)) return undefined;
+			const target = this.instructionTargets.get(item);
+			return target && !this.isInstructionPathAdmitted(target) ? undefined : item.filePath;
+		});
 	}
 	getActiveSkills(): Skill[] {
 		return this.getActive("skills", this.skills);
@@ -1384,6 +1379,21 @@ export class DefaultResourceLoader implements ResourceLoader {
 			};
 		});
 	}
+	private instructionProjector<T extends Skill | PromptTemplate>(
+		loaded: T[],
+		extra: Map<string, SourceInfo>,
+		meta?: Map<string, PathMetadata>,
+	) {
+		// Bind cached bytes to their original targets before overrides can retarget aliases.
+		const targets = new Map(loaded.map(({ filePath }) => [filePath, canonicalizePath(filePath)]));
+		return (item: T) => {
+			const { filePath } = item;
+			const result = { ...item, sourceInfo: this.resolveSource(filePath, extra, meta, item.sourceInfo) };
+			const target = targets.get(filePath);
+			if (target && target !== filePath) this.instructionTargets.set(result, target);
+			return result;
+		};
+	}
 	private updateSkillsFromPaths(
 		skillPaths: string[],
 		metadataByPath?: Map<string, PathMetadata>,
@@ -1406,44 +1416,31 @@ export class DefaultResourceLoader implements ResourceLoader {
 				return false;
 			},
 		});
+		const project = this.instructionProjector(skillsResult.skills, this.extensionSkillSourceInfos, metadataByPath);
 		const resolvedSkills = this.skillsOverride ? this.skillsOverride(skillsResult) : skillsResult;
 		this.skills = resolvedSkills.skills
 			.filter((skill) => this.isInstructionPathAdmitted(skill.filePath, skill.sourceInfo?.scope))
-			.map((s) => ({
-				...s,
-				sourceInfo: this.resolveSource(s.filePath, this.extensionSkillSourceInfos, metadataByPath, s.sourceInfo),
-			}));
+			.map(project);
 		this.skillDiagnostics = resolvedSkills.diagnostics;
 	}
 	private updatePromptsFromPaths(promptPaths: string[], metadataByPath?: Map<string, PathMetadata>): void {
-		const admittedPromptPaths = promptPaths.filter((path) =>
-			this.isInstructionPathAdmitted(path, metadataByPath?.get(path)?.scope),
-		);
-		let promptsResult: { prompts: PromptTemplate[]; diagnostics: ResourceDiagnostic[] };
-		if (this.noPromptTemplates && admittedPromptPaths.length === 0) {
-			promptsResult = { prompts: [], diagnostics: [] };
-		} else {
-			const allPrompts = loadPromptTemplates({
-				cwd: this.cwd,
-				agentDir: this.agentDir,
-				promptPaths: admittedPromptPaths,
-				includeDefaults: false,
-				// Profile UAC and instruction boundary: denied prompt templates are never read from disk.
-				isPathAllowed: (path) => {
-					const meta = metadataByPath?.get(path);
-					return this.allowResource("prompts", path, meta) && this.isInstructionPathAdmitted(path, meta?.scope);
-				},
-			});
-			const winners = new Map<string, PromptTemplate>();
-			const diagnostics: ResourceDiagnostic[] = [];
-			for (const prompt of allPrompts) admitNamedResource("prompt", winners, prompt, diagnostics);
-			promptsResult = { prompts: [...winners.values()], diagnostics };
-		}
+		const allPrompts = loadPromptTemplates({
+			cwd: this.cwd,
+			agentDir: this.agentDir,
+			promptPaths: this.filterInstructionPaths(promptPaths, metadataByPath),
+			includeDefaults: false,
+			isPathAllowed: (path) => {
+				const meta = metadataByPath?.get(path);
+				return this.allowResource("prompts", path, meta) && this.isInstructionPathAdmitted(path, meta?.scope);
+			},
+		});
+		const winners = new Map<string, PromptTemplate>();
+		const diagnostics: ResourceDiagnostic[] = [];
+		for (const prompt of allPrompts) admitNamedResource("prompt", winners, prompt, diagnostics);
+		const promptsResult = { prompts: [...winners.values()], diagnostics };
+		const project = this.instructionProjector(promptsResult.prompts, this.extensionPromptSourceInfos, metadataByPath);
 		const resolvedPrompts = this.promptsOverride ? this.promptsOverride(promptsResult) : promptsResult;
-		this.prompts = resolvedPrompts.prompts.map((p) => ({
-			...p,
-			sourceInfo: this.resolveSource(p.filePath, this.extensionPromptSourceInfos, metadataByPath, p.sourceInfo),
-		}));
+		this.prompts = resolvedPrompts.prompts.map(project);
 		this.promptDiagnostics = resolvedPrompts.diagnostics;
 	}
 	private updateThemesFromPaths(themePaths: string[], metadataByPath?: Map<string, PathMetadata>): void {

@@ -129,7 +129,8 @@ function findPosixDelimClose(src: string, open: number): number {
 	return -1;
 }
 function paramBodyMayChangeWordCount(body: string): boolean {
-	if (/^#(?:[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?|[@*])$/u.test(body)) return false;
+	if (/^!(?:[A-Za-z_]\w*(?:\*|\[\*\]))?$/u.test(body) || /^#(?:[A-Za-z_]\w*(?:\[[^\]]*\])?|[@*])$/u.test(body))
+		return false;
 	return /^(?:@|!|[A-Za-z_][A-Za-z0-9_]*\[@\])|\$(?:@|\{(?:@|!|[A-Za-z_][A-Za-z0-9_]*\[@\]))/u.test(body);
 }
 /** Expansion and word-count uncertainty are separate because quoted scalars occupy one argument. */

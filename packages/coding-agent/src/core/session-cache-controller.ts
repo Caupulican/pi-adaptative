@@ -80,9 +80,10 @@ export interface SessionCacheControllerDeps {
 	prepareLiveReload?(): Promise<void>;
 	liveExtensionChange?(path: string | undefined, action: "unload" | "load" | "reconcile"): Promise<void>;
 	isProjectTrusted?(): boolean;
+	areProjectInstructionsEnabled?(): boolean;
 	advancePromptDate(): boolean;
 	drainDeferredSkills?(reason: string): readonly string[];
-	refreshBaseSystemPrompt(): boolean;
+	refreshBaseSystemPrompt(revoke?: boolean): boolean;
 	resetSanitizerPrefixHorizon(): void;
 	previewWorkerModel(role?: "explorer" | "implementer"): Model<Api> | undefined;
 	findModel?(provider: string, modelId: string): Model<Api> | undefined;
@@ -115,15 +116,13 @@ export class SessionCacheController {
 	readonly liveReload: LiveReloadCustody;
 	lastSentRequest: LastSentRequest | undefined;
 	private lastProjectTrusted: boolean | undefined;
+	private instructionsEnabled: boolean | undefined;
 
 	constructor(deps: SessionCacheControllerDeps) {
 		this.deps = deps;
 		this.lastProjectTrusted = deps.isProjectTrusted?.();
-		this.guard = new CacheLaneGuard({
-			getSessionId: () => this.deps.getSessionId(),
-			getCwd: () => this.deps.getCwd(),
-			getDecisionLedger: () => this.deps.getDecisionLedger(),
-		});
+		this.instructionsEnabled = deps.areProjectInstructionsEnabled?.();
+		this.guard = new CacheLaneGuard(deps);
 		this.custody = this.guard.custody;
 		this.knowledge = this.guard.knowledge;
 		this.liveReload = new LiveReloadCustody(
@@ -142,32 +141,31 @@ export class SessionCacheController {
 
 	refreshSettingsPrompt(options?: { mandatory?: boolean; reason?: string }): void {
 		const trusted = this.deps.isProjectTrusted?.();
-		const revoked = this.lastProjectTrusted === true && trusted === false;
+		const enabled = this.deps.areProjectInstructionsEnabled?.();
+		const trustRevoked = this.lastProjectTrusted === true && trusted === false;
+		const disabled = this.instructionsEnabled === true && enabled === false && this.lastProjectTrusted !== false;
+		const revoked = Boolean(options?.mandatory || disabled || trustRevoked);
+		this.instructionsEnabled = enabled;
 		if (trusted !== undefined) this.lastProjectTrusted = trusted;
-		const opts =
-			options?.mandatory || revoked
-				? { mandatory: true, sanctionKind: "safety_removal", reason: options?.reason ?? "project trust revoked" }
-				: undefined;
-		this.requestPromptRefresh("settings-prompt", undefined, opts);
+		if (revoked) this.custody.withdraw("extension_system_prompt");
+		const reason =
+			options?.reason ?? (disabled && !trustRevoked ? "project instructions disabled" : "project trust revoked");
+		this.liveReload.requestPromptChange(
+			"settings-prompt",
+			() => this.refreshPrompt(revoked),
+			revoked ? { mandatory: true, sanctionKind: "safety_removal", reason } : undefined,
+		);
 	}
 
 	refreshLiveSkills(refresh: () => void): void {
-		this.requestPromptRefresh("skills", refresh);
+		this.liveReload.requestPromptChange("skills", () => {
+			refresh();
+			return this.refreshPrompt();
+		});
 	}
 
-	private requestPromptRefresh(
-		kind: string,
-		refresh?: () => void,
-		options?: Parameters<LiveReloadCustody["requestPromptChange"]>[2],
-	): void {
-		this.liveReload.requestPromptChange(
-			kind,
-			() => {
-				refresh?.();
-				return this.deps.refreshBaseSystemPrompt() && !this.isSystemPromptCold();
-			},
-			options,
-		);
+	private refreshPrompt(revoke = false): boolean {
+		return this.deps.refreshBaseSystemPrompt(revoke) && !this.isSystemPromptCold();
 	}
 
 	recordLastSentRequest({

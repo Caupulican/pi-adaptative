@@ -485,13 +485,14 @@ export abstract class SessionWiringCore {
 			isLiveReloadCompacting: () => this._compaction.isRunning() || this._treeNavigator.isRunning(),
 			getLiveReloadGeneration: () => this._branchGeneration,
 			isProjectTrusted: () => this.settingsManager.isProjectTrusted(),
+			areProjectInstructionsEnabled: () => this.settingsManager.areProjectInstructionsEnabled(),
 			prepareLiveReload: () => this._compaction.cancelIdlePreparationAndWait(),
 			liveExtensionChange: async (path, action) => {
 				if (action === "reconcile") return this._runtimeBuilder.reconcileLoadedExtensions();
 				if (path && action === "unload") return this._runtimeBuilder.unloadExtensionLive(path);
 				if (path) return this._runtimeBuilder.loadExtensionLive(path);
 			},
-			refreshBaseSystemPrompt: () => this._refreshBaseSystemPrompt(),
+			refreshBaseSystemPrompt: (revoke) => this._refreshBaseSystemPrompt(revoke),
 			resetSanitizerPrefixHorizon: () => this.agent.resetSanitizerPrefixHorizon(),
 			previewWorkerModel: (role) => this._backgroundLanes.previewWorkerModel(role),
 			findModel: (provider, modelId) => this._modelRegistry.find(provider, modelId),
@@ -1137,7 +1138,7 @@ export abstract class SessionWiringCore {
 	protected _setModelImpl(_m: Model<Api>, _o: ModelSelectionOptions, _a?: () => void): Promise<void> {
 		return Promise.resolve();
 	}
-	protected _refreshBaseSystemPrompt(): boolean {
+	protected _refreshBaseSystemPrompt(_revoke?: boolean): boolean {
 		return false;
 	}
 	protected _reloadWithAuthority(_o?: unknown): Promise<void> {

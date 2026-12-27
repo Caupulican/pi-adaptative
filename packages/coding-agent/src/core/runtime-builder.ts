@@ -336,8 +336,7 @@ interface ReloadRuntimeSnapshot {
 	toolPromptSnippets: Map<string, string>;
 	toolPromptGuidelines: Map<string, string[]>;
 	agentTools: AgentTool[];
-	agentSystemPrompt: string;
-	baseSystemPrompt: string;
+	restorePrompt(): void;
 }
 export interface RuntimeBuilderDeps
 	extends Required<Pick<GoalCompletionSources, "getVerificationTracker" | "getBackgroundToolTasks">> {
@@ -374,7 +373,7 @@ export interface RuntimeBuilderDeps
 	/** Store the extension runner AND update the Agent's mutable `_extensionRunnerRef.current` (both together). */
 	setExtensionRunner(runner: ExtensionRunner): void;
 	/** Base (extension-free) system prompt; captured/restored by the reload snapshot. */
-	getBaseSystemPrompt(): string;
+	capturePromptRestore(): () => void;
 	setBaseSystemPrompt(prompt: string): void;
 	/** SDK-provided plain tools, synthesized into the registry alongside built-ins. */
 	getCustomTools(): ToolDefinition[];
@@ -1085,8 +1084,7 @@ export class RuntimeBuilder {
 			cap: this._capabilityOmissions,
 			access: new Map(this._accessOmissions),
 			tools: agent.state.tools,
-			sysPrompt: agent.state.systemPrompt,
-			baseSysPrompt: this.deps.getBaseSystemPrompt(),
+			restorePrompt: this.deps.capturePromptRestore(),
 			requested: this.deps.getRequestedActiveToolNames(),
 		};
 		let preDeniedOwners = new Set<object>();
@@ -1279,8 +1277,7 @@ export class RuntimeBuilder {
 			this._accessOmissions.clear();
 			for (const [k, v] of prev.access) this._accessOmissions.set(k, v);
 			agent.state.tools = prev.tools;
-			agent.state.systemPrompt = prev.sysPrompt;
-			this.deps.setBaseSystemPrompt(prev.baseSysPrompt);
+			prev.restorePrompt();
 			this.deps.setRequestedActiveToolNames(prev.requested);
 			this.deps.setUnboundToolGrantWarnings([...prev.warnings]);
 			const postFilter = profileFilter.deriveToolProfileFilter();
@@ -1342,8 +1339,7 @@ export class RuntimeBuilder {
 			toolPromptSnippets: this._toolPromptSnippets,
 			toolPromptGuidelines: this._toolPromptGuidelines,
 			agentTools: agent.state.tools,
-			agentSystemPrompt: agent.state.systemPrompt,
-			baseSystemPrompt: this.deps.getBaseSystemPrompt(),
+			restorePrompt: this.deps.capturePromptRestore(),
 		};
 	}
 	private _restoreReloadRuntimeSnapshot(
@@ -1376,19 +1372,18 @@ export class RuntimeBuilder {
 		agent.state.model = snapshot.model;
 		agent.state.thinkingLevel = snapshot.thinkingLevel;
 		agent.state.tools = snapshot.agentTools;
-		agent.state.systemPrompt = snapshot.agentSystemPrompt;
-		this.deps.setBaseSystemPrompt(snapshot.baseSystemPrompt);
+		snapshot.restorePrompt();
 		this.deps.getSessionManager().branch(snapshot.sessionLeafId);
 		this.deps.extensionBinding().applyExtensionBindings(snapshot.extensionRunner);
 		const profileFilter = this.deps.profileFilter();
 		const derivedFilter = profileFilter.deriveToolProfileFilter();
 		const filterChanged = !profileFilter.areToolProfileFiltersEqual(restoredFilter, derivedFilter);
-		const ownerCheck = snapshot.extensionRunner.inspectDeniedExtensionOwners();
-		if (filterChanged || ownerCheck.denied.size > 0 || ownerCheck.hasError || this._toolSurfaceNeedsRebuild) {
+		const { denied, hasError, error } = snapshot.extensionRunner.inspectDeniedExtensionOwners();
+		if (filterChanged || denied.size > 0 || hasError || this._toolSurfaceNeedsRebuild) {
 			if (filterChanged) this.deps.setToolProfileFilter(derivedFilter);
 			this._toolSurfaceNeedsRebuild = true;
-			this._pruneToolSurface(snapshot.toolDefinitions, ownerCheck.denied, options?.assertCurrent);
-			if (ownerCheck.hasError) throw ownerCheck.error;
+			this._pruneToolSurface(snapshot.toolDefinitions, denied, options?.assertCurrent, !hasError);
+			if (hasError) throw error;
 			this.refreshToolRegistry({
 				activeToolNames: snapshot.requestedActiveToolNames,
 				assertCurrent: options?.assertCurrent ?? (() => {}),

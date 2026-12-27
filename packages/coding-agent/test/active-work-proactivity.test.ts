@@ -3227,6 +3227,7 @@ describe("Active-work empirical proactivity", () => {
 				}
 				const interleaveAgentDir = join(root, "interleave-agent");
 				const interleaveMgr = SessionManager.inMemory(ownerSessionStorageRoots(root), root);
+				const evictedConversations: string[] = [];
 				const createSeededPipeline = (
 					agentDir: string,
 					manager: SessionManager,
@@ -3240,6 +3241,7 @@ describe("Active-work empirical proactivity", () => {
 						lease.release();
 					}
 					return new ContextPipeline({
+						evictCustodyConversation: (key) => evictedConversations.push(key),
 						getTurnIndex: () => 2,
 						getSessionManager: () => manager,
 						getSettingsManager: () => SettingsManager.inMemory({}),
@@ -3577,6 +3579,11 @@ describe("Active-work empirical proactivity", () => {
 					} finally {
 						controlCoordinator.dispose();
 					}
+					expect(evictedConversations).toEqual(
+						["w1", "w_retire"].map((id) => `${interleaveMgr.getSessionId()}/worker:${id}`),
+					);
+					activePipeline.clearWorkerContextPolicyLanes();
+					expect(evictedConversations).toHaveLength(2);
 					expect(activePipeline.peekPathAliasTable("worker:w1").entries).toEqual([]);
 					expect(activePipeline.peekPathAliasTable("worker:w_retire").entries).toEqual([]);
 					expect(staleWorkerSync.isTableCurrent?.()).toBe(false);

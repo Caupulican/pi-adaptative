@@ -5,6 +5,7 @@ import { RULE_CONFLICT_NOTE } from "../../kernel/goal-policy-contracts.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import {
 	FileSnapshotChangedError,
+	fileVersionKey,
 	openContainedFileSync,
 	readFileDescriptorBoundedSync,
 } from "../../kernel/storage/bounded-file.ts";
@@ -93,8 +94,6 @@ function scanRuleFile(
 		return "unavailable";
 	}
 }
-const statSig = (s: { mtimeMs: number; ctimeMs: number; size: number; ino: number }) =>
-	`${s.mtimeMs}\0${s.ctimeMs}\0${s.size}\0${s.ino}`;
 type ScopedRuleCache = Map<string, { sig: string; source?: TrustedRuleSource }>;
 const sameSources = (a: readonly TrustedRuleSource[], b: readonly TrustedRuleSource[]) =>
 	a.length === b.length && a.every((s, i) => s.path === b[i]!.path && s.content === b[i]!.content);
@@ -136,7 +135,7 @@ function loadScopedProjectRuleSources(
 				const st = lstatSync(filePath);
 				if (st.isFile() && !st.isSymbolicLink()) {
 					const hit = cache.get(filePath);
-					if (hit?.sig === `${realRulesDir}\0${statSig(st)}`) {
+					if (hit?.sig === `${realRulesDir}\0${fileVersionKey(st)}`) {
 						if (hit.source) out.push(hit.source);
 						continue;
 					}
@@ -156,7 +155,7 @@ function loadScopedProjectRuleSources(
 					cleaned !== undefined && scanContextFileThreats(cleaned, "strict").length === 0
 						? { path: filePath, content: cleaned }
 						: undefined;
-				cache.set(filePath, { sig: `${realRulesDir}\0${statSig(read.before)}`, source });
+				cache.set(filePath, { sig: `${realRulesDir}\0${fileVersionKey(read.before)}`, source });
 				if (source) out.push(source);
 			} catch (error) {
 				cache.delete(filePath);

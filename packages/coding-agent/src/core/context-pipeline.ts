@@ -310,9 +310,8 @@ export class ContextPipeline {
 		this._pathAliasRuntime?.evictConversation(conversationKey);
 		const sid =
 			this._workerContextPolicyLanes.get(conversationKey)?.sessionId ?? this.deps.getSessionManager().getSessionId();
-		this.deps.evictCustodyConversation?.(
-			conversationKey.includes("/") ? conversationKey : `${sid}/${conversationKey}`,
-		);
+		this._workerContextPolicyLanes.delete(conversationKey);
+		this.deps.evictCustodyConversation?.(`${sid}/${conversationKey}`);
 	}
 
 	/** Session-scoped, filesystem-backed artifact store for first-capture-then-bound tool output (grep/find/run_toolkit_script -- see tool-output-artifacts.md). Lazily created and cached so every tool construction in this session shares one store instance. `packToolOutput()` registers a reference (the packing tool call's id) at pack time and fails closed, so packed artifacts are never prematurely collected. `releaseGcPackedArtifactReferences()` (called from `applyContextGc()`) hands that reference to the retained context original that still cites the artifact once context-gc packs the result out of live context (or releases it when no original is kept), and opportunistically reclaims now-unreferenced artifacts via `cleanup()`. Cross-session retention is enforced when either payload store is first used. Active sessions hold PID-marked leases; inactive stores are pruned by age, count, and bytes. A forked session inherits branch records (background tool task terminals) whose artifacts live in its ancestors' stores, so lookups read through to each ancestor session's artifacts directory, nearest first, on confirmed absence; every mutation stays on this session's store. The first lookup that reaches the ancestors leases their runs until disposal, the same first-use protection this session's own run gets; an ancestor's lease failure surfaces on that inherited lookup, never on this session's own writes. */
@@ -420,10 +419,7 @@ export class ContextPipeline {
 
 	/** The session is disposed: no worker conversation plans again, so their context-policy lanes go. */
 	clearWorkerContextPolicyLanes(): void {
-		for (const conversation of this._workerContextPolicyLanes.keys()) {
-			this.evictPathAliasConversation(conversation);
-		}
-		this._workerContextPolicyLanes.clear();
+		for (const conversation of this._workerContextPolicyLanes.keys()) this.evictPathAliasConversation(conversation);
 	}
 
 	/** Build a speculative provider-request projection. Publishing is a separate accepted-plan step. */

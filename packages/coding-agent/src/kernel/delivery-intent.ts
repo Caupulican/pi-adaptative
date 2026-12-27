@@ -170,7 +170,9 @@ export function validateExactTagPushTarget(target: {
 	return undefined;
 }
 const SCHEME_URL_PREFIX_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
-const SCHEME_URL_TOKEN_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s'"`<>]+/g;
+// Try a scheme only at the first letter of each run, even after leading digits or punctuation.
+const SCHEME_START = /(?=[a-zA-Z])(?<![a-zA-Z][0-9+.-]*)[a-zA-Z0-9+.-]+:\/\//;
+const SCHEME_URL_TOKEN_RE = new RegExp(SCHEME_START.source + /[^\s'"`<>]+/.source, "g");
 const SCHEME_REL_SENSITIVE_TOKEN_RE =
 	/(^|[^\w/:\\])(\/\/(?:[^\s/?#'"`<>\\@]+@[^\s'"`<>]+|[^\s/?#'"`<>\\]+(?:\/[^\s?#'"`<>]*)?[?#][^\s'"`<>]*))/g;
 const SCHEME_USERINFO_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/?#]*@/;
@@ -182,7 +184,7 @@ const SCP_BOUNDARY_CHAR_RE = /[\s'"`<>([={,;?#]/;
 const REGISTRY_FORBIDDEN_CHAR_RE = /[\s\\\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
 const SIMPLE_HOST_PORT_RE = /^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)(?::\d{1,5})?$/;
 const LIST_SEP_CHAR_RE = /[,;)}\]]/;
-const TOKEN_SCHEME_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?<=^|[^\w/:\\])\/\//g;
+const TOKEN_SCHEME_RE = new RegExp(`${SCHEME_START.source}|${/(?<=^|[^\w/:\\])\/\//.source}`, "g");
 const MAX_SANITIZE_DEPTH = 8;
 function splitPrimaryAuthority(body: string): { auth: string; tail: string } {
 	for (let k = 0; k < body.length; k++) {
@@ -195,7 +197,19 @@ const hasAuthQueryCred = (auth: string, tail: string) =>
 	(tail.startsWith("?") || tail.startsWith("#")) && auth.includes(":") && /^[^\s/\\]*@/.test(tail);
 function findScpHostEnd(text: string, atIdx: number): number {
 	let j = atIdx + 1;
-	while (j < text.length && !SCP_HOST_STOP_RE.test(text[j]!)) j++;
+	if (text[j] === "[") {
+		j++;
+		while (j < text.length && /[0-9a-fA-F:.]/.test(text[j]!)) j++;
+		if (j > atIdx + 1 && text[j] === "%") {
+			const z = ++j;
+			while (j < text.length && /[a-zA-Z0-9._%-]/.test(text[j]!)) j++;
+			if (j === z) return -1;
+		}
+		if (j === atIdx + 2 || text[j] !== "]") return -1;
+		j++;
+	} else {
+		while (j < text.length && !SCP_HOST_STOP_RE.test(text[j]!)) j++;
+	}
 	return j > atIdx + 1 && j < text.length && text[j] === ":" ? j + 1 : -1;
 }
 function advanceScpUserColon(text: string, runStart: number, limit: number): number {
@@ -282,7 +296,7 @@ export function sanitizeDeliveryRegistry(registry: string): string {
 	try {
 		const url = new URL(isSchemeRel ? `https:${trimmed}` : trimmed);
 		if ((url.protocol !== "http:" && url.protocol !== "https:") || !url.hostname) return "";
-		if (/(?:\/\/|[^/])@/.test(url.pathname) || /[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(url.pathname)) return "";
+		if (/(?:\/\/|[^/])@/.test(url.pathname) || SCHEME_START.test(url.pathname)) return "";
 		url.username = "";
 		url.password = "";
 		url.search = "";
@@ -295,18 +309,8 @@ export function sanitizeDeliveryRegistry(registry: string): string {
 	}
 }
 function remoteHelperSplit(endpoint: string): number {
-	if (
-		endpoint.startsWith("/") ||
-		endpoint.startsWith("./") ||
-		endpoint.startsWith("../") ||
-		endpoint.startsWith("\\")
-	) {
-		return -1;
-	}
-	const doubleColon = endpoint.indexOf("::");
-	if (doubleColon <= 0) return -1;
-	const firstSlash = endpoint.search(/[/\\]/);
-	return firstSlash < 0 || doubleColon < firstSlash ? doubleColon : -1;
+	// A later double colon can be part of an SCP password, never a helper prefix.
+	return /^[^:/\\@]+::/.test(endpoint) ? endpoint.indexOf(":") : -1;
 }
 export function isLocalGitEndpoint(endpoint: string, platform: NodeJS.Platform = process.platform): boolean {
 	if (/^file:\/\//i.test(endpoint)) return true;

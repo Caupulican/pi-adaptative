@@ -4073,7 +4073,16 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 			expect(compileRulesFromText(header, ".pi/rules/yaml-pending-flow.md")).toEqual([]);
 		}
 	}
-	for (const tail of ["other: 1, paths\n  : src/** ]", "other: 1,\n  paths\n  : src/** ]"]) {
+	for (const tail of [
+		"other: 1, paths\n  : src/** ]",
+		"other: 1,\n  paths\n  : src/** ]",
+		"other: 1\n  , paths\n  : src/** ]",
+		'other: "ok"\n\n  # sibling\n  , "globs"\n  : src/** ]',
+		"{ a: 1\n  }, paths: src/** ]",
+		"other: [\n    1\n  ], paths: src/** ]",
+		'"other"\n  : 1, paths: src/** ]',
+		"other: foo\n  bar, paths: src/** ]",
+	]) {
 		const header = `---\nitems: [ "unfinished\nend",\n  ${tail}\n- Never use inline import\n`;
 		expect(splitRuleFrontmatter(header).invalidScope).toBe(true);
 		expect(compileRulesFromText(header, ".pi/rules/yaml-pending-sibling.md")).toEqual([]);
@@ -4085,6 +4094,7 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 		"```yaml\npaths: src/**\n```",
 		"paths\n```yaml\n: src/**\n```",
 		"not-colon\n```yaml\npaths: src/**\n``` ",
+		"other: 1\n```yaml\n  , paths: src/**\n```",
 	]) {
 		const doc = `---\nitems: [ "unfinished\nend",\n  ${tail}\n- Active rule\n`;
 		expect(splitRuleFrontmatter(doc).invalidScope).toBeUndefined();
@@ -8611,6 +8621,13 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 			expect(tagNamedPush.delivery.git.push).toBe(false);
 			expect(tagNamedPush.delivery.git.tag).toMatchObject({ exact: true, name: "release/push", push: false });
 
+			const quotedJoin = compileExecutionCharter({
+				objectiveId: "r38-quoted-join",
+				prompt: 'create tag "and/or"',
+				admission,
+			});
+			expect(quotedJoin.delivery.git.tag).toMatchObject({ exact: true, name: "and/or", push: false });
+
 			const nbspPushTag = compileExecutionCharter({
 				objectiveId: "r29-tag-nbsp",
 				prompt: "push\u00a0tag v1",
@@ -8795,6 +8812,8 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 			for (const [id, prompt] of [
 				["r31-tag-or-push-v1", "tag or push v1"],
 				["r31-create-or-push-tag-v1", "create or push tag v1"],
+				["r38-tag-and-or-push-v1", "tag and/or push v1"],
+				["r38-create-and-or-push-tag-v1", "create and/or push tag v1"],
 			] as const) {
 				const res = await dispatchTagCase(id, prompt);
 				expect(res.charter.git.push).toBe(false);
@@ -8940,6 +8959,11 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				["r37-deny-origin-release-v1", "do not push to origin release/v1 or deploy to staging"],
 				["r37-deny-bare-origin-release-v1", "do not push origin release/v1 or deploy to staging"],
 				["r37-deny-spaced-action-slash", "do not commit / push"],
+				["r38-deny-tag-and-or-deploy", "do not tag and/or deploy to staging"],
+				["r38-deny-tag-and-or-push", "do not tag and/or push"],
+				["r38-deny-push-then-deny-tag-and-or-push", "push, but do not tag and/or push"],
+				["r38-deny-tag-dest", "do not push tag/v1 or deploy to staging"],
+				["r38-deny-tags-dest", "push, but do not push tags/v1 or commit"],
 				["r36-deny-commit-slash-push", "do not commit/push"],
 				["r36-deny-push-new-or-deploy-staging", "do not push to new or deploy to staging"],
 				["r36-deny-push-new-v1-or-deploy-staging", "do not push to new/v1 or deploy to staging"],
@@ -8957,6 +8981,13 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				expect(res.charter.release.deploy_targets).toEqual([]);
 				expect(res.counts).toMatchObject({ commit: 0, tag: 0, pushTag: 0, push: 0, deploy: 0 });
 			}
+			expect(
+				compileExecutionCharter({
+					objectiveId: "r38-deny-tag-and-or-push-grant",
+					prompt: "do not tag and/or push",
+					initialGrants: { git: { push: true } },
+				}).git.push,
+			).toBe(false);
 
 			// R35 #1: long comma-separated negated push list without a conjunction completes without catastrophic backtracking.
 			const longNegatedPushPrompt = `do not ${Array.from({ length: 30 }, () => "push the branch").join(", ")}`;
