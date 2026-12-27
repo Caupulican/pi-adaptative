@@ -1090,6 +1090,10 @@ describe("repo-tier base-directory rules and owner grants", () => {
 				`CDPATH=${extHost.replace(/\\/g, "/")} cd sub && rm foo`,
 				`printf -v CDPATH %s ${extHost.replace(/\\/g, "/")} && cd sub && rm foo`,
 				`if true; then CDPATH=${extHost.replace(/\\/g, "/")}; fi; cd sub && rm foo`,
+				`if true; then CDPATH=${extHost.replace(/\\/g, "/")}; fi; rm "$CDPATH"`,
+				`if cd ${extHost.replace(/\\/g, "/")}; then rm rel; fi`,
+				`if true; then cd ${extHost.replace(/\\/g, "/")}; fi; rm rel`,
+				`while true; do rm rel; cd ${extHost.replace(/\\/g, "/")}; done`,
 			]) {
 				expect(
 					classify(cdpathCmd, repoCwd).map((op) => op.class),
@@ -1174,6 +1178,7 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			"git commit -- -n",
 			"git --config-env=alias.c=EV status",
 			"git -c alias.a=status -c 'alias.status=!git commit' a -n",
+			"git -c alias.a=cherry -c 'alias.cherry=!git commit' a -n",
 			"git -c alias.a=check-ref-format -c 'alias.check-ref-format=!git commit' a -n",
 			"env -S 'git commit -m \"hello\\_world\"'",
 			"env -S \"git status -s 'a\\\\\\\\b'\"",

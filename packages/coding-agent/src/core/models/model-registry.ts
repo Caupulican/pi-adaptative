@@ -225,6 +225,8 @@ export class ModelRegistry implements ModelRegistryContract {
 	private providerRequestConfigs: Map<string, ProviderRequestConfig> = new Map();
 	private modelRequestHeaders: Map<string, Record<string, string>> = new Map();
 	private registeredProviders: Map<string, ProviderConfigInput> = new Map();
+	private providerGenerations = new Map<string, number>();
+	private nextProviderGeneration = 0;
 	private providerModelScopes: Map<string, Set<string>> = new Map();
 	private syncedOAuthCredentials: Map<string, OAuthCredential | undefined> = new Map();
 	private syncedOAuthModifiers: Map<string, OAuthModifier> = new Map();
@@ -270,17 +272,11 @@ export class ModelRegistry implements ModelRegistryContract {
 	 * Reload models from disk (built-in + custom from models.json).
 	 */
 	refresh(): void {
-		this.providerRequestConfigs.clear();
-		this.modelRequestHeaders.clear();
 		this.clearOwnedIntegrations();
-		this.base = this.loadBaseModels(this.commandCodePath);
-
 		for (const [providerName, config] of this.registeredProviders.entries()) {
-			this.applyProviderRequestConfig(providerName, config);
+			this.registerProviderIntegrations(providerName, config);
 		}
-
-		this.recomputeModels();
-		this.notifyRefresh();
+		this.rebuildRequestConfigsAndModels();
 	}
 
 	private notifyRefresh(): void {
@@ -966,6 +962,7 @@ export class ModelRegistry implements ModelRegistryContract {
 		}
 		this.applyProviderRequestConfig(providerName, mergedConfig);
 		this.registeredProviders = nextRegisteredProviders;
+		this.bumpProviderGeneration(providerName);
 		this.publishModels(computed);
 	}
 
@@ -1020,13 +1017,64 @@ export class ModelRegistry implements ModelRegistryContract {
 		this.unregisterProviders([providerName]);
 	}
 
-	/** Remove a provider generation in one refresh so surviving dynamic streams remain registered. */
+	getProviderGeneration(providerName: string): number {
+		return this.providerGenerations.get(providerName) ?? 0;
+	}
+
+	getRegisteredProviderConfig(providerName: string): ProviderConfigInput | undefined {
+		const config = this.registeredProviders.get(providerName);
+		return config ? cloneProviderConfigInput(config) : undefined;
+	}
+
+	private bumpProviderGeneration(providerName: string): number {
+		const gen = ++this.nextProviderGeneration;
+		this.providerGenerations.set(providerName, gen);
+		return gen;
+	}
+
+	private rebuildRequestConfigsAndModels(): void {
+		this.providerRequestConfigs.clear();
+		this.modelRequestHeaders.clear();
+		this.base = this.loadBaseModels(this.commandCodePath);
+		for (const [providerName, config] of this.registeredProviders.entries()) {
+			this.storeProviderRequestConfig(providerName, config);
+			for (const { id, headers } of config.models ?? []) this.storeModelHeaders(providerName, id, headers);
+		}
+		this.recomputeModels();
+		this.notifyRefresh();
+	}
+
+	/** Remove a provider generation without re-registering untouched providers' global handlers. */
 	unregisterProviders(providerNames: Iterable<string>): void {
 		let changed = false;
 		for (const providerName of providerNames) {
-			changed = this.registeredProviders.delete(providerName) || changed;
+			if (this.registeredProviders.delete(providerName)) {
+				this.unregisterProviderIntegrations(providerName);
+				this.bumpProviderGeneration(providerName);
+				changed = true;
+			}
 		}
-		if (changed) this.refresh();
+		if (changed) this.rebuildRequestConfigsAndModels();
+	}
+
+	/** Undo only provider writes whose generation still belongs to the failed activation. */
+	rollbackProviderMutations(
+		mutations: ReadonlyMap<string, { prior: ProviderConfigInput | undefined; appliedGen: number }>,
+	): void {
+		let changed = false;
+		for (const [name, { prior, appliedGen }] of mutations) {
+			if (this.getProviderGeneration(name) !== appliedGen) continue;
+			this.unregisterProviderIntegrations(name);
+			if (prior === undefined) this.registeredProviders.delete(name);
+			else {
+				const cloned = cloneProviderConfigInput(prior);
+				this.registeredProviders.set(name, cloned);
+				this.registerProviderIntegrations(name, cloned);
+			}
+			this.bumpProviderGeneration(name);
+			changed = true;
+		}
+		if (changed) this.rebuildRequestConfigsAndModels();
 	}
 
 	/** Undefined fields retain their previous registration. */
@@ -1061,6 +1109,14 @@ export class ModelRegistry implements ModelRegistryContract {
 		}
 	}
 
+	private unregisterProviderIntegrations(providerName: string): void {
+		const source = `${this.integrationSourcePrefix}${providerName}`;
+		unregisterApiProviders(source);
+		unregisterOAuthProviders(source);
+		this.integrationSources.delete(source);
+		this.oauthIntegrationProviders.delete(providerName);
+	}
+
 	private clearOwnedIntegrations(): void {
 		for (const source of this.integrationSources) {
 			unregisterApiProviders(source);
@@ -1078,13 +1134,8 @@ export class ModelRegistry implements ModelRegistryContract {
 			this.oauthIntegrationProviders.add(providerName);
 			unregisterOAuthProviders(source);
 			// Ensure the OAuth provider ID matches the provider name
-			const oauthProvider: OAuthProviderInterface = {
-				...config.oauth,
-				id: providerName,
-			};
-			registerOAuthProvider(oauthProvider, source);
+			registerOAuthProvider({ ...config.oauth, id: providerName }, source);
 		}
-
 		if (config.streamSimple) {
 			unregisterApiProviders(source);
 			const streamSimple = config.streamSimple;
@@ -1101,7 +1152,6 @@ export class ModelRegistry implements ModelRegistryContract {
 
 	private applyProviderRequestConfig(providerName: string, config: ProviderConfigInput): void {
 		this.registerProviderIntegrations(providerName, config);
-
 		this.storeProviderRequestConfig(providerName, config);
 		for (const { id, headers } of config.models ?? []) this.storeModelHeaders(providerName, id, headers);
 	}

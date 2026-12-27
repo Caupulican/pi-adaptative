@@ -93,15 +93,17 @@ import {
 	type WorkerRouteAdmission,
 } from "./objective-route.ts";
 import {
-	collectNewlySettledAttempts,
+	collectMatchingSettledAttempts,
 	dispatchObjectiveRoute,
 	executeObjectiveRetrieval,
 	executeObjectiveSpecialist,
 	executeObjectiveWorker,
 	executeWithRouteAdmission,
+	hasMatchingAttemptForObligation,
 	type ObjectiveWaiter,
 	ObjectiveWorkerWait,
 	type PendingResponsibilityCheck,
+	type PendingResponsibilityStore,
 	runPostMutationGuard,
 } from "./objective-route-execution.ts";
 import {
@@ -301,6 +303,7 @@ export interface ObjectiveExecutionControllerDeps {
 	specialistSynthesis?: SpecialistSynthesisController;
 	adaptiveCapabilities?: AdaptiveCapabilityController;
 	responsibilityController?: SemanticResponsibilityController;
+	responsibilityObligations?: PendingResponsibilityStore;
 	onDisagreementTelemetry?(event: DisagreementTelemetryEvent): void;
 	onHumanEdgeRequest?(request: HumanEdgeRequest): Promise<boolean> | boolean;
 	/** Told what the owner has to resolve when a human-edge request blocks the objective, and `undefined` when it clears. */
@@ -423,6 +426,7 @@ export class ObjectiveExecutionController {
 				| "ownedPathDigests"
 				| "localCommitBranch"
 				| "ruleAuthority"
+				| "responsibilityObligations"
 			>
 		>,
 	): void {
@@ -432,6 +436,17 @@ export class ObjectiveExecutionController {
 			const property = source.get ? { get: source.get.bind(executors) } : { value: source.value, writable: true };
 			Object.defineProperty(this.deps, key, { ...property, enumerable: true, configurable: true });
 		}
+		if (executors.responsibilityObligations) this.loadPendingResponsibilityChecks();
+	}
+	private loadPendingResponsibilityChecks(): void {
+		for (const entry of this.deps.responsibilityObligations?.load() ?? []) {
+			if (!this.pendingResponsibilityChecks.has(entry.obligationId)) {
+				this.pendingResponsibilityChecks.set(entry.obligationId, entry);
+			}
+		}
+	}
+	private persistPendingResponsibilityChecks(): void {
+		this.deps.responsibilityObligations?.save([...this.pendingResponsibilityChecks.values()]);
 	}
 	setOwnerBlockerSink(sink: ((blocker: string | undefined) => void) | undefined): void {
 		this.ownerBlockerSink = sink;
@@ -441,6 +456,7 @@ export class ObjectiveExecutionController {
 		this.ownerBlockerSink = deps.onOwnerBlocker;
 		this.humanEdgeLedger = deps.humanEdgeLedger ?? new DurableHumanEdgeLedger();
 		this.authorityBlockLedger = deps.authorityBlockLedger ?? new DurableAuthorityBlockLedger();
+		this.loadPendingResponsibilityChecks();
 		if (this.getMode() === "start_only" && !deps.executionCharter) {
 			throw new Error("ExecutionCharter is required in start_only mode; compile once at admission (PH-102)");
 		}
@@ -1188,9 +1204,14 @@ export class ObjectiveExecutionController {
 					if (admission?.refusal)
 						return { status: "incomplete", reasonCodes: [admission.refusal], cycleCount: this.cycleCounter };
 					// Check reruns can replace the previous proof. Review the synchronized receipts that just ran.
-					const runtime = await this.deps.runtime.reconcileObjective(objectiveId);
+					const reconciled = await this.deps.runtime.reconcileObjective(objectiveId);
 					this.assertExecutionCurrent(objectiveId, signal);
-					await this.flushPendingResponsibilityCheck(objectiveId, runtime, signal);
+					const { unresolvedCount } = await this.flushPendingResponsibilityCheck(objectiveId, reconciled, signal);
+					if (unresolvedCount > 0) {
+						return this.rejectedCompletion(signal, objectiveId, reconciled, [
+							"pending_responsibility_guard_unsettled",
+						]);
+					}
 					const profile = resolveEffectiveCompletionProfile({
 						requestedProfile: this.deps.completionProfile,
 						steeringMode: this.deps.steeringPlane?.policy.mode,
@@ -1199,13 +1220,20 @@ export class ObjectiveExecutionController {
 					const holdOnUnsettled = profile === "system_one_required";
 					const steeringCertRefs: string[] = [];
 					const completionAdvice: string[] = [];
-					const objRecord = runtime.objectives[objectiveId];
+					const resolved = await this._resolveCanonicalEvidenceState(objectiveId, reconciled);
+					if (resolved.drifted) continue;
+					const {
+						snapshot: runtime,
+						objRecord,
+						evidenceRevision,
+						artifacts,
+						verificationMatrix,
+						acceptanceEvidence,
+					} = resolved;
 					if (objRecord?.objective.objectiveId !== objectiveId) {
 						return this.rejectedCompletion(signal, objectiveId, runtime, ["objective_missing"]);
 					}
 					const bugFix = requestsBugFix(objectiveId, objRecord.objective.description);
-					const { evidenceRevision, artifacts, verificationMatrix, acceptanceEvidence } =
-						await this._resolveCanonicalEvidenceState(objectiveId, runtime);
 					const limitations = (await this.deps.runtime.getLimitations?.(objectiveId)) ?? [];
 					const readCandidate = async () => {
 						const candidateSnapshot = await captureOptionalSnapshot(this.deps.repoRoot);
@@ -1628,7 +1656,7 @@ export class ObjectiveExecutionController {
 						!!recovery,
 						lifetime,
 					);
-					if (this.pendingResponsibilityChecks.has(objectiveId)) {
+					if ([...this.pendingResponsibilityChecks.values()].some((p) => p.objectiveId === objectiveId)) {
 						await this.flushPendingResponsibilityCheck(
 							objectiveId,
 							await this.deps.runtime.reconcileObjective(objectiveId),
@@ -1648,10 +1676,12 @@ export class ObjectiveExecutionController {
 			if (recoveryFingerprint) this.completedVerificationRecoveries.set(objectiveId, recoveryFingerprint);
 			const ruleAuthority = this.deps.ruleAuthority?.() ?? "unset";
 			if (this.deps.projectRules && ruleAuthority !== "user") {
-				const postflightState = await this._resolveCanonicalEvidenceState(
-					objectiveId,
-					await this.deps.runtime.reconcileObjective(objectiveId),
-				);
+				const { evidenceRevision, artifacts, verificationMatrix, acceptanceEvidence } =
+					await this._resolveCanonicalEvidenceState(
+						objectiveId,
+						await this.deps.runtime.reconcileObjective(objectiveId),
+					);
+				const postflightState = { evidenceRevision, artifacts, verificationMatrix, acceptanceEvidence };
 				const { deletedFiles, ...ruleInput } = await this.observedRuleInput(postflightState.artifacts, signal);
 				const postflight = await this.deps.projectRules.validateTaskPostflight(
 					{
@@ -1695,16 +1725,30 @@ export class ObjectiveExecutionController {
 		objectiveId: string,
 		runtime: TaskRuntimeProjection,
 		signal?: AbortSignal,
-	): Promise<void> {
-		const pending = this.pendingResponsibilityChecks.get(objectiveId);
-		if (!pending) return;
-		const settled = collectNewlySettledAttempts(runtime, objectiveId, pending.preAttemptIds);
-		if (settled.length === 0) return;
-		this.pendingResponsibilityChecks.delete(objectiveId);
-		await runPostMutationGuard(
-			{ deps: this.deps },
-			{ objectiveId, taskId: pending.taskId, responsibility: pending.responsibility, attempts: settled, signal },
-		);
+	): Promise<{ unresolvedCount: number }> {
+		let unresolvedCount = 0;
+		for (const pending of this.pendingResponsibilityChecks.values()) {
+			if (pending.objectiveId !== objectiveId) continue;
+			const settled = collectMatchingSettledAttempts(runtime, pending);
+			if (settled.length > 0) {
+				await runPostMutationGuard(
+					{ deps: this.deps },
+					{
+						objectiveId,
+						taskId: pending.taskId,
+						responsibility: pending.responsibility,
+						attempts: settled,
+						signal,
+					},
+				);
+				this.pendingResponsibilityChecks.delete(pending.obligationId);
+				this.persistPendingResponsibilityChecks();
+			} else if (pending.settledWithoutStart && !hasMatchingAttemptForObligation(runtime, pending)) {
+				this.pendingResponsibilityChecks.delete(pending.obligationId);
+				this.persistPendingResponsibilityChecks();
+			} else unresolvedCount++;
+		}
+		return { unresolvedCount };
 	}
 	private async _dispatchWithExpertSelection(
 		objectiveId: string,
@@ -1718,6 +1762,7 @@ export class ObjectiveExecutionController {
 				deps: this.deps,
 				cycle: this.cycleCounter,
 				pendingResponsibilityChecks: this.pendingResponsibilityChecks,
+				persistPendingResponsibilityChecks: () => this.persistPendingResponsibilityChecks(),
 				assertCurrent: () => this.assertExecutionCurrent(objectiveId, signal),
 				noteExecutor: (executor) => this._noteExecutor(route, runtime, executor),
 				noteBinding: (taskId, binding) => {
@@ -1774,15 +1819,24 @@ export class ObjectiveExecutionController {
 			});
 		}
 	}
-	private async _resolveCanonicalEvidenceState(
+	private _snapshotFingerprint(
 		objectiveId: string,
-		runtime: TaskRuntimeProjection,
-	): Promise<{
-		evidenceRevision: number;
-		artifacts: readonly { path: string; kind?: string; unresolved?: true }[];
-		verificationMatrix: Record<string, unknown>;
-		acceptanceEvidence: readonly EvidenceContract[];
-	}> {
+		snap: TaskRuntimeProjection,
+		evidence: readonly EvidenceContract[],
+	): string {
+		const rec = snap.objectives[objectiveId];
+		const trusted = evidence
+			.filter((e) => e.trusted === true)
+			.map((e) => [e.evidenceId, e.kind, e.summary, e.artifactIds])
+			.sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+		return JSON.stringify([
+			evidenceMarkerOf(snap, objectiveId, this.deps.getGoalProgress?.()),
+			rec?.objective.updatedAt ?? "",
+			rec?.goalSource?.lastCorrection?.ownerEntryId ?? "",
+			trusted,
+		]);
+	}
+	private async _resolveCanonicalEvidenceState(objectiveId: string, runtime: TaskRuntimeProjection) {
 		const canonical = this.deps.runtime.getCanonicalEvidenceSnapshot?.(objectiveId);
 		const snapshot = canonical?.snapshot ?? runtime;
 		const objRecord = snapshot.objectives[objectiveId];
@@ -1793,7 +1847,25 @@ export class ObjectiveExecutionController {
 			objRecord?.evidence ??
 			[];
 		const acceptanceEvidence = rawEvidence.filter((e) => e.trusted === true);
+		const beforeDrift = canonical ? this._snapshotFingerprint(objectiveId, snapshot, canonical.evidence) : undefined;
 		const externalRevision = await this.deps.evidence?.getEvidenceRevision?.(objectiveId);
+		if (canonical && this.deps.evidence?.getEvidenceRevision) {
+			const rechecked = this.deps.runtime.getCanonicalEvidenceSnapshot?.(objectiveId);
+			if (
+				!rechecked ||
+				this._snapshotFingerprint(objectiveId, rechecked.snapshot ?? runtime, rechecked.evidence) !== beforeDrift
+			) {
+				return {
+					snapshot,
+					objRecord,
+					drifted: true,
+					evidenceRevision: 0,
+					artifacts,
+					verificationMatrix: {} as Record<string, unknown>,
+					acceptanceEvidence,
+				};
+			}
+		}
 		let evidenceRevision: number;
 		if (externalRevision !== undefined) {
 			evidenceRevision = externalRevision;
@@ -1813,7 +1885,7 @@ export class ObjectiveExecutionController {
 		for (const e of acceptanceEvidence) {
 			if (e.kind === "test" || e.kind === "review") verificationMatrix[e.evidenceId] = e.summary;
 		}
-		return { evidenceRevision, artifacts, verificationMatrix, acceptanceEvidence };
+		return { snapshot, objRecord, evidenceRevision, artifacts, verificationMatrix, acceptanceEvidence };
 	}
 	async runToDelivery(objectiveId: string, signal?: AbortSignal): Promise<DeliveryBundle> {
 		const result = await this.run(objectiveId, signal);

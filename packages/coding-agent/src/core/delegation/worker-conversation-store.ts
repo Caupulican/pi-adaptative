@@ -165,7 +165,6 @@ const MAX_WORKER_CONTROL_ENTRY_PREFIX_BYTES = 16 * 1024;
 const MAX_MAILBOX_TRANSCRIPT_ENTRY_BYTES = 6 * MAX_WORKER_BRIEF_CHARS + 64 * 1024;
 export const MAX_WORKER_TRANSCRIPT_PAGE_MESSAGES = 64;
 export const MAX_WORKER_TRANSCRIPT_PAGE_BYTES = 128 * 1024;
-
 interface WorkerConversationTranscriptPageOptions {
 	/** Opaque raw-entry offset returned by the previous page. */
 	cursor?: number;
@@ -174,7 +173,6 @@ interface WorkerConversationTranscriptPageOptions {
 	/** Removes replay-only signatures before the output budget; raw input remains bounded. */
 	projection?: "inspection";
 }
-
 export interface WorkerConversationTranscriptPage {
 	/** Opaque raw-entry offset used for this page; it is not a message count. */
 	cursor: number;
@@ -189,12 +187,10 @@ export interface WorkerConversationTranscriptPage {
 	/** Exact UTF-8 JSON byte length of `messages`, including array framing. */
 	serializedBytes: number;
 }
-
 interface WorkerControlTranscriptReconciliation {
 	delivered: boolean;
 	appended: boolean;
 }
-
 export interface CreateWorkerConversationOptions {
 	agentDir: string;
 	/** The parent session's orchestration home: the worker's transcript lives in its bundle there. */
@@ -211,16 +207,13 @@ export interface CreateWorkerConversationOptions {
 	birthContextForkReference?: WorkerContextForkReference;
 	projectClaim?: SpecialistContextClaim;
 }
-
 export interface OpenWorkerConversationOptions extends WorkerConversationRoots {
 	resumeContext: AgentResumeContext;
 	expectedLogicalAgentId?: string;
 	projectClaim?: SpecialistContextClaim;
 }
-
 /** Where a worker conversation's files live: the agent directory and the owning session's orchestration home. */
 export type WorkerConversationRoots = SessionStorageRoots;
-
 /** Open options for a registered agent's own transcript: its resume context, checked against its logical identity. */
 export function agentConversation(
 	roots: WorkerConversationRoots,
@@ -233,7 +226,6 @@ export function agentConversation(
 		expectedLogicalAgentId: agent.contextOrigin?.logicalAgentId ?? agent.agentId,
 	};
 }
-
 /** Open a project transcript under its birth identity, even when a different session owns it. */
 export function projectConversation(
 	roots: WorkerConversationRoots,
@@ -241,7 +233,6 @@ export function projectConversation(
 ): OpenWorkerConversationOptions {
 	return { ...roots, resumeContext: reference.resumeContext, expectedLogicalAgentId: reference.logicalAgentId };
 }
-
 /** Explicit token-based retention policy applied at safe worker turn boundaries (no default). */
 export interface WorkerConversationRetentionPolicy {
 	/** Maximum provider-visible context tokens after a checkpoint is applied. */
@@ -274,14 +265,12 @@ interface WorkerConversationRetentionOutcome {
 	/** Message-only counts for learning, separate from the full request estimate used for capacity. */
 	compacted?: { tokensBefore: number; tokensAfter: number; usage?: Usage };
 }
-
 interface WorkerConversationMetadataState {
 	logicalAgentId: string;
 	parentSessionId?: string;
 	birthContextForkReference?: WorkerContextForkReference;
 	usageAccountingVersion?: 1;
 }
-
 interface WorkerConversationCore {
 	sessionManager: SessionManager;
 	head?: WorkerSessionFileHead;
@@ -294,11 +283,9 @@ interface WorkerConversationCore {
 	requestPrefix?: WorkerRequestPrefix;
 	providerHistory?: WorkerTranscriptProviderHistory;
 }
-
 export interface WorkerTranscriptCommitCursor {
 	readonly kind: "worker-transcript-suffix-v1";
 }
-
 interface WorkerTranscriptCommitCursorState {
 	core: WorkerConversationCore;
 	entryIndex: number;
@@ -306,34 +293,27 @@ interface WorkerTranscriptCommitCursorState {
 	status: "active" | "committed" | "aborted";
 	committedSuffix?: WorkerTranscriptMessage[];
 }
-
 const workerTranscriptCommitCursorStates = new WeakMap<
 	WorkerTranscriptCommitCursor,
 	WorkerTranscriptCommitCursorState
 >();
-
 interface CachedWorkerConversationCore extends WorkerConversationCore {
 	resumeContext: AgentResumeContext;
 	metadataFile: string;
 	agentDir: string;
 	orchestrationHome: OrchestrationHome;
 }
-
 type WorkerSessionEntry = ReturnType<SessionManager["getEntries"]>[number];
-
 /** Commit reconciliation also counts durable custom records. Public transcript views expose wire messages only. */
 export type WorkerTranscriptMessage = Message | CustomMessage;
-
 export interface WorkerAttemptTranscriptSnapshot {
 	readonly attemptId: string;
 	readonly messages: readonly { readonly entryId: string; readonly message: Message }[];
 	readonly toolResults: readonly WorkerRecoveryToolResult[];
 }
-
 function wireTranscriptMessage(entry: Readonly<WorkerSessionEntry>): Message | undefined {
 	return entry.type === "message" && isWireNativeAgentMessage(entry.message) ? entry.message : undefined;
 }
-
 function assertWorkerSession(
 	sessionManager: SessionManager,
 	context: AgentResumeContext,
@@ -365,7 +345,6 @@ function assertWorkerSession(
 		previousId = entry.id;
 	});
 }
-
 function assertWorkerConversationOpenRevision(
 	file: string,
 	expectedRevision: WorkerConversationFileRevision,
@@ -375,7 +354,6 @@ function assertWorkerConversationOpenRevision(
 		throw new WorkerConversationOwnershipError(errorMessage);
 	}
 }
-
 function assertWorkerSessionHeadContent(
 	expected: WorkerSessionFileHead,
 	actual: WorkerSessionFileHead,
@@ -391,7 +369,6 @@ function assertWorkerSessionHeadContent(
 		throw new WorkerConversationOwnershipError(errorMessage);
 	}
 }
-
 /**
  * The mailbox message id a transcript user message carries: the typed record its entry names, else, for an entry
  * persisted before entries named it, the id in the rendered `[Worker control ...]` header.
@@ -419,13 +396,11 @@ function coldWorkerControlPrefixContains(sessionManager: SessionManager, entryId
 	// comms-legacy-decoder: an oversized entry persisted before entries carried `workerControl` starts its content with the header.
 	return rawPrefix.includes(`"role":"user","content":"[Worker control ${messageId}`);
 }
-
 /** Carries a message's typed worker-control identity onto its persisted copy, which a clone would otherwise drop. */
 function carryWorkerControl<T extends AgentMessage>(persisted: T, control: WorkerControlRecord | undefined): T {
 	if (control !== undefined && persisted.role === "user") stampWorkerControl(persisted, control);
 	return persisted;
 }
-
 function workerDiagnosticForPersistence(
 	diagnostic: AssistantMessageDiagnostic,
 ): AssistantMessageDiagnostic | undefined {
@@ -449,14 +424,12 @@ function workerDiagnosticForPersistence(
 		},
 	};
 }
-
 /** Clone a transcript message in its durable JSON shape, regardless of nesting depth. */
 function clonePersistableWorkerMessage<T extends WorkerTranscriptMessage>(message: T): T {
 	const serialized = stringifySessionJson(message);
 	if (serialized === undefined) throw new TypeError("Worker transcript message is not JSON-persistable.");
 	return JSON.parse(serialized) as T;
 }
-
 /** Apply the canonical JSON, diagnostic, and shared details-retention shape used on session reopen. */
 function workerMessageForPersistence(message: WorkerTranscriptMessage): WorkerTranscriptMessage {
 	let projected: WorkerTranscriptMessage = message;
@@ -478,7 +451,6 @@ function workerMessageForPersistence(message: WorkerTranscriptMessage): WorkerTr
 			};
 		}
 	}
-
 	// SessionManager persists messages as JSON. Normalize before both append and comparison so own
 	// optional properties with `undefined` values cannot look divergent after the canonical reopen
 	// drops them. Real value, ordering, and content differences remain fail-closed.
@@ -486,12 +458,10 @@ function workerMessageForPersistence(message: WorkerTranscriptMessage): WorkerTr
 	compactToolResultDetailsForRetention(persisted);
 	return persisted;
 }
-
 const workerMessageAppend =
 	(message: WorkerTranscriptMessage, control?: WorkerControlRecord, origin?: AgentMessageOrigin) =>
 	(owner: SessionManager) =>
 		owner.appendMessage(carryWorkerControl(workerMessageForPersistence(message), control), origin);
-
 /**
  * The message as the model emitted it. The agent loop normalizes a tool call's arguments in place after the message ends
  * (a path alias expanded, an argument repaired, a default filled) and keeps what the model wrote in `rawArguments`; whether
@@ -509,12 +479,10 @@ function modelEmittedMessage(message: WorkerTranscriptMessage): WorkerTranscript
 		}),
 	};
 }
-
 /** The role and, for a host-injected record, its type: enough to say which message two transcripts disagree on, never its text. */
 function describeTranscriptMessage(message: WorkerTranscriptMessage): string {
 	return message.role === "custom" ? `custom ${message.customType}` : message.role;
 }
-
 /** The top-level fields whose values differ between two transcript messages, by name only. */
 function differingFields(left: WorkerTranscriptMessage, right: WorkerTranscriptMessage): string {
 	const a = left as unknown as Record<string, unknown>;
@@ -524,7 +492,6 @@ function differingFields(left: WorkerTranscriptMessage, right: WorkerTranscriptM
 	);
 	return differing.length > 0 ? differing.join(", ") : "none";
 }
-
 function expectedResumeContext(options: CreateWorkerConversationOptions): AgentResumeContext {
 	const location = workerTranscriptLocation(options.orchestrationHome, options);
 	if (!options.cwd.trim()) throw new TypeError("A worker conversation working directory is required.");
@@ -538,14 +505,12 @@ function expectedResumeContext(options: CreateWorkerConversationOptions): AgentR
 		contextPointers: structuredClone(options.contextPointers),
 	};
 }
-
 /** Immutable birth identity, separate from a claiming parent's local worker handle. */
 export interface WorkerProjectContextReference {
 	parentSessionId: string;
 	logicalAgentId: string;
 	resumeContext: AgentResumeContext;
 }
-
 /** The enrolled transcript's identity and current owner, read together under its file lock. */
 export interface WorkerProjectContextBinding {
 	specializationKey: string;
@@ -553,7 +518,6 @@ export interface WorkerProjectContextBinding {
 	ownership: SpecialistContextOwnership;
 	birthContextForkReference: WorkerContextForkReference | undefined;
 }
-
 function cloneWorkerConversationMetadataState(
 	metadata: WorkerConversationMetadataState,
 ): WorkerConversationMetadataState {
@@ -566,7 +530,6 @@ function cloneWorkerConversationMetadataState(
 		...(metadata.usageAccountingVersion ? { usageAccountingVersion: metadata.usageAccountingVersion } : {}),
 	};
 }
-
 function assertCachedWorkerConversationMetadata(
 	previous: WorkerConversationMetadataState,
 	next: WorkerConversationMetadataState,
@@ -582,13 +545,11 @@ function assertCachedWorkerConversationMetadata(
 	}
 	assertWorkerConversationUsageAccountingVersion(previous.usageAccountingVersion, next.usageAccountingVersion);
 }
-
 function assertWorkerConversationUsageAccountingVersion(previous: 1 | undefined, next: 1 | undefined): void {
 	if (previous === 1 && next !== 1) {
 		throw new Error("Worker conversation usage accounting version cannot be downgraded.");
 	}
 }
-
 function assertStableExactConversationMetadata(
 	metadataFile: string,
 	expected: AgentResumeContext,
@@ -622,7 +583,6 @@ function assertStableExactConversationMetadata(
 	);
 	return { metadata, revision, content: first.content };
 }
-
 /** Persist and verify the identity before appending the first prefix entry, so a crash leaves a recoverable suffix. */
 function bindWorkerBirthContext(
 	metadataFile: string,
@@ -649,7 +609,6 @@ function bindWorkerBirthContext(
 	);
 	return bound;
 }
-
 function assertWorkerConversationMetadataContent(
 	metadataFile: string,
 	expectedRevision: WorkerConversationFileRevision,
@@ -676,7 +635,6 @@ function assertWorkerConversationMetadataContent(
 		throw new WorkerConversationOwnershipError(errorMessage);
 	}
 }
-
 function assertProjectConversationAccess(
 	metadata: WorkerConversationMetadata,
 	session: ReadonlySessionManager,
@@ -689,7 +647,6 @@ function assertProjectConversationAccess(
 	if (metadata.projectContext && intent === "mutation")
 		assertSpecialistContextClaim(metadata.projectContext.ownership, claim);
 }
-
 /**
  * Verify the immutable message prefix and optionally close only the safe append-prefix crash window.
  * A partial prefix may contain no custom/compaction/attempt state: birth messages must land first.
@@ -727,14 +684,12 @@ function verifyWorkerBirthContextPrefix(
 	}
 	return true;
 }
-
 function checkedMutationPath(path: string): string {
 	const { values, overflowed } = collectBoundedWorkerClaimChangedFiles([path]);
 	if (overflowed || values.length !== 1)
 		throw new TypeError("Worker changed-file progress path is invalid or exceeds its durable bound.");
 	return values[0]!;
 }
-
 function scanWorkerControlTranscript(
 	sessionManager: SessionManager,
 	expectations: readonly WorkerControlTranscriptExpectation[],
@@ -780,7 +735,6 @@ function scanWorkerControlTranscript(
 	});
 	return new Set(matchCounts.keys());
 }
-
 /**
  * Durable SessionManager-backed transcript for exactly one logical worker lane.
  *
@@ -794,7 +748,6 @@ export class WorkerConversation {
 	private readonly roots?: SessionStorageRoots;
 	private readonly metadataFile?: string;
 	private readonly projectClaim?: SpecialistContextClaim;
-
 	constructor(
 		session: SessionManager | CachedWorkerConversationCore,
 		resumeContext: AgentResumeContext,
@@ -810,7 +763,6 @@ export class WorkerConversation {
 		this.resumeContext = cloneResumeContext(resumeContext);
 		this.projectClaim = projectClaim ? structuredClone(projectClaim) : undefined;
 	}
-
 	/** Prepare to carry the previous request's marks only if the next request authenticates the same scope. */
 	requestPrefix(history?: readonly AgentMessage[], cursor?: WorkerTranscriptCommitCursor): WorkerRequestPrefix {
 		const { core } = this;
@@ -832,33 +784,26 @@ export class WorkerConversation {
 			!overlap && core.providerHistory?.ownsReplay(history) ? history : undefined,
 		);
 	}
-
 	/** A view carries its original claim; refreshing a shared parsed core never grants new authority. */
 	getProjectClaim(): SpecialistContextClaim | undefined {
 		return this.projectClaim ? structuredClone(this.projectClaim) : undefined;
 	}
-
 	hasActiveTranscriptCommit(): boolean {
 		return this.core.activeTranscriptCursors > 0;
 	}
-
 	assertNoTranscriptCommit(): void {
 		if (this.hasActiveTranscriptCommit()) throw new Error("Worker transcript commit is still active.");
 	}
-
 	private get sessionManager(): SessionManager {
 		return this.core.sessionManager;
 	}
-
 	private set sessionManager(sessionManager: SessionManager) {
 		this.core.sessionManager = sessionManager;
 	}
-
 	/** Persisted conversations share one adopted metadata state; direct in-memory instances are current. */
 	private get usageAccountingVersion(): 1 | undefined {
 		return this.metadataFile ? this.core.metadataState?.usageAccountingVersion : 1;
 	}
-
 	/** Immutable parent-context identity installed before this logical worker's first attempt. */
 	getBirthContextForkReference(): WorkerContextForkReference | undefined {
 		const reference = this.core.metadataState?.birthContextForkReference;
@@ -876,25 +821,20 @@ export class WorkerConversation {
 	getProviderContext(options?: { readonly maxMessages: number }) {
 		return this.providerHistory.inspectWithOptional(this, this.sessionManager, !!this.core.head, options);
 	}
-
 	getProviderMessages(): Message[] {
 		return convertToLlm(this.getProviderContext().messages);
 	}
-
 	cacheResponseHistory(): ReturnType<WorkerTranscriptProviderHistory["cacheResponseHistory"]> {
 		return this.providerHistory.cacheResponseHistory(this, this.sessionManager, !!this.core.head);
 	}
-
 	/** Resolve a live call only inside the latest accepted request; provider call IDs may repeat later. */
 	toolInvocationIdentity(toolCallId: string, toolName: string): string {
 		return this.sessionManager.activeProviderToolInvocationIdentity(toolCallId, toolName);
 	}
-
 	/** Raw entry offset including custom records and metadata. */
 	get transcriptEntryCount(): number {
 		return this.sessionManager.getEntryCount();
 	}
-
 	/** Detached wire messages since the raw entry offset, including history compacted out of provider context. */
 	getRawTranscript(cursor = 0): Message[] {
 		this.assertTranscriptCursor(cursor);
@@ -905,14 +845,12 @@ export class WorkerConversation {
 		});
 		return messages;
 	}
-
 	private assertTranscriptCursor(cursor: number): void {
 		if (!Number.isSafeInteger(cursor) || cursor < 0)
 			throw new TypeError("Worker transcript cursor must be a non-negative safe integer.");
 		if (cursor > this.transcriptEntryCount)
 			throw new TypeError("Worker transcript cursor exceeds the durable transcript length.");
 	}
-
 	/** Zero-clone count of wire-native assistant turns across the raw worker transcript. */
 	getAssistantTurnCount(): number {
 		let count = 0;
@@ -922,7 +860,6 @@ export class WorkerConversation {
 		});
 		return count;
 	}
-
 	/** Streams raw wire-native messages one durable entry at a time, without imposing a per-message byte ceiling. */
 	*streamRawTranscriptMessages(): Generator<Message> {
 		const entryCount = this.sessionManager.getEntryCount();
@@ -935,7 +872,6 @@ export class WorkerConversation {
 			if (message !== undefined) yield message;
 		}
 	}
-
 	/** Metadata and oversized omissions advance the raw cursor even on an empty page. */
 	getRawTranscriptPage(options: WorkerConversationTranscriptPageOptions = {}): WorkerConversationTranscriptPage {
 		const cursor = options.cursor ?? 0;
@@ -946,7 +882,6 @@ export class WorkerConversation {
 			throw new TypeError(`Worker transcript maxMessages must be 1–${MAX_WORKER_TRANSCRIPT_PAGE_MESSAGES}.`);
 		if (!Number.isSafeInteger(maxBytes) || maxBytes < 2 || maxBytes > MAX_WORKER_TRANSCRIPT_PAGE_BYTES)
 			throw new TypeError(`Worker transcript maxBytes must be 2–${MAX_WORKER_TRANSCRIPT_PAGE_BYTES}.`);
-
 		const messages: Message[] = [];
 		let omittedMessages = 0;
 		let serializedBytes = 2;
@@ -1027,7 +962,6 @@ export class WorkerConversation {
 			serializedBytes,
 		};
 	}
-
 	/** Exact modern attempt window for bounded recovery; missing, repeated or oversized evidence refuses replay. */
 	getAttemptTranscript(attemptId: string): WorkerAttemptTranscriptSnapshot | undefined {
 		if (this.usageAccountingVersion !== 1) return undefined;
@@ -1080,7 +1014,6 @@ export class WorkerConversation {
 			"inspection",
 		);
 	}
-
 	/** Persist direct and nested observations before advertising their ids, including an interrupted carrier's tail. */
 	commandHistory(attemptId: string, replay?: ReadonlyMap<string, WorkerCommandReceipt>): WorkerCommandHistory {
 		const id = assertAttemptUsageId(attemptId);
@@ -1123,7 +1056,6 @@ export class WorkerConversation {
 			}),
 		};
 	}
-
 	/** Durable host-observed mutation progress. Custom entries never enter provider context. */
 	recordChangedFile(attemptId: string, filePath: string): void {
 		if (!attemptId.trim() || attemptId.length > MAX_WORKER_CLAIM_TERMINAL_ATTEMPT_ID_CHARS) {
@@ -1140,14 +1072,12 @@ export class WorkerConversation {
 			sessionManager.appendCustomEntry(WORKER_CHANGED_FILE_CUSTOM_TYPE, { attemptId, path }),
 		);
 	}
-
 	recordUncertainMutation(attemptId: string): void {
 		if (this.usageAccountingVersion === 1) this.beginAttemptUsage(attemptId);
 		this.appendSessionEntry((sessionManager) =>
 			sessionManager.appendCustomEntry(WORKER_CHANGED_FILE_CUSTOM_TYPE, { attemptId, uncertain: true }),
 		);
 	}
-
 	/** Record the pre-execution intent or close it as a confirmed write and return its saved path. */
 	recordNativeWriteProgress(attemptId: string, writeId: string, path?: string): string | undefined {
 		attemptId = assertAttemptUsageId(attemptId);
@@ -1163,11 +1093,9 @@ export class WorkerConversation {
 		);
 		return recordedPath;
 	}
-
 	getChangedFiles(attemptId: string): string[] {
 		return this.getMutationProgress(attemptId).changedFiles;
 	}
-
 	/** Rehydrate host mutation evidence across owner-session disposal and worker resume. */
 	getMutationProgress(attemptId: string): { changedFiles: string[]; uncertain: boolean; matched: boolean } {
 		const versioned = this.usesAttemptUsageBoundaries();
@@ -1208,7 +1136,6 @@ export class WorkerConversation {
 			matched,
 		};
 	}
-
 	/**
 	 * Mark the first transcript entry owned by one durable attempt. Persistent logical workers share
 	 * a conversation across tasks, so recovery accounting must not replay an earlier task's spend as
@@ -1226,7 +1153,6 @@ export class WorkerConversation {
 			}),
 		);
 	}
-
 	/**
 	 * The parent session the most recent other attempt on this conversation ran under, when its boundary
 	 * recorded one: a reused specialist's previous task.
@@ -1234,7 +1160,6 @@ export class WorkerConversation {
 	previousAttemptParentSession(currentAttemptId: string): string | undefined {
 		return previousAttemptParent(this.sessionManager, currentAttemptId);
 	}
-
 	/** Reconcile the task inside its durable attempt boundary and report whether its context is on the row. */
 	ensureAttemptUserPrompt(
 		attemptId: string,
@@ -1267,7 +1192,6 @@ export class WorkerConversation {
 		this.appendSessionEntry((sessionManager) => sessionManager.appendMessage(task));
 		return true;
 	}
-
 	/**
 	 * What the latest attempt's own messages last said: the last assistant text after the newest attempt boundary.
 	 * `versioned` is false for a conversation that has no attempt boundaries (written before they existed), whose
@@ -1289,12 +1213,10 @@ export class WorkerConversation {
 		});
 		return { versioned: true, ...(text !== undefined ? { text } : {}) };
 	}
-
 	/** Whether missing attempt markers have versioned, fail-closed accounting semantics. */
 	usesAttemptUsageBoundaries(): boolean {
 		return this.usageAccountingVersion === 1;
 	}
-
 	/**
 	 * Upgrade a legacy idle conversation before its next durable task is prepared. Persisting this
 	 * evidence first closes the crash window where the task exists but its transcript marker does not.
@@ -1330,7 +1252,6 @@ export class WorkerConversation {
 			EXISTING_WORKER_FILE_LOCK_OPTIONS,
 		);
 	}
-
 	/**
 	 * Recover cumulative accounting from raw entry metadata without cloning or resolving message
 	 * payloads that compaction deliberately moved out of the provider-visible working set. Attempts
@@ -1353,7 +1274,6 @@ export class WorkerConversation {
 			"worker transcript usage",
 		);
 	}
-
 	/**
 	 * Locate a bounded set of durable mailbox delivery commits without materializing or cloning the
 	 * complete raw transcript. Recovery uses this only to close the narrow crash window after a
@@ -1367,7 +1287,6 @@ export class WorkerConversation {
 			"inspection",
 		);
 	}
-
 	/**
 	 * Atomically prove one exact worker-control identity and optionally append it. Reopening inside
 	 * the canonical session-file lock makes two stale recovery owners serialize on the latest durable
@@ -1397,7 +1316,6 @@ export class WorkerConversation {
 			appendIfMissing ? "mutation" : "inspection",
 		);
 	}
-
 	/** The transcript lock and runtime lock jointly fence physical append, receipt recovery and rebind. */
 	withHostEventControl<T>(parentSessionId: string, operation: () => T): T {
 		if (!this.roots)
@@ -1406,7 +1324,6 @@ export class WorkerConversation {
 			this.withCanonicalSessionLock(() => operation()),
 		);
 	}
-
 	reconcileHostEvent(
 		binding: HostEventDeliveryBinding,
 		message: Message,
@@ -1493,7 +1410,6 @@ export class WorkerConversation {
 			),
 		);
 	}
-
 	/**
 	 * Append one shared-compaction checkpoint when the current provider-visible context exceeds the
 	 * explicit worker policy. The source transcript remains append-only; only the projection sent to
@@ -1514,7 +1430,6 @@ export class WorkerConversation {
 		) {
 			return { status: "within_limit", context: before, contextUsage: beforeUsage };
 		}
-
 		const preparation = prepareCompaction(
 			this.sessionManager.getBranch(),
 			{
@@ -1529,7 +1444,6 @@ export class WorkerConversation {
 		if (!preparation) {
 			return { status: "cannot_compact", context: before, contextUsage: beforeUsage };
 		}
-
 		let result: CompactionResult;
 		let status: WorkerConversationRetentionOutcome["status"] = "compacted_deterministic";
 		if (policy.generateVerifiedCompaction) {
@@ -1559,7 +1473,6 @@ export class WorkerConversation {
 		} else {
 			result = createDeterministicCompaction(preparation);
 		}
-
 		signal?.throwIfAborted();
 		this.appendSessionEntry((sm) => {
 			if (sm.getEntryCount() !== preparationEntryCount)
@@ -1587,14 +1500,12 @@ export class WorkerConversation {
 			compacted: { tokensBefore, tokensAfter: estimateCharacterTokens(context.messages), usage: result.usage },
 		};
 	}
-
 	/** Append one already-authorized worker message to the canonical transcript. */
 	appendMessage(message: WorkerTranscriptMessage, origin?: AgentMessageOrigin): string {
 		const control = workerControlOf(message);
 		if (control?.k === "host_event") throw new TypeError("Host events require guarded transcript consumption.");
 		return this.appendSessionEntry(workerMessageAppend(message, control, origin));
 	}
-
 	/**
 	 * Record one accepted provider request of this worker as a `request_snapshot` entry, the same
 	 * bounded shape the owner session writes (see request-snapshot-fingerprints.ts). Lifecycle
@@ -1614,13 +1525,11 @@ export class WorkerConversation {
 		if (!snapshot) throw new Error("Worker request snapshot was appended without being built.");
 		return { entryId, snapshot };
 	}
-
 	private appendSessionEntry(operation: (sessionManager: SessionManager) => string): string {
 		return this.withCanonicalSessionLock((sessionManager) =>
 			this.appendSessionEntryLocked(sessionManager, operation),
 		);
 	}
-
 	private appendSessionEntryLocked(
 		sessionManager: SessionManager,
 		operation: (sessionManager: SessionManager) => string,
@@ -1666,7 +1575,6 @@ export class WorkerConversation {
 		this.core.invalid = false;
 		return entryId;
 	}
-
 	private reopenVerifiedSessionManagerLocked(
 		expectedEntryCount: number,
 		failure: "recovery state" | "appended suffix",
@@ -1677,7 +1585,6 @@ export class WorkerConversation {
 		assertWorkerSession(sessionManager, this.resumeContext, expectedEntryCount, `${failure} is invalid`);
 		return sessionManager;
 	}
-
 	private synchronizeCoreLocked(allowExternalAppend: boolean): void {
 		const sessionFile = this.resumeContext.sessionFile;
 		if (!sessionFile) return;
@@ -1742,12 +1649,10 @@ export class WorkerConversation {
 		this.core.invalid = false;
 		this.core.generation += 1;
 	}
-
 	/** Store-only refresh while the canonical session-file lock is already held. */
 	refreshCachedCoreLocked(): void {
 		this.synchronizeCoreLocked(true);
 	}
-
 	private captureTranscriptCommitCursorLocked(sessionManager: SessionManager): WorkerTranscriptCommitCursor {
 		const cursor: WorkerTranscriptCommitCursor = Object.freeze({ kind: "worker-transcript-suffix-v1" });
 		workerTranscriptCommitCursorStates.set(cursor, {
@@ -1759,7 +1664,6 @@ export class WorkerConversation {
 		this.core.activeTranscriptCursors += 1;
 		return cursor;
 	}
-
 	/** Atomically capture the provider projection and the raw-entry cursor that immediately follows it. */
 	beginTranscriptCommit(): { history: AgentMessage[]; cursor: WorkerTranscriptCommitCursor } {
 		return this.withCanonicalSessionLock((sessionManager) => ({
@@ -1767,7 +1671,6 @@ export class WorkerConversation {
 			cursor: this.captureTranscriptCommitCursorLocked(sessionManager),
 		}));
 	}
-
 	private withCanonicalSessionLock<Result>(
 		operation: (sessionManager: SessionManager) => Result,
 		allowExternalAppend = false,
@@ -1812,14 +1715,12 @@ export class WorkerConversation {
 		}
 		return run();
 	}
-
 	/** Commit only the bounded child-loop suffix captured by an opaque raw-entry cursor. */
 	captureTranscriptCommitCursor(): WorkerTranscriptCommitCursor {
 		return this.withCanonicalSessionLock((sessionManager) =>
 			this.captureTranscriptCommitCursorLocked(sessionManager),
 		);
 	}
-
 	abortTranscriptCommit(cursor: WorkerTranscriptCommitCursor): void {
 		const state = workerTranscriptCommitCursorStates.get(cursor);
 		if (!state || state.core !== this.core) {
@@ -1830,7 +1731,6 @@ export class WorkerConversation {
 			this.core.activeTranscriptCursors -= 1;
 		}
 	}
-
 	commitTranscript(
 		cursor: WorkerTranscriptCommitCursor,
 		suffix: readonly WorkerTranscriptMessage[],
@@ -1914,7 +1814,6 @@ export class WorkerConversation {
 			return normalizedSuffix.length - persistedMessages;
 		});
 	}
-
 	/** Return an isolated copy suitable for durable orchestration/process-resume state. */
 	getResumeContext(): AgentResumeContext {
 		return cloneResumeContext(this.resumeContext);
@@ -1932,7 +1831,6 @@ function assertRetentionPolicy(policy: WorkerConversationRetentionPolicy): void 
 		throw new TypeError("Worker conversation retained context tokens must be an integer below the maximum.");
 	}
 }
-
 function assertApplicableCompactionResult(result: CompactionResult, preparation: CompactionPreparation): void {
 	if (
 		!result ||
@@ -1943,12 +1841,10 @@ function assertApplicableCompactionResult(result: CompactionResult, preparation:
 		throw new Error("Worker verified compaction result does not match the prepared durable transcript.");
 	}
 }
-
 /** Creates and reopens canonical SessionManager transcripts for logical Pi worker lanes. */
 export class WorkerConversationStore {
 	/** Active views own an exact shared core; the durable JSONL file owns it after the last view. */
 	private readonly cachedCores = new WeakValueCache<string, CachedWorkerConversationCore>();
-
 	/** Projects an existing native binding without opening, creating or claiming its transcript. */
 	static transcriptReferenceForBinding(
 		orchestrationHome: OrchestrationHome,
@@ -1967,12 +1863,10 @@ export class WorkerConversationStore {
 			return undefined;
 		}
 	}
-
 	/** Pure planned identity for allocation journaling before the transcript is created. */
 	static describe(options: CreateWorkerConversationOptions): AgentResumeContext {
 		return expectedResumeContext(options);
 	}
-
 	/** Mailbox mutations and ownership transfer serialize on this same transcript lock. */
 	static withProjectMailboxMutation<T>(
 		{ agentDir, orchestrationHome }: WorkerConversationRoots,
@@ -2009,7 +1903,6 @@ export class WorkerConversationStore {
 			EXISTING_WORKER_FILE_LOCK_OPTIONS,
 		);
 	}
-
 	bindProjectMailbox(
 		roots: WorkerConversationRoots,
 		parentSessionId: string,
@@ -2039,7 +1932,6 @@ export class WorkerConversationStore {
 			),
 		);
 	}
-
 	getProjectContextBinding(options: OpenWorkerConversationOptions): WorkerProjectContextBinding | undefined {
 		const context = options.resumeContext;
 		if (!context.sessionFile) return undefined;
@@ -2076,7 +1968,6 @@ export class WorkerConversationStore {
 			EXISTING_WORKER_FILE_LOCK_OPTIONS,
 		);
 	}
-
 	/** Settle only a never-dispatched setup: preserve enrolled context, discard only an unenrolled receipt. */
 	settleCancelledProjectSetup(
 		input: {
@@ -2144,7 +2035,6 @@ export class WorkerConversationStore {
 			if (!settled) throw new Error("Worker setup has pending mailbox obligations.");
 		});
 	}
-
 	/** Caller has positively admitted the specialization; transfer and writes share the transcript lock. */
 	claimProjectContext(
 		options: OpenWorkerConversationOptions & {
@@ -2240,7 +2130,6 @@ export class WorkerConversationStore {
 			),
 		);
 	}
-
 	/**
 	 * Reserve a closed owner's unfinished context without settling or rewriting its mailbox obligations.
 	 * The controller supplies physical-settlement proof; this adapter owns mailbox/transcript serialization.
@@ -2301,7 +2190,6 @@ export class WorkerConversationStore {
 			EXISTING_WORKER_FILE_LOCK_OPTIONS,
 		);
 	}
-
 	/** Availability is published only by the executing view after its outer executor has settled. */
 	releaseProjectContext(conversation: WorkerConversation): void {
 		const context = conversation.getResumeContext();
@@ -2325,7 +2213,6 @@ export class WorkerConversationStore {
 			EXISTING_WORKER_FILE_LOCK_OPTIONS,
 		);
 	}
-
 	clearCache(): void {
 		for (const cached of this.cachedCores.values()) {
 			if (cached.activeTranscriptCursors > 0) {
@@ -2336,7 +2223,6 @@ export class WorkerConversationStore {
 		}
 		this.cachedCores.clear();
 	}
-
 	create(options: CreateWorkerConversationOptions): WorkerConversation {
 		const resumeContext = expectedResumeContext(options);
 		const sessionFile = resumeContext.sessionFile!;
@@ -2344,7 +2230,6 @@ export class WorkerConversationStore {
 			withFileLockSync(sessionFile, () => this.createLocked(options, resumeContext)),
 		);
 	}
-
 	private createLocked(
 		options: CreateWorkerConversationOptions,
 		resumeContext: AgentResumeContext,
@@ -2364,7 +2249,6 @@ export class WorkerConversationStore {
 				options.birthContextForkReference,
 			);
 		}
-
 		// SessionManager intentionally defers a brand-new header until its first assistant message.
 		// A worker must be resumable after its first user/tool message, so atomically seed the exact
 		// SessionManager header and immediately reopen it through SessionManager for all later writes.
@@ -2427,7 +2311,6 @@ export class WorkerConversationStore {
 		});
 		return conversation;
 	}
-
 	private recoverBirthContextLocked(
 		options: CreateWorkerConversationOptions,
 		resumeContext: AgentResumeContext,
@@ -2447,7 +2330,6 @@ export class WorkerConversationStore {
 			},
 		);
 	}
-
 	/** Open the one canonical transcript or atomically create it with the exact same durable identity. */
 	ensure(options: CreateWorkerConversationOptions): WorkerConversation {
 		const resumeContext = expectedResumeContext(options);
@@ -2459,7 +2341,6 @@ export class WorkerConversationStore {
 			}),
 		);
 	}
-
 	open(options: OpenWorkerConversationOptions): WorkerConversation {
 		const context = options.resumeContext;
 		if (context.provider !== "pi" || !context.sessionFile) {
@@ -2477,7 +2358,6 @@ export class WorkerConversationStore {
 			EXISTING_WORKER_FILE_LOCK_OPTIONS,
 		);
 	}
-
 	private openExisting(
 		options: OpenWorkerConversationOptions,
 		birthContext: {
@@ -2492,7 +2372,6 @@ export class WorkerConversationStore {
 			throw new TypeError("A persisted worker session file is required to reopen a conversation.");
 		if (!context.cwd.trim()) throw new TypeError("A worker conversation working directory is required.");
 		assertValidSessionId(context.sessionId);
-
 		const sessionFile = assertWorkerConversationFile(
 			options.orchestrationHome,
 			context.sessionFile,
@@ -2505,7 +2384,6 @@ export class WorkerConversationStore {
 				"Worker conversation resume context has a session directory that disagrees with its session file.",
 			);
 		}
-
 		const metadataFile = workerConversationMetadataFile(sessionFile);
 		if (birthContext.recoverBirthContextPrefix) {
 			assertProjectConversationAccess(
@@ -2676,7 +2554,6 @@ export class WorkerConversationStore {
 			}
 			return conversation;
 		}
-
 		const scannedHead = scanWorkerSessionFile(sessionFile, context.sessionId, context.cwd);
 		const sessionManager = SessionManager.openCanonical(sessionFile, options, sessionDir);
 		const openedHead = scanWorkerSessionFile(sessionFile, context.sessionId, context.cwd);
@@ -2723,7 +2600,6 @@ export class WorkerConversationStore {
 			}
 			verifyWorkerBirthContextPrefix(sessionManager, snapshot, birthContext.recoverBirthContextPrefix);
 		}
-
 		let currentHead: WorkerSessionFileHead;
 		if (sessionManager.getEntryCount() === openedHead.entryCount) {
 			assertWorkerConversationOpenRevision(
@@ -2761,7 +2637,6 @@ export class WorkerConversationStore {
 		harnessLog.debug("workers", "a worker conversation was loaded into the cache", { sessionId: context.sessionId });
 		return conversation;
 	}
-
 	/** Opens one exact birth transcript. Names, execution directories and modification times never select history. */
 	openTranscriptReference(roots: WorkerConversationRoots, reference: string): WorkerConversation | undefined {
 		const { agentDir, orchestrationHome } = roots;

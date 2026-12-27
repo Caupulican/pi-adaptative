@@ -544,6 +544,16 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 		return appendLearningDecisionSnapshot(this.sessionManager, decision);
 	}
 
+	protected _preserveResourceLoaderOnDispose = false;
+
+	setPreserveResourceLoaderOnDispose(preserve: boolean): void {
+		this._preserveResourceLoaderOnDispose = preserve;
+	}
+
+	get isDisposed(): boolean {
+		return this._disposed;
+	}
+
 	/** Remove all listeners, stop runtime owners, and release resources for this session. */
 	dispose(): void {
 		if (this._disposed) return;
@@ -644,7 +654,9 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 	): Promise<void> {
 		const { safely, track, trackRequired, finish } = createSessionShutdownTracker();
 		safely(() => this._extensionRunner.invalidate());
-		trackRequired(async () => this._resourceLoader.dispose?.());
+		if (!this._preserveResourceLoaderOnDispose) {
+			trackRequired(async () => this._resourceLoader.dispose?.());
+		}
 		track(() =>
 			Promise.allSettled(processesEnded).then(() =>
 				this._runtimeBuilder.dispose((message) => this._foregroundLifecycle.hold(message)),

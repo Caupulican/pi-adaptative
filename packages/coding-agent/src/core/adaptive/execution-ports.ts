@@ -502,15 +502,24 @@ export class RealWorkerDispatcher {
 		onStarted?: () => void,
 	): Promise<{ outcome: WorkerDelegationRunOutcome; admission: WorkerRouteAdmission }> {
 		let running = false;
+		let startedRecord: LaneRecord | undefined;
 		const rules = this.deps.getOwnerRules?.().trim();
 		if (rules) request.instructions += `\n\n${rules}`;
 		const outcome = await this.deps.session.runWorkerDelegationOnce(request, (record) => {
 			if (workerRouteAdmission({ record }).started) {
 				running = true;
+				startedRecord = record;
 				onStarted?.();
 			}
 		});
-		const admission = running ? { started: true as const } : workerRouteAdmission(outcome);
+		const recordIds = workerRouteAdmission({ record: outcome.record ?? startedRecord });
+		const ids = {
+			...(recordIds.taskId ? { taskId: recordIds.taskId } : {}),
+			...(recordIds.attemptId ? { attemptId: recordIds.attemptId } : {}),
+		};
+		const admission: WorkerRouteAdmission = running
+			? { started: true as const, ...ids }
+			: workerRouteAdmission(outcome);
 		return { outcome, admission: outcome.settled ? { ...admission, settled: outcome.settled } : admission };
 	}
 

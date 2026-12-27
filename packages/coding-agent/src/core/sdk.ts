@@ -48,13 +48,7 @@ import { registerAgentSessionFactory } from "./execution/runtime-ports.ts";
 import { PeerReviewJournal } from "./expert-routing/peer-review-journal.ts";
 import { isExtensionAllowedAtRuntime } from "./extension-import-authority.ts";
 import { applyPendingProviders } from "./extensions/factory-runtime.ts";
-import type {
-	ExtensionRunner,
-	ExtensionRuntime,
-	LoadExtensionsResult,
-	SessionStartEvent,
-	ToolDefinition,
-} from "./extensions/index.ts";
+import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefinition } from "./extensions/index.ts";
 import type { MachineReader } from "./fleet/capacity/machine-room.ts";
 import type { WorkerTerminalDeliveryInterposer } from "./foreground-terminal-handoff-controller.ts";
 import { ObjectivePrimaryBindingError } from "./goals/goal-session-controller.ts";
@@ -64,7 +58,7 @@ import { accountModelCatalogOf } from "./model-router/account-models.ts";
 import { ModelAdaptationStore } from "./models/adaptation-store.ts";
 import { FitnessStore } from "./models/fitness-store.ts";
 import { ModelRegistry } from "./models/model-registry.ts";
-import { type ProviderConfigInput, requestAuthOrThrow } from "./models/model-registry-contract.ts";
+import { requestAuthOrThrow } from "./models/model-registry-contract.ts";
 import { findInitialModel, resolveProfileModelSettings, resolveSavedModel } from "./models/model-resolver.ts";
 import { materializeRequestAuth } from "./models/request-auth.ts";
 import type { InitialRouterPool } from "./models/session-model-scope.ts";
@@ -87,6 +81,7 @@ import { getAttributionHeaders } from "./provider-attribution-headers.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import { DefaultResourceLoader } from "./resource-loader.ts";
 import { RuntimeBuilder, type RuntimeBuilderDeps } from "./runtime-builder.ts";
+import { mayMutateResourceProfileSettings, SdkActivationTransaction } from "./sdk-activation-transaction.ts";
 import { conditionalPayloadHook } from "./secrets/credential-request-projection.ts";
 import { acquireOpeningSessionLease, observeSessionCleanupRelease } from "./session-open-lease.ts";
 import { registerRuntimeBuilderFactory } from "./session-runtime-ports.ts";
@@ -385,11 +380,6 @@ export async function openAgentSession(
 	let sessionConstructed = false;
 	let activationCommitted = false;
 	let didDeferredReload = false;
-	const priorConfigs = new Map<string, ProviderConfigInput>();
-	const newlyAddedNames = new Set<string>();
-	let extRuntime: ExtensionRuntime | undefined;
-	let savedPending: ExtensionRuntime["pendingProviderRegistrations"] | undefined;
-	let savedOwned: ExtensionRuntime["providerRegistrations"] | undefined;
 	// Use provided or create AuthStorage and ModelRegistry
 	const authStorage = options.authStorage ?? AuthStorage.create(configFile(agentDir, "auth.json"));
 	const modelRegistry =
@@ -405,21 +395,28 @@ export async function openAgentSession(
 		validateOrchestrationProfile(orchestrationProfile);
 		assertOrchestrationProfileOwnsOptions(orchestrationProfile, options);
 	}
+	const orchestratedProfileNames = source === "sdk" ? orchestrationProfile?.resourceProfileNames : undefined;
 	const diagnostics: AgentSessionRuntimeDiagnostic[] = [];
-	const needsProfileReload = applyResourceProfileOptions(
+	const activationTx = new SdkActivationTransaction(
+		modelRegistry,
 		settingsManager,
-		options,
-		source === "sdk" ? orchestrationProfile?.resourceProfileNames : undefined,
-		(message) => diagnostics.push({ type: "warning", message }),
+		mayMutateResourceProfileSettings(options, orchestratedProfileNames),
 	);
-	const sessionManager = options.sessionManager ?? SessionManager.create(cwd, ownerSessionStorageRoots(agentDir));
-	// The session's home is its manager's: its own writes are admitted against the bundle lease taken there.
-	const { orchestrationHome } = sessionManager.getStorageRoots();
-	// An AgentSession never opens a session a channel or bot host holds (`SessionHostedError`); theirs is that host's own.
-	// It releases an interrupted cleanup of the session, told once the session is built.
-	const bundleLease = await acquireOpeningSessionLease(sessionManager, options.bundleLeaseRole ?? "session");
+	let bundleLease: Awaited<ReturnType<typeof acquireOpeningSessionLease>> | undefined;
 	let bundleTransferred = false;
 	try {
+		const needsProfileReload = applyResourceProfileOptions(
+			settingsManager,
+			options,
+			orchestratedProfileNames,
+			(message) => diagnostics.push({ type: "warning", message }),
+		);
+		const sessionManager = options.sessionManager ?? SessionManager.create(cwd, ownerSessionStorageRoots(agentDir));
+		// The session's home is its manager's: its own writes are admitted against the bundle lease taken there.
+		const { orchestrationHome } = sessionManager.getStorageRoots();
+		// An AgentSession never opens a session a channel or bot host holds (`SessionHostedError`); theirs is that host's own.
+		// It releases an interrupted cleanup of the session, told once the session is built.
+		bundleLease = await acquireOpeningSessionLease(sessionManager, options.bundleLeaseRole ?? "session");
 		const loadResources = !resourceLoader || needsProfileReload;
 		const previousProviderNames =
 			options.resourceLoader && needsProfileReload
@@ -442,30 +439,14 @@ export async function openAgentSession(
 		const initialExtensionsResult = resourceLoader.getExtensions();
 		const runtime = initialExtensionsResult?.runtime;
 		if (runtime && (previousProviderNames.length > 0 || runtime.pendingProviderRegistrations.length > 0)) {
-			extRuntime = runtime;
-			savedPending = [...runtime.pendingProviderRegistrations];
-			savedOwned = new Map(runtime.providerRegistrations);
-			const priorProviders = modelRegistry.createReloadSnapshot?.()?.registeredProviders;
-			for (const name of previousProviderNames) {
-				const prior = priorProviders?.get(name);
-				if (prior) priorConfigs.set(name, prior);
-			}
-			for (const { name } of runtime.pendingProviderRegistrations) {
-				const prior = priorProviders?.get(name);
-				if (prior && !priorConfigs.has(name)) priorConfigs.set(name, prior);
-			}
-			if (previousProviderNames.length > 0 && typeof modelRegistry.unregisterProviders === "function") {
-				modelRegistry.unregisterProviders(previousProviderNames);
-			}
+			activationTx.captureRuntime(runtime);
+			activationTx.unregisterProviders(previousProviderNames);
 			applyPendingProviders(
 				runtime,
 				initialExtensionsResult.extensions.filter((extension) =>
 					isExtensionAllowedAtRuntime(settingsManager, extension),
 				),
-				(name, config) => {
-					if (!priorConfigs.has(name)) newlyAddedNames.add(name);
-					modelRegistry.registerProvider(name, config);
-				},
+				(name, config) => activationTx.registerProvider(name, config),
 				(extensionPath, error) =>
 					diagnostics.push({
 						type: "error",
@@ -882,7 +863,8 @@ export async function openAgentSession(
 			});
 			constructed = session;
 			sessionConstructed = true;
-			using _activation = watchSessionActivation(session, activationSignal);
+			if (!ownedResourceLoader) session.setPreserveResourceLoaderOnDispose(true);
+			using activationWatcher = watchSessionActivation(session, activationSignal);
 			sessionRef.current = session;
 			// The AgentSession constructor builds the first runner; a reload swaps it through the same ref.
 			const getExtensionRunner = (): ExtensionRunner => {
@@ -1072,13 +1054,19 @@ export async function openAgentSession(
 			activationSignal?.throwIfAborted();
 			await session.initializeMemory();
 			activationSignal?.throwIfAborted();
+			if (session.isDisposed) throw new Error("Session activation was cancelled before commit.");
 			const extensionsResult = resourceLoader.getExtensions();
-			if (options.backgroundInputStartup !== "host") session.startBackgroundInputs();
 			if (didDeferredReload) {
 				await resourceLoader.commitReload?.();
 				didDeferredReload = false;
 			}
+			activationSignal?.throwIfAborted();
+			if (session.isDisposed) throw new Error("Session activation was cancelled during commit.");
+			// Single synchronous handoff point (no further awaits).
+			activationWatcher?.disarm();
+			if (options.backgroundInputStartup !== "host") session.startBackgroundInputs();
 			observeSessionCleanupRelease(session, sessionManager);
+			session.setPreserveResourceLoaderOnDispose(false);
 			activationCommitted = true;
 			return {
 				session,
@@ -1132,32 +1120,13 @@ export async function openAgentSession(
 		let resourceDisposeFailed = false;
 		let rollbackFailed = false;
 		if (!activationCommitted) {
-			const namesToRemove = new Set([...newlyAddedNames, ...priorConfigs.keys()]);
-			if (namesToRemove.size > 0 || priorConfigs.size > 0) {
-				try {
-					if (namesToRemove.size > 0) modelRegistry.unregisterProviders?.(namesToRemove);
-					for (const [name, prior] of priorConfigs) modelRegistry.registerProvider(name, prior);
-				} catch (rollbackError) {
-					rollbackFailed = true;
-					failures.push(rollbackError);
-				}
-			}
-			if (!ownedResourceLoader) {
-				try {
-					if (didDeferredReload) {
-						await resourceLoader?.rollbackReload?.();
-					} else if (extRuntime && savedPending && savedOwned) {
-						extRuntime.pendingProviderRegistrations = savedPending;
-						extRuntime.providerRegistrations.clear();
-						for (const [name, registration] of savedOwned) {
-							extRuntime.providerRegistrations.set(name, registration);
-						}
-					}
-				} catch (rollbackError) {
-					rollbackFailed = true;
-					failures.push(rollbackError);
-				}
-			}
+			const rolled = await activationTx.rollback({
+				ownedResourceLoader: Boolean(ownedResourceLoader),
+				resourceLoader,
+				didDeferredReload,
+				failures,
+			});
+			rollbackFailed = rolled.rollbackFailed;
 		}
 		if (!sessionConstructed && ownedResourceLoader) {
 			try {

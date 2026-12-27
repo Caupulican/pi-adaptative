@@ -157,6 +157,7 @@ interface TypedObservationGroup {
 }
 
 const REPOSITORY_OBSERVATION_TIMEOUT_MS = 60_000;
+const RECOVERABLE_FINGERPRINT_GAPS = new Set(["repository_fingerprint_unavailable", "repository_fingerprint_unstable"]);
 
 function observationOptions(signal?: AbortSignal): WorkEvidenceOperationOptions {
 	return {
@@ -812,6 +813,28 @@ export class RepositoryMutationObserver {
 			.filter((token) => token.objectiveId === objectiveId && token.observationOpened)
 			.map((token) => token.observationId);
 		await journal.recoverObservations(objectiveId, activeObservationIds, options);
+		const recoverable = this.recoverableGapRoots.get(objectiveId);
+		if (recoverable && recoverable.size > 0) {
+			const recoveredRoots = new Set<string>();
+			for (const scope of journal.getWorkEvidence(objectiveId)) {
+				if (!scope.repositoryRoot || scope.repositoryRoot === "unknown") continue;
+				if (!scope.baseline || scope.diagnostic || scope.pendingObservationIds?.length) continue;
+				recoveredRoots.add(canonicalizePath(resolvePath(scope.repositoryRoot)));
+			}
+			for (const root of recoverable) {
+				if (recoveredRoots.has(root)) recoverable.delete(root);
+			}
+			if (recoverable.size === 0) this.recoverableGapRoots.delete(objectiveId);
+			const currentReason = this.reasons.get(objectiveId);
+			if (
+				currentReason &&
+				RECOVERABLE_FINGERPRINT_GAPS.has(currentReason) &&
+				!this.recoverableGapRoots.has(objectiveId) &&
+				!this.permanentGaps.get(objectiveId)?.size
+			) {
+				this.reasons.delete(objectiveId);
+			}
+		}
 	}
 
 	async abort(token: RepositoryObservationToken): Promise<void> {
@@ -886,7 +909,7 @@ export class RepositoryMutationObserver {
 	private mark(objectiveId: string, reason: string, recoverableRoot?: string): void {
 		if (!this.reasons.has(objectiveId)) this.reasons.set(objectiveId, reason);
 		if (reason !== "shell_mutation_unattributed") {
-			if (recoverableRoot && recoverableRoot !== "unknown") {
+			if (RECOVERABLE_FINGERPRINT_GAPS.has(reason) && recoverableRoot && recoverableRoot !== "unknown") {
 				const roots = this.recoverableGapRoots.get(objectiveId) ?? new Set<string>();
 				roots.add(canonicalizePath(resolvePath(recoverableRoot)));
 				this.recoverableGapRoots.set(objectiveId, roots);

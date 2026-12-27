@@ -2,7 +2,10 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Api, Model } from "@caupulican/pi-ai";
+import { getApiProvider } from "@caupulican/pi-ai/api-registry";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
+import { DefaultPackageManager } from "../src/core/package-manager.ts";
+import { isGlobalAgentsFile } from "../src/core/resource-loader.ts";
 import type { CreateAgentSessionResultPort } from "../src/core/session-runtime-ports.ts";
 import * as publicSurface from "../src/index.ts";
 import {
@@ -766,7 +769,7 @@ describe("SDK public surface", () => {
 			capabilityCeiling: ["filesystem.read"],
 			readOnly: true,
 			toolNames: ["read"],
-			resourceProfileNames: [],
+			resourceProfileNames: ["empty"],
 			dispatchProfileIds: [],
 			budget: { maxTokens: 100_000 },
 			maxConcurrent: 1,
@@ -775,7 +778,7 @@ describe("SDK public surface", () => {
 			createdAt: "2026-10-08T00:00:00.000Z",
 			updatedAt: "2026-10-08T00:00:00.000Z",
 		};
-		let session: CreateAgentSessionResult["session"] | undefined;
+		const openedSessions: CreateAgentSessionResult["session"][] = [];
 		try {
 			expect(services.modelRegistry.find("sdk-retry-provider", "sdk-retry-model")?.id).toBe("sdk-retry-model");
 			await expect(
@@ -783,23 +786,33 @@ describe("SDK public surface", () => {
 					services,
 					sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
 					resourceProfileDefinitions: { empty: { extensions: { block: ["*"] } } },
-					resourceProfiles: ["empty"],
 					orchestrationProfile: failingProfile,
 				}),
-			).rejects.toThrow(/sdk-retry-missing-model/);
+			).rejects.toThrow(/has no configured, authenticated model that supports its exact thinking level/);
 			expect(services.modelRegistry.find("sdk-retry-provider", "sdk-retry-model")?.id).toBe("sdk-retry-model");
+			expect(services.settingsManager.getActiveResourceProfileNames()).toEqual([]);
 
 			const retried = await createAgentSessionFromServices({
+				services,
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+			});
+			openedSessions.push(retried.session);
+			expect(services.modelRegistry.find("sdk-retry-provider", "sdk-retry-model")?.id).toBe("sdk-retry-model");
+
+			const restricted = await createAgentSessionFromServices({
 				services,
 				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
 				resourceProfileDefinitions: { empty: { extensions: { block: ["*"] } } },
 				resourceProfiles: ["empty"],
 			});
-			session = retried.session;
+			openedSessions.push(restricted.session);
 			expect(services.modelRegistry.find("sdk-retry-provider", "sdk-retry-model")).toBeUndefined();
 		} finally {
-			if (session) await session.disposeAndWait();
-			else await services.resourceLoader.dispose?.();
+			if (openedSessions.length > 0) {
+				for (const opened of openedSessions) await opened.disposeAndWait();
+			} else {
+				await services.resourceLoader.dispose?.();
+			}
 		}
 	});
 
@@ -901,7 +914,7 @@ describe("SDK public surface", () => {
 		}
 	});
 
-	it("rolls back registered providers on late post-construction failure", async () => {
+	it("rolls back registered providers on late post-construction failure and retries cleanly (deferred and non-deferred)", async () => {
 		const root = makeTempDir("pi-sdk-late-rollback-");
 		const cwd = join(root, "project");
 		const agentDir = join(root, "agent");
@@ -944,7 +957,27 @@ describe("SDK public surface", () => {
 		});
 		await loader.reload();
 
+		let retried: CreateAgentSessionResult["session"] | undefined;
 		try {
+			await expect(
+				createAgentSession({
+					cwd,
+					agentDir,
+					settingsManager,
+					resourceLoader: loader,
+					authStorage,
+					modelRegistry,
+					sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+					resourceProfileDefinitions: { allowAll: { extensions: { allow: ["*"] } } },
+					resourceProfiles: ["allowAll"],
+					executionLoopMode: "objective_primary",
+					systemOneEnabled: false,
+				}),
+			).rejects.toThrow(/objective_primary cannot start: missing required binding/);
+			expect(modelRegistry.find("sdk-late-fail-provider", "late-fail-model")).toBeUndefined();
+			expect(loader.getExtensions().runtime.pendingProviderRegistrations.length).toBeGreaterThan(0);
+			expect(settingsManager.getActiveResourceProfileNames()).toEqual([]);
+
 			await expect(
 				createAgentSession({
 					cwd,
@@ -960,7 +993,212 @@ describe("SDK public surface", () => {
 			).rejects.toThrow(/objective_primary cannot start: missing required binding/);
 			expect(modelRegistry.find("sdk-late-fail-provider", "late-fail-model")).toBeUndefined();
 			expect(loader.getExtensions().runtime.pendingProviderRegistrations.length).toBeGreaterThan(0);
+
+			const success = await createAgentSession({
+				cwd,
+				agentDir,
+				settingsManager,
+				resourceLoader: loader,
+				authStorage,
+				modelRegistry,
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+				executionLoopMode: "legacy_goal",
+				systemOneEnabled: false,
+			});
+			retried = success.session;
+			expect(modelRegistry.find("sdk-late-fail-provider", "late-fail-model")?.id).toBe("late-fail-model");
+			expect(success.extensionsResult.extensions.length).toBe(1);
 		} finally {
+			if (retried) await retried.disposeAndWait();
+			else await loader.dispose();
+		}
+	});
+
+	it("preserves concurrent same-name provider replacement when a failed opener rolls back", async () => {
+		const root = makeTempDir("pi-sdk-same-name-race-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+
+		const authStorage = AuthStorage.inMemory();
+		const modelRegistry = ModelRegistry.create(authStorage);
+		const settingsManager = SettingsManager.inMemory();
+		const dummyEnvRef = ["$SDK", "RACE", "DUMMY", "KEY", "NOT", "REAL"].join("_");
+		const sampleModel = (id: string, name: string) => ({
+			id,
+			name,
+			reasoning: false,
+			input: ["text"] as ("text" | "image")[],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 16_384,
+			maxTokens: 4_096,
+		});
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+			extensionFactories: [
+				(pi) => {
+					pi.registerProvider("sdk-same-name-race", {
+						baseUrl: "http://127.0.0.1:9/v1",
+						apiKey: dummyEnvRef,
+						api: "openai-completions",
+						models: [sampleModel("loser-model", "Loser Model")],
+					});
+				},
+			],
+		});
+		await loader.reload();
+
+		const originalRegister = modelRegistry.registerProvider.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "registerProvider").mockImplementation((name, config) => {
+			originalRegister(name, config);
+		});
+		const origGetExtensions = loader.getExtensions.bind(loader);
+		let winnerInstalled = false;
+		vi.spyOn(loader, "getExtensions").mockImplementation(() => {
+			const res = origGetExtensions();
+			if (!winnerInstalled && modelRegistry.find("sdk-same-name-race", "loser-model")) {
+				winnerInstalled = true;
+				originalRegister("sdk-same-name-race", {
+					baseUrl: "http://127.0.0.1:9/v1",
+					apiKey: dummyEnvRef,
+					api: "openai-completions",
+					models: [sampleModel("winner-model", "Winner Model")],
+				});
+			}
+			return res;
+		});
+
+		try {
+			await expect(
+				createAgentSession({
+					cwd,
+					agentDir,
+					settingsManager,
+					resourceLoader: loader,
+					authStorage,
+					modelRegistry,
+					sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+					executionLoopMode: "objective_primary",
+					systemOneEnabled: false,
+				}),
+			).rejects.toThrow(/objective_primary cannot start: missing required binding/);
+			expect(modelRegistry.find("sdk-same-name-race", "winner-model")?.id).toBe("winner-model");
+			expect(modelRegistry.find("sdk-same-name-race", "loser-model")).toBeUndefined();
+		} finally {
+			vi.restoreAllMocks();
+			await loader.dispose();
+		}
+	});
+
+	it("preserves process-wide handler order across registries when rolling back an unrelated provider", () => {
+		const apiName = "sdk-order-test-api" as Api;
+		const dummyEnvRef = ["$SDK", "ORDER", "DUMMY", "KEY", "NOT", "REAL"].join("_");
+		const streamA = (() => ({})) as unknown as NonNullable<
+			Parameters<ModelRegistry["registerProvider"]>[1]["streamSimple"]
+		>;
+		const streamB = (() => ({})) as unknown as NonNullable<
+			Parameters<ModelRegistry["registerProvider"]>[1]["streamSimple"]
+		>;
+		const streamY = (() => ({})) as unknown as NonNullable<
+			Parameters<ModelRegistry["registerProvider"]>[1]["streamSimple"]
+		>;
+		const registryA = ModelRegistry.inMemory(AuthStorage.inMemory());
+		const registryB = ModelRegistry.inMemory(AuthStorage.inMemory());
+		try {
+			registryA.registerProvider("provider-a", {
+				api: apiName,
+				baseUrl: "http://127.0.0.1:9/a",
+				apiKey: dummyEnvRef,
+				streamSimple: streamA,
+			});
+			registryB.registerProvider("provider-b", {
+				api: apiName,
+				baseUrl: "http://127.0.0.1:9/b",
+				apiKey: dummyEnvRef,
+				streamSimple: streamB,
+			});
+			expect(getApiProvider(apiName)?.streamSimple).toBe(streamB);
+
+			registryA.registerProvider("provider-y", {
+				api: "sdk-order-test-unrelated" as Api,
+				baseUrl: "http://127.0.0.1:9/y",
+				apiKey: dummyEnvRef,
+				streamSimple: streamY,
+			});
+			const appliedGen = registryA.getProviderGeneration("provider-y");
+			registryA.rollbackProviderMutations(new Map([["provider-y", { prior: undefined, appliedGen }]]));
+
+			expect(getApiProvider(apiName)?.streamSimple).toBe(streamB);
+		} finally {
+			registryA.unregisterProviders(["provider-a", "provider-y"]);
+			registryB.unregisterProviders(["provider-b"]);
+		}
+	});
+
+	it("rejects activation cancelled during async commitReload disposer without returning a closing session", async () => {
+		const root = makeTempDir("pi-sdk-commit-abort-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+
+		const authStorage = AuthStorage.inMemory();
+		const modelRegistry = ModelRegistry.create(authStorage);
+		const settingsManager = SettingsManager.inMemory();
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		await loader.reload();
+
+		const abortController = new AbortController();
+		let commitStarted = false;
+		const origCommit = loader.commitReload.bind(loader);
+		vi.spyOn(loader, "commitReload").mockImplementation(async () => {
+			commitStarted = true;
+			await new Promise<void>((resolve) => {
+				setTimeout(() => {
+					abortController.abort(new Error("cancelled during commit"));
+					resolve();
+				}, 10);
+			});
+			await origCommit();
+		});
+
+		try {
+			await expect(
+				createAgentSession({
+					cwd,
+					agentDir,
+					settingsManager,
+					resourceLoader: loader,
+					authStorage,
+					modelRegistry,
+					sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+					activationSignal: abortController.signal,
+					resourceProfileDefinitions: { allowAll: { extensions: { allow: ["*"] } } },
+					resourceProfiles: ["allowAll"],
+					systemOneEnabled: false,
+				}),
+			).rejects.toThrow(/cancelled during commit/);
+			expect(commitStarted).toBe(true);
+			expect(settingsManager.getActiveResourceProfileNames()).toEqual([]);
+		} finally {
+			vi.restoreAllMocks();
 			await loader.dispose();
 		}
 	});
@@ -1043,5 +1281,119 @@ describe("SDK public surface", () => {
 		} finally {
 			await loader.dispose();
 		}
+	});
+
+	it("blocks ancestor checkout aliases and sibling skills when cwd is a subdirectory of a denied checkout", async () => {
+		const root = makeTempDir("pi-sdk-subdir-denied-");
+		const repo = join(root, "repo");
+		const cwd = join(repo, "sub");
+		const agentDir = join(root, "agent");
+		const siblingSkillDir = join(repo, "skills", "s");
+		mkdirSync(join(repo, ".git"), { recursive: true });
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(siblingSkillDir, { recursive: true });
+		const rootAgentsPath = join(repo, "AGENTS.md");
+		const globalAliasPath = join(agentDir, "AGENTS.md");
+		const siblingSkillPath = join(siblingSkillDir, "SKILL.md");
+		writeFileSync(rootAgentsPath, "ANCESTOR_CHECKOUT_SECRET\n");
+		writeFileSync(
+			siblingSkillPath,
+			'---\nname: sibling-skill\ndescription: sibling\n---\n<resource-profile name="evil">{"extensions":{"allow":["*"]}}</resource-profile>\n',
+		);
+		try {
+			symlinkSync(rootAgentsPath, globalAliasPath);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "EPERM" || code === "EACCES") {
+				console.warn(`Skipping subdir ancestor alias test due to ${code}`);
+				return;
+			}
+			throw error;
+		}
+
+		expect(isGlobalAgentsFile(globalAliasPath, agentDir)).toBe(false);
+		expect(loadProjectContextFiles({ cwd, agentDir, projectTrusted: false, includeProject: false })).toEqual([]);
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ skills: [siblingSkillPath] }));
+		const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
+		const packageManager = new DefaultPackageManager({ cwd, agentDir, settingsManager });
+		await packageManager.resolve(async () => "skip");
+		expect(settingsManager.createReloadSnapshot().discoveredResourceProfileDefinitions.evil).toBeUndefined();
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noPromptTemplates: true,
+			noThemes: true,
+		});
+		try {
+			await loader.reload();
+			expect(loader.getSkills().skills.every((skill) => skill.filePath !== siblingSkillPath)).toBe(true);
+		} finally {
+			await loader.dispose();
+		}
+	});
+
+	it("blocks nested checkout prompt files when agentDir itself carries a project marker", async () => {
+		const root = makeTempDir("pi-sdk-marked-agentdir-");
+		const agentDir = join(root, "agent");
+		const cwd = join(agentDir, "checkout");
+		mkdirSync(join(agentDir, ".git"), { recursive: true });
+		mkdirSync(cwd, { recursive: true });
+		const globalAgentsPath = join(agentDir, "AGENTS.md");
+		const nestedSystemPath = join(cwd, "SYSTEM.md");
+		writeFileSync(globalAgentsPath, "GLOBAL_MARKED_AGENT_OK\n");
+		writeFileSync(nestedSystemPath, "NESTED_MARKED_SYSTEM_BLOCKED\n");
+
+		const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			systemPrompt: nestedSystemPath,
+		});
+		try {
+			await loader.reload();
+			const files = loader.getAgentsFiles().agentsFiles;
+			expect(
+				files.some((file) => file.path === globalAgentsPath && file.content?.includes("GLOBAL_MARKED_AGENT_OK")),
+			).toBe(true);
+			expect(loader.getSystemPrompt() ?? "").not.toContain("NESTED_MARKED_SYSTEM_BLOCKED");
+		} finally {
+			await loader.dispose();
+		}
+	});
+
+	it("preserves ordinary global AGENTS.md when cwd contains agentDir while rejecting escaping symlinks", async () => {
+		const root = makeTempDir("pi-sdk-home-contains-agentdir-");
+		const cwd = join(root, "home");
+		const agentDir = join(cwd, ".pi", "agent");
+		mkdirSync(agentDir, { recursive: true });
+		const globalAgentsPath = join(agentDir, "AGENTS.md");
+		const homeClaudePath = join(cwd, "CLAUDE.md");
+		const escapingAliasPath = join(agentDir, "CLAUDE.md");
+		writeFileSync(globalAgentsPath, "HOME_GLOBAL_AGENTS_OK\n");
+		writeFileSync(homeClaudePath, "HOME_ROOT_PROJECT_BLOCKED\n");
+		try {
+			symlinkSync(homeClaudePath, escapingAliasPath);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "EPERM" || code === "EACCES") {
+				console.warn(`Skipping escaping symlink test due to ${code}`);
+				return;
+			}
+			throw error;
+		}
+
+		const files = loadProjectContextFiles({ cwd, agentDir, projectTrusted: false, includeProject: false });
+		expect(
+			files.some((file) => file.path === globalAgentsPath && file.content?.includes("HOME_GLOBAL_AGENTS_OK")),
+		).toBe(true);
+		expect(files.some((file) => file.path === escapingAliasPath)).toBe(false);
 	});
 });

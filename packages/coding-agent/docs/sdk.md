@@ -538,7 +538,7 @@ Use a `ResourceLoader` to override the system prompt. `DefaultResourceLoader` re
 
 ```typescript
 import {
-  createAgentSession,
+  createAgentSessionFromServices,
   createAgentSessionServices,
   getAgentDir,
 } from "@caupulican/pi-adaptative";
@@ -553,12 +553,7 @@ const services = await createAgentSessionServices({
   },
 });
 
-const { session } = await createAgentSession({
-  cwd,
-  agentDir,
-  settingsManager: services.settingsManager,
-  resourceLoader: services.resourceLoader,
-});
+const { session } = await createAgentSessionFromServices({ services });
 ```
 
 > See [examples/sdk/03-custom-prompt.ts](../examples/sdk/03-custom-prompt.ts)
@@ -659,7 +654,7 @@ Extensions are loaded by the `ResourceLoader`. `DefaultResourceLoader` discovers
 
 ```typescript
 import {
-  createAgentSession,
+  createAgentSessionFromServices,
   createAgentSessionServices,
   getAgentDir,
 } from "@caupulican/pi-adaptative";
@@ -681,12 +676,7 @@ const services = await createAgentSessionServices({
   },
 });
 
-const { session } = await createAgentSession({
-  cwd,
-  agentDir,
-  settingsManager: services.settingsManager,
-  resourceLoader: services.resourceLoader,
-});
+const { session } = await createAgentSessionFromServices({ services });
 ```
 
 Extensions can register tools, subscribe to events, add commands, and more. See [extensions.md](extensions.md) for the full API.
@@ -780,7 +770,7 @@ Already-materialized caller data remains distinct: literal `systemPrompt`/`appen
 
 ```typescript
 import {
-  createAgentSession,
+  createAgentSessionFromServices,
   createAgentSessionServices,
   getAgentDir,
 } from "@caupulican/pi-adaptative";
@@ -800,12 +790,7 @@ const services = await createAgentSessionServices({
   },
 });
 
-const { session } = await createAgentSession({
-  cwd,
-  agentDir,
-  settingsManager: services.settingsManager,
-  resourceLoader: services.resourceLoader,
-});
+const { session } = await createAgentSessionFromServices({ services });
 ```
 
 > See [examples/sdk/07-context-files.ts](../examples/sdk/07-context-files.ts)
@@ -1013,7 +998,16 @@ sm.createBranchedSession(leafId);       // Extract path to new file
 ### Settings Management
 
 ```typescript
-import { createAgentSession, SettingsManager, ownerSessionStorageRoots, getAgentDir, SessionManager } from "@caupulican/pi-adaptative";
+import {
+  createAgentSession,
+  getAgentDir,
+  ownerSessionStorageRoots,
+  ProjectTrustStore,
+  readGlobalProjectTrustDefault,
+  resolveProjectTrust,
+  SessionManager,
+  SettingsManager,
+} from "@caupulican/pi-adaptative";
 
 // Default: prefer createAgentSessionServices() to resolve project trust automatically,
 // or resolve trust explicitly before calling SettingsManager.create().
@@ -1051,6 +1045,8 @@ const customTrusted = resolveProjectTrust(
   readGlobalProjectTrustDefault(customAgentDir),
 );
 const { session } = await createAgentSession({
+  cwd: customCwd,
+  agentDir: customAgentDir,
   settingsManager: SettingsManager.create(customCwd, customAgentDir, { projectTrusted: customTrusted }),
 });
 ```

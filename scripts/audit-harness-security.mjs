@@ -45,17 +45,19 @@ const SHELL_RECEIVER_RE = /^(?:sh|bash|zsh|dash|pwsh|powershell)(?:\.exe)?$/i;
 const SHELL_RECEIVER_WRAPPER_RE = /^(?:env|command|exec)$/;
 const STANDALONE_REDIR_RE = /^(?:\d*|&)(?:<<<?|<<-?|>>?\|?|<>&?|<)$/;
 const ATTACHED_REDIR_RE = /^(?:\d*|&)(?:<<<?|<<-?|>>?\|?|<>&?|<).+/;
-const PRODUCER_REDIR_RE = /(?:(&>>?)|(?:(?:^|[\s;|&()])(\d+))?(>>?\|?))\s*(&\d+|[^\s;|&()]+)/g;
+const PRODUCER_REDIR_RE = /(?:(&>>?)|(?:(?:^|[\s;|&()])(\d+))?(>>?\|?))\s*(&\d+-?|&-|&[^\s;|&()]*|[^\s;|&()]*)/g;
+const RECV_REDIR_OP_RE = /^(\d*)(<<<?|<<-?|<>|<&|<|>>?\|?|>&?)$/;
 const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const SHELL_PIPE_TARGET = String.raw`\|&?\s*(?:["']?(?:(?:[A-Za-z]:)?(?:[\\/][^/\s\\;|&"']+)*[\\/])?(?:env|command|exec)["']?\s+(?:(?:-[uCa]|--unset|--chdir)\s+\S+|-(?!(?:[uCa]|-unset|-chdir)\s)\S*|[A-Za-z_][A-Za-z0-9_]*=\S*)\s+)*["']?(?:(?:[A-Za-z]:)?(?:[\\/][^/\s\\;|&"']+)*[\\/])?(?:sh|bash|zsh|dash|pwsh|powershell)(?:\.exe)?["']?(?=$|[\s;|&)<>"'])`;
 
 const SUSPICIOUS_SCRIPT_PATTERNS = [
 	{
 		label: "pipe-to-shell",
-		pattern: /\b(?:curl|wget)\b[^|;&]*\|\s*(?:sh|bash|zsh|dash|pwsh|powershell)\b/i,
+		pattern: new RegExp(String.raw`\b(?:curl|wget)\b[^|;&]*${SHELL_PIPE_TARGET}`, "i"),
 	},
 	{
 		label: "encoded-exec",
-		pattern: /\bbase64\b[^|;&]*-d[^|;&]*\|\s*(?:sh|bash)/i,
+		pattern: new RegExp(String.raw`\bbase64\b[^|;&]*-d[^|;&]*${SHELL_PIPE_TARGET}`, "i"),
 	},
 	{
 		label: "eval-fetch",
@@ -539,27 +541,68 @@ function readShellToken(command, start) {
 }
 
 function producerStdoutHitsPipe(unquotedSeg, isPipeStderr) {
-	let fd1 = "pipe";
-	let fd2 = isPipeStderr ? "pipe" : "stderr";
+	if (/[()]/.test(unquotedSeg)) return true;
+	const fds = new Map([
+		["1", "pipe"],
+		["2", "stderr"],
+	]);
 	PRODUCER_REDIR_RE.lastIndex = 0;
 	for (let m = PRODUCER_REDIR_RE.exec(unquotedSeg); m !== null; m = PRODUCER_REDIR_RE.exec(unquotedSeg)) {
 		const [, bothRedir, fd, , target] = m;
 		if (bothRedir) {
-			fd1 = "file";
-			fd2 = "file";
+			const dest = !target || /[$`]/.test(target) || target.startsWith("&") ? "unknown" : "file";
+			fds.set("1", dest);
+			fds.set("2", dest);
 			continue;
 		}
-		const isStdout = fd === undefined || fd === "" || fd === "1";
-		const isStderr = fd === "2";
-		if (isStdout) {
-			if (target === "&2") fd1 = fd2;
-			else if (target !== "&1") fd1 = "file";
-		} else if (isStderr) {
-			if (target === "&1") fd2 = fd1;
-			else if (target !== "&2") fd2 = "file";
+		const src = fd || "1";
+		if (!target || /[$`]/.test(target)) {
+			fds.set(src, "unknown");
+		} else if (target === "&-") {
+			fds.set(src, "closed");
+		} else if (target.startsWith("&")) {
+			const dup = /^&(\d+)(-?)$/.exec(target);
+			if (dup) {
+				fds.set(src, fds.get(dup[1]) ?? "unknown");
+				if (dup[2] === "-") fds.set(dup[1], "closed");
+			} else {
+				fds.set(src, "unknown");
+			}
+		} else {
+			fds.set(src, "file");
 		}
 	}
-	return fd1 === "pipe";
+	if (isPipeStderr) fds.set("2", fds.get("1") ?? "unknown");
+	const stdout = fds.get("1");
+	return stdout === "pipe" || stdout === "unknown";
+}
+
+function applyReceiverRedir(fds, op, target) {
+	const m = RECV_REDIR_OP_RE.exec(op);
+	if (!m) return;
+	const [, rawFd, kind] = m;
+	if (!kind.startsWith("<")) return;
+	const src = rawFd || "0";
+	if (kind === "<&") {
+		if (target === "-") {
+			fds.set(src, "closed");
+		} else {
+			const dup = /^(\d+)(-?)$/.exec(target);
+			if (dup) {
+				fds.set(src, fds.get(dup[1]) ?? (dup[1] === "0" ? "pipe" : "external"));
+				if (dup[2] === "-") fds.set(dup[1], "closed");
+			} else {
+				fds.set(src, "unknown");
+			}
+		}
+		return;
+	}
+	fds.set(src, !target || /[$`]/.test(target) ? "unknown" : "file");
+}
+
+function splitAttachedRedir(raw) {
+	const m = /^(\d*(?:<<<?|<<-?|<>|<&|<|>>?\|?|>&?))(.*)$/.exec(raw);
+	return m ? { op: m[1], target: m[2] } : null;
 }
 
 function isPipedToShellAt(command, pipeIdx, isPipeStderr, unquotedSeg) {
@@ -567,17 +610,29 @@ function isPipedToShellAt(command, pipeIdx, isPipeStderr, unquotedSeg) {
 	let pos = pipeIdx + (isPipeStderr ? 2 : 1);
 	let activeWrapper = null;
 	let wrapperOptionsDone = false;
-	for (let steps = 0; steps < 32; steps++) {
+	let matchedShell = false;
+	const recvFds = new Map([["0", "pipe"]]);
+	for (let steps = 0; matchedShell || steps < 32; steps++) {
 		const tok = readShellToken(command, pos);
-		if (!tok) return false;
+		if (!tok) break;
 		pos = tok.end;
 		if (STANDALONE_REDIR_RE.test(tok.raw)) {
 			const target = readShellToken(command, pos);
-			if (!target) return false;
+			if (!target) {
+				if (matchedShell) recvFds.set("0", "unknown");
+				else return false;
+				break;
+			}
 			pos = target.end;
+			applyReceiverRedir(recvFds, tok.raw, target.raw);
 			continue;
 		}
-		if (ATTACHED_REDIR_RE.test(tok.raw)) continue;
+		if (ATTACHED_REDIR_RE.test(tok.raw)) {
+			const parts = splitAttachedRedir(tok.raw);
+			if (parts) applyReceiverRedir(recvFds, parts.op, parts.target);
+			continue;
+		}
+		if (matchedShell) continue;
 		if (activeWrapper === "command" && !wrapperOptionsDone) {
 			if (tok.unquoted === "--") {
 				wrapperOptionsDone = true;
@@ -621,9 +676,12 @@ function isPipedToShellAt(command, pipeIdx, isPipeStderr, unquotedSeg) {
 			wrapperOptionsDone = false;
 			continue;
 		}
-		return SHELL_RECEIVER_RE.test(base);
+		if (!SHELL_RECEIVER_RE.test(base)) return false;
+		matchedShell = true;
 	}
-	return false;
+	if (!matchedShell) return false;
+	const stdin = recvFds.get("0");
+	return stdin === "pipe" || stdin === "unknown";
 }
 
 function findQuotedOutputSpans(command) {

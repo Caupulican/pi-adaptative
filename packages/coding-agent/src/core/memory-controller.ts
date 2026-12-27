@@ -1,5 +1,4 @@
 /** Owns memory and knowledge projections; provider-request context admits and commits each versioned plan. */
-
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { DecisionOptions } from "../kernel/decision/engine.ts";
@@ -207,7 +206,6 @@ import type {
 import { stateFile } from "./storage/agent-paths.ts";
 import type { ReportingRequirementClassifier } from "./system-one/reporting-requirement-admission.ts";
 import { runAsyncReleaseSteps } from "./util/resource-release.ts";
-
 /** The settings this module reads, declared by the module itself; the composition root passes the SettingsManager. */
 export interface MemoryControllerSettingsSource {
 	drainErrors(): SettingsError[];
@@ -230,7 +228,6 @@ export interface MemoryControllerSettingsSource {
 	/** Effective-settings change event; the hierarchy restarts when a setting that shapes it changed. */
 	subscribeChanges?(listener: () => void): () => void;
 }
-
 const RETIREMENT_FAILURE = "Memory activation could not retire prior work";
 function wrapperReserve(source: string) {
 	const reserve = memoryTextReserve(wrapMemoryBlock("", source));
@@ -244,7 +241,6 @@ export { MEMORY_EVIDENCE_CUSTOM_TYPE };
 
 const MEMORY_EVIDENCE_CLEARED_TEXT =
 	"MEMORY EVIDENCE: none. Earlier memory evidence records are stale (no current evidence, or it is disabled or outside this model's budget); search memory again when evidence matters.";
-
 /** What one composition of the memory evidence record produced, before anything is published. */
 interface ComposedMemoryEvidence {
 	/** The evidence record or its cleared form; empty when this pass has nothing to say. */
@@ -255,16 +251,13 @@ interface ComposedMemoryEvidence {
 	transcriptAdmittedCount?: number;
 	admittedRecall?: { text: string; query: string };
 }
-
 /** What the history frontier took out of the one memory allowance, so the evidence block fits the rest. */
 interface FrontierReserve {
 	bytes: number;
 	estimatedTokens: number;
 	lines: number;
 }
-
 const NO_FRONTIER_RESERVE: FrontierReserve = { bytes: 0, estimatedTokens: 0, lines: 0 };
-
 /** Same host records: kind, content and cleared form, ignoring timestamps. */
 function sameHostRecords(left: readonly AgentMessage[], right: readonly AgentMessage[]): boolean {
 	if (left.length !== right.length) return false;
@@ -279,7 +272,6 @@ function sameHostRecords(left: readonly AgentMessage[], right: readonly AgentMes
 		);
 	});
 }
-
 /** What the user-turn request retrieved, kept so later requests of the same turn present the same evidence. */
 interface TurnRetrieval {
 	turnKey: string;
@@ -292,22 +284,18 @@ interface TurnRetrieval {
 	queriedTranscript: boolean;
 	report: MemoryRetrievalReport;
 }
-
 function emptyMemoryRetrievalReport(maxResults: number): MemoryRetrievalReport {
 	return { request: { query: "", maxResults }, providerReports: [], results: [], contextItems: [] };
 }
-
 const ENABLED_EXTERNAL_MEMORY_EGRESS_POLICY = {
 	...DEFAULT_EXTERNAL_MEMORY_EGRESS_POLICY,
 	enabled: true,
 	allowedScopes: DEFAULT_LOCAL_MEMORY_EGRESS_POLICY.allowedScopes,
 	allowExternalEgress: true,
 } as const;
-
 function externalMemoryPolicy(allowed: boolean) {
 	return allowed ? ENABLED_EXTERNAL_MEMORY_EGRESS_POLICY : DEFAULT_EXTERNAL_MEMORY_EGRESS_POLICY;
 }
-
 const MAX_PRE_COMPRESS_MEMORY_CHARS = 4_000;
 /** History reads, zooms and summary lookups under disabled memory retrieval: a typed policy refusal, never an empty success, and the history backend is never touched (no demand start, no read, no egress). */
 const POLICY_BLOCKED_HISTORY_READER: TranscriptSourceReader = {
@@ -316,7 +304,6 @@ const POLICY_BLOCKED_HISTORY_READER: TranscriptSourceReader = {
 	coverage: () => undefined,
 	observationCurrent: () => ({ status: "forbidden", reason: MEMORY_RETRIEVAL_DISABLED_REASON }),
 };
-
 /** The pre-compression handoff: each provider's insight is a whole record; one that does not fit is left out and counted. */
 function boundPreCompressMemory(insights: readonly string[]): string {
 	const candidates = insights.flatMap((insight, index): MemoryTierCandidate[] => {
@@ -337,7 +324,6 @@ function boundPreCompressMemory(insights: readonly string[]): string {
 }
 
 export type { MemoryActivationCause, MemoryActivationEvent, SystemSwitchScope };
-
 export interface MemoryControllerDeps {
 	/** Memory-retrieval + prompt-inclusion settings (default-on gates for retrieval and surfacing). */
 	getSettingsManager(): MemoryControllerSettingsSource;
@@ -389,13 +375,11 @@ export interface MemoryControllerDeps {
 	/** The provider request runtime the chat projects each turn onto. ICM cannot start without it. */
 	providerRequest?: Pick<ProviderRequestRuntimeController, "setPlanProjection">;
 }
-
 /** Extension-contributed memory state staged across an atomic runtime reload. */
 export interface MemoryControllerReloadSnapshot {
 	pendingMemoryProviders: MemoryProvider[];
 	pendingContextMemoryProviders: ContextMemoryProvider[];
 }
-
 /** One immutable, source-versioned delegated-memory view shared by concurrent equivalent reads. */
 export interface LaneMemoryReadSnapshot {
 	readonly snapshotId: string;
@@ -407,13 +391,11 @@ export interface LaneMemoryReadSnapshot {
 	/** Rechecked by the receiving broker after its await, before exposing text or admitting source handles. */
 	isCurrent(): boolean;
 }
-
 interface LaneMemorySourceRead {
 	readonly lifecycleRecall: string;
 	readonly historyReport: MemoryRetrievalReport;
 	readonly summaries: { candidates: LaneMemoryCandidate[]; status: string };
 }
-
 /** A memory mutation or lifecycle transition invalidated a delegated read before it could be used. */
 export class LaneMemorySnapshotStaleError extends Error {
 	constructor() {
@@ -423,7 +405,6 @@ export class LaneMemorySnapshotStaleError extends Error {
 		this.name = "LaneMemorySnapshotStaleError";
 	}
 }
-
 /** The operator's `/memory` and `/knowledge` authority: history forgetting and owner knowledge. */
 export type MemoryOperatorPort = Pick<
 	MemoryController,
@@ -435,7 +416,6 @@ export type MemoryOperatorPort = Pick<
 	| "getContinuousChatAccountingDiagnostic"
 	| "repairHistoryAccountingState"
 >;
-
 export class MemoryController {
 	private readonly _icmProviderContextVisibility = new ProviderContextVisibility(true);
 	private readonly _inlineProviderContextVisibility = new ProviderContextVisibility(false);
@@ -487,9 +467,7 @@ export class MemoryController {
 	private readonly _laneMemoryReads = new MemoryReadFlights(TRANSCRIPT_FOREGROUND_READ_MS);
 	private _transitioning = false;
 	private _initializationFailed = false;
-
 	private readonly deps: MemoryControllerDeps;
-
 	constructor(deps: MemoryControllerDeps) {
 		this.deps = deps;
 		// Settings that shape ICM continuous chat are applied on the change event, never by polling.
@@ -497,13 +475,11 @@ export class MemoryController {
 			this._settingsChanged();
 		});
 	}
-
 	private _settingsChanged(): void {
 		// A raised daily limit lifts the summaries' hold now, not at the next arrival.
 		this._continuousChat?.runtime.holdMayHaveLifted();
 		this._reconcileContinuousChat();
 	}
-
 	/** Brings the project chat in line with the settings. A missing chat recovers only when idle; a live chat is never recycled here, since a settings change can arrive while its turn runs. The summary model is checked through the port's own receiver: a detached `validate` throws on every call, which would read as a refused summary model. */
 	private _reconcileContinuousChat(): void {
 		if (!this.deps.standing.ownsHistory || this._shutdownPromise !== undefined || this._transitioning) return;
@@ -516,7 +492,6 @@ export class MemoryController {
 		}
 		this._reviewLiveChatSummary(compaction);
 	}
-
 	/** Checks the summary model against the live chat. A refusal warns once per distinct reason and the chat keeps running; a usable model after a refusal releases the work that refusal blocked. Used on every settings change and when an activation ends, since a change made while the activation ran was not seen by the settings handler. */
 	private _reviewLiveChatSummary(compaction: ContinuousChatCompactionAdapterPort): void {
 		if (this._activeMemorySystem !== "icm" || this._continuousChat === undefined) return;
@@ -540,7 +515,6 @@ export class MemoryController {
 			});
 		}
 	}
-
 	/** The summary model's refusal to run the chat's compactions, or undefined when it can run them. */
 	private _summaryRefusal(compaction: ContinuousChatCompactionAdapterPort): string | undefined {
 		try {
@@ -550,7 +524,6 @@ export class MemoryController {
 			return causeHeadline(error);
 		}
 	}
-
 	/** Summary availability is not ownership of the foreground turn: a refused summary model warns once per distinct reason and the live chat keeps running. Reinitializing here would dispose the chat while its next provider request still uses its projection. */
 	private _reportSummaryRefusal(refusal: string): void {
 		if (refusal !== this._summarySettingsFailure) {
@@ -559,7 +532,6 @@ export class MemoryController {
 		}
 		this._summarySettingsFailure = refusal;
 	}
-
 	/** A missing host recovers under the idle lease a memory switch uses, with the recovery scope. While the lease is refused, the recovery waits on the availability signal and re-checks when it fires, so it never polls. A session without a lease has no submission to race, so its host is idle by construction and recovers directly. */
 	private _recoverSettingsWhenIdle(): void {
 		this._unsubscribeSettingsRecovery?.();
@@ -579,7 +551,6 @@ export class MemoryController {
 		}
 		void this.initialize("recovery").finally(release);
 	}
-
 	/** Retired summary hierarchy forget-state repair; returns explicit unavailable notice. */
 	async repairHistoryForgetState(): Promise<{ ok: boolean; message: string }> {
 		return {
@@ -587,12 +558,10 @@ export class MemoryController {
 			message: "The summary hierarchy has been retired; ICM continuous chat is the active memory system.",
 		};
 	}
-
 	/** Read-only inspection of any owner-actionable unresolved continuous-chat summary accounting hold. */
 	getContinuousChatAccountingDiagnostic(): ContinuousChatAccountingHoldDiagnostic | undefined {
 		return this.deps.continuousChat?.compaction.inspectAccountingHold?.();
 	}
-
 	/** Clear owner-acknowledged unresolved summary accounting holds and wake live summary dispatch. */
 	repairHistoryAccountingState(): Promise<{ ok: boolean; message: string }> {
 		const compaction = this.deps.continuousChat?.compaction;
@@ -604,7 +573,6 @@ export class MemoryController {
 			},
 		});
 	}
-
 	/** Retired summary hierarchy forget command; returns explicit unavailable notice. */
 	async forgetHistorySession(_sessionId: string): Promise<{ ok: boolean; message: string }> {
 		return {
@@ -612,11 +580,9 @@ export class MemoryController {
 			message: "The summary hierarchy has been retired; nothing was forgotten.",
 		};
 	}
-
 	getActiveMemorySystem(): MemorySystem | undefined {
 		return this._activeMemorySystem;
 	}
-
 	/** Operator switch: activation and persistence must both succeed under the session's lease. */
 	async setMemorySystem(system: MemorySystem): Promise<{ ok: boolean; message: string }> {
 		if (!isValidMemorySystem(system)) return { ok: false, message: "Memory system must be okf or icm." };
@@ -659,7 +625,6 @@ export class MemoryController {
 			release();
 		}
 	}
-
 	/** Bind extension projection to one memory generation; never mutate durable history. */
 	createContextProjection(getRunner: () => ExtensionRunner) {
 		return bindExtensionContextProjection(getRunner, {
@@ -667,14 +632,12 @@ export class MemoryController {
 			filter: (messages, reuseCertifiedHistory) => this.filterProviderContext(messages, reuseCertifiedHistory),
 		});
 	}
-
 	/** Omit inactive generated context from provider requests, never from durable history. */
 	filterProviderContext(messages: AgentMessage[], reuseCertifiedHistory = false): AgentMessage[] {
 		const icm = this.deps.getSettingsManager().getMemorySystem() === "icm";
 		const visibility = icm ? this._icmProviderContextVisibility : this._inlineProviderContextVisibility;
 		return visibility.filter(messages, reuseCertifiedHistory);
 	}
-
 	/** OKF's own pathways: the file-store writer, reflection writes, persona, extension prefetch and pending providers, automatic retrieval, prompt projection (evidence, frontier, persona), pre-compress and turn sync. History reads are not among them (see {@link _historyAvailable}). */
 	private _legacyMemoryEnabled(): boolean {
 		return (
@@ -684,7 +647,6 @@ export class MemoryController {
 			this.deps.getSettingsManager().getMemorySystem() !== "icm"
 		);
 	}
-
 	/** Whether `generation` is the current, settled generation of an active memory system. */
 	private _generationLive(generation: number): boolean {
 		return (
@@ -694,27 +656,22 @@ export class MemoryController {
 			this._activeMemorySystem !== undefined
 		);
 	}
-
 	/** Whether `generation` serves history reads (either system): live, in a session that owns the owner's history. */
 	private _historyAvailable(generation: number): boolean {
 		return this._generationLive(generation) && this.deps.standing.ownsHistory;
 	}
-
 	/** Whether this session lends its workers memory reads: it holds the owner's history or the owner's memory. */
 	servesLaneMemory(): boolean {
 		return servesLaneMemoryFor(this.deps.standing);
 	}
-
 	/** Whether `generation` serves a lane's memory read: live, in a session that lends its workers memory reads. */
 	private _laneMemoryServed(generation: number): boolean {
 		return this._generationLive(generation) && this.servesLaneMemory();
 	}
-
 	/** The live memory manager. Callers reach prefetch / tool-definitions / markers / shutdown through it. */
 	getMemoryManager(): MemoryManager {
 		return this._memoryManager;
 	}
-
 	/** Queue one completed turn for provider-owned durable synchronization. Raw tool output is excluded by the caller. */
 	scheduleTurnSync(userText: string, assistantText: string): void {
 		if (!this._legacyMemoryEnabled() || (!userText.trim() && !assistantText.trim())) return;
@@ -727,7 +684,6 @@ export class MemoryController {
 				console.error("Memory turn synchronization failed:", causeHeadline(error));
 			});
 	}
-
 	/** Wait for prior turn writes, then collect one bounded provider handoff for the whole compaction run. */
 	async onPreCompress(): Promise<string> {
 		if (!this._legacyMemoryEnabled()) return "";
@@ -737,7 +693,6 @@ export class MemoryController {
 		const result = await this._memoryManager.onPreCompress();
 		return this._legacyMemoryEnabled() && generation === this._memoryGeneration ? boundPreCompressMemory(result) : "";
 	}
-
 	/** Stop producers before joining physical reads. Observe every stop now, even when prior writes delay the join. */
 	private _retireGeneration(
 		readsStopped: Promise<void>,
@@ -763,7 +718,6 @@ export class MemoryController {
 			if (failures.length) throw new AggregateError(failures, message);
 		};
 	}
-
 	/** Flush write-side lifecycle hooks before releasing provider resources. Idempotent per session. */
 	shutdown(): Promise<void> {
 		this._shutdownPromise ??= (async () => {
@@ -788,7 +742,6 @@ export class MemoryController {
 		})();
 		return this._shutdownPromise;
 	}
-
 	private _getLocalGraphProvider(): ContextMemoryProvider | undefined {
 		if (!this._localGraphResolved) {
 			this._localGraphProvider = createLocalGraphMemoryProvider({
@@ -799,7 +752,6 @@ export class MemoryController {
 		}
 		return this._localGraphProvider;
 	}
-
 	/** The history backend as a retrieval provider, bound to one memory generation. */
 	private _getTranscriptMemoryProvider(
 		generation: number,
@@ -813,7 +765,6 @@ export class MemoryController {
 			deadlineAt,
 		);
 	}
-
 	private _memoryBudget(configuredMaxResults: number, headroom?: PromptHeadroom) {
 		return resolveMemoryPromptBudget({
 			contextWindow: this.deps.getContextWindow(),
@@ -821,7 +772,6 @@ export class MemoryController {
 			...(headroom ?? {}),
 		});
 	}
-
 	/** Bounded local retrieval and one-time confirmed-preference subtype admission; failures leave the owner request usable. */
 	async runMemoryRetrieval(messages: AgentMessage[]): Promise<MemoryRetrievalReport> {
 		const context = this._captureKnowledgeReadContext();
@@ -909,11 +859,9 @@ export class MemoryController {
 			return finish(emptyMemoryRetrievalReport(0));
 		}
 	}
-
 	getMemoryRetrievalReport(): MemoryRetrievalReport {
 		return this._latestMemoryRetrievalReport ?? emptyMemoryRetrievalReport(0);
 	}
-
 	/** Everything besides the memory content revision that decides what a retrieval may return: the retrieval settings and the providers extensions contributed. A report or plan produced under another policy is not current, whatever the content revision says. */
 	private _retrievalPolicyKey(settings = this.deps.getSettingsManager().getMemoryRetrievalSettings()): string {
 		return JSON.stringify([
@@ -924,7 +872,6 @@ export class MemoryController {
 			this._pendingContextMemoryProviders.map((provider) => [provider.id, provider.capabilities.localOnly]),
 		]);
 	}
-
 	private _candidateForContextItem(
 		item: MemoryRetrievalReport["contextItems"][number],
 	): MemoryTierCandidate | undefined {
@@ -953,7 +900,6 @@ export class MemoryController {
 			evidenceRefs: item.evidenceRefs,
 		};
 	}
-
 	private _memoryCandidates(report: MemoryRetrievalReport): MemoryTierCandidate[] {
 		return [
 			...collectCurrentWorkMemory({ goalState: this.deps.getGoalState() }),
@@ -963,7 +909,6 @@ export class MemoryController {
 			}),
 		];
 	}
-
 	/** Purely composes one fenced `memory_evidence` (or cleared) transient record from `report` without re-querying. */
 	private _composeMemoryEvidence(
 		report: MemoryRetrievalReport,
@@ -1001,7 +946,6 @@ export class MemoryController {
 				if (!queryPass && hasInclusionReport) return { records: [] };
 				return cleared("no_results");
 			}
-
 			const budget = reserveMemoryPromptBudget(this._memoryBudget(settings.maxResults, headroom), reserved);
 			const block = composeTieredMemoryPromptBlock(candidates, reserveMemoryPromptBudget(budget, EVIDENCE_WRAPPER));
 			const wrapped = block.text && wrapMemoryBlock(block.text, "memory:tiered");
@@ -1038,7 +982,6 @@ export class MemoryController {
 			};
 		}
 	}
-
 	/** Which transcript items a composed block admitted. Only a pass that queried history reports a count; the recall text is the snippet bodies, without their handles, for effectiveness scoring. */
 	private _admittedTranscript(
 		candidates: readonly MemoryTierCandidate[],
@@ -1051,7 +994,6 @@ export class MemoryController {
 			.map((candidate) => transcriptSummaryBody(candidate.summary));
 		return bodies.length > 0 ? { count: bodies.length, recall: { text: bodies.join("\n"), query } } : { count: 0 };
 	}
-
 	private _publishMemoryEvidence(composed: ComposedMemoryEvidence): void {
 		if (composed.inclusion) this._latestMemoryPromptInclusionReport = composed.inclusion;
 		if (composed.transcriptAdmittedCount !== undefined) {
@@ -1059,23 +1001,19 @@ export class MemoryController {
 		}
 		if (composed.admittedRecall) this._admittedRecall = composed.admittedRecall;
 	}
-
 	/** Forget any admitted-recall record; called when a turn starts so an aborted turn cannot leak into the next. */
 	clearAdmittedRecall(): void {
 		this._admittedRecall = undefined;
 	}
-
 	/** The transcript evidence the prompt block admitted for this turn, once; undefined when none was. */
 	takeAdmittedRecall(): { text: string; query: string } | undefined {
 		const admitted = this._admittedRecall;
 		this._admittedRecall = undefined;
 		return admitted;
 	}
-
 	getMemoryPromptInclusionReport(): MemoryPromptInclusionReport {
 		return this._latestMemoryPromptInclusionReport ?? defaultMemoryPromptInclusionReport();
 	}
-
 	/** Versioned pass-order composition; only accepted-plan commit publishes diagnostics and current owner exposure. */
 	appendPromptMemory(
 		messages: AgentMessage[],
@@ -1138,7 +1076,6 @@ export class MemoryController {
 			},
 		});
 	}
-
 	private _appendKnowledgePrompt(messages: AgentMessage[], wireMessages: readonly AgentMessage[]): MemoryPromptPlan {
 		const context = this._captureKnowledgeReadContext();
 		const { reader, scope, settings } = context;
@@ -1163,7 +1100,6 @@ export class MemoryController {
 		const reporting = this._reportingExposure.projectKnowledge(exposed, projection, this._knowledgeStore, scope, () =>
 			this.deps.getOwnerPreferenceAttestations?.(),
 		);
-
 		return dispatchCurrentMemoryPlan({
 			messages: [
 				...messages,
@@ -1214,11 +1150,9 @@ export class MemoryController {
 			},
 		});
 	}
-
 	private _knowledgeScope(): KnowledgeScope {
 		return { project: this._projectId(), role: "", audience: "owner" };
 	}
-
 	/** One lifecycle/scope fence for every request-only projection of canonical knowledge. */
 	private _captureKnowledgeReadContext() {
 		const generation = this._memoryGeneration;
@@ -1237,7 +1171,6 @@ export class MemoryController {
 				isDeepStrictEqual(scope, this._knowledgeScope()),
 		};
 	}
-
 	/** Capture only the owner's exact selected versions; a grant never widens their private scope. */
 	captureKnowledgeGrant(input: readonly KnowledgeGrantReference[]): KnowledgeGrant {
 		const references = parseKnowledgeGrantReferences(input);
@@ -1263,14 +1196,12 @@ export class MemoryController {
 			throw new Error("Selected knowledge is absent, changed, expired or outside the owner's current scope.");
 		return { references, isCurrent };
 	}
-
 	private _knowledgeWriteAccess() {
 		const store = this._knowledgeStore;
 		const host = this._knowledgeHost;
 		if (!store || !host || !this._currentKnowledgeReader() || !this.deps.standing.ownsMemoryWrites) return undefined;
 		return { store, host };
 	}
-
 	/** Shared mutation authority for the root tool and the original-owner collection coordinator. */
 	getKnowledgeAdmission(request?: Pick<DecisionOptions, "budget" | "origin">): KnowledgeAdmissionPort | undefined {
 		const access = this._knowledgeWriteAccess();
@@ -1310,7 +1241,6 @@ export class MemoryController {
 			},
 		});
 	}
-
 	/** The owner's direct view and exact-record commands: the canonical store and the shared admission, with no judge. */
 	getKnowledgeOwnerControls(): KnowledgeOwnerControls | undefined {
 		const store = this._knowledgeStore;
@@ -1326,7 +1256,6 @@ export class MemoryController {
 			},
 		};
 	}
-
 	private _knowledgeToolSource(): KnowledgeReadSource | undefined {
 		if (!this._currentKnowledgeReader() || !this._knowledgeStore) return undefined;
 		return {
@@ -1357,12 +1286,10 @@ export class MemoryController {
 				: undefined,
 		};
 	}
-
 	/** Resolves when no knowledge collection pass is in flight; the running pass's own promise is the barrier, never a timer. */
 	knowledgeCollectionSettled(): Promise<void> {
 		return this._knowledgeCollector?.settled() ?? Promise.resolve();
 	}
-
 	/** Automatic collection as the owner sees it: active, or the reason it starts no requests. */
 	getKnowledgeCollectionStatus(): KnowledgeCollectionStatus {
 		const collector = this._knowledgeCollector;
@@ -1377,7 +1304,6 @@ export class MemoryController {
 					: "memory_unavailable",
 		};
 	}
-
 	private _knowledgeBindingCurrent(generation: number, store: KnowledgeStore, scope: KnowledgeScope): boolean {
 		return (
 			generation === this._memoryGeneration &&
@@ -1386,13 +1312,11 @@ export class MemoryController {
 			isDeepStrictEqual(scope, this._knowledgeScope())
 		);
 	}
-
 	private _currentKnowledgeReader(): KnowledgeProjectionReader | undefined {
 		return this._generationLive(this._memoryGeneration) && this._activeMemorySystem === "icm"
 			? this._knowledgeReader
 			: undefined;
 	}
-
 	/** Keep a failed close owned so a later activation or shutdown can retry it. */
 	private async _releaseKnowledge(): Promise<void> {
 		this._reportingExposure.clear();
@@ -1402,7 +1326,6 @@ export class MemoryController {
 		this._knowledgeReader = undefined;
 		this._knowledgeHost = undefined;
 	}
-
 	/** Revoke immediately, then keep the exact collector owned until its asynchronous work has joined. */
 	private _stopKnowledgeCollector(): Promise<void> {
 		const collector = this._knowledgeCollector;
@@ -1423,7 +1346,6 @@ export class MemoryController {
 			});
 		return this._knowledgeStop;
 	}
-
 	private _startKnowledgeCollector(generation: number): void {
 		const access = this._knowledgeWriteAccess();
 		if (!access) return;
@@ -1442,22 +1364,18 @@ export class MemoryController {
 		this._knowledgeCollector = collector;
 		collector.start();
 	}
-
 	/** Summary hierarchy retired; expansion always returns undefined. */
 	private _currentHistoryExpander(_generation: number): TranscriptNodeExpander | undefined {
 		return undefined;
 	}
-
 	/** Summary hierarchy retired; summary lookup always returns undefined. */
 	private _currentSummaryLookup(_generation: number): TranscriptSummaryLookup | undefined {
 		return undefined;
 	}
-
 	/** Last admitted provider exposure, never a new read of editable notes or a write made for display. */
 	reportingRequirements(): OrdinaryReportingRequirements {
 		return this._reportingExposure.current();
 	}
-
 	/** Combines the already-stored, no-arg latest reports (never re-queries the provider) into the safe, allow-list-projected shape context_audit exposes. See context/memory-diagnostics.ts for why this projection is allow-list based rather than a spread-then-delete of the raw report. */
 	getMemoryAuditDiagnostics(): {
 		retrieval: MemoryRetrievalDiagnostics;
@@ -1473,7 +1391,6 @@ export class MemoryController {
 			knowledge: this.getKnowledgeCollectionStatus(),
 		};
 	}
-
 	/** Operator view of past-session history recall: index coverage, the transcript provider's slot in the latest retrieval pass (with its real failure text) and what the prompt block admitted. Reads stored state only; never queries. */
 	getTranscriptHistoryStatus(): TranscriptHistoryStatus {
 		const enabled = this.deps.getSettingsManager().getMemoryRetrievalSettings().enabled;
@@ -1509,7 +1426,6 @@ export class MemoryController {
 			admittedInPromptCount: this._latestTranscriptAdmittedCount,
 		};
 	}
-
 	/** Zero-I/O gate for cross-session recall (R3): skip trivial turns (short acks, slash commands) so recall only runs when it could plausibly help. The provider's similarity cutoff is the real filter — this just avoids the index query on turns that obviously don't warrant it. */
 	shouldAttemptRecall(text: string): boolean {
 		if (!this._recallPolicy()) return false;
@@ -1521,13 +1437,11 @@ export class MemoryController {
 			this._effectivenessTracker.sampleCount >= 5 && this._effectivenessTracker.usefulLately() < 0.15;
 		return words.length >= (recallRarelyUseful ? 6 : 3);
 	}
-
 	private _recallPolicy() {
 		if (!this._legacyMemoryEnabled()) return undefined;
 		const settings = this.deps.getSettingsManager().getMemoryRetrievalSettings();
 		return settings.enabled ? externalMemoryPolicy(settings.allowExternalEgress) : undefined;
 	}
-
 	/** Legacy recall prefetch with the same hard-off and explicit external-egress policy as context retrieval. */
 	async prefetchRecall(query: string): Promise<string> {
 		const generation = this._memoryGeneration;
@@ -1536,12 +1450,10 @@ export class MemoryController {
 		const result = await this._memoryManager.prefetch(query, { externalEgressPolicy });
 		return this._legacyMemoryEnabled() && generation === this._memoryGeneration ? result : "";
 	}
-
 	/** Applicable owner working preferences for a handoff (in-process worker or external team). Retired along with the legacy file-store provider; returns undefined. */
 	getHandoffPersonaGuidance(): string | undefined {
 		return undefined;
 	}
-
 	/** Exact granted records rendered once for a lane whose only channel is its task text (an externally managed worker): the delegated lanes' parser, matcher and whole-record renderer inside a UTF-8 byte bound. A grant covers only the included versions. Not-current references are named, never projected or refused. */
 	projectKnowledgeForHandoff(input: readonly KnowledgeGrantReference[], maxBytes: number): KnowledgeHandoffProjection {
 		const references = parseKnowledgeGrantReferences(input);
@@ -1587,7 +1499,6 @@ export class MemoryController {
 			isCurrent: () => allowed() === undefined && grant.isCurrent(),
 		};
 	}
-
 	/** Current owner-facing knowledge for an isolated review, with whole-record framing and freshness. */
 	captureReviewContext(maxChars: number): { readonly text: string; isCurrent(): boolean } {
 		const context = this._captureKnowledgeReadContext();
@@ -1606,7 +1517,6 @@ export class MemoryController {
 				(reader !== undefined || legacy === (this.getHandoffPersonaGuidance() ?? "")),
 		};
 	}
-
 	/** One immutable delegated-memory snapshot, sized against the RECEIVING lane (`capacity`): its own window, the request it already carries, the reply room it keeps and the tokens it may still spend, never the root model's. Equivalent concurrent reads share raw source acquisition; each consumer composes its own output and checks its own request revision. Completed reads are discarded, so a later call observes fresh external state. A lane whose capacity is unknown or exhausted gets a stated constraint, never an assumption of room. OKF lanes also get standing memory, extension recall and the frontier; an ICM lane gets the history query and the approved summaries covering its hits. Each source is read by its own standing: OKF's and selected knowledge where the session reads the owner's memory, history where it holds the owner's history; a session that holds neither (`servesLaneMemory`) states that memory is unavailable. `deadlineAt` belongs to this consumer; each physical source flight has its own fixed deadline. Native-only reads exclude opaque extension callbacks. */
 	readMemorySnapshotForLane(
 		query: string,
@@ -1678,7 +1588,6 @@ export class MemoryController {
 			options,
 		});
 	}
-
 	/** One delegated lane's read-only memory port. Its snapshot reads record which transcript sources and summaries the lane was actually shown (admission is per broker, so another lane's handles never carry over), and `readSource` opens only those, inside the memory generation and retrieval policy that issued them; anything else that changed since is a stale read to repeat, never a delivery. */
 	createLaneMemoryBroker(
 		capacity: LaneMemoryCapacitySource,
@@ -1984,7 +1893,6 @@ export class MemoryController {
 			},
 		};
 	}
-
 	/** One tracked native operation; caller-specific output checks stay outside the shared source flight. */
 	private _readLaneMemorySource<T>(
 		key: string,
@@ -2011,35 +1919,29 @@ export class MemoryController {
 			consumer.deadlineAt,
 		);
 	}
-
 	/** The project identity transcript handles are scoped to; the same key the project memory files use. */
 	private _projectId(): string {
 		return getDirectoryResourceProfileInfo(this.deps.getCwd(), this.deps.getAgentDir()).hash;
 	}
-
 	/** The history reader for one memory generation, in either memory system. A replaced or unsettled generation and a child session have none; disabled retrieval answers with a typed policy refusal instead of silence. */
 	private _currentTranscriptReader(generation: number): TranscriptSourceReader | undefined {
 		if (!this._historyAvailable(generation)) return undefined;
 		if (!this.deps.getSettingsManager().getMemoryRetrievalSettings().enabled) return POLICY_BLOCKED_HISTORY_READER;
 		return undefined;
 	}
-
 	/** The settled ICM generation's project chat; undefined in every other state, so no turn binds a stale one. */
 	continuousChatHost(): ContinuousChatHost | undefined {
 		return this._activeMemorySystem === "icm" && !this._transitioning ? this._continuousChat : undefined;
 	}
-
 	/** The rule hooks see the retained frame and the running turn's own messages. */
 	requestHistory(messages: readonly AgentMessage[]): readonly AgentMessage[] {
 		const wire = this.deps.standing.ownsHistory ? this._continuousChatWire : undefined;
 		return continuousChatRequestHistory({ wire, host: this.continuousChatHost() }, messages);
 	}
-
 	/** The ICM projection that owns the provider wire, whatever the generation's activation state: the chat from the moment it is installed, the block while the chat is unavailable, undefined once neither is installed. */
 	continuousChatWire(): ContinuousChatWire | undefined {
 		return this._continuousChatWire;
 	}
-
 	/** The one writer of the ICM provider projection: installs the chat's turn projection, the fail-closed block, or nothing, and records which one it installed. A session without a provider request runtime records nothing. */
 	private _setContinuousChatWire(
 		wire: { kind: "chat"; host: ContinuousChatHost } | { kind: "blocked"; reason: string } | undefined,
@@ -2072,7 +1974,6 @@ export class MemoryController {
 		);
 		this._continuousChatWire = { kind: "chat" };
 	}
-
 	/** Opens the project chat for an ICM root generation and takes the project's lease, independent of its summary model. Nothing is imported or subscribed yet; `_activateContinuousChat` starts the chat once its block is installed. */
 	private async _openContinuousChat(generation: number, signal: AbortSignal): Promise<void> {
 		signal.throwIfAborted();
@@ -2115,7 +2016,6 @@ export class MemoryController {
 		// A released host is no longer the project's chat, so only a host that stops on its own reaches the handler.
 		void host.stopped.then(() => this._continuousChatStoppedOnItsOwn(host));
 	}
-
 	/** A generation that keeps the live chat re-points it at itself: compactions forget the accepted prefix so they resolve the one this generation installs, and the projection stays on the wire, carrying the running turn. */
 	private _keepContinuousChat(host: ContinuousChatHost): void {
 		const ports = this.deps.continuousChat;
@@ -2123,7 +2023,6 @@ export class MemoryController {
 		ports.resetCompactionPrefix();
 		if (this._continuousChatWire?.kind !== "chat") this._setContinuousChatWire({ kind: "chat", host });
 	}
-
 	/** The chat's host stopped without its release. ICM remains fail-closed: provider requests are blocked until recovery or an intentional memory-mode change, never silently projected from the old durable transcript. */
 	private async _continuousChatStoppedOnItsOwn(host: ContinuousChatHost): Promise<void> {
 		if (this._continuousChat !== host) return;
@@ -2146,7 +2045,6 @@ export class MemoryController {
 				this.deps.emitWarning(`Knowledge collection could not stop after the chat ended: ${String(result.reason)}`);
 		}
 	}
-
 	/** Starts the opened chat after memory activation has installed its block. The refresh rebuilds the system prompt through the memory block, so from here on the prefix a compaction repeats carries the chat block. Then the legacy import runs, and dispatch starts last. A failure throws into the activation's own failure path. */
 	private async _activateContinuousChat(generation: number): Promise<void> {
 		const host = this._continuousChat;
@@ -2155,7 +2053,6 @@ export class MemoryController {
 		this.deps.refreshToolRegistry();
 		await host.start();
 	}
-
 	/** Stops the project chat of a replaced or shut-down generation; its queued records finish first. */
 	private async _releaseContinuousChat(readsStopped?: Promise<void>): Promise<void> {
 		const host = this._continuousChat;
@@ -2168,12 +2065,10 @@ export class MemoryController {
 		await readsStopped;
 		await host.dispose();
 	}
-
 	/** Whether an OKF lane read reads OKF's sources (recall, documents, standing memory): the owner's memory, not history. */
 	private _laneReadsOkf(legacy: boolean): boolean {
 		return legacy && this.deps.standing.readsOwnerMemory;
 	}
-
 	/** Source freshness never depends on a consuming lane's later provider request or capacity. */
 	private _laneSourceCurrent(input: {
 		generation: number;
@@ -2188,7 +2083,6 @@ export class MemoryController {
 			input.policy === this._retrievalPolicyKey()
 		);
 	}
-
 	/** Each check takes the request revision and available room from the same sample of the receiving lane. */
 	private _laneReadBudget(capacity: LaneMemoryCapacitySource, maxResults: number) {
 		const lane = capacity();
@@ -2205,7 +2099,6 @@ export class MemoryController {
 			},
 		};
 	}
-
 	/** Raw local acquisition is the only shared work; composition and grants belong to individual consumers. */
 	private async _loadLaneMemorySources(
 		input: {
@@ -2263,7 +2156,6 @@ export class MemoryController {
 			summaries,
 		};
 	}
-
 	/** One delegated lane's snapshot, admitted as whole source-labelled records into the ONE allowance resolved on the receiving lane: the wrapper, the status and omission lines, standing memory (at most half), the history frontier (at most half of the rest) and then the query-relevant records, ranked and fitted by the tier composer. Nothing is cut: a record that does not fit is left out (an OKF document or a summary may appear as its whole pointer form) and the omission is stated, so a `tx:`/`txn:` handle is never split. Every block is charged against the allowance in bytes, tokens and lines, so the blocks together stay inside `maxLines` as well. Standing memory, extension recall, OKF documents and the frontier are OKF's (`legacy`); an ICM lane's records are its history hits (this session included, as the root's history_search) and the approved summaries that cover them. */
 	private async _loadLaneMemorySnapshot(input: {
 		generation: number;
@@ -2344,7 +2236,6 @@ export class MemoryController {
 			if (text.length > 0) remaining = reserveMemoryPromptBudget(remaining, laneRecordReserve(text));
 		}
 		if (!remaining.enabled) return constrained(remaining.reason);
-
 		const omitted: string[] = [];
 		const knowledge = projectLaneKnowledge(
 			this._captureKnowledgeReadContext(),
@@ -2388,10 +2279,8 @@ export class MemoryController {
 		const standingText = memoryTextFitsBudget(standingRaw, standingBudget) ? standingRaw : "";
 		if (standingRaw.length > 0 && standingText.length === 0) omitted.push("standing memory");
 		if (standingText.length > 0) remaining = reserveMemoryPromptBudget(remaining, laneRecordReserve(standingText));
-
 		const frontierText = "";
 		const frontierHandles: readonly string[] = [];
-
 		const block = composeTieredMemoryPromptBlock(candidates, remaining);
 		assertMemoryReadActive(context);
 		if (!readCurrent() || !knowledge.isCurrent() || !evidence.every((item) => item.isCurrent()))
@@ -2440,7 +2329,6 @@ export class MemoryController {
 			],
 		);
 	}
-
 	/** The approved summaries covering a lane's history hits, through the same lookup the root's history_search uses, as whole-record candidates (at most `maxNodes`). A lookup that cannot answer is stated with its typed status beside the hits; it never hides them and never reads as "no summaries". */
 	private async _laneSummaryReferences(
 		generation: number,
@@ -2469,7 +2357,6 @@ export class MemoryController {
 		const hitScores = new Map(hits.map((hit) => [formatTranscriptSourceHandle(hit.ref), hit.score]));
 		return { candidates: found.summaries.map((summary) => laneSummaryCandidate(summary, hitScores)), status: "" };
 	}
-
 	private _laneMemorySnapshot(
 		sourceGeneration: number,
 		sourceRevision: number,
@@ -2502,12 +2389,10 @@ export class MemoryController {
 			},
 		});
 	}
-
 	/** R4: score whether the agent actually used an injected recall page, so the recall gate can adapt. */
 	recordRecallOutcome(recallText: string, queryText: string, responseText: string): void {
 		this._effectivenessTracker.recordRecallOutcome(recallText, queryText, responseText);
 	}
-
 	/** (Re)build the memory subsystem: a fresh MemoryManager (reload-safe), register the bundled file-store + any extension-contributed providers, initialize, then surface the memory tools and the frozen system-prompt block. Best-effort: never throws into the session lifecycle. Its start and its one end reach `onActivation`, so a host observes an activation it did not await (a recovery). */
 	initialize(cause: MemoryActivationCause = "load"): Promise<void> {
 		this._activeMemorySystem = undefined;
@@ -2701,31 +2586,26 @@ export class MemoryController {
 			});
 		return this._lifecycleTail;
 	}
-
 	registerMemoryProvider(provider: MemoryProvider): void {
 		if (!this._pendingMemoryProviders.some((p) => p.name === provider.name)) {
 			this._pendingMemoryProviders.push(provider);
 		}
 	}
-
 	registerContextMemoryProvider(provider: ContextMemoryProvider): void {
 		if (!this._pendingContextMemoryProviders.some((p) => p.id === provider.id)) {
 			this._pendingContextMemoryProviders.push(provider);
 		}
 	}
-
 	createReloadSnapshot(): MemoryControllerReloadSnapshot {
 		return {
 			pendingMemoryProviders: [...this._pendingMemoryProviders],
 			pendingContextMemoryProviders: [...this._pendingContextMemoryProviders],
 		};
 	}
-
 	restoreReloadSnapshot(snapshot: MemoryControllerReloadSnapshot): void {
 		this._pendingMemoryProviders = [...snapshot.pendingMemoryProviders];
 		this._pendingContextMemoryProviders = [...snapshot.pendingContextMemoryProviders];
 	}
-
 	clearPendingProviders(): void {
 		this._pendingMemoryProviders = [];
 		this._pendingContextMemoryProviders = [];

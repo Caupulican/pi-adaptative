@@ -36,6 +36,7 @@ import { getModel } from "@caupulican/pi-ai";
 import {
   AuthStorage,
   createAgentSession,
+  createAgentSessionFromServices,
   createAgentSessionServices,
   DefaultResourceLoader,
   getAgentDir,
@@ -66,14 +67,7 @@ const services = await createAgentSessionServices({
     systemPromptOverride: (base) => `${base}\n\nBe concise.`,
   },
 });
-const { session } = await createAgentSession({
-  cwd,
-  agentDir,
-  settingsManager: services.settingsManager,
-  resourceLoader: services.resourceLoader,
-  authStorage,
-  modelRegistry,
-});
+const { session } = await createAgentSessionFromServices({ services });
 
 // Read-only
 const { session } = await createAgentSession({ tools: ["read", "grep", "find", "ls"], authStorage, modelRegistry });

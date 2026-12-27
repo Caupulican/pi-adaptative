@@ -1,6 +1,8 @@
 /** Chooses an eligible executor for an objective route and owns the worker admission and release. */
 import { harnessLog } from "../../kernel/harness-log.ts";
 import type { RunningAttemptWaitOutcome } from "../../kernel/session-contracts.ts";
+import { writeFileAtomicSync } from "../../kernel/storage/atomic-file.ts";
+import { readBoundedTextFileSync } from "../../kernel/storage/bounded-file.ts";
 import { pathContains } from "../../kernel/utils/paths.ts";
 import { canonicalizePath, resolvePath } from "../../utils/paths.ts";
 import type { ResponsibilityStatement } from "../dedup/index.ts";
@@ -32,9 +34,76 @@ import {
 import { artifactUriToPath } from "./session-objective-runtime.ts";
 
 export interface PendingResponsibilityCheck {
+	readonly obligationId: string;
+	readonly objectiveId: string;
 	readonly taskId: string;
+	readonly durableTaskId?: string;
+	readonly attemptId?: string;
+	readonly cycleId: string;
+	readonly executor: string;
 	readonly responsibility: ResponsibilityStatement;
 	readonly preAttemptIds: ReadonlySet<string>;
+	readonly pendingStart: boolean;
+	settledWithoutStart?: boolean;
+}
+
+export interface PendingResponsibilityStore {
+	load(): PendingResponsibilityCheck[];
+	save(entries: readonly PendingResponsibilityCheck[]): void;
+}
+
+export function createFilePendingResponsibilityStore(filePath: string): PendingResponsibilityStore {
+	return {
+		load() {
+			try {
+				const raw = readBoundedTextFileSync(filePath, 256 * 1024, "Pending responsibility obligations");
+				const parsed = JSON.parse(raw);
+				if (!Array.isArray(parsed)) return [];
+				return parsed.flatMap((item) => {
+					if (!item || typeof item !== "object") return [];
+					const entry = item as Record<string, unknown>;
+					if (
+						typeof entry.obligationId !== "string" ||
+						typeof entry.objectiveId !== "string" ||
+						typeof entry.taskId !== "string" ||
+						typeof entry.cycleId !== "string" ||
+						typeof entry.executor !== "string" ||
+						!entry.responsibility ||
+						typeof entry.responsibility !== "object"
+					)
+						return [];
+					const resp = entry.responsibility as Record<string, unknown>;
+					if (typeof resp.statement !== "string" || typeof resp.targetLocation !== "string") return [];
+					const preAttemptIds = Array.isArray(entry.preAttemptIds)
+						? new Set(entry.preAttemptIds.filter((id): id is string => typeof id === "string"))
+						: new Set<string>();
+					return [
+						{
+							obligationId: entry.obligationId,
+							objectiveId: entry.objectiveId,
+							taskId: entry.taskId,
+							...(typeof entry.durableTaskId === "string" ? { durableTaskId: entry.durableTaskId } : {}),
+							...(typeof entry.attemptId === "string" ? { attemptId: entry.attemptId } : {}),
+							cycleId: entry.cycleId,
+							executor: entry.executor,
+							responsibility: { statement: resp.statement, targetLocation: resp.targetLocation },
+							preAttemptIds,
+							pendingStart: entry.pendingStart === true,
+							...(entry.settledWithoutStart === true ? { settledWithoutStart: true } : {}),
+						},
+					];
+				});
+			} catch {
+				return [];
+			}
+		},
+		save(entries) {
+			writeFileAtomicSync(
+				filePath,
+				JSON.stringify(entries.map((entry) => ({ ...entry, preAttemptIds: [...entry.preAttemptIds] }))),
+			);
+		},
+	};
 }
 
 interface RouteExecutionPorts {
@@ -50,10 +119,53 @@ interface RouteExecutionPorts {
 	>;
 	cycle: number;
 	pendingResponsibilityChecks?: Map<string, PendingResponsibilityCheck>;
+	persistPendingResponsibilityChecks?: () => void;
 	assertCurrent(): void;
 	noteExecutor(executor: string): Promise<void>;
 	noteBinding(taskId: string, binding: ExpertBinding): void;
 	refuse(reasonCodes: readonly string[]): Promise<ObjectiveTerminalResult>;
+}
+
+function attemptMatchesObligation(
+	attempt: AttemptRuntimeState,
+	obligation: Pick<
+		PendingResponsibilityCheck,
+		"objectiveId" | "taskId" | "durableTaskId" | "attemptId" | "cycleId" | "executor"
+	>,
+): boolean {
+	if (attempt.result && attempt.result.objectiveId !== obligation.objectiveId) return false;
+	const origin = attempt.dispatch?.objectiveRouteOrigin;
+	return Boolean(
+		(obligation.attemptId && attempt.attemptId === obligation.attemptId) ||
+			(obligation.durableTaskId && attempt.taskId === obligation.durableTaskId) ||
+			(origin &&
+				origin.objectiveId === obligation.objectiveId &&
+				origin.cycleId === obligation.cycleId &&
+				(!origin.executor || origin.executor === obligation.executor)) ||
+			attempt.taskId === obligation.taskId,
+	);
+}
+
+export function collectMatchingSettledAttempts(
+	snapshot: TaskRuntimeProjection,
+	obligation: Pick<
+		PendingResponsibilityCheck,
+		"objectiveId" | "taskId" | "durableTaskId" | "attemptId" | "cycleId" | "executor"
+	>,
+): AttemptRuntimeState[] {
+	return Object.values(snapshot.attempts).filter(
+		(attempt) => terminalAttemptStatus(attempt.status) && attemptMatchesObligation(attempt, obligation),
+	);
+}
+
+export function hasMatchingAttemptForObligation(
+	snapshot: TaskRuntimeProjection,
+	obligation: Pick<
+		PendingResponsibilityCheck,
+		"objectiveId" | "taskId" | "durableTaskId" | "attemptId" | "cycleId" | "executor"
+	>,
+): boolean {
+	return Object.values(snapshot.attempts).some((attempt) => attemptMatchesObligation(attempt, obligation));
 }
 
 export function collectNewlySettledAttempts(
@@ -423,9 +535,55 @@ export async function dispatchObjectiveRoute(
 		},
 	);
 	ports.assertCurrent();
+	const executor = escalated ? "worker:escalated" : "worker";
+	const buildObligation = (pendingStart: boolean): PendingResponsibilityCheck | undefined => {
+		if (route.route !== "implement" || !ports.deps.responsibilityController || !responsibilityStatement) {
+			return undefined;
+		}
+		return {
+			obligationId: `${objectiveId}:${route.cycle_id}:${executor}`,
+			objectiveId,
+			taskId,
+			...(admission.taskId ? { durableTaskId: admission.taskId } : {}),
+			...(admission.attemptId ? { attemptId: admission.attemptId } : {}),
+			cycleId: route.cycle_id,
+			executor,
+			responsibility: responsibilityStatement,
+			preAttemptIds,
+			pendingStart,
+		};
+	};
 	if (!admission.started) {
 		if (admission.pending) {
 			await ports.noteExecutor(PENDING_WORKER_EXECUTOR);
+			const obligation = buildObligation(true);
+			if (obligation) {
+				ports.pendingResponsibilityChecks?.set(obligation.obligationId, obligation);
+				ports.persistPendingResponsibilityChecks?.();
+				if (admission.settled) {
+					const markSettled = (value?: unknown) => {
+						const rec =
+							value &&
+							typeof value === "object" &&
+							"record" in value &&
+							value.record &&
+							typeof value.record === "object"
+								? value.record
+								: value;
+						const started =
+							rec !== null &&
+							typeof rec === "object" &&
+							"firstStartedAt" in rec &&
+							typeof rec.firstStartedAt === "string" &&
+							rec.firstStartedAt.length > 0;
+						if (!started) {
+							obligation.settledWithoutStart = true;
+							ports.persistPendingResponsibilityChecks?.();
+						}
+					};
+					void admission.settled.then(markSettled, () => markSettled());
+				}
+			}
 			return;
 		}
 		return unavailable(["worker_admission_refused", admission.reason]);
@@ -433,25 +591,23 @@ export async function dispatchObjectiveRoute(
 	if (binding) ports.noteBinding(taskId, binding);
 
 	// FC-041: Post-mutation responsibility guard before task acceptance
-	if (route.route === "implement" && ports.deps.responsibilityController && responsibilityStatement) {
+	const obligation = buildObligation(false);
+	if (obligation) {
+		ports.pendingResponsibilityChecks?.set(obligation.obligationId, obligation);
+		ports.persistPendingResponsibilityChecks?.();
 		const afterDispatch = await ports.deps.runtime.reconcileObjective(objectiveId);
 		ports.assertCurrent();
-		const settled = collectNewlySettledAttempts(afterDispatch, objectiveId, preAttemptIds);
+		const settled = collectMatchingSettledAttempts(afterDispatch, obligation);
 		if (settled.length > 0) {
-			ports.pendingResponsibilityChecks?.delete(objectiveId);
 			await runPostMutationGuard(ports, {
 				objectiveId,
-				taskId,
-				responsibility: responsibilityStatement,
+				taskId: obligation.taskId,
+				responsibility: obligation.responsibility,
 				attempts: settled,
 				signal,
 			});
-		} else {
-			ports.pendingResponsibilityChecks?.set(objectiveId, {
-				taskId,
-				responsibility: responsibilityStatement,
-				preAttemptIds,
-			});
+			ports.pendingResponsibilityChecks?.delete(obligation.obligationId);
+			ports.persistPendingResponsibilityChecks?.();
 		}
 	}
 	return undefined;

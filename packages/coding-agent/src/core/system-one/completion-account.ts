@@ -371,11 +371,36 @@ function citedEvidenceIds(state: AccountContext["state"]): string[] {
 	].slice(0, COMPLETION_ACCOUNT_LIMITS.listedEvidenceIds);
 }
 
-/** An assumption accounts for a changed file when its claim names the file. */
-function claimNamesPath(claim: string, path: string): boolean {
-	const name = normalizePath(path).split("/").pop() ?? path;
+const PATH_CHAR = /[A-Za-z0-9_./\\-]/;
+
+function containsBounded(text: string, token: string): boolean {
+	if (!token) return false;
+	let from = 0;
+	while (from <= text.length - token.length) {
+		const idx = text.indexOf(token, from);
+		if (idx === -1) return false;
+		const before = idx === 0 ? "" : text[idx - 1]!;
+		const after = idx + token.length >= text.length ? "" : text[idx + token.length]!;
+		if ((!before || !PATH_CHAR.test(before)) && (!after || !PATH_CHAR.test(after))) return true;
+		from = idx + 1;
+	}
+	return false;
+}
+
+/** An assumption accounts for a changed file when its claim names the exact path or an unambiguous bounded suffix. */
+function claimNamesPath(claim: string, path: string, allPaths: readonly string[]): boolean {
 	const target = process.platform === "win32" ? claim.replaceAll("\\", "/") : claim;
-	return target.includes(name);
+	const normalized = normalizePath(path);
+	if (containsBounded(target, normalized)) return true;
+	const normalizedAll = [...new Set(allPaths.map(normalizePath))];
+	const segments = normalized.split("/");
+	for (let i = 1; i < segments.length; i++) {
+		const suffix = segments.slice(i).join("/");
+		if (!containsBounded(target, suffix)) continue;
+		const matching = normalizedAll.filter((candidate) => candidate === suffix || candidate.endsWith(`/${suffix}`));
+		if (matching.length === 1 && matching[0] === normalized) return true;
+	}
+	return false;
 }
 
 export const COMPLETION_ACCOUNT_GUIDANCE = `Complete repository work with \`account\`: { changes: [{ path, reason, serves: [requirement id or supported file], evidenceIds? }], assumptions: [{ claim, evidenceIds }], regressions: [{ path, evidenceIds }], cause: { claim, evidenceIds, paths? } for a bug fix }. Cover every changed file. path accepts a string or up to ${COMPLETION_ACCOUNT_LIMITS.pathsPerChange} explicit paths sharing reason, serves and evidenceIds. No directories, globs or ambiguous suffixes. For interacting parts, name the sequence and combined outcome in regressions.path and cite evidence showing them together. Use ids from \`get\`. cause.paths selects complete diffs. Never shrink production code to fit review limits.`;
@@ -560,8 +585,9 @@ export function checkCompletionAccount(
 	// A suppression hides what a check found. Code decides that each one is accounted for; System One reads the
 	// assumption that accounts for it like any other, shown which suppression it answers.
 	const suppressions = context.suppressions ?? addedSuppressions(context.patch);
+	const allChangedPaths = [...new Set([...context.changedPaths, ...suppressions.map((hit) => hit.path)])];
 	for (const path of new Set(suppressions.map((hit) => hit.path)))
-		if (!account.assumptions.some((assumption) => claimNamesPath(assumption.claim, path))) {
+		if (!account.assumptions.some((assumption) => claimNamesPath(assumption.claim, path, allChangedPaths))) {
 			const hits = suppressions.filter((hit) => hit.path === path);
 			failures.push({
 				id: `account_suppression_unaccounted:${normalizePath(path)}`,
@@ -576,7 +602,7 @@ export function checkCompletionAccount(
 			assumption.claim,
 			assumption.evidenceIds,
 			suppressions
-				.filter((hit) => claimNamesPath(assumption.claim, hit.path))
+				.filter((hit) => claimNamesPath(assumption.claim, hit.path, allChangedPaths))
 				.map((hit) => `The change adds the suppression \`${hit.directive}\` to ${hit.path}.`)
 				.join("\n"),
 		);

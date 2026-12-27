@@ -21,10 +21,11 @@ export const OBJECTIVE_WAIT_ROUTES: readonly string[] = waitRoutes;
 export const SCOPE_REPLAN_EXECUTOR = "root:scope-replan";
 export const PENDING_WORKER_EXECUTOR = "worker:pending";
 export type RetrievalDisposition = "root" | "worker" | typeof PENDING_WORKER_EXECUTOR;
-export type WorkerRouteAdmission = { readonly settled?: Promise<unknown> } & (
-	| { readonly started: true }
-	| { readonly started: false; readonly pending?: true; readonly reason: string }
-);
+export type WorkerRouteAdmission = {
+	readonly settled?: Promise<unknown>;
+	readonly taskId?: string;
+	readonly attemptId?: string;
+} & ({ readonly started: true } | { readonly started: false; readonly pending?: true; readonly reason: string });
 
 /** Scheduling and running a worker are separate durable transitions. A queued task retains ownership. */
 export function workerRouteAdmission(run: {
@@ -34,11 +35,21 @@ export function workerRouteAdmission(run: {
 }): WorkerRouteAdmission {
 	const record = run.record && typeof run.record === "object" ? run.record : undefined;
 	const status = record && "status" in record ? record.status : undefined;
+	const ids = {
+		...(record && "laneId" in record && typeof record.laneId === "string" && record.laneId
+			? { taskId: record.laneId }
+			: record && "taskId" in record && typeof record.taskId === "string" && record.taskId
+				? { taskId: record.taskId }
+				: {}),
+		...(record && "attemptId" in record && typeof record.attemptId === "string" && record.attemptId
+			? { attemptId: record.attemptId }
+			: {}),
+	};
 	if (record && "firstStartedAt" in record && typeof record.firstStartedAt === "string" && record.firstStartedAt)
-		return { started: true };
+		return { started: true, ...ids };
 	if (isActiveLaneStatus(status) || (!record && run.started))
-		return { started: false, pending: true, reason: "worker_admission_pending" };
-	return { started: false, reason: run.skipReason ?? "worker_not_started" };
+		return { started: false, pending: true, reason: "worker_admission_pending", ...ids };
+	return { started: false, reason: run.skipReason ?? "worker_not_started", ...ids };
 }
 
 export interface ObjectiveTerminalResult {

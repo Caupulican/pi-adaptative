@@ -1,4 +1,5 @@
 import { execFile, execFileSync } from "node:child_process";
+import { lstatSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { findRepositoryGitDirectory } from "../../kernel/path-scope.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
@@ -418,19 +419,62 @@ export function resolvePhysicalDeliveryRoot(repoRoot: string): {
 	return { root: canonicalizedToplevel, valid: true, gitDir: canonicalizePath(resolvePath(marker.gitDir)) };
 }
 
+interface FilesystemIdentity {
+	readonly dev: bigint;
+	readonly ino: bigint;
+}
+
+function statDirIdentity(path: string): FilesystemIdentity | undefined {
+	try {
+		const st = statSync(path, { bigint: true });
+		return st.isDirectory() ? { dev: st.dev, ino: st.ino } : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function lstatMarkerIdentity(path: string): FilesystemIdentity | undefined {
+	try {
+		const st = lstatSync(path, { bigint: true });
+		return st.isDirectory() || st.isFile() ? { dev: st.dev, ino: st.ino } : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function sameIdentity(a: FilesystemIdentity | undefined, b: FilesystemIdentity | undefined): boolean {
+	return a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino;
+}
+
 /** Only the adapter reaches Git. A local receipt never needs a configured remote. */
 export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExecutor> {
 	const resolved = resolvePhysicalDeliveryRoot(repoRoot);
 	const deliveryRoot = resolved.root;
-	const baseline: AdmissionBaseline = resolved.valid
+	const rootIdentity = resolved.valid ? statDirIdentity(deliveryRoot) : undefined;
+	const gitDirIdentity = resolved.valid && resolved.gitDir ? statDirIdentity(resolved.gitDir) : undefined;
+	const gitMarkerIdentity = resolved.valid ? lstatMarkerIdentity(join(deliveryRoot, ".git")) : undefined;
+	const identityValid =
+		resolved.valid &&
+		resolved.gitDir !== undefined &&
+		rootIdentity !== undefined &&
+		gitDirIdentity !== undefined &&
+		gitMarkerIdentity !== undefined;
+	const baseline: AdmissionBaseline = identityValid
 		? captureBaseline(deliveryRoot)
 		: { readable: false, paths: [], head: "" };
 	const baselinePaths = new Set(baseline.paths);
 
 	function assertVerifiedWorktree(): void {
-		if (!resolved.valid || !resolved.gitDir) throw new Error("delivery_repository_unverified");
+		if (!identityValid || !resolved.gitDir) throw new Error("delivery_repository_unverified");
 		const live = resolvePhysicalDeliveryRoot(repoRoot);
 		if (!live.valid || live.root !== deliveryRoot || live.gitDir !== resolved.gitDir) {
+			throw new Error("delivery_repository_unverified");
+		}
+		if (
+			!sameIdentity(statDirIdentity(live.root), rootIdentity) ||
+			!sameIdentity(statDirIdentity(live.gitDir), gitDirIdentity) ||
+			!sameIdentity(lstatMarkerIdentity(join(live.root, ".git")), gitMarkerIdentity)
+		) {
 			throw new Error("delivery_repository_unverified");
 		}
 	}
@@ -485,6 +529,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			if (certified.parent !== approvedParent) throw new CandidateChangedBeforeDispatch("commit_parent_mismatch");
 			if (certified.tree !== approvedTreeOid) throw new CandidateChangedBeforeDispatch("candidate_tree_mismatch");
 			request.beforeWrite?.();
+			assertVerifiedWorktree();
 			await gitText(deliveryRoot, ["--literal-pathspecs", "commit", "-m", message, "--", ...paths], {
 				signal,
 				env: { GIT_LITERAL_PATHSPECS: "1" },
@@ -494,48 +539,60 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 		},
 		async push(target, signal, beforeWrite) {
 			assertVerifiedWorktree();
-			if (!target?.remote || !target.ref?.startsWith("refs/")) throw new Error("push_upstream_unavailable");
+			const remote = typeof target?.remote === "string" ? target.remote : "";
+			const ref = typeof target?.ref === "string" ? target.ref : "";
+			const expectedSha = typeof target?.expectedSha === "string" ? target.expectedSha : "";
+			if (!remote || !ref.startsWith("refs/")) throw new Error("push_upstream_unavailable");
 			const live = await trackedUpstream(deliveryRoot, signal);
-			if (live.remote !== target.remote || live.ref !== target.ref) throw new Error("push_upstream_drift");
-			await requireCleanHead(target.expectedSha, signal);
+			if (live.remote !== remote || live.ref !== ref) throw new Error("push_upstream_drift");
+			await requireCleanHead(expectedSha, signal);
 			beforeWrite?.();
-			await gitText(deliveryRoot, ["push", target.remote, `${target.expectedSha}:${target.ref}`], {
+			assertVerifiedWorktree();
+			await gitText(deliveryRoot, ["push", remote, `${expectedSha}:${ref}`], {
 				signal,
 				network: true,
 			});
-			return { remote: target.remote, ref: target.ref };
+			return { remote, ref };
 		},
 		async tag(name, signal, targetSha, beforeWrite) {
 			assertVerifiedWorktree();
-			if (!name?.trim()) throw new Error("tag_name_required");
-			await requireCleanHead(targetSha, signal);
+			const tagName = typeof name === "string" ? name : "";
+			const sha = typeof targetSha === "string" ? targetSha : "";
+			if (!tagName.trim()) throw new Error("tag_name_required");
+			await requireCleanHead(sha, signal);
 			beforeWrite?.();
-			await gitText(deliveryRoot, ["tag", "-m", name, name, targetSha], { signal });
-			const commitSha = await gitText(deliveryRoot, ["rev-parse", `${name}^{}`], { signal });
-			if (commitSha !== targetSha) throw new Error("tag_commit_mismatch");
-			return { tag: name, targetSha: commitSha };
+			assertVerifiedWorktree();
+			await gitText(deliveryRoot, ["tag", "-m", tagName, tagName, sha], { signal });
+			const commitSha = await gitText(deliveryRoot, ["rev-parse", `${tagName}^{}`], { signal });
+			if (commitSha !== sha) throw new Error("tag_commit_mismatch");
+			return { tag: tagName, targetSha: commitSha };
 		},
 		async pushTag(request, signal, beforeWrite) {
 			assertVerifiedWorktree();
-			const name = request.name.trim();
+			const name = typeof request?.name === "string" ? request.name.trim() : "";
+			const remote = typeof request?.remote === "string" ? request.remote : "";
+			const expectedSha = typeof request?.expectedSha === "string" ? request.expectedSha : "";
 			if (!name) throw new Error("tag_name_required");
-			if (!request.remote) throw new Error("tag_push_upstream_unavailable");
+			if (!remote) throw new Error("tag_push_upstream_unavailable");
 			const ref = `refs/tags/${name}`;
 			const object = await gitText(deliveryRoot, ["rev-parse", ref], { signal });
 			const commit = await gitText(deliveryRoot, ["rev-parse", `${object}^{}`], { signal });
-			if (commit !== request.expectedSha) throw new Error("tag_commit_mismatch");
+			if (commit !== expectedSha) throw new Error("tag_commit_mismatch");
 			beforeWrite?.();
-			await gitText(deliveryRoot, ["push", request.remote, `${object}:${ref}`], { signal, network: true });
-			const listed = await gitText(deliveryRoot, ["ls-remote", request.remote, ref, `${ref}^{}`], {
+			assertVerifiedWorktree();
+			await gitText(deliveryRoot, ["push", remote, `${object}:${ref}`], { signal, network: true });
+			const listed = await gitText(deliveryRoot, ["ls-remote", remote, ref, `${ref}^{}`], {
 				signal,
 				network: true,
 			});
 			const observedSha = peeledTagSha(listed, name);
-			if (!observedSha || observedSha !== request.expectedSha) throw new Error("tag_push_sha_mismatch");
-			return { remote: request.remote, tag: name, observedSha };
+			if (!observedSha || observedSha !== expectedSha) throw new Error("tag_push_sha_mismatch");
+			return { remote, tag: name, observedSha };
 		},
 		async proveDelivery(query, signal) {
 			assertVerifiedWorktree();
+			const pushTarget = query.push ? { remote: query.push.remote, ref: query.push.ref } : undefined;
+			const candidateUntrackedPaths = [...query.candidateUntrackedPaths];
 			const head = await gitText(deliveryRoot, ["rev-parse", "HEAD"], { signal });
 			const tree = await gitText(deliveryRoot, ["rev-parse", `${head}^{tree}`], { signal });
 			let parent = "";
@@ -545,8 +602,8 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 				parent = "";
 			}
 			let push: PushReceipt | undefined;
-			if (query.push) {
-				const { remote, ref } = query.push;
+			if (pushTarget) {
+				const { remote, ref } = pushTarget;
 				const listed = await gitText(deliveryRoot, ["ls-remote", remote, ref], { signal, network: true });
 				const observedSha = listed
 					.split(/\r?\n/u)
@@ -561,7 +618,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 				parent,
 				tree,
 				push,
-				attributableResidue: attributableResidue(porcelain, query.candidateUntrackedPaths),
+				attributableResidue: attributableResidue(porcelain, candidateUntrackedPaths),
 			};
 		},
 		async proveTag(tag, signal) {

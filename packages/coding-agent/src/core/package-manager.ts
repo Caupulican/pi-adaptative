@@ -27,7 +27,6 @@ import type { Readable } from "node:stream";
 import { globSync } from "glob";
 import { settleIndependentLifecycle } from "../kernel/lifecycle-settlement.ts";
 import type { PathMetadata } from "../kernel/source-info.ts";
-import { pathContains } from "../kernel/utils/paths.ts";
 import { spawnProcess, spawnProcessSync, waitForChildProcessWithTermination } from "../utils/child-process.ts";
 import { type GitSource, parseGitUrl } from "../utils/git.ts";
 import { isOfflineModeEnabled } from "../utils/managed-tool-policy.ts";
@@ -37,6 +36,7 @@ import { discoverSkillFiles } from "./context/skill-discovery.ts";
 import { isExtensionPathAllowedForImport } from "./extension-import-authority.ts";
 import { resolveExtensionIndexEntry } from "./extensions/entry-resolution.ts";
 import { isStdoutTakenOver } from "./output-guard.ts";
+import { collectProjectInstructionRoots, isProjectInstructionDenied } from "./project-instruction-boundary.ts";
 import { collectResourceProfileBlocks } from "./settings/resource-profile-blocks.ts";
 import {
 	isResourceOverridePattern,
@@ -1437,7 +1437,14 @@ export class DefaultPackageManager implements PackageManager {
 		const activeProfileNames = this.settingsManager.getActiveResourceProfileNames();
 		const allowProjectContent =
 			this.settingsManager.isProjectTrusted() && this.settingsManager.areProjectInstructionsEnabled();
-		const canonicalCwd = allowProjectContent ? undefined : canonicalizePath(resolvePath(this.cwd));
+		const instructionBoundary = allowProjectContent
+			? undefined
+			: {
+					cwd: this.cwd,
+					projectRoots: collectProjectInstructionRoots(this.cwd),
+					alwaysTrustedRoots: [this.agentDir],
+					agentDirs: [this.agentDir],
+				};
 		const discoveredProfiles: Record<string, ResourceProfileSettings> = {};
 		for (const resourceType of RESOURCE_TYPES) {
 			if (resourceType === "themes") continue;
@@ -1456,9 +1463,10 @@ export class DefaultPackageManager implements PackageManager {
 				if (!entry.enabled || !allowed) {
 					continue;
 				}
+				if (instructionBoundary && isProjectInstructionDenied(path, instructionBoundary)) continue;
 				const scanPath = this.getResourceProfileScanPath(resourceType, path);
 				if (!scanPath) continue;
-				if (canonicalCwd && pathContains(canonicalCwd, canonicalizePath(resolvePath(scanPath)))) continue;
+				if (instructionBoundary && isProjectInstructionDenied(scanPath, instructionBoundary)) continue;
 				try {
 					const { size } = statSync(scanPath);
 					if (size > MAX_RESOURCE_PROFILE_SCAN_BYTES) continue;

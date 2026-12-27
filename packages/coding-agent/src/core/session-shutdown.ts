@@ -5,17 +5,32 @@ import { emitSessionShutdownEvent } from "./extensions/runner.ts";
 import { interfaceText } from "./language/interface-text.ts";
 import { SYSTEM_TIMER_SOURCE, type TimerPort } from "./util/timer-port.ts";
 
+export interface SessionActivationHandle extends Disposable {
+	disarm(): void;
+}
+
 /** Retain cancellation custody between constructing the session and handing it back to the runtime. */
-export function watchSessionActivation(session: { dispose(): void }, signal?: AbortSignal): Disposable | undefined {
+export function watchSessionActivation(
+	session: { dispose(): void },
+	signal?: AbortSignal,
+): SessionActivationHandle | undefined {
 	if (!signal) return;
 	signal.throwIfAborted();
-	return addAbortListener(signal, () => {
+	let disarmed = false;
+	const listener = addAbortListener(signal, () => {
+		if (disarmed) return;
 		try {
 			session.dispose();
 		} catch (error) {
 			process.emitWarning(error instanceof Error ? error : "Cancelled session activation disposal failed");
 		}
 	});
+	const disarm = () => {
+		if (disarmed) return;
+		disarmed = true;
+		listener[Symbol.dispose]();
+	};
+	return { disarm, [Symbol.dispose]: disarm };
 }
 
 export interface RuntimeShutdownProgress<Resource> {

@@ -7,7 +7,7 @@
  */
 
 import { realpathSync } from "node:fs";
-import { isAbsolute, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { openContainedFileSync, readFileDescriptorBoundedSync } from "../../kernel/storage/bounded-file.ts";
 import { normalizeSlashes, pathContains, relativePathInside } from "../../kernel/utils/paths.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
@@ -42,6 +42,29 @@ interface OwnedEntry {
 	readonly relative: string;
 	readonly absolute: string;
 	readonly digest: string | undefined;
+}
+
+/**
+ * Canonicalize the deepest existing ancestor directory using `realpathSync.native`,
+ * re-appending missing segments and the untouched basename so symlink leaves are never followed.
+ */
+export function canonicalizeExistingParent(absPath: string): string {
+	const resolved = resolve(absPath);
+	const leaf = basename(resolved);
+	let current = dirname(resolved);
+	if (current === resolved) return resolved;
+	const missing: string[] = [];
+	while (true) {
+		try {
+			const real = realpathSync.native(current);
+			return missing.length > 0 ? join(real, ...missing.reverse(), leaf) : join(real, leaf);
+		} catch {
+			const parent = dirname(current);
+			if (parent === current) return resolved;
+			missing.push(basename(current));
+			current = parent;
+		}
+	}
 }
 
 function canonicalizeDir(p: string): string {
@@ -95,7 +118,7 @@ export class ObjectiveMutationLedger {
 				? resolve(canonRoot, filePath)
 				: pathContains(resolvedRoot, lexicalAbs)
 					? resolve(canonRoot, relative(resolvedRoot, lexicalAbs))
-					: lexicalAbs;
+					: canonicalizeExistingParent(lexicalAbs);
 		if (!pathContains(canonRoot, abs)) return;
 		const rel = formatNativeOrWin(relative(canonRoot, abs));
 		if (!rel || rel === ".") return;

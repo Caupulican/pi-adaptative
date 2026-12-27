@@ -12,6 +12,7 @@ import {
 	canonicalizeScope,
 	filterDiffForScope,
 	hasSyntaxIndependentCredential,
+	hasSyntaxIndependentCredentialInPrefix,
 	matchesFileScope,
 	matchesScope,
 	mergeScopes,
@@ -86,15 +87,15 @@ export function compileRulesFromText(text: string, sourcePath: string): Semantic
 	for (let i = 0; i < lines.length; i++) {
 		const raw = lines[i]!;
 		if (openFence) {
-			const closeMatch = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(raw);
-			if (closeMatch && closeMatch[1]![0] === openFence.char && closeMatch[1]!.length >= openFence.len) {
+			const closeMatch = /^( {0,3})(`{3,}|~{3,})[ \t]*$/.exec(raw);
+			if (closeMatch && closeMatch[2]![0] === openFence.char && closeMatch[2]!.length >= openFence.len) {
 				openFence = undefined;
 			}
 			continue;
 		}
-		const openMatch = /^[ \t]*(`{3,}|~{3,})/.exec(raw);
+		const openMatch = /^( {0,3})(`{3,}|~{3,})/.exec(raw);
 		if (openMatch) {
-			const markerText = openMatch[1]!;
+			const markerText = openMatch[2]!;
 			const info = raw.slice(openMatch[0].length);
 			if (markerText[0] !== "`" || !info.includes("`")) {
 				openFence = { char: markerText[0]!, len: markerText.length };
@@ -293,12 +294,9 @@ export class SemanticProjectRuleController {
 					push(rule, f, `${label} in ${f}, violating rule: ${rule.text}`, fix);
 					return "match";
 				}
-				if (full !== undefined) {
-					const safeFull = truncatedSet.has(f) ? full.replace(/[A-Za-z0-9_]+$/, "") : full;
-					if (safeFull && hasSyntaxIndependentCredential(safeFull)) {
-						push(rule, f, `${label} in ${f}, violating rule: ${rule.text}`, fix);
-						return "match";
-					}
+				if (full !== undefined && hasSyntaxIndependentCredentialInPrefix(full, truncatedSet.has(f))) {
+					push(rule, f, `${label} in ${f}, violating rule: ${rule.text}`, fix);
+					return "match";
 				}
 			}
 			return "unavailable";

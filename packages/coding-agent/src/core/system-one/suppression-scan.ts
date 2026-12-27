@@ -101,23 +101,62 @@ export interface AddedSuppression {
 	readonly text: string;
 }
 
+const HUNK_HEADER = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/;
+
 /** The lint and type-check suppressions a patch adds, read from its added lines only. */
 export function addedSuppressions(patch: string): AddedSuppression[] {
 	const found: AddedSuppression[] = [];
 	let path = "";
-	for (const line of patch.split("\n")) {
-		if (line.startsWith("diff --git ")) {
-			const header = parseDiffGitHeader(line);
-			path = header ? header.to || header.from : "";
+	let inHunk = false;
+	let oldRem = 0;
+	let newRem = 0;
+	for (const rawLine of patch.split("\n")) {
+		const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+		if (!inHunk) {
+			if (line.startsWith("diff --git ")) {
+				const header = parseDiffGitHeader(line);
+				path = header ? header.to || header.from : "";
+				continue;
+			}
+			const hunk = HUNK_HEADER.exec(line);
+			if (hunk) {
+				oldRem = hunk[1] === undefined ? 1 : Number.parseInt(hunk[1], 10);
+				newRem = hunk[2] === undefined ? 1 : Number.parseInt(hunk[2], 10);
+				inHunk = oldRem > 0 || newRem > 0;
+			}
 			continue;
 		}
-		if (!line.startsWith("+") || line.startsWith("+++")) continue;
-		if (PROSE_PATH.test(path)) continue;
-		const text = line.slice(1);
-		const match = SUPPRESSION_DIRECTIVE.exec(text);
-		const cast = match === null && SCRIPT_PATH.test(path) ? CAST_TO_ANY.exec(text) : null;
-		const directive = match ? (match[1] ?? match[2]) : cast?.[0];
-		if (directive !== undefined) found.push({ path, directive, text: text.trim().slice(0, 160) });
+		if (line.startsWith("\\ No newline at end of file")) continue;
+		if (line.startsWith("+")) {
+			newRem = Math.max(0, newRem - 1);
+			if (oldRem === 0 && newRem === 0) inHunk = false;
+			if (PROSE_PATH.test(path)) continue;
+			const text = line.slice(1);
+			const match = SUPPRESSION_DIRECTIVE.exec(text);
+			const cast = match === null && SCRIPT_PATH.test(path) ? CAST_TO_ANY.exec(text) : null;
+			const directive = match ? (match[1] ?? match[2]) : cast?.[0];
+			if (directive !== undefined) found.push({ path, directive, text: text.trim().slice(0, 160) });
+		} else if (line.startsWith("-")) {
+			oldRem = Math.max(0, oldRem - 1);
+			if (oldRem === 0 && newRem === 0) inHunk = false;
+		} else if (line.startsWith(" ")) {
+			oldRem = Math.max(0, oldRem - 1);
+			newRem = Math.max(0, newRem - 1);
+			if (oldRem === 0 && newRem === 0) inHunk = false;
+		} else if (line.startsWith("diff --git ")) {
+			inHunk = false;
+			oldRem = 0;
+			newRem = 0;
+			const header = parseDiffGitHeader(line);
+			path = header ? header.to || header.from : "";
+		} else {
+			const hunk = HUNK_HEADER.exec(line);
+			if (hunk) {
+				oldRem = hunk[1] === undefined ? 1 : Number.parseInt(hunk[1], 10);
+				newRem = hunk[2] === undefined ? 1 : Number.parseInt(hunk[2], 10);
+				inHunk = oldRem > 0 || newRem > 0;
+			}
+		}
 	}
 	return found;
 }

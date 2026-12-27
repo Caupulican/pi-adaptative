@@ -21,7 +21,7 @@ import {
 	type SourceInfo,
 	syntheticSourceName,
 } from "../kernel/source-info.ts";
-import { canonicalizePath, getCwdRelativePath, isLocalPath, resolvePath } from "../utils/paths.ts";
+import { canonicalizePath, isLocalPath, resolvePath } from "../utils/paths.ts";
 import {
 	discoverBundledSkillPaths,
 	replaceBundledSkillPaths,
@@ -51,6 +51,11 @@ import {
 } from "./extensions/loader.ts";
 import type { Extension, ExtensionFactory, ExtensionRuntime, LoadExtensionsResult } from "./extensions/types.ts";
 import { DefaultPackageManager } from "./package-manager.ts";
+import {
+	collectProjectInstructionRoots,
+	isProjectInstructionDenied,
+	normalizeBoundaryPath,
+} from "./project-instruction-boundary.ts";
 import type { PromptTemplate } from "./prompt-templates.ts";
 import { loadPromptTemplates } from "./prompt-templates.ts";
 import { scanContextFileThreats, stripInvisibleUnicode } from "./security/context-threat-scanner.ts";
@@ -174,59 +179,13 @@ interface ResourceLoaderSnapshot {
 
 const WORKER_EXTENSION_CEILING_MESSAGE =
 	"Worker sessions load only passive bundled extensions and extensions their launch profile granted a tool from; this extension was not loaded.";
-const PROJECT_CONTEXT_FILENAMES = new Set(["agents.md", "claude.md", "gemini.md"]);
-const PROJECT_ROOT_MARKERS = [
-	".git",
-	".hg",
-	".svn",
-	"package.json",
-	"pyproject.toml",
-	"Cargo.toml",
-	"go.mod",
-	join(CONFIG_DIR_NAME, "settings.json"),
-] as const;
 interface ResolvedPromptInput {
 	content: string | undefined;
 	blockedProjectPath: boolean;
 }
 
-function isPathWithin(candidatePath: string, rootPath: string): boolean {
-	return getCwdRelativePath(candidatePath, rootPath) !== undefined;
-}
-function collectProjectInstructionRoots(cwd: string): string[] {
-	const roots = new Set<string>();
-	for (const start of [cwd, canonicalizePath(cwd)]) {
-		if (roots.has(start)) continue;
-		roots.add(start);
-		let current = dirname(start);
-		while (!roots.has(current)) {
-			if (PROJECT_ROOT_MARKERS.some((marker) => existsSync(join(current, marker)))) roots.add(current);
-			const parent = dirname(current);
-			if (parent === current) break;
-			current = parent;
-		}
-	}
-	return [...roots];
-}
 function refusedProjectInstructionMessage(path: string): string {
 	return `Project context files are disabled; refused project instruction path: ${path}`;
-}
-function isProjectInstructionLocation(
-	candidatePath: string,
-	cwd: string,
-	projectRoots: string[],
-	agentDirs: readonly string[] = [],
-): boolean {
-	if (isPathWithin(candidatePath, cwd)) return true;
-	if (projectRoots.some((root) => isPathWithin(candidatePath, root))) return true;
-	if (isPathWithin(candidatePath, join(resolvePath(cwd), CONFIG_DIR_NAME))) return true;
-	if (agentDirs.some((dir) => isPathWithin(candidatePath, dir))) return false;
-	const lowerName = basename(candidatePath).toLowerCase();
-	if (PROJECT_CONTEXT_FILENAMES.has(lowerName) && isPathWithin(cwd, dirname(candidatePath))) return true;
-	for (let current = resolvePath(cwd), prev = ""; current !== prev; prev = current, current = dirname(current)) {
-		if (isPathWithin(candidatePath, join(current, CONFIG_DIR_NAME))) return true;
-	}
-	return false;
 }
 function resolvePromptInput(
 	input: string | undefined,
@@ -256,17 +215,17 @@ function sanitizeContextFileContent(filePath: string, content: string): string {
 	console.error(chalk.yellow(`Warning: Blocked context file ${filePath}: ${findings.join(", ")}`));
 	return `[BLOCKED: ${filePath} contained potential prompt injection (${findings.join(", ")}). Content not loaded.]`;
 }
-/** Returns whether `filePath` resides directly inside `agentDir`. */
+/** Returns whether `filePath` resides directly inside `agentDir` (lexical and canonical target). */
 export function isGlobalAgentsFile(
 	filePath: string,
 	agentDir: string,
 	platform: NodeJS.Platform = process.platform,
 ): boolean {
-	const fileDir = canonicalizePath(dirname(filePath));
-	const resolvedAgentDir = canonicalizePath(agentDir);
-	return platform === "win32"
-		? fileDir.toLowerCase() === resolvedAgentDir.toLowerCase()
-		: fileDir === resolvedAgentDir;
+	const resolvedAgentDir = normalizeBoundaryPath(canonicalizePath(agentDir), platform);
+	const resolvedFilePath = resolvePath(filePath);
+	const lexicalDir = normalizeBoundaryPath(canonicalizePath(dirname(resolvedFilePath)), platform);
+	const targetDir = normalizeBoundaryPath(dirname(canonicalizePath(resolvedFilePath)), platform);
+	return lexicalDir === resolvedAgentDir && targetDir === resolvedAgentDir;
 }
 function loadRawContextFilesFromDir(
 	dir: string,
@@ -300,14 +259,25 @@ export function loadRawProjectContextFiles(options: {
 	const resolvedCwd = resolvePath(options.cwd);
 	const resolvedAgentDir = resolvePath(options.agentDir);
 	const platform = options.platform ?? process.platform;
-	const normalizeKey = (value: string) => (platform === "win32" ? value.toLowerCase() : value);
-	const canonicalCwd = normalizeKey(canonicalizePath(resolvedCwd));
+	const normalizeKey = (value: string) => normalizeBoundaryPath(value, platform);
 	const allowProject = options.includeProject === true && options.projectTrusted !== false;
+	const projectRoots = allowProject ? [] : collectProjectInstructionRoots(resolvedCwd);
 	const seen = new Set<string>();
 	const readNew = (dir: string, blockProjectTargets = false) =>
 		loadRawContextFilesFromDir(dir, (filePath) => {
+			if (
+				blockProjectTargets &&
+				isProjectInstructionDenied(filePath, {
+					cwd: resolvedCwd,
+					projectRoots,
+					alwaysTrustedRoots: [resolvedAgentDir],
+					agentDirs: [resolvedAgentDir],
+					platform,
+				})
+			) {
+				return false;
+			}
 			const key = normalizeKey(canonicalizePath(filePath));
-			if (blockProjectTargets && isPathWithin(key, canonicalCwd)) return false;
 			if (seen.has(key)) return false;
 			seen.add(key);
 			return true;
@@ -576,43 +546,14 @@ export class DefaultResourceLoader implements ResourceLoader {
 		}
 		return canonical;
 	}
-	private isAlwaysTrustedInstructionLocation(candidatePath: string): boolean {
-		const canonicalCandidate = this.canonicalInstructionPath(candidatePath);
-		const canonicalCwd = this.canonicalInstructionPath(this.cwd);
-		const canonicalRoots = this.projectInstructionRoots.map((root) => this.canonicalInstructionPath(root));
-		const targetsProject =
-			isPathWithin(canonicalCandidate, canonicalCwd) ||
-			canonicalRoots.some((root) => isPathWithin(canonicalCandidate, root));
-		return this.alwaysTrustedInstructionRoots.some((root) => {
-			const resolvedRoot = resolvePath(root);
-			const canonicalRoot = this.canonicalInstructionPath(resolvedRoot);
-			return (
-				isPathWithin(candidatePath, resolvedRoot) &&
-				isPathWithin(canonicalCandidate, canonicalRoot) &&
-				(!targetsProject ||
-					isPathWithin(canonicalRoot, canonicalCwd) ||
-					canonicalRoots.some((projectRoot) => isPathWithin(canonicalRoot, projectRoot)))
-			);
-		});
-	}
 	private isProjectInstructionPath(resourcePath: string): boolean {
-		if (!isLocalPath(resourcePath)) return false;
-		const resolvedCwd = resolvePath(this.cwd);
-		const canonicalCwd = this.canonicalInstructionPath(resolvedCwd);
-		const agentDirs = [this.agentDir, this.canonicalInstructionPath(this.agentDir)];
-		const canonicalRoots = this.projectInstructionRoots.map((root) => this.canonicalInstructionPath(root));
-		const candidates = new Set([resolvePath(resourcePath), resolvePath(resourcePath, this.cwd)]);
-		for (const candidate of candidates) {
-			if (this.isAlwaysTrustedInstructionLocation(candidate)) continue;
-			const canonicalCandidate = this.canonicalInstructionPath(candidate);
-			if (
-				isProjectInstructionLocation(candidate, resolvedCwd, this.projectInstructionRoots, agentDirs) ||
-				isProjectInstructionLocation(canonicalCandidate, canonicalCwd, canonicalRoots, agentDirs)
-			) {
-				return true;
-			}
-		}
-		return false;
+		return isProjectInstructionDenied(resourcePath, {
+			cwd: this.cwd,
+			projectRoots: this.projectInstructionRoots,
+			alwaysTrustedRoots: this.alwaysTrustedInstructionRoots,
+			agentDirs: [this.agentDir],
+			canonicalize: (path) => this.canonicalInstructionPath(path),
+		});
 	}
 	private isInstructionPathAdmitted(resourcePath: string, scope?: PathMetadata["scope"]): boolean {
 		if (this.settingsManager.isProjectTrusted() && this.settingsManager.areProjectInstructionsEnabled()) return true;
