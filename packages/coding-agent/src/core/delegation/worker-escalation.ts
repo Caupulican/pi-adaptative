@@ -299,7 +299,6 @@ export class WorkerEscalation {
 	private readonly deps: WorkerEscalationDeps;
 	private readonly checkedAttempts = new Set<string>();
 	private readonly inFlight = new Set<string>();
-
 	constructor(deps: WorkerEscalationDeps) {
 		this.deps = deps;
 	}
@@ -370,7 +369,6 @@ export class WorkerEscalation {
 				: [];
 		if (currentChecks.length > 0) this.deps.recordChecks(attemptId, currentChecks);
 	}
-
 	private transferOwnsSource(attemptId: string): boolean {
 		return modelTransferSuppressesSourceEscalation(this.deps.runtime.getSnapshot().attempts[attemptId]);
 	}

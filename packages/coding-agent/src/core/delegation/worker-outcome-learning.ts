@@ -41,7 +41,6 @@ export class WorkerOutcomeLearning {
 	private readonly settings: () => ResolvedWorkerOutcomeSettings;
 	private readonly now: () => number;
 	private ledgerStore: OutcomeLedgerStore | undefined;
-
 	constructor(options: {
 		agentDir: string;
 		sessionId: string;
@@ -53,12 +52,10 @@ export class WorkerOutcomeLearning {
 		this.settings = options.settings;
 		this.now = options.now ?? Date.now;
 	}
-
 	private ledger(): OutcomeLedgerStore {
 		this.ledgerStore ??= OutcomeLedgerStore.forAgentDir(this.agentDir);
 		return this.ledgerStore;
 	}
-
 	private policy(): OutcomeLedgerPolicy | undefined {
 		const learning = this.settings().learning;
 		return learning.enabled ? learning : undefined;
@@ -91,12 +88,10 @@ export class WorkerOutcomeLearning {
 
 	/** Losing this bounded cache withholds credit; earlier aggregate checks cannot prove the final revision. */
 	private readonly reports = new Map<string, { checked: boolean; corrected: boolean; voluntary: boolean }>();
-
 	report(attemptId: string, revision: RevisionEvidence, voluntary: boolean): void {
 		this.reports.set(attemptId, { checked: revision.verified, corrected: revision.failedCheck, voluntary });
 		if (this.reports.size > 128) this.reports.delete(this.reports.keys().next().value!);
 	}
-
 	decide(attempt: AttemptRuntimeState, opportunity: InitiativeOpportunity): InitiativeDecision {
 		const policy = this.policy();
 		const key = workerInitiativeKey(attempt, this.sessionId);

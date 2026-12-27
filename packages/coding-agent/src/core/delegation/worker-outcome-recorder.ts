@@ -67,7 +67,6 @@ export class WorkerOutcomeRecorder {
 	private readonly sessionId: string;
 	private readonly now: () => number;
 	private ladder: OutcomeLadderContext | undefined;
-
 	constructor(options: {
 		runtime: DurableTaskRuntime;
 		orchestrationHome: OrchestrationHome;

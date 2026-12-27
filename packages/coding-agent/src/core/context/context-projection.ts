@@ -123,7 +123,6 @@ export function buildContextProjection(
 		if (materialized) return materialized;
 		const entries: ContextProjectionEntry[] = [];
 		const identityOccurrences = new Map<string, number>();
-
 		for (let messageIndex = 0; messageIndex < messages.length; messageIndex++) {
 			const message = messages[messageIndex];
 			const base = buildEntryBase(message);
@@ -136,7 +135,6 @@ export function buildContextProjection(
 			const occurrence = (identityOccurrences.get(identitySeed) ?? 0) + 1;
 			identityOccurrences.set(identitySeed, occurrence);
 			const identity = `context:${sha256Hex(identitySeed).slice(0, 24)}`;
-
 			entries.push({
 				id: occurrence === 1 ? identity : `${identity}:${occurrence}`,
 				revision: base.revision,
@@ -151,7 +149,6 @@ export function buildContextProjection(
 				},
 			});
 		}
-
 		materialized = {
 			revision: sha256Hex(
 				`${CONTEXT_PROJECTION_SCHEMA_VERSION}\n${entries.map((entry) => `${entry.id}:${entry.revision}`).join("\n")}`,
@@ -160,7 +157,6 @@ export function buildContextProjection(
 		};
 		return materialized;
 	};
-
 	return {
 		schemaVersion: CONTEXT_PROJECTION_SCHEMA_VERSION,
 		get revision() {

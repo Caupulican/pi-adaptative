@@ -76,6 +76,7 @@ export function createExtensionRuntime(): ExtensionRuntime {
 		pendingProviderRegistrations: [],
 		loadingGenerationOwners: new Set<object>(),
 		assertActive,
+		assertResourceMutation: () => {},
 		invalidate: (message) => {
 			state.staleMessage ??= message ?? DEFAULT_STALE_EXTENSION_CONTEXT_MESSAGE;
 		},
@@ -179,7 +180,7 @@ export function createExtension(extensionPath: string, resolvedPath: string): Ex
 
 interface FactoryRegistrationState {
 	state: "pending" | "live" | "discarded";
-	stagedTools?: Map<string, RegisteredTool>;
+	staged?: { ext: Extension; flagValues: Map<string, boolean | string> };
 	assertAdmitted?: () => void;
 }
 
@@ -196,10 +197,11 @@ function createExtensionAPI(
 	// teardown cancels admitted commands before any extension-owned disposer can wait on them.
 	extension.disposers.push(() => {
 		registration.state = "discarded";
-		registration.stagedTools?.clear();
-		registration.stagedTools = undefined;
+		registration.staged = undefined;
 		generationAbort.abort();
 	});
+	const targetExtension = () =>
+		registration.state === "pending" && registration.staged ? registration.staged.ext : extension;
 	const sharedRuntime = runtime;
 	runtime = new Proxy(sharedRuntime, {
 		get(target, property, receiver) {
@@ -253,13 +255,16 @@ function createExtensionAPI(
 		},
 		on(event: string, handler: HandlerFn): void {
 			runtime.assertActive();
-			const handlers = extension.handlers.get(event) ?? [];
+			runtime.assertResourceMutation?.();
+			const target = targetExtension();
+			const handlers = target.handlers.get(event) ?? [];
 			handlers.push(handler);
-			extension.handlers.set(event, handlers);
+			target.handlers.set(event, handlers);
 		},
 		registerTool(tool: ToolDefinition): void {
 			runtime.assertActive();
 			registration.assertAdmitted?.();
+			runtime.assertResourceMutation?.();
 			// A malformed parameter schema used to be accepted here and only failed later, inside
 			// provider request serialization, taking every tool of the request down with it.
 			// Hand-ported from upstream acaa253cc (#9300).
@@ -271,16 +276,25 @@ function createExtensionAPI(
 			assertExtensionToolName(tool.name);
 			assertSessionIdentityDeclaration(tool);
 			const registered: RegisteredTool = { definition: tool, sourceInfo: extension.sourceInfo };
-			if (registration.state === "pending" && registration.stagedTools) {
-				registration.stagedTools.set(tool.name, registered);
+			if (registration.state === "pending" && registration.staged) {
+				registration.staged.ext.tools.set(tool.name, registered);
 				return;
 			}
+			const previousTool = extension.tools.get(tool.name);
 			extension.tools.set(tool.name, registered);
-			runtime.refreshTools();
+			try {
+				runtime.refreshTools();
+			} catch (error) {
+				if (previousTool !== undefined) extension.tools.set(tool.name, previousTool);
+				else extension.tools.delete(tool.name);
+				throw error;
+			}
 		},
 		registerCommand(name: string, options: Omit<RegisteredCommand, "name" | "sourceInfo">): void {
 			runtime.assertActive();
-			extension.commands.set(name, { name, sourceInfo: extension.sourceInfo, ...options });
+			registration.assertAdmitted?.();
+			runtime.assertResourceMutation?.();
+			targetExtension().commands.set(name, { name, sourceInfo: extension.sourceInfo, ...options });
 		},
 		registerShortcut(
 			shortcut: KeyId,
@@ -290,24 +304,40 @@ function createExtensionAPI(
 			},
 		): void {
 			runtime.assertActive();
-			extension.shortcuts.set(shortcut, { shortcut, extensionPath: extension.path, ...options });
+			registration.assertAdmitted?.();
+			runtime.assertResourceMutation?.();
+			targetExtension().shortcuts.set(shortcut, { shortcut, extensionPath: extension.path, ...options });
 		},
 		registerFlag(
 			name: string,
 			options: { description?: string; type: "boolean" | "string"; default?: boolean | string },
 		): void {
 			runtime.assertActive();
+			registration.assertAdmitted?.();
+			runtime.assertResourceMutation?.();
+			if (registration.state === "pending" && registration.staged) {
+				registration.staged.ext.flags.set(name, { name, extensionPath: extension.path, ...options });
+				if (
+					options.default !== undefined &&
+					!runtime.flagValues.has(name) &&
+					!registration.staged.flagValues.has(name)
+				)
+					registration.staged.flagValues.set(name, options.default);
+				return;
+			}
 			extension.flags.set(name, { name, extensionPath: extension.path, ...options });
 			if (options.default !== undefined && !runtime.flagValues.has(name))
 				runtime.flagValues.set(name, options.default);
 		},
 		registerMessageRenderer<T>(customType: string, renderer: MessageRenderer<T>): void {
 			runtime.assertActive();
-			extension.messageRenderers.set(customType, renderer as MessageRenderer);
+			runtime.assertResourceMutation?.();
+			targetExtension().messageRenderers.set(customType, renderer as MessageRenderer);
 		},
 		registerMarkdownTransformer(transformer): void {
 			runtime.assertActive();
-			extension.markdownTransformers.push(transformer);
+			runtime.assertResourceMutation?.();
+			targetExtension().markdownTransformers.push(transformer);
 		},
 		getFlag(name: string) {
 			runtime.assertActive();
@@ -439,6 +469,7 @@ function createExtensionAPI(
 		},
 		registerProvider(name, config): void {
 			runtime.assertActive();
+			registration.assertAdmitted?.();
 			runtime.registerProvider(name, config, extension.path, extension.disposers);
 		},
 		unregisterProvider(name): void {
@@ -506,7 +537,9 @@ export async function runExtensionFactory(
 ): Promise<void> {
 	const registration: FactoryRegistrationState = {
 		state: "pending",
-		stagedTools: extension.lazy ? new Map<string, RegisteredTool>() : undefined,
+		staged: extension.lazy
+			? { ext: createExtension(extension.path, extension.resolvedPath), flagValues: new Map() }
+			: undefined,
 		assertAdmitted,
 	};
 	const wasLazyLoaded = Boolean(extension.lazy?.loaded);
@@ -531,25 +564,44 @@ export async function runExtensionFactory(
 			throw new ExtensionFactoryTimeoutError(`Extension factory timed out after ${timeoutMs}ms`);
 		await completion;
 		assertCurrent();
-		registration.state = "live";
-		if (registration.stagedTools) {
-			for (const [name, registered] of registration.stagedTools) extension.tools.set(name, registered);
-			registration.stagedTools.clear();
-			registration.stagedTools = undefined;
+		if (registration.staged) {
+			runtime.assertResourceMutation?.();
+			registration.state = "live";
+			const { ext: stagedExt, flagValues: stagedFlagValues } = registration.staged;
+			for (const [name, tool] of stagedExt.tools) extension.tools.set(name, tool);
+			for (const [name, cmd] of stagedExt.commands) extension.commands.set(name, cmd);
+			for (const [key, shortcut] of stagedExt.shortcuts) extension.shortcuts.set(key, shortcut);
+			for (const [name, flag] of stagedExt.flags) extension.flags.set(name, flag);
+			for (const [name, value] of stagedFlagValues)
+				if (!runtime.flagValues.has(name)) runtime.flagValues.set(name, value);
+			for (const [event, handlers] of stagedExt.handlers) {
+				const existing = extension.handlers.get(event) ?? [];
+				existing.push(...handlers);
+				extension.handlers.set(event, existing);
+			}
+			for (const [customType, renderer] of stagedExt.messageRenderers)
+				extension.messageRenderers.set(customType, renderer);
+			extension.markdownTransformers.push(...stagedExt.markdownTransformers);
+			registration.staged = undefined;
 			if (extension.lazy) extension.lazy.loaded = true;
 			runtime.refreshTools?.();
+		} else {
+			registration.state = "live";
 		}
 	} catch (error) {
 		registration.state = "discarded";
-		registration.stagedTools?.clear();
-		registration.stagedTools = undefined;
+		registration.staged = undefined;
+		if (extension.lazy) extension.lazy.loaded = wasLazyLoaded;
+		restoreExtensionLoadRuntime(runtime, extension, snapshot);
 		// A lazy factory may retry an ordinary failure. A timed-out factory can still be running.
 		await disposeExtensionEventSubscriptions([extension], {
 			deactivate: !extension.lazy || error instanceof ExtensionFactoryTimeoutError,
 		});
-		restoreExtensionLoadRuntime(runtime, extension, snapshot);
-		if (extension.lazy) extension.lazy.loaded = wasLazyLoaded;
-		if (!extension.lazy) runtime.refreshTools?.();
+		if (!extension.lazy) {
+			try {
+				runtime.refreshTools?.();
+			} catch {}
+		}
 		throw error;
 	} finally {
 		runtime.loadingGenerationOwners?.delete(extension.disposers);
@@ -563,6 +615,7 @@ interface ExtensionLoadRuntimeSnapshot {
 	tools: Extension["tools"];
 	commands: Extension["commands"];
 	markdownTransformers: Extension["markdownTransformers"];
+	storage: Extension["storage"];
 }
 
 /**
@@ -579,6 +632,7 @@ function snapshotExtensionLoadRuntime(runtime: ExtensionRuntime, extension: Exte
 		tools: new Map(extension.tools),
 		commands: new Map(extension.commands),
 		markdownTransformers: [...extension.markdownTransformers],
+		storage: extension.storage,
 	};
 }
 
@@ -626,6 +680,7 @@ function restoreExtensionLoadRuntime(
 	for (const [name, command] of snapshot.commands) extension.commands.set(name, command);
 	extension.markdownTransformers.length = 0;
 	extension.markdownTransformers.push(...snapshot.markdownTransformers);
+	extension.storage = snapshot.storage;
 }
 
 /** The session manager writers that name the custom type they write (a custom entry, a custom message, a batch's custom item). */

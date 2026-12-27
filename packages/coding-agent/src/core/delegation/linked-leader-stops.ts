@@ -7,11 +7,9 @@ import type { DelegationRecord } from "./leader-delegation-ledger.ts";
 export class LinkedLeaderStops {
 	private readonly goals = new Map<string, { resumeId?: string; confirmed: Set<string> }>();
 	private readonly stop: LinkedLeaderPort["stop"];
-
 	constructor(stop: LinkedLeaderPort["stop"]) {
 		this.stop = stop;
 	}
-
 	retain(objectiveIds: ReadonlySet<string>): void {
 		for (const id of this.goals.keys()) if (!objectiveIds.has(id)) this.goals.delete(id);
 	}

@@ -60,7 +60,6 @@ export class SessionAccountingHistory {
 		readonly usageLedger?: SessionUsageLedger;
 		readonly getUsageLedger?: () => SessionUsageLedger | undefined;
 	};
-
 	constructor(deps: SessionAccountingHistory["deps"]) {
 		this.deps = deps;
 	}
@@ -102,7 +101,6 @@ export class SessionAccountingHistory {
 			// Best-effort flush on close.
 		}
 	}
-
 	hasProjection(): boolean {
 		return Boolean(this.state?.projection?.groups.length);
 	}
@@ -112,7 +110,6 @@ export class SessionAccountingHistory {
 	hasPendingReports(): boolean {
 		return this.state?.hasPendingReports ?? false;
 	}
-
 	touchesProjection(entries: readonly SessionEntry[]): boolean {
 		const state = this.state;
 		if (!state?.projection?.groups.length) return false;
@@ -144,7 +141,6 @@ export class SessionAccountingHistory {
 			!state.failed
 		);
 	}
-
 	status(): "pending" | "unavailable" | undefined {
 		return this.state?.loading || this.state?.deferred || this.state?.retryTimer
 			? "pending"
@@ -226,7 +222,6 @@ export class SessionAccountingHistory {
 		if (!state.loaded) this.schedule(state);
 		return state.entries;
 	}
-
 	private setProjection(state: HistoryState, projection: HistoricalAccountingProjection | undefined): void {
 		if (state.projection === projection) return;
 		state.projection = projection;
@@ -243,7 +238,6 @@ export class SessionAccountingHistory {
 		state.projectionReportIds = reportIds;
 		state.hasPendingReports = pending;
 	}
-
 	private hasAnyEvidence(
 		state: HistoryState,
 		roots: ReturnType<SessionManager["getStorageRoots"]>,
@@ -259,7 +253,6 @@ export class SessionAccountingHistory {
 		);
 		return Boolean(legacyDir && existsSync(legacyDir));
 	}
-
 	private getLedger(): SessionUsageLedger | undefined {
 		return this.deps.usageLedger ?? this.deps.getUsageLedger?.();
 	}
@@ -271,7 +264,6 @@ export class SessionAccountingHistory {
 			if (deltas.length > 0) ledger.appendDeltas(deltas);
 		} catch {}
 	}
-
 	private recordReconciledUsage(state: HistoryState, file: string, entries: readonly SessionEntry[]): void {
 		const ledger = this.getLedger();
 		if (!ledger) return;
@@ -323,7 +315,6 @@ export class SessionAccountingHistory {
 			queueMicrotask(start);
 		}
 	}
-
 	private hydrate(state: HistoryState): void {
 		if (!state.sessionFile || state.loading) return;
 		state.loading = true;

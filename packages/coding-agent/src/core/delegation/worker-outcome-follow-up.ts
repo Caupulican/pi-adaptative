@@ -64,7 +64,6 @@ export class WorkerOutcomeFollowUp {
 	private readonly unsubscribe: () => void;
 	private closed = false;
 	private pending = 0;
-
 	constructor(deps: WorkerOutcomeFollowUpDeps) {
 		this.deps = deps;
 		this.learning = new WorkerOutcomeLearning({
@@ -121,11 +120,9 @@ export class WorkerOutcomeFollowUp {
 		});
 		deps.signal.addEventListener("abort", () => this.close(), { once: true });
 	}
-
 	get hasActivity(): boolean {
 		return this.pending > 0;
 	}
-
 	private activityChanged(): void {
 		notifyActivity(this.deps.onActivityChanged, (message) => harnessLog.warn("escalation", message));
 	}
@@ -215,12 +212,10 @@ export class WorkerOutcomeFollowUp {
 			report: (revision: RevisionEvidence) => this.learning.report(handle.attemptId, revision, volunteered),
 		};
 	}
-
 	private metered(attempt: AttemptRuntimeState): boolean {
 		const { models } = this.deps;
 		return isMeteredAttemptSpend(attempt, (binding) => models.find(binding.provider, binding.modelId), models);
 	}
-
 	private follow(outcome: Outcome, action: (() => Promise<void>) | undefined): Promise<void> | undefined {
 		if (this.closed || this.deps.signal.aborted || !outcome.taskId) return;
 		const snapshot = this.deps.runtime.getSnapshot();

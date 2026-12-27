@@ -95,9 +95,7 @@ export function createForegroundTranscriptWrites(deps: ForegroundTranscriptWrite
 	// offer it again. A restart before it persisted offers it once more, because it never landed.
 	const offeredNotices = new Set<string>();
 	const reportedFailures = new Set<string>();
-
 	const reportTerminal = deps.reportWorkerTerminal;
-
 	const warnOnce = (message: string): void => {
 		if (reportedFailures.has(message)) return;
 		reportedFailures.add(message);
@@ -134,7 +132,6 @@ export function createForegroundTranscriptWrites(deps: ForegroundTranscriptWrite
 		}
 		if (handoff) reportTerminal?.(handoff);
 	};
-
 	return {
 		reportWorkerTerminal: (handoff) => {
 			try {

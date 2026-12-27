@@ -123,11 +123,9 @@ export class DecisionActionPolicy {
 				failedChecks.push(`set_${id}_unsettled_${res.unsettled.join(",")}`);
 			}
 		}
-
 		if (failedChecks.length === 0) {
 			return { disposition: "accept", reason: "policy_satisfied", failedChecks: [] };
 		}
-
 		return {
 			disposition: engineMiss ? "try_next_engine" : "gather_more",
 			reason: failedChecks.join("; "),

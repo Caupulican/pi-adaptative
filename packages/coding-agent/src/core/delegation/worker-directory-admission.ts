@@ -45,7 +45,6 @@ export class WorkerDirectoryAdmission {
 			},
 		};
 	}
-
 	async capture(
 		contract: WorkerExecutionContract,
 		sessionId: string,
@@ -115,11 +114,9 @@ export class WorkerDirectoryAdmission {
 			clearTimeout(timer);
 		}
 	}
-
 	async validateContext(context: ExecutionContext, signal: AbortSignal): Promise<void> {
 		await awaitPreflight(() => this.validate(context, signal), signal);
 	}
-
 	async validateWorker(
 		contract: WorkerExecutionContract | undefined,
 		signal: AbortSignal,

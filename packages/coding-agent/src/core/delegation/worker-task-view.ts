@@ -244,7 +244,6 @@ function admitToNewestWindow(window: TaskViewSelection[], selection: TaskViewSel
 		return;
 	}
 	if (compareTasksNewestFirst(selection.candidate, (window[0] as TaskViewSelection).candidate) >= 0) return;
-
 	window[0] = selection;
 	let parentIndex = 0;
 	while (true) {

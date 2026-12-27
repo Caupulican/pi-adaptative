@@ -14,7 +14,6 @@ export class BoundedCompletionUsage implements ProviderResponseObserver {
 	private readonly responses: CompletionResponseUsage;
 	private readonly spending: RequestSpendBudget;
 	private admittedModel: { provider: string; model: string } | undefined;
-
 	constructor(
 		owner: SessionSemanticUsageDelivery,
 		route: MaintenanceUsageRoute,
@@ -68,11 +67,9 @@ export class BoundedCompletionUsage implements ProviderResponseObserver {
 			throw new RequestSpendRefusal("The dispatched model has no matching price admission.");
 		return this.responses.begin(model, signal);
 	}
-
 	assertHealthy(): void {
 		this.responses.assertHealthy();
 	}
-
 	assertDispatchHealthy(): void {
 		this.responses.assertNoFailure();
 	}
@@ -93,7 +90,6 @@ export class BoundedCompletionUsage implements ProviderResponseObserver {
 			providerResponseObserver: this,
 		};
 	}
-
 	release(): void {
 		this.responses.release();
 	}

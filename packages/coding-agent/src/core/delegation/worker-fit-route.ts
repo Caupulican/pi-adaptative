@@ -124,7 +124,6 @@ export class WorkerFitRoute {
 	private readonly taskFitness = new WorkerTaskFitness();
 	/** Candidates judged unfit per queued attempt; consulted when its pinned contract is resolved. At most 256 attempts. */
 	private readonly unfit = new Map<string, Set<string>>();
-
 	constructor(port: WorkerFitRoutePort) {
 		this.port = port;
 	}
@@ -133,7 +132,6 @@ export class WorkerFitRoute {
 	unfitFor(attemptId: string): ReadonlySet<string> | undefined {
 		return this.unfit.get(attemptId);
 	}
-
 	private enabled(): boolean {
 		const routing = this.port.settings().getModelRouterSettings();
 		return (
@@ -143,7 +141,6 @@ export class WorkerFitRoute {
 			this.port.routeJudge()?.isRouteJudgmentEnabled?.() !== false
 		);
 	}
-
 	private fitnessInput(
 		request: WorkerDelegationRequest,
 		admission: FreshWorkerAdmission,
@@ -216,7 +213,6 @@ export class WorkerFitRoute {
 			admission = next;
 		}
 	}
-
 	private markUnfit(attemptId: string, modelRef: string): void {
 		const refs = this.unfit.get(attemptId);
 		if (refs) {

@@ -251,6 +251,7 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			getResourceLoader: () => this._resourceLoader,
 			getModelRegistry,
 			getCwd,
+			getAgentDir,
 			getAgent,
 			applyModel: (model) => this._modelSelection.applyModel(model),
 			getAllowedToolNames: () => this._allowedToolNames,

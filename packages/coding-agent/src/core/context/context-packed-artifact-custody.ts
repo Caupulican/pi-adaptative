@@ -35,7 +35,6 @@ export function releaseGcPackedArtifactReferences(
 	settled: Set<string>,
 ): void {
 	if (!store) return; // no store was ever constructed, so nothing could have been packed to one
-
 	let releasedAny = false;
 	for (const record of report.records) {
 		if (!PACKED_TOOL_OUTPUT_TOOLS.has(record.toolName)) continue;

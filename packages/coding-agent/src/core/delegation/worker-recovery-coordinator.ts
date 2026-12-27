@@ -145,7 +145,6 @@ export class WorkerRecoveryCoordinator {
 	private readonly verificationRecoveryFailures = new Map<string, string>();
 	private readonly pendingRetries = new Map<string, PendingRetryDispatch>();
 	private readonly unsubscribeQueueCapacity: (() => void) | undefined;
-
 	constructor(options: WorkerRecoveryCoordinatorOptions) {
 		this.options = options;
 		this.warn = warnWorker.bind(undefined, options);
@@ -237,7 +236,6 @@ export class WorkerRecoveryCoordinator {
 						if (!this.disposed) this.options.retryReady?.();
 					});
 			}
-
 			for (const recovery of lifecycle.getPendingVerificationRecoveries()) {
 				if (this.disposed) return;
 				const runsAttempt = this.options.runsAttempt;
@@ -281,7 +279,6 @@ export class WorkerRecoveryCoordinator {
 				this.verificationRecoveryFailures.set(recovery.subjectAttemptId, started.skipReason);
 				this.warn(`Recovered verification for ${recovery.subjectTaskId} did not start: ${started.skipReason}`);
 			}
-
 			if (this.disposed) return;
 			const terminalRecords = lifecycle
 				.getPendingTerminalNotifications()
@@ -412,7 +409,6 @@ export class WorkerRecoveryCoordinator {
 			);
 		}
 	}
-
 	clearScheduledRetry(attemptId: string): void {
 		const entry = this.pendingRetries.get(attemptId);
 		if (!entry) return;
@@ -429,7 +425,6 @@ export class WorkerRecoveryCoordinator {
 		this.enqueueOrDeferRetry(record, attempt, request, request.verificationOfTaskId !== undefined);
 		return true;
 	}
-
 	private enqueueOrDeferRetry(
 		record: LaneRecord,
 		attempt: AttemptRuntimeState,
@@ -491,13 +486,11 @@ export class WorkerRecoveryCoordinator {
 			);
 		}
 	}
-
 	private disarmRetry(entry: PendingRetryDispatch): void {
 		const alarm = entry.alarm;
 		delete entry.alarm;
 		if (alarm) clearWorkerTimer(this.options, alarm.timer, `Worker ${entry.laneId} retry alarm`);
 	}
-
 	private removeRetry(attemptId: string, entry: PendingRetryDispatch): void {
 		if (this.pendingRetries.get(attemptId) !== entry) return;
 		this.pendingRetries.delete(attemptId);
@@ -593,7 +586,6 @@ export class WorkerRecoveryCoordinator {
 			`Worker ${entry.laneId} retry ${step} failed; retaining the durable retry with ${Math.ceil(delayMs / 1000)}s backoff: ${error instanceof Error ? error.message : String(error)}`,
 		);
 	}
-
 	private flushDueRetries(): void {
 		if (this.disposed) return;
 		for (const [attemptId, entry] of [...this.pendingRetries]) {
@@ -601,7 +593,6 @@ export class WorkerRecoveryCoordinator {
 			if (this.tryEnqueueDueRetry(attemptId, entry) === "full") break;
 		}
 	}
-
 	private now(): number {
 		return this.options.timers.now();
 	}

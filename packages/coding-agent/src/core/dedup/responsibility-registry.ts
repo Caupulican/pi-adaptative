@@ -12,14 +12,12 @@ export class ResponsibilityRegistry {
 	private readonly records = new Map<string, ResponsibilityRecord>();
 	private currentRevision = "rev_init";
 	private readonly persistentPath?: string;
-
 	constructor(persistentPath?: string) {
 		this.persistentPath = persistentPath;
 		if (this.persistentPath && existsSync(this.persistentPath)) {
 			this.loadFromDisk();
 		}
 	}
-
 	private loadFromDisk(): void {
 		if (!this.persistentPath) return;
 		try {
@@ -34,7 +32,6 @@ export class ResponsibilityRegistry {
 			// Fail-safe load
 		}
 	}
-
 	private saveToDisk(): void {
 		if (!this.persistentPath) return;
 		try {
@@ -52,24 +49,19 @@ export class ResponsibilityRegistry {
 			// Fail-safe persistence
 		}
 	}
-
 	setRevision(revision: string): void {
 		this.currentRevision = revision;
 	}
-
 	getRevision(): string {
 		return this.currentRevision;
 	}
-
 	register(record: ResponsibilityRecord): void {
 		this.records.set(record.responsibility_id, record);
 		this.saveToDisk();
 	}
-
 	get(responsibilityId: string): ResponsibilityRecord | undefined {
 		return this.records.get(responsibilityId);
 	}
-
 	listActive(): readonly ResponsibilityRecord[] {
 		return Array.from(this.records.values()).filter((r) => r.status === "active");
 	}
@@ -83,7 +75,6 @@ export class ResponsibilityRegistry {
 			.split(/\W+/)
 			.filter((w) => w.length > 2);
 		const results: ResponsibilityRecord[] = [];
-
 		for (const record of this.listActive()) {
 			let matchScore = 0;
 			const stmt = record.statement.toLowerCase();
@@ -92,16 +83,13 @@ export class ResponsibilityRegistry {
 					matchScore += 1;
 				}
 			}
-
 			if (targetLocation && record.owner_locations.includes(targetLocation)) {
 				matchScore += 3;
 			}
-
 			if (matchScore > 0) {
 				results.push(record);
 			}
 		}
-
 		return results;
 	}
 
@@ -111,7 +99,6 @@ export class ResponsibilityRegistry {
 	invalidateOnMutation(mutatedFiles: readonly string[], newRevision: string): void {
 		this.currentRevision = newRevision;
 		const mutatedSet = new Set(mutatedFiles);
-
 		for (const [id, record] of this.records.entries()) {
 			if (record.status === "active") {
 				const touchesMutated = record.owner_locations.some((loc) => mutatedSet.has(loc));
@@ -125,7 +112,6 @@ export class ResponsibilityRegistry {
 		}
 		this.saveToDisk();
 	}
-
 	clear(): void {
 		this.records.clear();
 	}

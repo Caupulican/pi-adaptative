@@ -22,18 +22,15 @@ interface BranchHistory {
 export class SessionToolResultEntrySnapshot {
 	private readonly branch: BranchHistory;
 	private readonly revision: number;
-
 	constructor(branch: BranchHistory, revision: number) {
 		this.branch = branch;
 		this.revision = revision;
 	}
-
 	readonly resolve = (toolCallId: string): string | undefined => {
 		const versions = this.branch.versions.get(toolCallId);
 		if (!versions) return undefined;
 		const latest = versions[versions.length - 1];
 		if (latest.revision <= this.revision) return latest.entryId;
-
 		let low = 0;
 		let high = versions.length;
 		while (low < high) {
@@ -57,11 +54,9 @@ interface BranchCursor {
 /** Tracks append deltas once per session branch, regardless of which transcript rows are currently visible. */
 export class SessionToolResultEntries {
 	private cursor: BranchCursor | undefined;
-
 	reset(): void {
 		this.cursor = undefined;
 	}
-
 	capture(source: SessionToolResultEntrySource): SessionToolResultEntrySnapshot {
 		const index = resolveSessionEntryIndex(source);
 		const sessionId = source.getSessionId();
@@ -89,7 +84,6 @@ export class SessionToolResultEntries {
 				traversedBranch = path?.entries.reverse();
 			}
 		}
-
 		const history: BranchHistory = { versions: new Map(), revision: 0 };
 		for (const entry of traversedBranch ?? source.getBranch()) recordEntry(history, entry);
 		const snapshot = new SessionToolResultEntrySnapshot(history, history.revision);

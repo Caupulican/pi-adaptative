@@ -149,7 +149,6 @@ function existingPublication(
 /** One strict index per physical revision, shared by this delivery owner's pending attempts. */
 export class WorkerReceiptParentLedger {
 	private cached: { file: string; sessionId: string; revision: Stats; entries: Map<string, ParentEntry> } | undefined;
-
 	private read(file: string, sessionId: string): Map<string, ParentEntry> {
 		const revision = statSync(file);
 		if (
@@ -164,7 +163,6 @@ export class WorkerReceiptParentLedger {
 		this.cached = { file, sessionId, revision, entries };
 		return entries;
 	}
-
 	private entriesFor(session: SessionManager): Map<string, ParentEntry> {
 		const file = session.getSessionFile();
 		if (file) return this.read(file, session.getSessionId());

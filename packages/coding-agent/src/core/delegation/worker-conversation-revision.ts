@@ -176,7 +176,6 @@ function scanOpenWorkerSessionFile(
 	let headerDigest = "";
 	const headerParts: Buffer[] = [];
 	let headerBytes = 0;
-
 	const finishLine = (): void => {
 		const digest = lineHash.digest("hex");
 		if (lineIndex === 0) {
@@ -189,7 +188,6 @@ function scanOpenWorkerSessionFile(
 		lineBytes = 0;
 		lineHash = createHash("sha256").update("pi-worker-session-line-v1").update("\0");
 	};
-
 	while (true) {
 		const bytesRead = readSync(fd, buffer, 0, buffer.length, position);
 		if (bytesRead === 0) break;

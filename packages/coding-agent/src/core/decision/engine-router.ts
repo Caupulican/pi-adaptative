@@ -13,7 +13,6 @@ export class DecisionEngineRouter {
 	private readonly engines: readonly SemanticDecisionEngine[];
 	private readonly policy: DecisionEnginePolicy;
 	private readonly actionPolicy: DecisionActionPolicy;
-
 	constructor(
 		engines: readonly SemanticDecisionEngine[],
 		policy: DecisionEnginePolicy = new DefaultDecisionEnginePolicy(),
@@ -23,15 +22,12 @@ export class DecisionEngineRouter {
 		this.policy = policy;
 		this.actionPolicy = actionPolicy;
 	}
-
 	getEngines(): readonly SemanticDecisionEngine[] {
 		return this.engines;
 	}
-
 	select(program: DecisionProgram, consequence: Consequence = "medium"): SemanticDecisionEngine | undefined {
 		return this.rankedCandidates(program, consequence)[0];
 	}
-
 	private rankedCandidates(program: DecisionProgram, consequence: Consequence): SemanticDecisionEngine[] {
 		return this.engines
 			.filter(
@@ -39,7 +35,6 @@ export class DecisionEngineRouter {
 			)
 			.sort((a, b) => this.policy.score(b, consequence) - this.policy.score(a, consequence));
 	}
-
 	async evaluateOrFallback(
 		program: DecisionProgram,
 		state: unknown,
@@ -48,17 +43,14 @@ export class DecisionEngineRouter {
 	): Promise<DecisionEvaluation> {
 		const consequence = options?.consequence ?? "medium";
 		const candidates = this.rankedCandidates(program, consequence);
-
 		if (candidates.length === 0) {
 			throw new Error(
 				`No decision engine available that supports program ${program.id} under consequence ${consequence}`,
 			);
 		}
-
 		let lastError: unknown;
 		let lastEvaluation: DecisionEvaluation | undefined;
 		const fallbackChain: string[] = [];
-
 		const requiredDecisionIds = program.decisions.map((decision) => decision.id);
 		const audited = (
 			evaluation: DecisionEvaluation,
@@ -78,19 +70,15 @@ export class DecisionEngineRouter {
 				policyDisposition,
 			},
 		});
-
 		for (const engine of candidates) {
 			fallbackChain.push(engine.id);
 			try {
 				const evaluation = await engine.evaluate(program, state, options);
 				lastEvaluation = evaluation;
-
 				const policyResult = this.actionPolicy.evaluate(evaluation, { consequence, requiredDecisionIds });
-
 				if (policyResult.disposition === "accept" || policyResult.disposition === "gather_more") {
 					return audited(evaluation, engine.id, policyResult.disposition);
 				}
-
 				if (evaluation.audit?.receipts?.length) observeDiscarded?.({ receipts: evaluation.audit.receipts });
 				// "try_next_engine" means this engine missed (an unsupported result or a disallowed provenance).
 				// An answer below a cut comes back as "gather_more" above: uncertainty is returned to the
@@ -103,7 +91,6 @@ export class DecisionEngineRouter {
 				// Cascade to next engine in fallback chain
 			}
 		}
-
 		if (lastEvaluation) return audited(lastEvaluation, lastEvaluation.engine.id, "fallback_exhausted");
 		throw lastError ?? new Error(`All decision engines failed for program ${program.id}`);
 	}

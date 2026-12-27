@@ -289,7 +289,6 @@ export class WorkerActionJournal {
 	readonly filePath: string;
 	private readonly scope: JournalScopeFields;
 	private readonly identity: WorkerActionJournalIdentity;
-
 	constructor(scope: WorkerActionJournalScope) {
 		this.agentDir = requireBoundedTrimmedText(scope.agentDir, MAX_TARGET_CHARS, "Agent directory");
 		this.orchestrationHome = scope.orchestrationHome;
@@ -297,7 +296,6 @@ export class WorkerActionJournal {
 		this.identity = journalIdentity(this.scope);
 		this.filePath = journalFile(this.orchestrationHome, this.identity);
 	}
-
 	inspect(actionIdentity: string): WorkerActionJournalInspection {
 		const actionId = requireBoundedTrimmedText(actionIdentity, 128, "Worker action id");
 		return withSessionBundleFileInspection(this.orchestrationHome, this.scope.parentSessionId, this.filePath, () => {
@@ -306,7 +304,6 @@ export class WorkerActionJournal {
 			return this.inspectionFor(entry);
 		});
 	}
-
 	begin(input: BeginWorkerActionInput): BeginWorkerActionResult {
 		if (!Number.isSafeInteger(input.index) || input.index < 0 || input.index >= MAX_ENTRIES) {
 			throw new TypeError(`Worker action index must be a safe integer from 0 through ${MAX_ENTRIES - 1}.`);
@@ -348,11 +345,9 @@ export class WorkerActionJournal {
 			return { kind: "execute", state: "not_started", actionId: id, actionDigest: digest, normalizedTarget };
 		});
 	}
-
 	recordSucceeded(permit: WorkerActionExecutionPermit, options: { evidencePointer?: string } = {}): void {
 		this.recordTerminal(permit, "succeeded", "worker_action_applied", options.evidencePointer);
 	}
-
 	recordFailed(
 		permit: WorkerActionExecutionPermit,
 		reasonCode: string,
@@ -365,7 +360,6 @@ export class WorkerActionJournal {
 			options.evidencePointer,
 		);
 	}
-
 	private recordTerminal(
 		permit: WorkerActionExecutionPermit,
 		status: "succeeded" | "failed",
@@ -395,17 +389,14 @@ export class WorkerActionJournal {
 			this.writeLocked(journal);
 		});
 	}
-
 	private readLocked(): PersistedJournal {
 		return readWorkerActionJournal(this.filePath, this.identity);
 	}
-
 	private withMutation<T>(operation: () => T): T {
 		return withSessionBundleAdmission(this.orchestrationHome, this.scope.parentSessionId, () =>
 			withFileLockSync(this.filePath, operation),
 		);
 	}
-
 	private writeLocked(journal: PersistedJournal): void {
 		const serialized = `${JSON.stringify(journal)}\n`;
 		if (Buffer.byteLength(serialized, "utf-8") > MAX_JOURNAL_BYTES) {
@@ -413,7 +404,6 @@ export class WorkerActionJournal {
 		}
 		writeFileAtomicSync(this.filePath, serialized, { mode: 0o600 });
 	}
-
 	private inspectionFor(entry: PersistedJournalEntry, fromPreviousFence = false): WorkerActionInspectionRequired {
 		if (entry.status === "intent") {
 			return {

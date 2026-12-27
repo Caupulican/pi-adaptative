@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { lstatSync, statSync } from "node:fs";
-import { delimiter, join, resolve } from "node:path";
+import { join } from "node:path";
 import {
 	branchNameFromSymbolicHeadRef,
 	isLocalGitEndpoint,
@@ -21,9 +21,13 @@ import { redactKnownSecrets } from "../security/secret-text.ts";
 import { execCommand, GIT_SNAPSHOT_OPTIONS, withoutInheritedGitLocation } from "../util/exec.ts";
 import { createProcessScratchDirectory, removeProcessScratchDirectory } from "../util/process-scratch.ts";
 import {
+	assertTagSigningPolicyUnchanged,
 	CommitIndexSyncError,
 	CommitPublicationIndeterminateError,
 	captureOwnedIndexState,
+	captureTagSigningPolicy,
+	expectedOwnedIndexStateFromTree,
+	prepareSignedTagObject,
 	writeBoundCommit,
 } from "./delivery-bound-commit.ts";
 import type { CommitReceipt, PublishReceipt, PushReceipt, SideEffectReceipt } from "./delivery-bundle.ts";
@@ -335,105 +339,6 @@ async function readDirectTagRef(repoRoot: string, ref: string, signal?: AbortSig
 	const objectSha = await gitText(repoRoot, ["show-ref", "--verify", "--hash", "--", ref], { signal });
 	if (!HEX_SHA_RE.test(objectSha)) throw new Error("tag_object_invalid");
 	return { objectSha, commitSha: await gitText(repoRoot, ["rev-parse", `${objectSha}^{}`], { signal }) };
-}
-
-async function shouldSignAnnotatedTag(repoRoot: string, signal?: AbortSignal): Promise<boolean> {
-	const opt = { signal };
-	const getBool = (key: string) => gitText(repoRoot, ["config", "--type=bool", "--default=false", "--get", key], opt);
-	return (await getBool("tag.gpgSign")) === "true" || (await getBool("tag.forceSignAnnotated")) === "true";
-}
-
-interface TagSigningPolicy {
-	readonly mustSign: boolean;
-	readonly configSnapshot: string;
-	readonly committerIdentity: string;
-	readonly gnupgHome: string;
-}
-
-async function captureTagSigningPolicy(repoRoot: string, signal?: AbortSignal): Promise<TagSigningPolicy> {
-	const mustSign = await shouldSignAnnotatedTag(repoRoot, signal);
-	const cfg = await gitExec(repoRoot, ["config", "--null", "--get-regexp", "^(user|committer|gpg|tag|i18n)\\."], {
-		signal,
-	});
-	throwIfGitResultAbnormal(cfg);
-	if (cfg.code !== 0 && cfg.code !== 1) throw new Error(formatGitError(cfg.stderr));
-	const configSnapshot = cfg.code === 0 ? cfg.stdout : "";
-	const committerIdentity = (await gitOutput(repoRoot, ["var", "GIT_COMMITTER_IDENT"], { signal })).replace(
-		/\s+\d+\s+[+-]\d{4}$/u,
-		"",
-	);
-	return { mustSign, configSnapshot, committerIdentity, gnupgHome: process.env.GNUPGHOME ?? "" };
-}
-
-async function assertTagSigningPolicyUnchanged(
-	repoRoot: string,
-	expected: TagSigningPolicy,
-	signal?: AbortSignal,
-): Promise<void> {
-	const live = await captureTagSigningPolicy(repoRoot, signal);
-	if (
-		live.mustSign !== expected.mustSign ||
-		live.configSnapshot !== expected.configSnapshot ||
-		live.committerIdentity !== expected.committerIdentity ||
-		live.gnupgHome !== expected.gnupgHome
-	) {
-		throw new CandidateChangedBeforeDispatch("tag_signing_policy_changed");
-	}
-}
-
-function parseGitConfigNullPairs(raw: string): string[] {
-	const args: string[] = [];
-	for (const entry of raw.split("\0")) {
-		if (!entry) continue;
-		const nl = entry.indexOf("\n");
-		if (nl < 0) args.push("-c", entry);
-		else if (nl > 0) args.push("-c", `${entry.slice(0, nl)}=${entry.slice(nl + 1)}`);
-	}
-	return args;
-}
-
-function formatAlternateObjectsDir(objectsDir: string): string {
-	const entry =
-		objectsDir.includes(delimiter) || objectsDir.startsWith('"')
-			? `"${objectsDir.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`
-			: objectsDir;
-	const existing = process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES;
-	return existing ? `${entry}${delimiter}${existing}` : entry;
-}
-
-async function prepareSignedTagObject(
-	deliveryRoot: string,
-	tagName: string,
-	sha: string,
-	configSnapshot: string,
-	signal?: AbortSignal,
-) {
-	const tmpDir = createProcessScratchDirectory("pi-signed-tag-");
-	try {
-		const objectFormat = await gitText(deliveryRoot, ["rev-parse", "--show-object-format"], { signal });
-		const objectsDir = resolve(
-			deliveryRoot,
-			await gitOutput(deliveryRoot, ["rev-parse", "--git-path", "objects"], { signal }),
-		);
-		const configArgs = configSnapshot ? parseGitConfigNullPairs(configSnapshot) : [];
-		await gitText(deliveryRoot, ["init", "--bare", `--object-format=${objectFormat}`, tmpDir], { signal });
-		const env: NodeJS.ProcessEnv = { GIT_ALTERNATE_OBJECT_DIRECTORIES: formatAlternateObjectsDir(objectsDir) };
-		const opts = { signal, env };
-		await gitText(
-			deliveryRoot,
-			[`--git-dir=${tmpDir}`, ...configArgs, "tag", "-s", "-m", tagName, "--", tagName, sha],
-			opts,
-		);
-		const objectSha = await gitText(
-			deliveryRoot,
-			["--git-dir", tmpDir, "show-ref", "--verify", "--hash", "--", `refs/tags/${tagName}`],
-			opts,
-		);
-		const rawTag = await gitRawOutput(deliveryRoot, ["--git-dir", tmpDir, "cat-file", "tag", objectSha], opts);
-		return { objectSha, rawTag };
-	} finally {
-		removeProcessScratchDirectory(tmpDir);
-	}
 }
 
 export function parsePorcelainZ(text: string): string[] {
@@ -905,9 +810,13 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 		rawPaths: readonly string[],
 		signal?: AbortSignal,
 	): Promise<ApprovedCandidateTree> {
+		certifiedBindings.clear();
 		const paths = canonicalizeOwnedPaths(rawPaths);
 		const { parent } = await assertOwnedPaths(paths, signal);
-		const expectedIndexState = await captureOwnedIndexState(deliveryRoot, paths, signal);
+		const expectedIndexState = await expectedOwnedIndexStateFromTree(deliveryRoot, parent, paths, signal);
+		if ((await captureOwnedIndexState(deliveryRoot, paths, signal)) !== expectedIndexState) {
+			throw new Error("index_staging_conflict");
+		}
 		const built = await buildOwnedTree(deliveryRoot, parent, paths, signal);
 		removeProcessScratchDirectory(built.directory);
 		const approvalBinding = randomBytes(16).toString("hex");
@@ -941,7 +850,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			removeProcessScratchDirectory(prebuilt.directory);
 			if (prebuilt.tree !== approvedTreeOid) throw new CandidateChangedBeforeDispatch("candidate_tree_mismatch");
 			if ((await captureOwnedIndexState(deliveryRoot, binding.paths, signal)) !== binding.expectedIndexState) {
-				throw new CandidateChangedBeforeDispatch("index_changed_before_commit");
+				throw new Error("index_staging_conflict");
 			}
 			assertReadyToWrite(signal, request.beforeWrite, request.assertAuthority);
 			const rechecked = await assertOwnedPaths(paths, signal);
@@ -950,6 +859,9 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			let consumeBinding = false;
 			try {
 				if (built.tree !== approvedTreeOid) throw new CandidateChangedBeforeDispatch("candidate_tree_mismatch");
+				if ((await captureOwnedIndexState(deliveryRoot, binding.paths, signal)) !== binding.expectedIndexState) {
+					throw new Error("index_staging_conflict");
+				}
 				assertReadyToWrite(signal, undefined, request.assertAuthority);
 				const sha = await writeBoundCommit({
 					deliveryRoot,
@@ -1037,12 +949,20 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			await verifyTagReady();
 			assertReadyToWrite(signal, beforeWrite, assertAuthority);
 			await verifyTagReady();
-			const tagPolicy = await captureTagSigningPolicy(deliveryRoot, signal);
+			const tagPolicy = await captureTagSigningPolicy(deliveryRoot, boundCommitGit, signal);
+			const candidateChanged = (reason: string) => new CandidateChangedBeforeDispatch(reason);
 			let objectSha: string;
 			if (tagPolicy.mustSign) {
-				const prepared = await prepareSignedTagObject(deliveryRoot, tagName, sha, tagPolicy.configSnapshot, signal);
+				const prepared = await prepareSignedTagObject(
+					deliveryRoot,
+					tagName,
+					sha,
+					tagPolicy.configSnapshot,
+					boundCommitGit,
+					signal,
+				);
 				assertReadyToWrite(signal, beforeWrite, assertAuthority);
-				await assertTagSigningPolicyUnchanged(deliveryRoot, tagPolicy, signal);
+				await assertTagSigningPolicyUnchanged(deliveryRoot, tagPolicy, boundCommitGit, candidateChanged, signal);
 				objectSha = await gitTextWithInput(deliveryRoot, ["mktag"], prepared.rawTag, { signal });
 				if (objectSha !== prepared.objectSha) throw new Error("tag_object_invalid");
 			} else {
@@ -1059,12 +979,16 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			if (commitSha !== sha) throw new Error("tag_commit_mismatch");
 			assertReadyToWrite(signal, beforeWrite, assertAuthority);
 			await verifyTagReady();
-			await assertTagSigningPolicyUnchanged(deliveryRoot, tagPolicy, signal);
+			await assertTagSigningPolicyUnchanged(deliveryRoot, tagPolicy, boundCommitGit, candidateChanged, signal);
 			assertReadyToWrite(signal, undefined, assertAuthority);
-			await assertTagSigningPolicyUnchanged(deliveryRoot, tagPolicy, signal);
-			await gitText(deliveryRoot, ["update-ref", "--no-deref", ref, objectSha, "0".repeat(objectSha.length)], {
-				signal,
-			});
+			await verifyTagReady();
+			await assertTagSigningPolicyUnchanged(deliveryRoot, tagPolicy, boundCommitGit, candidateChanged, signal);
+			await gitTextWithInput(
+				deliveryRoot,
+				["update-ref", "--stdin", "-z"],
+				`verify HEAD\0${sha}\0option no-deref\0create ${ref}\0${objectSha}\0`,
+				{ signal },
+			);
 			return { tag: tagName, targetSha: commitSha, objectSha };
 		},
 		async pushTag(request, signal, beforeWrite, assertAuthority) {
@@ -1123,7 +1047,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 				pinned.dispatch,
 			);
 			assertPinnedLocalDestination(pinned.endpoint, pinned.local, "tag_push_upstream_drift");
-			const listed = await gitText(deliveryRoot, ["ls-remote", "--", pinned.dispatch, ref, `${ref}^{}`], netOpts);
+			const listed = await gitOutput(deliveryRoot, ["ls-remote", "--", pinned.dispatch, ref, `${ref}^{}`], netOpts);
 			const { objectSha: observedObjectSha, commitSha: observedSha } = parseRemoteTagShas(listed, name);
 			if (!observedObjectSha || observedObjectSha !== objectFinal) throw new Error("tag_push_object_mismatch");
 			if (!observedSha || observedSha !== expectedSha) throw new Error("tag_push_sha_mismatch");
@@ -1169,7 +1093,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 					pinned.dispatch,
 				);
 				assertPinnedLocalDestination(pinned.endpoint, pinned.local, "push_upstream_drift");
-				const listed = await gitText(
+				const listed = await gitOutput(
 					deliveryRoot,
 					["ls-remote", "--", pinned.dispatch, ref],
 					pinnedNetworkOptions(pinned.dispatch, pinned.endpoint, signal),

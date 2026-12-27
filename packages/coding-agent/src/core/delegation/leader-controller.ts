@@ -108,7 +108,6 @@ export class LeaderController {
 	/** Serializes `deps.send` per leader so concurrent goal dispatches, updates, resumes and child notices never race. */
 	private readonly sendChains = new Map<string, Promise<unknown>>();
 	private readonly listeners = new Set<() => void>();
-
 	constructor(deps: LeaderControllerDeps) {
 		this.deps = deps;
 		this.linkedStops = new LinkedLeaderStops((...args) => deps.linked?.stop(...args) ?? []);
@@ -129,7 +128,6 @@ export class LeaderController {
 		this.unsubscribe = [this.deps.subscribe(() => this.trigger()), this.deps.mail.subscribe(() => this.trigger())];
 		this.trigger();
 	}
-
 	dispose(): void {
 		this.passes.dispose();
 		for (const unsubscribe of this.unsubscribe ?? []) unsubscribe();
@@ -141,7 +139,6 @@ export class LeaderController {
 	snapshot(): DelegationRecord[] {
 		return this.ledger.list();
 	}
-
 	subscribe(listener: () => void): () => void {
 		this.listeners.add(listener);
 		return () => this.listeners.delete(listener);
@@ -370,7 +367,6 @@ export class LeaderController {
 			});
 		}
 	}
-
 	async cancel(leader: string): Promise<DelegationRecord> {
 		const record = this.requireCurrent(leader);
 		this.closing = true;
@@ -440,7 +436,6 @@ export class LeaderController {
 		this.ledger.markAskDelivered(record.objectiveId, askId);
 		return { askId };
 	}
-
 	pause(leader: string): DelegationRecord {
 		const record = this.requireCurrent(leader);
 		if (record.state === "paused") return record;
@@ -449,7 +444,6 @@ export class LeaderController {
 		this.stopTurns(record, "paused");
 		return this.ledger.get(record.objectiveId) ?? record;
 	}
-
 	async resume(leader: string, idempotencyKey?: string): Promise<DelegationRecord> {
 		const record = this.requireCurrent(leader);
 		const deliveryKey =
@@ -499,7 +493,6 @@ export class LeaderController {
 	recheckMail(): void {
 		this.trigger();
 	}
-
 	private requireCurrent(leader: string): DelegationRecord {
 		const record = this.currentFor(leader);
 		if (!record) throw new Error(`${leader} leads no open goal.`);
@@ -513,7 +506,6 @@ export class LeaderController {
 	private trigger(): void {
 		if (!this.closing) this.passes.trigger();
 	}
-
 	private stopTurns(
 		record: DelegationRecord,
 		reason: DelegationCloseReason | "paused" | undefined,
@@ -608,7 +600,6 @@ export class LeaderController {
 		});
 		return false;
 	}
-
 	private async reconcile(): Promise<void> {
 		this.deps.refreshLinkedTurnBudgets();
 		this.mailRecheckAt = undefined;
@@ -768,7 +759,6 @@ export class LeaderController {
 		const parent = parentId === undefined ? undefined : records.find((entry) => entry.objectiveId === parentId);
 		return parent && isOpenDelegation(parent) ? parent : undefined;
 	}
-
 	private sendToLeader(
 		leader: string,
 		content: string,
@@ -820,7 +810,6 @@ export class LeaderController {
 		}
 		if (ids.length > 0) this.deps.acknowledge(ids);
 	}
-
 	private leaderIdle(alias: string): boolean {
 		const runtimes = new Set(this.deps.runtimesOf(alias));
 		return !this.deps
@@ -1081,7 +1070,6 @@ export class LeaderController {
 			}),
 		);
 	}
-
 	private async deliverOnce(deliveryId: string, message: ParentInputDelivery["message"]): Promise<boolean> {
 		try {
 			await this.deps.deliver({
@@ -1100,11 +1088,9 @@ export class LeaderController {
 			return false;
 		}
 	}
-
 	private displayName(alias: string): string {
 		return this.deps.bots().find((bot) => bot.agentId === alias)?.displayName ?? alias;
 	}
-
 	private notifyListeners(): void {
 		for (const listener of [...this.listeners]) {
 			try {

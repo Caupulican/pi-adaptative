@@ -211,7 +211,6 @@ export class WorkerMailLedger implements WorkerMailPort {
 	private readonly listeners = new Set<() => void>();
 	/** The replies being handed on in this process (`replyHanded` to `replyLeft`): kept before the mailbox holds them. */
 	private readonly handing = new Set<string>();
-
 	constructor(deps: WorkerMailLedgerDeps) {
 		this.deps = deps;
 	}
@@ -368,13 +367,11 @@ export class WorkerMailLedger implements WorkerMailPort {
 		if (!this.handing.delete(messageId)) return;
 		this.change((state) => state);
 	}
-
 	private state(): WorkerMailState {
 		const sessionId = this.deps.sessionId();
 		if (this.loaded?.sessionId !== sessionId) this.loaded = this.load(sessionId);
 		return this.loaded.state;
 	}
-
 	private load(sessionId: string): { readonly sessionId: string; writable: boolean; state: WorkerMailState } {
 		const sessionFile = this.deps.sessionFile();
 		if (sessionFile === undefined) return { sessionId, writable: true, state: EMPTY };

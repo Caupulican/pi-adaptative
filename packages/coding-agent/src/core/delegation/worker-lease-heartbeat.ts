@@ -19,14 +19,12 @@ export class WorkerLeaseHeartbeat {
 	private readonly options: WorkerLeaseHeartbeatOptions;
 	private alarm: RepeatingAlarm | undefined;
 	private failure: Error | undefined;
-
 	constructor(options: WorkerLeaseHeartbeatOptions) {
 		if (!Number.isSafeInteger(options.leaseTtlMs) || options.leaseTtlMs <= 0) {
 			throw new Error("Worker lease heartbeat TTL must be a positive safe integer.");
 		}
 		this.options = options;
 	}
-
 	start(): void {
 		if (this.alarm || this.failure) return;
 		const intervalMs = Math.min(MAX_HOST_TIMER_DELAY_MS, Math.max(1, Math.floor(this.options.leaseTtlMs / 3)));
@@ -40,13 +38,11 @@ export class WorkerLeaseHeartbeat {
 			}
 		});
 	}
-
 	stop(): void {
 		if (!this.alarm) return;
 		this.alarm.stop();
 		this.alarm = undefined;
 	}
-
 	assertHealthy(): void {
 		if (this.failure) throw this.failure;
 	}

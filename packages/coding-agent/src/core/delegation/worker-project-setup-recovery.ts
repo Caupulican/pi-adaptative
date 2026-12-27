@@ -22,12 +22,10 @@ interface PreparedSetup {
 export class WorkerProjectSetupRecovery {
 	private readonly roots: SessionStorageRoots;
 	private readonly conversations: WorkerConversationStore;
-
 	constructor(roots: SessionStorageRoots, conversations: WorkerConversationStore) {
 		this.roots = roots;
 		this.conversations = conversations;
 	}
-
 	settle(
 		allocation: WorkerProjectAllocation,
 		reference: WorkerProjectContextReference,
@@ -107,7 +105,6 @@ export class WorkerProjectSetupRecovery {
 		)
 			throw new Error("Worker preparation has pending mailbox obligations.");
 	}
-
 	private inspectSetup(
 		parentSessionId: string,
 		logicalAgentId: string,
@@ -139,7 +136,6 @@ export class WorkerProjectSetupRecovery {
 			return;
 		return { lifecycle, snapshot, attempt };
 	}
-
 	private cancelPreparedSetup({ lifecycle, snapshot, attempt }: PreparedSetup, reasonCode: string): void {
 		if (!attempt) return;
 		lifecycle.ledger.runtime.cancelAttempt(attempt.attemptId, reasonCode, {

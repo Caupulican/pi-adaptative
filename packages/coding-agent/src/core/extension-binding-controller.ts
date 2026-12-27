@@ -339,6 +339,9 @@ export class ExtensionBindingController {
 			offErrors = hooks.buildCandidate(loaded.extension, onError);
 			newRunner = this.deps.getExtensionRunner();
 			const candidateRunner = newRunner;
+			if (!candidateRunner.ownsExtension(loaded.extension)) {
+				throw new Error(`Extension load was denied for: ${loaded.extension.path}`);
+			}
 			await writer.runCandidateCallback(candidateRunner, () =>
 				candidateRunner.emitToExtension(loaded!.extension, { type: "session_start", reason: "load" }),
 			);
@@ -546,6 +549,7 @@ export class ExtensionBindingController {
 		};
 		runner.bindCore(
 			{
+				assertResourceMutation,
 				sendMessage: (message, options) => {
 					assertExtensionCustomType(message.customType);
 					sendInSettledGeneration((lease) => this.deps.sendCustomMessage(message, options, lease)).catch((err) => {

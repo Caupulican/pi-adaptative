@@ -92,12 +92,10 @@ export class BotChatTranscript {
 			readonly result: AgentMessage[];
 		}
 	>();
-
 	constructor(botBindings: Pick<BotRuntimeBindings, "runtime">, host: BotChatHost) {
 		this.botBindings = botBindings;
 		this.host = host;
 	}
-
 	private createSyntheticBotSummaryMessage(bot: PersistentBotRecord, summary: string): AssistantMessage {
 		const msg: AssistantMessage = {
 			role: "assistant",
@@ -112,7 +110,6 @@ export class BotChatTranscript {
 		if (bot.lastReplyId) stampSessionMessageEntryId(msg, bot.lastReplyId);
 		return msg;
 	}
-
 	private withSyntheticBotSummary(
 		normId: string,
 		chat: readonly AgentMessage[],
@@ -185,7 +182,6 @@ export class BotChatTranscript {
 	readBotChatMessages(agentId: string, teamId?: string): AgentMessage[] {
 		return this.viewBotChatMessages(agentId, teamId).slice();
 	}
-
 	viewBotChatMessages(agentId: string, teamId?: string): readonly AgentMessage[] {
 		const normId = normalizeBotOrTeamId(agentId, "agentId");
 		// The remote hub only carries direct chat. A group never inherits it.
@@ -231,7 +227,6 @@ export class BotChatTranscript {
 		}
 		return this.withSyntheticBotSummary(normId, this.chronology.view(earlier, current, inbox), bot);
 	}
-
 	private readLiveWorkerContext(
 		agentId: string,
 		runtime: string,
@@ -254,7 +249,6 @@ export class BotChatTranscript {
 			return undefined;
 		}
 	}
-
 	private shapeHistory(
 		history: BotHistoryRead,
 		excludeSessionFile: string | undefined,
@@ -360,7 +354,6 @@ export class BotChatTranscript {
 		}
 		return shown;
 	}
-
 	private currentGroup(teamId: string) {
 		const store = this.host.getBotTeamStore();
 		const team = store.getTeam(teamId);
@@ -382,9 +375,7 @@ export class BotChatTranscript {
 			const shown = this.shapeWorkerMessages(live.rawMessages, true);
 			if (shown) return shown;
 		}
-
 		const laneRecords = this.host.getLaneRecords().filter((r) => r.agentId === runtime || r.laneId === runtime);
-
 		const fallbackMessages: AgentMessage[] = [];
 		for (const record of laneRecords) {
 			const label = record.label;
@@ -416,12 +407,10 @@ export class BotChatTranscript {
 		fallbackMessages.sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0));
 		return fallbackMessages;
 	}
-
 	readTeamChatMessages(teamId: string): AgentMessage[] {
 		const group = this.currentGroup(teamId);
 		if (!group) return [];
 		const result: AgentMessage[] = [];
-
 		for (const msg of group.messages()) {
 			// One shape for every speaker: the text as written, and who spoke to whom as fields the chat view draws.
 			result.push({
@@ -440,7 +429,6 @@ export class BotChatTranscript {
 				timestamp: msg.timestamp,
 			});
 		}
-
 		result.sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0));
 		return result;
 	}

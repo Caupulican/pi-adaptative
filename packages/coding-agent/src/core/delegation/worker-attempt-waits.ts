@@ -34,7 +34,6 @@ export class WorkerAttemptWaits {
 		"emit" | "getSessionManager" | "getTimers" | "isDelegateToolActive" | "isDisposed"
 	>;
 	private readonly host: WorkerAttemptWaitsHost;
-
 	constructor(
 		deps: Pick<
 			BackgroundLaneControllerDeps,
@@ -65,7 +64,6 @@ export class WorkerAttemptWaits {
 		const report = (event: WaitStatusEvent) => this.deps.emit(event);
 		return createSteerAwareWaitViaPort(this.deps.getSessionManager().getSessionId(), signal, report);
 	}
-
 	async withWorkerWait<T extends { terminalAttemptIds?: readonly string[]; steered?: SteerDecision }>(
 		scope: WorkerAgentControlScope | undefined,
 		signal: AbortSignal | undefined,

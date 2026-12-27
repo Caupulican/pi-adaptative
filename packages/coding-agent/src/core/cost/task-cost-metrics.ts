@@ -236,7 +236,6 @@ export function computeSessionTaskAndModelMetrics(options: {
 			owner.modelUnknownOperations = (owner.modelUnknownOperations ?? 0) + 1;
 		}
 	};
-
 	const recordModelUsage = (
 		model: string,
 		role: ModelCostBreakdownRow["role"],
@@ -267,7 +266,6 @@ export function computeSessionTaskAndModelMetrics(options: {
 			});
 		}
 	};
-
 	const windows: MutableTaskWindow[] = [];
 	const workerWindows = new Map<string, MutableTaskWindow>();
 	const workerAttemptTimes = new Map<string, { owner: MutableTaskWindow; milliseconds: number }>();
@@ -302,7 +300,6 @@ export function computeSessionTaskAndModelMetrics(options: {
 		getLatestCustomEntryOnBranch: (_type: string, before?: string | null) =>
 			before ? previousGoalEntries.get(before) : latestGoalEntry,
 	};
-
 	const advanceWindowClock = (win: MutableTaskWindow, entryMs: number): void => {
 		if (!Number.isFinite(entryMs) || entryMs <= 0) return;
 		if (entryMs < win.startMs) win.startMs = entryMs;
@@ -337,7 +334,6 @@ export function computeSessionTaskAndModelMetrics(options: {
 		}
 		return currentWindow;
 	};
-
 	for (const entry of options.entries) {
 		const entryMs = Date.parse(entry.timestamp) || nowMs;
 		if (currentWindow) entryOwners.set(entry.id, currentWindow);
@@ -389,7 +385,6 @@ export function computeSessionTaskAndModelMetrics(options: {
 			}
 			continue;
 		}
-
 		if (entry.type === "message" && entry.message.role === "user") {
 			const text = extractUserText(entry.message.content);
 			const canStartNew =
@@ -412,7 +407,6 @@ export function computeSessionTaskAndModelMetrics(options: {
 			}
 			continue;
 		}
-
 		const charge = takeSessionReport(entry, charges);
 		if (charge?.kind === "receipt") {
 			// Receipts name no model or task origin, so their spend remains unassigned.
@@ -423,7 +417,6 @@ export function computeSessionTaskAndModelMetrics(options: {
 			recordModelUsage(receipt.label, "subagent", tokens, cost, cost, receipt.costUsd !== undefined, undefined);
 			continue;
 		}
-
 		if (charge?.kind === "spawned") {
 			const { report } = charge;
 			const owner = receiptOwner(report.origin, report.goalId, Date.parse(entry.timestamp));
@@ -448,7 +441,6 @@ export function computeSessionTaskAndModelMetrics(options: {
 			}
 			continue;
 		}
-
 		if (charge?.kind === "semantic") {
 			const { report, cost: resolved } = charge;
 			const tok = report.usage.input + report.usage.output + report.usage.cacheRead + report.usage.cacheWrite;
@@ -475,7 +467,6 @@ export function computeSessionTaskAndModelMetrics(options: {
 			}
 			continue;
 		}
-
 		if (!currentWindow) {
 			if (!getSessionEntryUsage(entry)) continue;
 			currentWindow = makeTaskWindow(
@@ -489,7 +480,6 @@ export function computeSessionTaskAndModelMetrics(options: {
 			windows.push(currentWindow);
 			entryOwners.set(entry.id, currentWindow);
 		}
-
 		const assistant = entry.type === "message" && entry.message.role === "assistant" ? entry.message : undefined;
 		if (assistant) {
 			advanceWindowClock(currentWindow, entryMs);
@@ -512,7 +502,6 @@ export function computeSessionTaskAndModelMetrics(options: {
 			recordModelUsage(model, "root", tokens, cost.total, cost.reportedTotal, cost.pricingComplete, currentWindow);
 		}
 	}
-
 	const goal = options.goalState;
 	for (const { owner, milliseconds } of workerAttemptTimes.values())
 		owner.workerActiveMs = (owner.workerActiveMs ?? 0) + milliseconds;
@@ -538,11 +527,9 @@ export function computeSessionTaskAndModelMetrics(options: {
 		goalWin.goalState = goal;
 		currentWindow = goalWin;
 	}
-
 	const plan = options.taskState;
 	const planTotal = plan ? plan.steps.length + plan.archive.completed + plan.archive.cancelled : 0;
 	const planDone = plan ? plan.archive.completed + plan.steps.filter((s) => s.status === "completed").length : 0;
-
 	const operationTimings = measureTaskExecutionTiming(options.entries, entryOwners);
 	const tasks: TaskExecutionMetrics[] = windows.map((win) => {
 		const isLast = win === currentWindow;
@@ -613,7 +600,6 @@ export function computeSessionTaskAndModelMetrics(options: {
 			totalCostUsd: win.rootCostUsd + win.subagentCostUsd + win.icmCostUsd,
 		};
 	});
-
 	const models = [...modelMap.values()].sort(
 		(a, b) => b.costUsd - a.costUsd || b.tokens - a.tokens || a.model.localeCompare(b.model),
 	);

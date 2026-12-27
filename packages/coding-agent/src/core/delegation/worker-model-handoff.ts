@@ -60,11 +60,9 @@ export class WorkerModelHandoffCoordinator {
 	private recovered = false;
 	private closed = false;
 	private readonly host: HandoffHost;
-
 	constructor(host: HandoffHost) {
 		this.host = host;
 	}
-
 	private get runtime() {
 		return this.host.lifecycle.ledger.runtime.modelTransfers;
 	}
@@ -76,7 +74,6 @@ export class WorkerModelHandoffCoordinator {
 		this.recovered = true;
 		for (const transfer of transfers) this.track(transfer);
 	}
-
 	async request(
 		agentId: string,
 		target: string,
@@ -121,7 +118,6 @@ export class WorkerModelHandoffCoordinator {
 			this.admissions.delete(source.attemptId);
 		}
 	}
-
 	private async prepareCommand(
 		source: AttemptRuntimeState,
 		agentId: string,
@@ -142,7 +138,6 @@ export class WorkerModelHandoffCoordinator {
 		if (modelTransferIsPending(transfer)) this.track(transfer, prepared);
 		return transfer;
 	}
-
 	private track(transfer: ModelTransferRecord, prepared?: ModelTransferPreflight): void {
 		const prior = this.pending.get(transfer.sourceAttemptId);
 		if (prior?.transfer.commandId === transfer.commandId) return;
@@ -160,11 +155,9 @@ export class WorkerModelHandoffCoordinator {
 		for (const key of this.keys(transfer)) this.byAggregate.set(key, entry);
 		this.schedule(entry);
 	}
-
 	private keys(t: ModelTransferRecord): readonly string[] {
 		return [t.taskId, t.sourceAttemptId, t.successorAttemptId, t.sourceAgentId, t.successorAgentId];
 	}
-
 	private untrack(entry: PendingHandoff): void {
 		const t = entry.transfer;
 		if (this.pending.get(t.sourceAttemptId) === entry) this.pending.delete(t.sourceAttemptId);
@@ -178,7 +171,6 @@ export class WorkerModelHandoffCoordinator {
 		const active = this.byAggregate.get(id);
 		if (active) this.schedule(active);
 	}
-
 	private schedule(entry: PendingHandoff): void {
 		if (this.closed) return;
 		entry.dirty = true;
@@ -202,14 +194,12 @@ export class WorkerModelHandoffCoordinator {
 				if (entry.dirty && this.pending.get(entry.transfer.sourceAttemptId) === entry) this.schedule(entry);
 			});
 	}
-
 	private warnOnce(entry: PendingHandoff, cause: unknown): void {
 		const detail = String(cause).slice(0, 500);
 		if (detail === entry.lastWarning) return;
 		entry.lastWarning = detail;
 		this.host.warn(`Worker handoff ${entry.transfer.commandId}: ${detail}`);
 	}
-
 	private async changeLane(
 		source: AttemptRuntimeState,
 		transfer: ModelTransferRecord,
@@ -224,7 +214,6 @@ export class WorkerModelHandoffCoordinator {
 			reverse ? sourceAgentId : successorAgentId,
 		);
 	}
-
 	private readSource(entry: PendingHandoff): AttemptRuntimeState | undefined {
 		return this.host.lifecycle.getTaskRuntimeSnapshot().attempts[entry.transfer.sourceAttemptId];
 	}
@@ -241,7 +230,6 @@ export class WorkerModelHandoffCoordinator {
 		const successor = state.attempts[transfer.successorAttemptId];
 		return !!successor && !terminalAttemptStatus(successor.status);
 	}
-
 	private async refuse(
 		entry: PendingHandoff,
 		source: AttemptRuntimeState,
@@ -256,7 +244,6 @@ export class WorkerModelHandoffCoordinator {
 		this.runtime.settle(t.taskId, t.sourceAttemptId, t.commandId, "refused", code);
 		this.warnOnce(entry, cause);
 	}
-
 	private async advance(entry: PendingHandoff): Promise<void> {
 		if (this.closed) return;
 		const source = this.readSource(entry);
@@ -348,7 +335,6 @@ export class WorkerModelHandoffCoordinator {
 			release();
 		}
 	}
-
 	async close(): Promise<void> {
 		this.closed = true;
 		for (const off of this.off.splice(0)) off();

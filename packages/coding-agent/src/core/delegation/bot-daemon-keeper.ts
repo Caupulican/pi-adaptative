@@ -67,7 +67,6 @@ export class BotDaemonKeeper {
 	private awayOffTold = false;
 	/** An ensure is queued for the bots another host let go: one for the whole batch. */
 	private letGoQueued = false;
-
 	constructor(ports: BotDaemonKeeperPorts) {
 		this.ports = ports;
 	}
@@ -100,7 +99,6 @@ export class BotDaemonKeeper {
 		);
 		this.reconcile(awayWork);
 	}
-
 	private reconcile(awayWork: number): void {
 		const { ports } = this;
 		try {
@@ -268,7 +266,6 @@ export class BotDaemonKeeper {
 		this.ensureFailures = failed ? this.ensureFailures + 1 : 0;
 		return daemonRecheckAt(nowMs, failed, this.ensureFailures, leaseHeldUntil);
 	}
-
 	private arm(atMs: number | undefined): void {
 		this.recheck?.stop();
 		this.recheck = undefined;

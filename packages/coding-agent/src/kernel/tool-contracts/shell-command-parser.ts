@@ -750,7 +750,7 @@ export function parseShellCompound(
 		if (depth > MAX_COMPOUND_DEPTH)
 			return `it nests compound commands deeper than the gate judges (${MAX_COMPOUND_DEPTH} levels)`;
 		const nodes: ShellCompoundNode[] = [];
-		let [piped, listOp, negated] = [false, undefined as "&&" | "||" | undefined, false];
+		let [piped, listOp, negated, andOrStart] = [false, undefined as "&&" | "||" | undefined, false, 0];
 		while (index < tokens.length) {
 			const token = tokens[index]!;
 			if (token.kind === "operator" || token.kind === "pipe") {
@@ -758,7 +758,13 @@ export function parseShellCompound(
 					negated = false;
 					if (token.value === "|" || token.value === "|&") [piped, listOp] = [true, undefined];
 					else if (token.value === "&&" || token.value === "||") [piped, listOp] = [false, token.value];
-					else if (token.value !== "\n" && token.value !== "\r") [piped, listOp] = [false, undefined];
+					else if (token.value === "\n" || token.value === "\r")
+						andOrStart = piped || listOp ? andOrStart : nodes.length;
+					else {
+						if (token.value === "&" && andOrStart < nodes.length)
+							nodes.push({ kind: "group", subshell: true, body: nodes.splice(andOrStart), redirections: [] });
+						[piped, listOp, andOrStart] = [false, undefined, nodes.length];
+					}
 					index++;
 					continue;
 				}
@@ -1051,23 +1057,12 @@ export function stripPosixHereDocumentBodies(command: string): StrippedPosixHere
 			const token = lineTokens[j]!;
 			if (token.kind !== "redirect" || !/^\d*<<-?$/u.test(token.value)) continue;
 			const target = lineTokens[j + 1];
-			if (
-				target?.kind !== "arg" ||
-				target.value.length === 0 ||
-				Boolean(target.expansions?.length) ||
-				target.dollarQuoted
-			)
+			if (target?.kind !== "arg" || !target.value || target.expansions?.length || target.dollarQuoted)
 				return plain(command, "Here-document delimiter uses unsupported or dynamic shell quoting.");
 			if (target.value.includes("\\") || /(?:^|[ \t;&|()])(?:[A-Za-z]:\\|\\\\)/u.test(statementText))
 				return plain(command, "Here-document opener contains backslash syntax with ambiguous Bash quoting.");
-			pending.push({
-				delimiter: target.value,
-				tabs: token.value.endsWith("-"),
-				quoted: target.quoted === true,
-				bodyLines: [],
-				logicalLine: "",
-				pendingPhysical: [],
-			});
+			const [delimiter, tabs, quoted] = [target.value, token.value.endsWith("-"), target.quoted === true];
+			pending.push({ delimiter, tabs, quoted, bodyLines: [], logicalLine: "", pendingPhysical: [] });
 			j++;
 		}
 	}

@@ -191,13 +191,11 @@ class DailyUsageCount {
 	private readonly held: DailyUsageSource[] = [];
 	private ranged: DailyUsageRecord[] = [];
 	private used = false;
-
 	constructor(totals: DailyUsageTotals, window: DailyUsageWindow, includedEventIds?: ReadonlySet<string>) {
 		this.totals = totals;
 		this.window = window;
 		this.seen = { reportIds: new Set(includedEventIds), ranged: new Map() };
 	}
-
 	record(record: DailyUsageRecord): void {
 		if (record.kind === "spawned" && record.range) this.ranged.push(record);
 		else if (addDailyUsageRecord(this.totals, record, this.window, this.seen)) this.used = true;

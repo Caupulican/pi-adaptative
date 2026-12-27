@@ -276,7 +276,6 @@ export class WorkerStartPhases<A> implements FleetLocalStartPort {
 	private readonly port: WorkerStartPhasePort<A>;
 	private readonly prepared = new Map<string, PreparedDispatch<A>>();
 	private readonly preparing = new Map<string, Promise<{ ok: true } | { ok: false; skipReason: string }>>();
-
 	constructor(port: WorkerStartPhasePort<A>) {
 		this.port = port;
 	}
@@ -370,12 +369,10 @@ export class WorkerStartPhases<A> implements FleetLocalStartPort {
 		this.preparing.set(key, preparation);
 		return preparation;
 	}
-
 	preparedModel(idempotencyKey: string): Model<Api> | undefined {
 		const selected = this.prepared.get(idempotencyKey)?.selected;
 		return selected?.kind === "fresh" ? this.port.admissionModel(selected.admission) : undefined;
 	}
-
 	materialize(dispatch: FleetDispatch): FleetLocalStart | undefined {
 		const key = dispatch.idempotencyKey;
 		const entry = this.prepared.get(key);

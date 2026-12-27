@@ -128,7 +128,6 @@ export class ManagedWindowManager {
 	private nextSeq = 1;
 	private pending = Promise.resolve();
 	private shutdown?: Promise<void>;
-
 	constructor(opts: ManagedWindowManagerOptions) {
 		this.opts = opts;
 		this.sessionCoworkDir = coworkRunDir(opts.agentDir ?? join(homedir(), ".pi", "agent"), opts.sessionId);
@@ -148,7 +147,6 @@ export class ManagedWindowManager {
 		);
 		return result;
 	}
-
 	private async runOk(cmd: string, args: string[], env: NodeJS.ProcessEnv, operation: "open" | "control" = "control") {
 		const out = await this.run(cmd, args, { env, timeoutMs: operation === "open" ? 10000 : 5000 });
 		if (operation === "open" && out.reason !== "not_found" && (out.reason !== "exited" || out.code === null))
@@ -157,11 +155,9 @@ export class ManagedWindowManager {
 			);
 		return out.reason === "exited" && out.code === 0 ? out.stdout : undefined;
 	}
-
 	open(spec: ManagedWindowSpec): Promise<ManagedWindowHandle> {
 		return this.enqueue(() => this.openWindow(spec));
 	}
-
 	private async openWindow(spec: ManagedWindowSpec): Promise<ManagedWindowHandle> {
 		if (this.shutdown) throw new Error("Cowork window manager is disposed.");
 		const repoPath = resolve(spec.repoOrWorktreePath);
@@ -191,7 +187,6 @@ export class ManagedWindowManager {
 		this.keyToId.set(key, id);
 		return entry.handle;
 	}
-
 	private async openDiffWindow(
 		id: string,
 		key: string,
@@ -256,7 +251,6 @@ export class ManagedWindowManager {
 		}
 		return overlayEntry();
 	}
-
 	private async trySpawnExternalTerminal(
 		repoPath: string,
 		lgArgs: readonly string[],
@@ -291,7 +285,6 @@ export class ManagedWindowManager {
 		}
 		return false;
 	}
-
 	private async isEntryAlive(entry: ManagedEntry): Promise<boolean> {
 		if (entry.handle.backend !== "tmux" || !entry.handle.tmuxTarget) return true;
 		const stdout = await this.runOk("tmux", ["list-panes", "-a", "-F", "#{pane_id}"], this.env);
@@ -303,7 +296,6 @@ export class ManagedWindowManager {
 				.filter(Boolean),
 		).has(entry.handle.tmuxTarget);
 	}
-
 	private async tryOpenHerdr(ctx: DiffOpenCtx): Promise<ManagedEntry | undefined> {
 		if (this.env.HERDR_ENV !== "1") return undefined;
 		const detected = await this.detectHerdr(this.env, this.connectHerdr);
@@ -371,7 +363,6 @@ export class ManagedWindowManager {
 		}
 		return undefined;
 	}
-
 	private async tryOpenTmux(ctx: DiffOpenCtx): Promise<ManagedEntry | undefined> {
 		if (!this.env.TMUX?.trim()) return undefined;
 		const pct = Math.max(20, Math.min(80, Math.round(ctx.ratio * 100)));
@@ -398,7 +389,6 @@ export class ManagedWindowManager {
 			}),
 		};
 	}
-
 	private async openBrowserWindow(
 		id: string,
 		key: string,
@@ -432,7 +422,6 @@ export class ManagedWindowManager {
 		void this.launchBrowser(url);
 		return { key, previewServer: server, handle: makeHandle(id, spec.kind, "browser", repoPath, title, { url }) };
 	}
-
 	private async launchBrowser(url: string): Promise<boolean> {
 		try {
 			if (this.opts.openBrowser) return await this.opts.openBrowser(url);
@@ -442,7 +431,6 @@ export class ManagedWindowManager {
 			return false;
 		}
 	}
-
 	private async handlePreviewRequest(
 		req: IncomingMessage,
 		res: ServerResponse,
@@ -505,7 +493,6 @@ export class ManagedWindowManager {
 		res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
 		res.end(buildPreviewHtml(title, repoPath, expectedToken, Boolean(rawPath)));
 	}
-
 	private async focusHandle(entry: ManagedEntry): Promise<boolean> {
 		if (entry.handle.backend === "herdr" && entry.herdrCaller && entry.handle.paneId) {
 			const env = { ...this.env, HERDR_SOCKET_PATH: entry.herdrCaller.socketPath };
@@ -519,7 +506,6 @@ export class ManagedWindowManager {
 		}
 		return entry.handle.url ? this.launchBrowser(entry.handle.url) : false;
 	}
-
 	async focus(kind: ManagedWindowKind, repoOrWorktreePath: string): Promise<boolean> {
 		if (this.shutdown) return false;
 		const id = this.keyToId.get(windowKey(kind, repoOrWorktreePath));
@@ -530,16 +516,13 @@ export class ManagedWindowManager {
 		if (ok) entry.handle = { ...entry.handle, lastFocusedAt: Date.now() };
 		return ok;
 	}
-
 	list(): ManagedWindowHandle[] {
 		return [...this.entries.values()].map((entry) => ({ ...entry.handle }));
 	}
-
 	status(): { windows: ManagedWindowHandle[]; activeCount: number } {
 		const windows = this.list();
 		return { windows, activeCount: windows.length };
 	}
-
 	private deregister(windowId: string): ManagedEntry | undefined {
 		const entry = this.entries.get(windowId);
 		if (!entry) return undefined;
@@ -549,12 +532,10 @@ export class ManagedWindowManager {
 		this.opts.onWindowClosed?.(entry.handle);
 		return entry;
 	}
-
 	close(windowId: string): Promise<boolean> {
 		if (this.shutdown) return Promise.resolve(false);
 		return this.enqueue(() => this.closeWindow(windowId));
 	}
-
 	private async closeWindow(windowId: string, keepPane = false): Promise<boolean> {
 		const entry = this.deregister(windowId);
 		if (!entry) return false;
@@ -573,7 +554,6 @@ export class ManagedWindowManager {
 		}
 		return true;
 	}
-
 	private async closeOwnedHerdrPane(caller: HerdrCallerContext, handle: ManagedWindowHandle): Promise<void> {
 		if (!handle.paneId || !handle.terminalId) return;
 		const exe = caller.binPath ?? "herdr";
@@ -589,16 +569,13 @@ export class ManagedWindowManager {
 		}
 		await this.run(exe, ["pane", "close", handle.paneId], { env: runEnv, timeoutMs: 5000 });
 	}
-
 	closeAll(): Promise<void> {
 		return this.shutdown ?? this.enqueue(() => this.closeWindows(false));
 	}
-
 	dispose(): Promise<void> {
 		this.shutdown ??= this.enqueue(() => this.closeWindows(this.getSettings().keepOpenOnExit === true));
 		return this.shutdown;
 	}
-
 	private async closeWindows(keepPanes: boolean): Promise<void> {
 		const closed = await Promise.allSettled([...this.entries.keys()].map((id) => this.closeWindow(id, keepPanes)));
 		for (const result of closed)

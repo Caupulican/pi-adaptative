@@ -70,7 +70,6 @@ export class WorkerCredentialHealth {
 	private readonly deps: WorkerCredentialHealthDeps;
 	/** Providers whose expired login this runtime has told the owner about; a later usable credential ends the episode. */
 	private readonly told = new Set<string>();
-
 	constructor(deps: WorkerCredentialHealthDeps) {
 		this.deps = deps;
 	}
@@ -124,7 +123,6 @@ export class WorkerStartSettlement {
 	readonly moves: WorkerModelMove[] = [];
 	readonly settled: Promise<readonly WorkerModelMove[]>;
 	private readonly resolveSettled: (moves: readonly WorkerModelMove[]) => void;
-
 	constructor() {
 		let resolveSettled: ((moves: readonly WorkerModelMove[]) => void) | undefined;
 		this.settled = new Promise((resolve) => {

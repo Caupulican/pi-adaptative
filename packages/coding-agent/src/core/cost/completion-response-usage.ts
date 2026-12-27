@@ -52,7 +52,6 @@ export class CompletionResponseUsage implements ProviderResponseObserver {
 	private released = false;
 	private admitting = false;
 	private failure: unknown;
-
 	constructor(
 		owner: SessionSemanticUsageDelivery,
 		route: CompletionUsageRoute,
@@ -79,13 +78,11 @@ export class CompletionResponseUsage implements ProviderResponseObserver {
 			throw new RequestSpendRefusal("Completion response allowance is closed or exhausted.");
 		if (this.admitting) throw new RequestSpendRefusal("Completion request admission is already in progress.");
 	}
-
 	private releaseLeaseIfIdle(): void {
 		if (this.released && this.pending.size === 0 && !this.admitting && this.deferredCancellations.size === 0) {
 			this.lease.release();
 		}
 	}
-
 	retireDeferredUndispatched(receiptId: string): void {
 		if (!this.deferredCancellations.delete(receiptId)) return;
 		try {
@@ -96,7 +93,6 @@ export class CompletionResponseUsage implements ProviderResponseObserver {
 			this.releaseLeaseIfIdle();
 		}
 	}
-
 	begin(
 		model: Model<Api>,
 		signal?: AbortSignal,
@@ -296,13 +292,11 @@ export class CompletionResponseUsage implements ProviderResponseObserver {
 			},
 		};
 	}
-
 	assertNoFailure(): void {
 		if (this.failure !== undefined) throw this.failure;
 		this.spending?.assertNoFailure();
 		if (this.released) throw new RequestSpendRefusal("Completion response allowance is closed or exhausted.");
 	}
-
 	assertHealthy(): void {
 		if (this.failure !== undefined) throw this.failure;
 		this.spending?.assertHealthy();

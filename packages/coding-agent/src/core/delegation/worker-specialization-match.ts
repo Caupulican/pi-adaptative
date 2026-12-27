@@ -225,7 +225,6 @@ export async function laneSpecialistRepositories(
 		}
 		return pending;
 	};
-
 	const specialists = new Map<string, string>();
 	if (!isolation) return { candidate: undefined, specialists };
 	for (const agentId of Object.keys(lifecycle.getTaskRuntimeSnapshot().agents)) {
@@ -235,7 +234,6 @@ export async function laneSpecialistRepositories(
 		if (repository) specialists.set(agentId, repository);
 	}
 	if (specialists.size === 0) return { candidate: undefined, specialists };
-
 	return {
 		candidate: candidateCwd
 			? await once(`repo\0${candidateCwd}`, () => isolation.repositoryKey(candidateCwd))

@@ -115,7 +115,6 @@ function migrateLegacySessionStore(agentDir: string, sessionId: string, store: L
 	if (store.managedRun && hasActiveWorkRunLease(sourceDir)) return;
 	const payloads = recognizedPayloads(sourceDir, store.kind);
 	if (!payloads) return;
-
 	if (payloads.length > 0) {
 		let lease: ReturnType<typeof acquireWorkRun> | undefined;
 		try {
@@ -142,7 +141,6 @@ function migrateLegacySessionStore(agentDir: string, sessionId: string, store: L
 			lease?.release();
 		}
 	}
-
 	removeLegacyRunIfEmpty(sourceDir, store.managedRun);
 }
 

@@ -164,7 +164,6 @@ export function correlateWithContextGc(
 	// Eager callers can supply or edit their own GC records. Capture scalar reasons now,
 	// including the existing last-record-wins behavior for repeated tool-call IDs.
 	const reasons = contextGcPackReasons(gcReport, deferEntries);
-
 	const project = (): PromptPolicyGcCorrelationEntry[] =>
 		(deferEntries ? promptPolicyItems(shadowReport) : shadowReport.items).map((item) => {
 			const gcPackReason = reasons.get(item.toolCallId);

@@ -176,15 +176,12 @@ export class WorkerTerminalHandoffCoordinator {
 	private draining = false;
 	private redrainRequested = false;
 	private disposed = false;
-
 	constructor(options: WorkerTerminalHandoffCoordinatorOptions) {
 		this.options = options;
 	}
-
 	get retainedCount(): number {
 		return this.pending.size;
 	}
-
 	retained(): WorkerTerminalHandoff[] {
 		return [...this.pending.values()].map(cloneHandoff);
 	}
@@ -224,7 +221,6 @@ export class WorkerTerminalHandoffCoordinator {
 		}
 		return { added, replayed, refreshed, rejected, drain: this.signal() };
 	}
-
 	private adopt(snapshot: WorkerTerminalHandoff): WorkerTerminalHandoffRetention {
 		const attemptId = snapshot.terminalAttemptId;
 		const existing = this.pending.get(attemptId);
@@ -253,7 +249,6 @@ export class WorkerTerminalHandoffCoordinator {
 			this.redrainRequested = true;
 			return { attempted: 0, delivered: 0, errors: 0, retained: this.pending.size };
 		}
-
 		let attempted = 0;
 		let delivered = 0;
 		let errors = 0;
@@ -288,7 +283,6 @@ export class WorkerTerminalHandoffCoordinator {
 					delivered += 1;
 					passChanged = true;
 				}
-
 				if (passChanged || batch.some((entry) => this.pending.get(entry.terminalAttemptId) !== entry)) {
 					stagnantPasses = 0;
 				} else {
@@ -304,27 +298,22 @@ export class WorkerTerminalHandoffCoordinator {
 		}
 		return { attempted, delivered, errors, retained: this.pending.size };
 	}
-
 	clear(): void {
 		this.pending.clear();
 		this.deliveryAttempted.clear();
 		this.redrainRequested = false;
 	}
-
 	dispose(): void {
 		this.disposed = true;
 		this.clear();
 	}
-
 	private assertActive(): void {
 		if (this.disposed) throw new Error("Worker terminal handoff coordinator is disposed.");
 	}
-
 	private assertCapacity(size: number): void {
 		if (size <= MAX_ORCHESTRATION_ATTEMPTS) return;
 		throw new Error(`Worker terminal handoff retention reached its ${MAX_ORCHESTRATION_ATTEMPTS} attempt limit.`);
 	}
-
 	private reportDeliveryError(handoff: WorkerTerminalHandoff, error: unknown): void {
 		try {
 			this.options.onDeliveryError?.(cloneHandoff(handoff), error);

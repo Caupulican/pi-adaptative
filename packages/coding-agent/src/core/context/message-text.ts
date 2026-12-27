@@ -69,7 +69,6 @@ export function latestUserPromptText(messages: readonly AgentMessage[], maxChars
 			? previous
 			: undefined;
 	if (retained && retained.version === version) return retained.text;
-
 	let result = retained?.text ?? "";
 	for (let index = messages.length - 1; index >= (retained?.length ?? 0); index--) {
 		const message = messages[index];

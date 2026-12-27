@@ -24,7 +24,6 @@ import type { WaiverStore } from "./waiver-store.ts";
 
 export class SemanticDuplicateResponsibilityError extends Error {
 	readonly details: unknown;
-
 	constructor(details: unknown) {
 		super(
 			`Semantic duplicate responsibility detected: ${
@@ -61,7 +60,6 @@ export class SemanticResponsibilityController {
 	private readonly discovery: CandidateDiscoveryService;
 	readonly waivers: WaiverStore;
 	private readonly mechanicalCloneGate?: SemanticResponsibilityControllerDeps["mechanicalCloneGate"];
-
 	constructor(deps: SemanticResponsibilityControllerDeps) {
 		this.steering = deps.steering;
 		this.registry = deps.registry;
@@ -69,11 +67,9 @@ export class SemanticResponsibilityController {
 		this.waivers = deps.waivers;
 		this.mechanicalCloneGate = deps.mechanicalCloneGate;
 	}
-
 	get discoveryMethods(): readonly string[] {
 		return this.discovery.discoveryMethods;
 	}
-
 	private async discover(proposed: ResponsibilityStatement, checkpoint: "JEV-041" | "JEV-043") {
 		const candidates = await this.discovery.findCandidates(proposed);
 		const { coverage } = candidates;
@@ -113,7 +109,6 @@ export class SemanticResponsibilityController {
 		if (input.signal?.aborted) {
 			throw new Error("Pre-implementation responsibility check aborted.");
 		}
-
 		const scope = {
 			objectiveId: input.objectiveId,
 			taskId: input.taskId,
@@ -131,11 +126,9 @@ export class SemanticResponsibilityController {
 		);
 		if (preOutcome.status === "rejected") throw preOutcome.reason;
 		const preCert = preOutcome.value;
-
 		if (preCert.directive === "retrieve_more") {
 			throw new ResponsibilityEvidenceInsufficientError();
 		}
-
 		if (dispOutcome.status === "rejected") throw dispOutcome.reason;
 		const dispCert = dispOutcome.value;
 
@@ -164,11 +157,9 @@ export class SemanticResponsibilityController {
 			// A waiver lets duplicated responsibility through, so it takes a settled yes: an undecided or
 			// unasked answer is not a waiver.
 			const isWaiverValid = noulHolds(waiverCert.answers.waiver_valid, "required_true");
-
 			if (!isWaiverValid) {
 				throw new SteeringProtocolError("JEV-045 evaluated waiver as invalid (PH-141)", "JEV-045");
 			}
-
 			waiverId = waiver.waiver_id;
 		}
 
@@ -182,7 +173,6 @@ export class SemanticResponsibilityController {
 				});
 			}
 		}
-
 		const disposition: ResponsibilityDisposition = {
 			schema_version: "1.0",
 			disposition_id: `DISP-${Date.now()}-${randomUUID().slice(0, 8)}`,
@@ -195,7 +185,6 @@ export class SemanticResponsibilityController {
 			certificate_refs: [preCert.certificate_id, dispCert.certificate_id],
 			waiver_id: waiverId,
 		};
-
 		if (outcome === "unique") {
 			const newRec: ResponsibilityRecord = {
 				schema_version: "1.0",
@@ -214,7 +203,6 @@ export class SemanticResponsibilityController {
 			};
 			this.registry.register(newRec);
 		}
-
 		return disposition;
 	}
 
@@ -233,13 +221,11 @@ export class SemanticResponsibilityController {
 		if (input.signal?.aborted) {
 			throw new Error("Post-mutation check aborted.");
 		}
-
 		const evidenceRevision = input.evidenceRevision ?? 1;
 		const { candidates, evidence } = await this.discover(
 			{ ...input.responsibility, targetLocation: input.mutatedFile },
 			"JEV-043",
 		);
-
 		const cert = await this.steering.requireCertificate(
 			"JEV-043",
 			{
@@ -255,7 +241,6 @@ export class SemanticResponsibilityController {
 				requirePass: false,
 			},
 		);
-
 		const duplicateIntroduced = noulProbability(cert.answers.duplicate_responsibility_introduced);
 		if (duplicateIntroduced === undefined) {
 			throw new SteeringProtocolError(
@@ -263,14 +248,12 @@ export class SemanticResponsibilityController {
 				"JEV-043",
 			);
 		}
-
 		const waiver = this.waivers.findValidWaiver(input.objectiveId, input.responsibility, input.mutatedFile);
 
 		// The waiver has to earn its exemption: it applies when the answer settles on a yes, and an
 		// undecided or unasked answer leaves the duplicate unwaived rather than excusing it at a coin flip.
 		const waiverApplies = waiver !== undefined && noulHolds(cert.answers.intentional_waiver_applies, "required_true");
 		const isUnintentionalDuplicate = duplicateIntroduced >= DUPLICATE_INTRODUCED_CUT && !waiverApplies;
-
 		return {
 			unintentionalDuplicate: isUnintentionalDuplicate,
 			duplicateResponsibilityId: candidates[0]?.id,
@@ -301,7 +284,6 @@ export class SemanticResponsibilityController {
 		if (this.mechanicalCloneGate) {
 			await this.mechanicalCloneGate.assertGreen();
 		}
-
 		const activeResponsibilities = this.registry.listActive();
 		const cert = await this.steering.requireCertificate(
 			"JEV-044",
@@ -319,7 +301,6 @@ export class SemanticResponsibilityController {
 				requirePass: false,
 			},
 		);
-
 		const dupRemAns = cert.answers.unintentional_duplicate_remaining as
 			| { noul?: number; boolean?: boolean }
 			| undefined;
@@ -340,7 +321,6 @@ export class SemanticResponsibilityController {
 				certificateId: cert.certificate_id,
 			});
 		}
-
 		return {
 			passed: true,
 			checkedCount: activeResponsibilities.length,

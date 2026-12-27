@@ -273,7 +273,6 @@ export class PathAliasRuntime {
 
 	/** Whether a candidate must exist on disk (from the table's cwd) before it is minted. Production keeps this on: a spelling relative to another root would otherwise become an alias that resolves to ENOENT. Tests of the table mechanics turn it off to mint synthetic paths. */
 	private readonly requireExistingTargets: boolean;
-
 	constructor(
 		getCwd: () => string,
 		getDatabasePath: () => string,
@@ -287,13 +286,11 @@ export class PathAliasRuntime {
 		this.isActive = options?.isActive;
 		this.table = emptyPathAliasTable(".");
 	}
-
 	peekTable(conversationKey = "foreground"): PathAliasTable {
 		return (
 			this.acceptedTables.get(conversationKey) ?? emptyPathAliasTable(this.loaded ? this.table.cwd : this.getCwd())
 		);
 	}
-
 	peekDisplayTable(): PathAliasTable {
 		const accepted = this.acceptedTables.get("foreground");
 		if (accepted) return accepted;
@@ -303,7 +300,6 @@ export class PathAliasRuntime {
 			entries: this.table.entries.filter((e) => this.persistedIds.has(e.id) && !this.legacyLoadedIds.has(e.id)),
 		};
 	}
-
 	syncInactive(messages: readonly AgentMessage[], conversationKey = "foreground"): PathAliasSyncResult {
 		const isForeground = conversationKey === "foreground";
 		const sanitizer = (isForeground ? this.foregroundState : this.getConversationState(conversationKey)).sanitizer;
@@ -332,7 +328,6 @@ export class PathAliasRuntime {
 			},
 		};
 	}
-
 	evictConversation(conversationKey: string): void {
 		if (conversationKey === "foreground") return;
 		this.workerStates.delete(conversationKey);
@@ -340,7 +335,6 @@ export class PathAliasRuntime {
 		this.pinnedSpellings.delete(conversationKey);
 		this.liveConversationTokens.delete(conversationKey);
 	}
-
 	sync(
 		messages: readonly AgentMessage[],
 		borrowHistory = false,
@@ -544,7 +538,6 @@ export class PathAliasRuntime {
 		if (!version) countHistoryWork(messages, "copiedRows", messages.length);
 		return this.buildSyncResult(conversationKey, projection, convState);
 	}
-
 	private buildSyncResult(
 		conversationKey: string,
 		projection: SyncProjection,
@@ -635,7 +628,6 @@ export class PathAliasRuntime {
 			},
 		};
 	}
-
 	private verifyRetainedPaths(cwd: string, entries: readonly { id: string; path: string }[]): boolean {
 		if (!this.loaded || this.isActive?.() === false || this.getCwd() !== cwd || this.table.cwd !== cwd) return false;
 		if (this.retainedPaths?.table !== this.table)
@@ -754,7 +746,6 @@ export class PathAliasRuntime {
 		}
 		return { legendChars: this.emittedLegendChars, savedChars, paused: this.mintingPaused };
 	}
-
 	private legendCostExceedsSavings(): boolean {
 		if (this.emittedLegendChars === 0) return false;
 		const economics = this.getAliasEconomics();
@@ -765,7 +756,6 @@ export class PathAliasRuntime {
 			economics.legendChars > LEGEND_BUDGET_MARGIN * economics.savedChars
 		);
 	}
-
 	private createConversationState(key: string, isForeground: boolean): ConversationAliasState {
 		const newLegendFold = () =>
 			new PrefixFoldByFirstItem<AgentMessage, LegendHistoryState>(
@@ -795,7 +785,6 @@ export class PathAliasRuntime {
 			lastSync: undefined,
 		};
 	}
-
 	private getConversationState(conversationKey: string): ConversationAliasState {
 		if (conversationKey === "foreground") return this.foregroundState;
 		if (!this.liveConversationTokens.has(conversationKey)) {
@@ -817,7 +806,6 @@ export class PathAliasRuntime {
 		this.workerStates.set(conversationKey, state);
 		return state;
 	}
-
 	private createRenderFold(isForeground: boolean): PrefixFold<AgentMessage, RenderState> {
 		return new PrefixFold<AgentMessage, RenderState>(
 			() => ({ live: new Map(), pinSpellings: new Map(), rendered: [], rewritten: false, newPins: [] }),
@@ -889,7 +877,6 @@ export class PathAliasRuntime {
 		state.rendered.push(output);
 		state.rewritten ||= output !== message;
 	}
-
 	private renderFrozen(
 		messages: readonly AgentMessage[],
 		borrowHistory: boolean,
@@ -949,14 +936,12 @@ export class PathAliasRuntime {
 		inheritHistoryWork(messages, rows);
 		return [rows, newPins, pinEndCursor, liveSpellings];
 	}
-
 	private persistScanned(): void {
 		if (this.pendingScanned.length === 0 || !this.store) return;
 		this.store.insertScanned(this.pendingScanned);
 		this.pendingScanned = [];
 		this.scannedPersistedAt = Date.now();
 	}
-
 	close(): void {
 		let failure: { error: unknown } | undefined;
 		try {
@@ -984,7 +969,6 @@ export class PathAliasRuntime {
 		this.pendingScanned = [];
 		if (failure) throw failure.error;
 	}
-
 	private resetRenderState(): void {
 		this.foregroundToken = Symbol("foreground");
 		this.foregroundState = this.createConversationState("foreground", true);
@@ -994,7 +978,6 @@ export class PathAliasRuntime {
 		this.liveConversationTokens.clear();
 		this.renderContext = undefined;
 	}
-
 	private ensureLoaded(): void {
 		const cwd = this.getCwd();
 		if (this.loaded) {
@@ -1029,7 +1012,6 @@ export class PathAliasRuntime {
 		this.scannedPersistedAt = Date.now();
 		this.loaded = true;
 	}
-
 	private buildTableForCwd(cwd: string, reservedIds = this.table.reservedIds ?? []): PathAliasTable {
 		return {
 			cwd,
@@ -1037,7 +1019,6 @@ export class PathAliasRuntime {
 			reservedIds,
 		};
 	}
-
 	private scanFingerprint(message: AgentMessage): string {
 		let fingerprint = this.scanFingerprints.get(message);
 		if (fingerprint === undefined) {

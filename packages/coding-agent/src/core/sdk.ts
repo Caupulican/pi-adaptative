@@ -454,7 +454,7 @@ export async function openAgentSession(
 				initialExtensionsResult.extensions.filter(
 					(extension) =>
 						extensionDenial(activeLoader, extension.path, extension.sourceInfo.scope) === undefined &&
-						isExtensionAllowedAtRuntime(settingsManager, extension, undefined, cwd),
+						isExtensionAllowedAtRuntime(settingsManager, extension, undefined, cwd, agentDir),
 				),
 				(name, config) => activationTx.registerProvider(name, config),
 				(extensionPath, error) =>

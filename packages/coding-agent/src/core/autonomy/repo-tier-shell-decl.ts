@@ -28,6 +28,7 @@ const ARITH_LHS_ASSIGN_RE =
 	/(?<![A-Za-z0-9_$])([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[([^\]]*)\]\s*)?(<<=|>>=|[+\-*/%&^|]=|=(?!=)|\+\+|--)/g;
 const ARITH_PREFIX_INC_RE = /(?:\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)(?:\s*\[([^\]]*)\])?(?![A-Za-z0-9_])/g;
 const ARITH_IDENT_RE = /(?<![A-Za-z0-9_#])([A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_])/g;
+const PRINTF_PCT_N_RE = /(?:^|[^%])(?:%%)*%[0-9$# +\-'.*]*(?:hh?|ll?|[jtzL]|\([^)]*\))?n/;
 
 export type ShellWalkState = {
 	cwd: string;
@@ -82,6 +83,7 @@ export function mergeShellWalkStates(a: ShellWalkState, b: ShellWalkState, touch
 }
 
 export function assignShellWalkState(dst: ShellWalkState, src: ShellWalkState): void {
+	if (dst === src) return;
 	[dst.cwd, dst.physical, dst.envCleared, dst.allexport] = [src.cwd, src.physical, src.envCleared, src.allexport];
 	dst.vars.clear();
 	for (const [k, v] of src.vars) dst.vars.set(k, v);
@@ -511,8 +513,10 @@ function scanWordInOrder(
 	};
 	const scanInner = (sub: string, inDbl: boolean) =>
 		scanWordInOrder(sub, ctx, depth + 1, inDbl, suppressSingle || inDbl, false, false);
-	const isAdjoined = (before: number, after: number) =>
-		/[\w$]/.test(src[before] ?? "") || /[\w$]/.test(src[after] ?? "");
+	const isAdjoined = (before: number, after: number) => {
+		const [l, r] = [src[before] ?? "", src[after] ?? ""];
+		return /[\w$}\])'"\\]/.test(l) || /[\w$'"\\]/.test(r) || (l === "+" && r === "+") || (l === "-" && r === "-");
+	};
 	for (let i = 0; i < src.length; i++) {
 		const ch = src[i]!;
 		if (quote === "'") {
@@ -626,7 +630,10 @@ function scanWordInOrder(
 				const innerClose = findBalancedClose(src, i + 3, "(", ")", true, false);
 				if (innerClose >= 0 && src[innerClose + 1] === ")") {
 					scanArithInOrder(src.slice(i + 3, innerClose), ctx, depth + 1, quote === '"');
-					if (collectStripped) stripped += " $ ";
+					if (collectStripped) {
+						if (isAdjoined(i - 1, innerClose + 2)) ctx.onAssignTarget("*");
+						stripped += " $ ";
+					}
 					i = innerClose + 1;
 					continue;
 				}
@@ -646,7 +653,10 @@ function scanWordInOrder(
 			const close = findBalancedClose(src, i + 2, "[", "]", true, false);
 			if (close < 0) return failUnclosed("unclosed arithmetic expansion");
 			scanArithInOrder(src.slice(i + 2, close), ctx, depth + 1, quote === '"');
-			if (collectStripped) stripped += " $ ";
+			if (collectStripped) {
+				if (isAdjoined(i - 1, close + 1)) ctx.onAssignTarget("*");
+				stripped += " $ ";
+			}
 			i = close;
 			continue;
 		}
@@ -659,8 +669,19 @@ function scanWordInOrder(
 			i = close;
 			continue;
 		}
-		if (collectStripped && ch === "$" && (/[0-9@*-]/.test(src[i + 1] ?? "") || (quote === "" && src[i + 1] === "'")))
-			ctx.onAssignTarget("*");
+		if (collectStripped && ch === "$") {
+			const nxt = src[i + 1] ?? "";
+			const nm = /^[A-Za-z_]\w*/u.exec(src.slice(i + 1));
+			if (/[0-9@*\-'"]/.test(nxt)) ctx.onAssignTarget("*");
+			else if (nm) {
+				if (isAdjoined(i - 1, i + 1 + nm[0].length)) ctx.onAssignTarget("*");
+			} else if (/[?$#!]/.test(nxt)) {
+				if (isAdjoined(i - 1, i + 2)) ctx.onAssignTarget("*");
+				stripped += ch + nxt;
+				i++;
+				continue;
+			}
+		}
 		if (quote === '"') {
 			if (ch === '"') quote = "";
 			if (collectStripped) stripped += ch;
@@ -689,6 +710,7 @@ function scanArithVarValue(
 	if (bound?.kind === "unknown") {
 		if (!bound.numeric) ctx.onAssignTarget("*");
 	} else if (bound?.kind === "set" && !/^\s*(?:[+-]?\d+)?\s*$/.test(bound.value)) {
+		if (/^[+-]|[+-]$/.test(bound.value.trim())) ctx.onAssignTarget("*");
 		ctx.seenArithVars.add(ident);
 		scanArithInOrder(bound.value, ctx, depth + 1, false);
 	}
@@ -1040,7 +1062,8 @@ export function applyShellDeclBuiltin(
 		else if (pv && a.length === 2 && args[j + 1]) drop(args[++j]!);
 		else if (pv && a.length > 2) drop(arg, 2);
 		else if (cmdName === "printf") {
-			if (!end && arg.unresolved) poisonAll();
+			if ((!end || arg.maySplit) && arg.unresolved) poisonAll();
+			else if (arg.unresolved || PRINTF_PCT_N_RE.test(a)) for (let k = j + 1; k < args.length; k++) drop(args[k]!);
 			break;
 		} else if (!end && cmdName === "read" && a.startsWith("-") && a.length > 1) {
 			if (arg.unresolved) poisonAll();

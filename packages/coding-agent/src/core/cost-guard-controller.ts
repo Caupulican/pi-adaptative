@@ -32,7 +32,6 @@ export class CostGuardController {
 	private readonly deps: CostGuardControllerDeps;
 	private lastDecision: CostGuardDecision | undefined;
 	private turnBaselineUsd: number | undefined;
-
 	constructor(deps: CostGuardControllerDeps) {
 		this.deps = deps;
 	}

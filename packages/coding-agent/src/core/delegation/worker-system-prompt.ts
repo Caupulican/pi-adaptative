@@ -86,7 +86,6 @@ export function loadWorkerModelGuidance(options: {
 	const modelRef = formatModelBinding(options);
 	const store = ModelAdaptationStore.forAgentDir(options.agentDir, { readOnly: true });
 	const profile: ModelAdaptationProfile = store.get(modelRef);
-
 	return {
 		rules: profile.rules,
 		toolProbeStatus: profile.toolProbe?.status,
@@ -103,12 +102,10 @@ export function loadWorkerModelGuidance(options: {
  */
 export function formatWorkerModelGuidancePrompt(guidance: WorkerModelGuidance): string | undefined {
 	const blocks: string[] = [];
-
 	if (guidance.rules.length > 0) {
 		const ruleLines = guidance.rules.map((rule) => `- ${rule.text}`);
 		blocks.push(`MODEL TOOL SHAPE RULES\n${ruleLines.join("\n")}`);
 	}
-
 	const observationLines: string[] = [];
 	if (guidance.toolProbeStatus) {
 		const gradeInfo = guidance.toolProbeGrade ? ` (grade: ${guidance.toolProbeGrade})` : "";
@@ -121,18 +118,15 @@ export function formatWorkerModelGuidancePrompt(guidance: WorkerModelGuidance): 
 		const variantInfo = guidance.protocolVariant ? ` (${guidance.protocolVariant})` : "";
 		observationLines.push(`- Text protocol status: ${guidance.protocolStatus}${variantInfo}`);
 	}
-
 	const activeTeachModes = Object.entries(guidance.teachStats ?? {}).filter(([_, stats]) => stats.taught > 0);
 	if (activeTeachModes.length > 0) {
 		for (const [mode, stats] of activeTeachModes) {
 			observationLines.push(`- Calibrated repair mode ${mode}: taught=${stats.taught}`);
 		}
 	}
-
 	if (observationLines.length > 0) {
 		blocks.push(`MODEL TOOL-RECOVERY OBSERVATIONS\n${observationLines.join("\n")}`);
 	}
-
 	return blocks.length > 0 ? blocks.join("\n\n") : undefined;
 }
 
@@ -187,7 +181,6 @@ export function buildWorkerSystemPrompt(options: BuildWorkerSystemPromptOptions,
 		"Apply the admitted context and owner preferences accompanying the task within the existing authority and tool grants.",
 		legacyTaskContext,
 	].filter((part): part is string => Boolean(part && part.trim().length > 0));
-
 	const systemPrompt = composeSubagentSystemPrompt({
 		soul: options.soul,
 		rolePrompt: rolePromptParts.join("\n\n"),

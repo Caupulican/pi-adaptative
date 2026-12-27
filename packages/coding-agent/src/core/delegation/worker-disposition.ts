@@ -253,7 +253,6 @@ export function deriveWorkerDispositionFacts(args: {
 	const outcome = attempt
 		? sameOutcomeAttempt(snapshot?.tasks[attempt.taskId]?.outcome, attempt.attemptId)
 		: undefined;
-
 	let openTasksForSameProfile: number | undefined;
 	if (snapshot && attempt && taskState) {
 		openTasksForSameProfile = 0;
@@ -272,7 +271,6 @@ export function deriveWorkerDispositionFacts(args: {
 			if (matches) openTasksForSameProfile++;
 		}
 	}
-
 	let uncoveredRequirementIds: readonly string[] | undefined;
 	if (goal) {
 		const correlated = new Set(attempt?.dispatch.requirementIds ?? []);
@@ -286,7 +284,6 @@ export function deriveWorkerDispositionFacts(args: {
 			)
 			.map((requirement) => requirement.id);
 	}
-
 	return {
 		...(profileId !== undefined ? { profileId } : {}),
 		...(openTasksForSameProfile !== undefined ? { openTasksForSameProfile } : {}),

@@ -153,11 +153,9 @@ export function workerControlTranscriptExpectation(
 /** Writes host-written control messages into a worker's transcript; the coordinator supplies the claim and admission. */
 export class WorkerControlTranscript {
 	private readonly port: WorkerControlTranscriptPort;
-
 	constructor(port: WorkerControlTranscriptPort) {
 		this.port = port;
 	}
-
 	expectation(agentId: string, message: WorkerAgentMessage, projected = mailboxMessage(message)) {
 		return workerControlTranscriptExpectation(
 			message,
@@ -166,13 +164,11 @@ export class WorkerControlTranscript {
 			this.port.options.parentSessionId,
 		);
 	}
-
 	open(target: AgentBindingContract, access: "inspect" | "write") {
 		const options = agentConversation(this.port.options, target);
 		if (access === "write") options.projectClaim = this.port.options.getConversationClaim?.(target);
 		return this.port.conversations.open(options);
 	}
-
 	deliverMandatoryControlToRetiredTranscript(
 		target: AgentBindingContract,
 		input: MandatoryTranscriptControlInput,
@@ -183,7 +179,6 @@ export class WorkerControlTranscript {
 		const delivery = this.reconcileMandatoryControlTranscript(target, input, true);
 		return delivery.messageId;
 	}
-
 	reconcileMandatoryControlTranscript(
 		target: AgentBindingContract,
 		input: MandatoryTranscriptControlInput,
@@ -207,7 +202,6 @@ export class WorkerControlTranscript {
 			appendIfMissing,
 		);
 	}
-
 	reconcileControlTranscript(
 		target: AgentBindingContract,
 		message: WorkerAgentMessage,

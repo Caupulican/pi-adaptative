@@ -57,11 +57,9 @@ interface WorkerTaskReconcilerPort {
 /** Reconciles one agent's task-bearing mailbox; the coordinator owns the in-progress sets and the admission around it. */
 export class WorkerTaskReconciler {
 	private readonly port: WorkerTaskReconcilerPort;
-
 	constructor(port: WorkerTaskReconcilerPort) {
 		this.port = port;
 	}
-
 	reconcileTaskBearingMailbox(
 		agentId: string,
 		expectedMessageId?: string,
@@ -308,7 +306,6 @@ export class WorkerTaskReconciler {
 			this.port.reconcilingTaskBearingAgentIds.delete(agentId);
 		}
 	}
-
 	private waitForRuntimeGeneration(agentId: string): void {
 		if (this.port.isDisposed() || this.port.runtimeWaiters.has(agentId)) return;
 		const admission = runtimeGenerationAdmission(this.port.options.agentDir);
@@ -321,7 +318,6 @@ export class WorkerTaskReconciler {
 		});
 		this.port.runtimeWaiters.set(agentId, unsubscribe);
 	}
-
 	private scheduleTaskBearingReconciliationContinuation(agentId: string): void {
 		if (this.port.taskBearingContinuationAgentIds.has(agentId)) return;
 		this.port.taskBearingContinuationAgentIds.add(agentId);
@@ -330,13 +326,11 @@ export class WorkerTaskReconciler {
 			this.reconcileTaskBearingMailbox(agentId);
 		});
 	}
-
 	reconcileTaskBearingTranscriptDelivery(target: AgentBindingContract, message: WorkerAgentMessage): boolean {
 		if (!this.port.transcript.reconcileControlTranscript(target, message, false).delivered) return false;
 		this.port.acknowledgeDeliveredMailboxMessage(target.agentId, message.messageId);
 		return true;
 	}
-
 	private settleTerminalTaskBearingMessage(
 		agent: AgentBindingContract,
 		mailbox: WorkerAgentMailbox,
@@ -367,7 +361,6 @@ export class WorkerTaskReconciler {
 		};
 		return returnSettlement ? settlement : undefined;
 	}
-
 	private scheduleCorrelatedTaskBearingAttempt(attempt: AttemptRuntimeState): TaskBearingReconciliation {
 		const record = this.port.options.getLifecycle().getRecord(attempt.taskId);
 		if (!record) return { started: false, skipReason: "orchestration_projection_missing" };
@@ -377,7 +370,6 @@ export class WorkerTaskReconciler {
 		}
 		return { started: false, record, skipReason: `worker_task_terminal_${attempt.status}` };
 	}
-
 	private scheduleTaskBearingAttempt(record: LaneRecord, attempt: AttemptRuntimeState): TaskBearingReconciliation {
 		try {
 			this.port.options.scheduler.enqueue(record, this.port.options.recoveredRequest(attempt));

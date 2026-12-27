@@ -1,4 +1,5 @@
 import { basename, dirname, extname, join, resolve } from "node:path";
+import type { PathMetadata } from "../kernel/source-info.ts";
 import { pathContains } from "../kernel/utils/paths.ts";
 import { canonicalizePath } from "../utils/paths.ts";
 import type { ResourceProfileKind, ResourceProfileLookupOptions } from "./settings/settings-schema.ts";
@@ -49,8 +50,16 @@ export function resolveResourceProfileBaseDirs(
 	if (inProject) {
 		add(join(projectDir, CONFIG_DIR_NAME));
 		add(projectDir);
-	} else if (context.scope === "user") {
-		add(context.agentDir);
+	}
+	const agentDir = context.agentDir ? resolve(context.agentDir) : undefined;
+	if (
+		agentDir !== undefined &&
+		(context.scope === "user" ||
+			(resolvedPath !== undefined &&
+				(pathContains(agentDir, resolvedPath) ||
+					(canonicalPath !== undefined && pathContains(agentDir, canonicalPath)))))
+	) {
+		add(agentDir);
 	}
 	if (bases.size === 0) add(context.cwd ?? context.agentDir);
 	return [...bases];
@@ -112,14 +121,29 @@ export function isExtensionPathAllowedForImport(
 	authority: ExtensionImportAuthority,
 	baseDir: string | readonly string[] = "",
 	options?: ResourceProfileLookupOptions,
+	baseContext?: { readonly scope?: string; readonly cwd?: string; readonly agentDir?: string },
 ): boolean {
 	const canonicalDenied = () => {
 		if (extensionPath.startsWith("<")) return false;
 		const resolvedPath = resolve(extensionPath);
 		const canonicalPath = canonicalizePath(resolvedPath);
-		return (
-			canonicalPath !== resolvedPath &&
-			settingsManager.isResourceExplicitlyDisabled("extensions", canonicalPath, baseDir, options)
+		if (canonicalPath === resolvedPath) return false;
+		const canonicalBases = new Set<string>(
+			typeof baseDir === "string" ? (baseDir ? [resolve(baseDir)] : []) : baseDir.map((entry) => resolve(entry)),
+		);
+		for (const base of resolveResourceProfileBaseDirs(canonicalPath, {
+			baseDir: typeof baseDir === "string" ? baseDir || undefined : undefined,
+			scope: baseContext?.scope,
+			cwd: baseContext?.cwd,
+			agentDir: baseContext?.agentDir,
+		})) {
+			canonicalBases.add(base);
+		}
+		return settingsManager.isResourceExplicitlyDisabled(
+			"extensions",
+			canonicalPath,
+			canonicalBases.size > 0 ? [...canonicalBases] : baseDir,
+			options,
 		);
 	};
 	if (authority === "default-on") {
@@ -134,6 +158,51 @@ export function isExtensionPathAllowedForImport(
 	);
 }
 
+export function denialForPathAndCanonical(
+	extensionPath: string,
+	check: (candidatePath: string) => string | undefined,
+): string | undefined {
+	const denial = check(extensionPath);
+	if (denial !== undefined) return denial;
+	if (!extensionPath.startsWith("<")) {
+		const resolvedPath = resolve(extensionPath);
+		const canonicalPath = canonicalizePath(resolvedPath);
+		if (canonicalPath !== resolvedPath) return check(canonicalPath);
+	}
+	return undefined;
+}
+
+/** Pure extension admission denial helper shared across loaders with or without `getExtensionAdmissionDenial`. */
+export function extensionDenial(
+	loader: {
+		getExtensionAdmissionDenial?(path: string, scope?: PathMetadata["scope"]): string | undefined;
+		isExtensionPathAdmitted?(path: string, scope?: PathMetadata["scope"]): boolean;
+	},
+	extensionPath: string,
+	scope?: PathMetadata["scope"],
+): string | undefined {
+	return denialForPathAndCanonical(extensionPath, (candidatePath) => {
+		const denial = loader.getExtensionAdmissionDenial?.(candidatePath, scope);
+		if (denial !== undefined) return denial;
+		if (loader.isExtensionPathAdmitted && !loader.isExtensionPathAdmitted(candidatePath, scope)) {
+			return `Extension path is not admitted: ${candidatePath}`;
+		}
+		return undefined;
+	});
+}
+
+export function assertExtensionAdmitted(
+	loader: {
+		getExtensionAdmissionDenial?(path: string, scope?: PathMetadata["scope"]): string | undefined;
+		isExtensionPathAdmitted?(path: string, scope?: PathMetadata["scope"]): boolean;
+	},
+	extensionPath: string,
+	scope?: PathMetadata["scope"],
+): void {
+	const denial = extensionDenial(loader, extensionPath, scope);
+	if (denial !== undefined) throw new Error(denial);
+}
+
 export function isExtensionAllowedAtRuntime(
 	settings: ExtensionImportAuthoritySettingsSource,
 	extension: {
@@ -143,6 +212,7 @@ export function isExtensionAllowedAtRuntime(
 	},
 	explicitLivePaths?: ReadonlySet<string>,
 	cwd?: string,
+	agentDir?: string,
 ): boolean {
 	const { path, resolvedPath, sourceInfo } = extension;
 	const profileActive = hasProfileExtensionImportAuthority(settings);
@@ -158,6 +228,11 @@ export function isExtensionAllowedAtRuntime(
 		scope: sourceInfo.scope,
 		baseDir: sourceInfo.baseDir,
 		cwd,
+		agentDir,
 	});
-	return isExtensionPathAllowedForImport(settings, path, authority, baseDirs);
+	return isExtensionPathAllowedForImport(settings, path, authority, baseDirs, undefined, {
+		scope: sourceInfo.scope,
+		cwd,
+		agentDir,
+	});
 }

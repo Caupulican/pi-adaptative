@@ -63,7 +63,6 @@ export function discoverSkillFiles(
 		skipHidden: true,
 		skipNodeModules: true,
 	};
-
 	const visit = (currentDir: string): void => {
 		const entries = readResourceDirectory(currentDir, traversalOptions);
 		const skillRoot = entries.find((entry) => entry.name === "SKILL.md" && entry.isFile);
@@ -71,7 +70,6 @@ export function discoverSkillFiles(
 			files.push(skillRoot.path);
 			return;
 		}
-
 		for (const entry of entries) {
 			if (
 				((mode === "pi" && currentDir === root) || (mode === "agents" && currentDir !== root)) &&
@@ -84,7 +82,6 @@ export function discoverSkillFiles(
 			}
 		}
 	};
-
 	visit(dir);
 	return files;
 }

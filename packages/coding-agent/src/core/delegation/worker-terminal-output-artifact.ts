@@ -46,7 +46,6 @@ export function captureWorkerTerminalOutputArtifact(
 ): ArtifactContract | undefined {
 	const sizeBytes = Buffer.byteLength(input.text, "utf8");
 	if (sizeBytes <= WORKER_TERMINAL_OUTPUT_INLINE_BYTES) return undefined;
-
 	const attemptDigest = sha256Hex(input.attemptId);
 	const contentDigest = sha256Hex(input.text);
 	const filePath = workerTerminalOutputArtifactFile(

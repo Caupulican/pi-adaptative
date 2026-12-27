@@ -392,16 +392,13 @@ function goalTitle(goal: string): string {
 export class LeaderDelegationLedger {
 	private readonly runtime: () => LeaderLedgerRuntime;
 	private readonly now: () => number;
-
 	constructor(runtime: () => LeaderLedgerRuntime, now: () => number) {
 		this.runtime = runtime;
 		this.now = now;
 	}
-
 	list(): DelegationRecord[] {
 		return readDelegations(this.runtime().getSnapshot());
 	}
-
 	get(objectiveId: string): DelegationRecord | undefined {
 		return readDelegation(this.runtime().getSnapshot(), objectiveId);
 	}
@@ -414,7 +411,6 @@ export class LeaderDelegationLedger {
 				: strictCanonicalDigest(idempotencyKey);
 		return `${DELEGATION_OBJECTIVE_PREFIX}${suffix}`;
 	}
-
 	open(objectiveId: string, charter: LeaderCharter): DelegationRecord {
 		if (linkedLeaderMachine({ charter })) assertLinkedBrief(charter.lead, []);
 		const runtime = this.runtime();
@@ -451,7 +447,6 @@ export class LeaderDelegationLedger {
 		});
 		return dispatchedAt;
 	}
-
 	recordUpdate(objectiveId: string, text: string, idempotencyKey?: string): void {
 		const bounded = boundedText(text.trim(), LEAD_LIMITS.updateChars);
 		const evidenceId =
@@ -494,7 +489,6 @@ export class LeaderDelegationLedger {
 				) ?? false
 		);
 	}
-
 	recordAsk(objectiveId: string, askId: string, pending = false): void {
 		if (this.hasAsk(objectiveId, askId)) return;
 		const askCount = this.assertAskCapacity(objectiveId);
@@ -542,11 +536,9 @@ export class LeaderDelegationLedger {
 			}
 		}
 	}
-
 	askDelivered(objectiveId: string, askId: string): boolean {
 		return this.hasEvidence(objectiveId, askDeliveredEvidenceId(askId));
 	}
-
 	markAskDelivered(objectiveId: string, askId: string): void {
 		if (!this.hasAsk(objectiveId, askId)) {
 			this.recordAsk(objectiveId, askId);
@@ -564,15 +556,12 @@ export class LeaderDelegationLedger {
 			metadata: { askId },
 		});
 	}
-
 	pause(objectiveId: string): void {
 		this.runtime().pauseObjective(objectiveId, "human");
 	}
-
 	hasResume(objectiveId: string, idempotencyKey: string): boolean {
 		return this.hasEvidence(objectiveId, `${RESUME_EVIDENCE_PREFIX}${strictCanonicalDigest(idempotencyKey)}`);
 	}
-
 	resume(objectiveId: string, idempotencyKey?: string): void {
 		if (idempotencyKey !== undefined && !this.hasResume(objectiveId, idempotencyKey)) {
 			this.runtime().recordObjectiveEvidence(objectiveId, {
@@ -586,7 +575,6 @@ export class LeaderDelegationLedger {
 		}
 		this.runtime().resumeObjective(objectiveId);
 	}
-
 	private hasEvidence(objectiveId: string, evidenceId: string): boolean {
 		return (
 			this.runtime()
@@ -649,7 +637,6 @@ export class LeaderDelegationLedger {
 		}
 		return this.require(objectiveId);
 	}
-
 	private require(objectiveId: string): DelegationRecord {
 		const record = this.get(objectiveId);
 		if (!record) throw new Error(`Delegation ${objectiveId} is not readable.`);

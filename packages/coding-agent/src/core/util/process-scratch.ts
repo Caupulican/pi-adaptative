@@ -57,5 +57,9 @@ export function createProcessScratchDirectory(prefix: string): string {
 
 /** Remove a directory returned by {@link createProcessScratchDirectory}. */
 export function removeProcessScratchDirectory(path: string): void {
-	rmSync(path, { recursive: true, force: true });
+	try {
+		rmSync(path, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+	} catch {
+		// Best-effort scratch cleanup must not mask primary errors or results.
+	}
 }

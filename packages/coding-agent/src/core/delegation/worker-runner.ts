@@ -343,7 +343,6 @@ export function parseWorkerOutput(text: string): ParsedWorkerOutput | undefined 
 		if (!isWorkerStatus(record.status)) continue;
 		if (record.verdict !== undefined && record.verdict !== "accepted" && record.verdict !== "rejected") continue;
 		if (record.reasonCodes !== undefined && !isVerdictReasonCodeList(record.reasonCodes)) continue;
-
 		const status = record.status;
 		const blockers = boundedReportStrings(record.blockers);
 		const inconclusive = boundedReportStrings(record.inconclusive);
@@ -391,7 +390,6 @@ function buildWorkerEvidenceBundle(args: {
 	} else {
 		return undefined;
 	}
-
 	const instructionsRef: EvidenceRef = {
 		id: "src-instructions",
 		kind: "user",
@@ -451,7 +449,6 @@ function finalizeTerminalClaim(args: {
 			costUsd: args.costUsd,
 		});
 	}
-
 	const overBudget = args.maxUsd !== undefined && args.costUsd > args.maxUsd;
 	const finalClaim: WorkerClaim = overBudget
 		? {
@@ -496,7 +493,6 @@ export async function runWorker(options: WorkerRunnerOptions): Promise<WorkerRun
 	// The write prompt requires BOTH the envelope grant and a caller-supplied applier.
 	const writeCapable =
 		options.request.envelope.capabilities.includes("filesystem.write") && options.applyActions !== undefined;
-
 	const promptParts = buildWorkerUserPromptParts(options.request, {
 		earlierSession: options.earlierSession === true,
 		reportTool: options.reportTool === true,
@@ -544,7 +540,6 @@ export async function runWorker(options: WorkerRunnerOptions): Promise<WorkerRun
 	const haltBlockers = halted
 		? [halted.reason ? `interrupted by the parent: ${halted.reason}` : "interrupted by the parent"]
 		: [];
-
 	if (bounded.failure) {
 		const infraSnapshot = infraTracker.snapshot();
 		const infraDegraded = bounded.failure.reasonCode === "wall_clock_exceeded" && infraSnapshot.degraded;
@@ -607,7 +602,6 @@ export async function runWorker(options: WorkerRunnerOptions): Promise<WorkerRun
 			costUsd,
 		});
 	}
-
 	const completion = bounded.completion as WorkerCompletion | undefined;
 	const completionChangedFilesReport = collectBoundedWorkerClaimChangedFiles(completion?.changedFiles ?? []);
 	const mergedChangedFilesReport = collectBoundedWorkerClaimChangedFiles([
@@ -648,7 +642,6 @@ export async function runWorker(options: WorkerRunnerOptions): Promise<WorkerRun
 			costUsd,
 		});
 	}
-
 	if (halted) {
 		const reportedSummary = parseWorkerOutput(completion.text)?.summary.trim() || completion.text.trim();
 		return finishOutcome({
@@ -793,7 +786,6 @@ export async function runWorker(options: WorkerRunnerOptions): Promise<WorkerRun
 			costUsd,
 		});
 	}
-
 	const evidence = buildWorkerEvidenceBundle({ request: options.request, findings: parsed.findings });
 	if (parsed.actionRejection) {
 		const rejectionEvidence = buildWorkerEvidenceBundle({
@@ -912,7 +904,6 @@ export async function runWorker(options: WorkerRunnerOptions): Promise<WorkerRun
 				}
 			: {}),
 	};
-
 	return finalizeTerminalClaim({
 		request: options.request,
 		cwd: options.cwd,

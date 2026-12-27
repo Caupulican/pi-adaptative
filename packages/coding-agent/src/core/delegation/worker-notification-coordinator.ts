@@ -125,7 +125,6 @@ export class WorkerNotificationCoordinator {
 	private retryAlarm: NotificationAlarm | undefined;
 	private readonly alarms = new Set<NotificationAlarm>();
 	private retryCount = 0;
-
 	constructor(options: WorkerNotificationCoordinatorOptions) {
 		this.options = options;
 		this.warn = warnWorker.bind(undefined, options);
@@ -146,7 +145,6 @@ export class WorkerNotificationCoordinator {
 		if (this.disposed) return;
 		if (!this.attemptOwnerEpochs.has(attemptId)) this.attemptOwnerEpochs.set(attemptId, ownerEpoch);
 	}
-
 	recordTerminal(record: LaneRecord, durableNotificationId?: string): void {
 		if (this.disposed || isActiveLaneStatus(record.status)) return;
 		const key = workerTerminalGenerationIdentity(record);
@@ -228,7 +226,6 @@ export class WorkerNotificationCoordinator {
 				notification.record.observedAt = observedAt;
 		}
 	}
-
 	private rememberObserved(identity: string, observedAt: string): void {
 		this.observedTerminals.delete(identity);
 		this.observedTerminals.set(identity, observedAt);
@@ -238,11 +235,9 @@ export class WorkerNotificationCoordinator {
 			this.observedTerminals.delete(oldest);
 		}
 	}
-
 	statusChanged(): void {
 		this.schedule();
 	}
-
 	resumePendingDelivery(): void {
 		if (this.pending.size > 0) this.schedule();
 	}
@@ -261,7 +256,6 @@ export class WorkerNotificationCoordinator {
 		this.attemptOwnerEpochs.clear();
 		for (const alarm of alarms) clearWorkerTimer(this.options, alarm.timer, alarm.label);
 	}
-
 	private schedule(): void {
 		if (this.disposed || this.scheduled || this.options.isReady?.() === false) return;
 		this.scheduled = true;
@@ -271,7 +265,6 @@ export class WorkerNotificationCoordinator {
 		queueMicrotask(() => this.flush());
 		notifyActivity(this.options.onActivityChanged, this.warn);
 	}
-
 	private scheduleRetry(): void {
 		if (this.disposed || this.scheduled || this.retryAlarm !== undefined) return;
 		const delayMs = Math.min(100 * 2 ** Math.min(this.retryCount, 5), 5_000);
@@ -309,7 +302,6 @@ export class WorkerNotificationCoordinator {
 		}
 		return false;
 	}
-
 	private disarmAlarm(alarm: NotificationAlarm | undefined): void {
 		if (!alarm || !this.alarms.delete(alarm)) return;
 		clearWorkerTimer(this.options, alarm.timer, alarm.label);
@@ -377,7 +369,6 @@ export class WorkerNotificationCoordinator {
 			lanes: batch.map((notification) => notification.record.laneId),
 		});
 	}
-
 	private flush(): void {
 		this.scheduled = false;
 		if (this.disposed) return;

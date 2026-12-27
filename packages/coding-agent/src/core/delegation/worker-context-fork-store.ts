@@ -50,7 +50,6 @@ export type WorkerContextForkStoreErrorCode =
 /** Stable failure classification for controller admission and recovery wiring. */
 export class WorkerContextForkStoreError extends Error {
 	readonly code: WorkerContextForkStoreErrorCode;
-
 	constructor(code: WorkerContextForkStoreErrorCode, message: string, cause?: unknown) {
 		super(message, cause === undefined ? undefined : { cause });
 		this.name = "WorkerContextForkStoreError";
@@ -133,7 +132,6 @@ interface LockedCaptureResult {
 
 class DurableWorkerContextForkReferenceIndex {
 	private readonly keysByIdentity = new Map<string, Set<string>>();
-
 	constructor(value: unknown) {
 		if (!Array.isArray(value)) throw new TypeError("Durable worker context fork references must be an array.");
 		for (const candidate of value as readonly unknown[]) {
@@ -143,11 +141,9 @@ class DurableWorkerContextForkReferenceIndex {
 			this.keysByIdentity.set(reference.identityDigest, keys);
 		}
 	}
-
 	hasIdentity(identityDigest: string): boolean {
 		return this.keysByIdentity.has(identityDigest);
 	}
-
 	hasConflictingIdentity(reference: WorkerContextForkReference): boolean {
 		const keys = this.keysByIdentity.get(reference.identityDigest);
 		return keys !== undefined && (keys.size !== 1 || !keys.has(referenceKey(reference)));
@@ -572,7 +568,6 @@ export class WorkerContextForkStore {
 	private readonly parentSessionId: string;
 	private readonly directory: string;
 	private readonly lockFile: string;
-
 	constructor(options: { orchestrationHome: OrchestrationHome; parentSessionId: string }) {
 		requireBoundedTrimmedText(options.orchestrationHome.root, MAX_PATH_CHARS, "Orchestration home");
 		this.orchestrationHome = options.orchestrationHome;
@@ -584,7 +579,6 @@ export class WorkerContextForkStore {
 		this.directory = workerContextForksDir(this.orchestrationHome, this.parentSessionId);
 		this.lockFile = join(this.directory, "capture-index");
 	}
-
 	capture(request: CaptureWorkerContextForkRequest): WorkerContextForkReference {
 		const prepared = this.prepareCapture(request);
 		return this.withCaptureAdmission(() => this.captureLocked(prepared).reference);
@@ -618,13 +612,11 @@ export class WorkerContextForkStore {
 			}
 		});
 	}
-
 	private withCaptureAdmission<T>(operation: () => T): T {
 		return withSessionBundleAdmission(this.orchestrationHome, this.parentSessionId, () =>
 			withFileLockSync(this.lockFile, operation),
 		);
 	}
-
 	open(request: OpenWorkerContextForkRequest): WorkerContextForkSnapshot {
 		const logicalAgentId = requireBoundedTrimmedText(
 			request.logicalAgentId,
@@ -655,7 +647,6 @@ export class WorkerContextForkStore {
 		);
 		return this.readSnapshot(filePath, logicalAgentId, reference);
 	}
-
 	private prepareCapture(request: CaptureWorkerContextForkRequest): PreparedWorkerContextForkCapture {
 		const logicalAgentId = requireBoundedTrimmedText(
 			request.logicalAgentId,
@@ -681,7 +672,6 @@ export class WorkerContextForkStore {
 		const targetName = basename(targetFile);
 		return { logicalAgentId, normalized, declaration, reference, targetFile, targetName, serialized };
 	}
-
 	private captureLocked(
 		prepared: PreparedWorkerContextForkCapture,
 		referenced?: DurableWorkerContextForkReferenceIndex,
@@ -709,7 +699,6 @@ export class WorkerContextForkStore {
 				"Logical worker context identity has multiple durable snapshots.",
 			);
 		}
-
 		const existingName = identityMatches[0];
 		if (existingName === prepared.targetName) {
 			if (referenced?.hasConflictingIdentity(prepared.reference)) {
@@ -730,7 +719,6 @@ export class WorkerContextForkStore {
 			}
 			return { reference: prepared.reference, created: false };
 		}
-
 		let retainedSnapshotCount = snapshotNames.length;
 		if (existingName !== undefined) {
 			if (!referenced || referenced.hasIdentity(prepared.reference.identityDigest)) {
@@ -756,7 +744,6 @@ export class WorkerContextForkStore {
 				"Logical worker context identity has a durable reference but no exact snapshot replay.",
 			);
 		}
-
 		if (retainedSnapshotCount >= MAX_RETAINED_WORKER_CONTEXT_FORK_SNAPSHOTS) {
 			throw new WorkerContextForkStoreError(
 				"capacity_reached",
@@ -767,7 +754,6 @@ export class WorkerContextForkStore {
 		this.readSnapshot(prepared.targetFile, prepared.logicalAgentId, prepared.reference);
 		return { reference: prepared.reference, created: true };
 	}
-
 	private rollbackCreatedSnapshot(
 		prepared: PreparedWorkerContextForkCapture,
 		readDurableReferences: () => readonly WorkerContextForkReference[],
@@ -781,7 +767,6 @@ export class WorkerContextForkStore {
 			// transaction can reclassify it from a fresh durable lifecycle projection.
 		}
 	}
-
 	private readSnapshot(
 		filePath: string,
 		logicalAgentId: string,

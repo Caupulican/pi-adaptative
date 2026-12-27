@@ -86,11 +86,9 @@ export function packToolOutput(
 	holderId: string,
 ): PackedToolOutput {
 	const truncation = truncateMiddle(request.rawContent, request.truncation);
-
 	if (!truncation.truncated || !artifactSource) {
 		return { content: truncation.content, truncation, packed: false };
 	}
-
 	let artifactFailure: NonNullable<PackedToolOutput["artifactFailure"]> = "lookup";
 	try {
 		const artifactStore = typeof artifactSource === "function" ? artifactSource() : artifactSource;
@@ -106,7 +104,6 @@ export function packToolOutput(
 			createdAtTurn: request.createdAtTurn ?? 0,
 			reproducible: request.reproducible ?? true,
 		});
-
 		artifactFailure = "reference";
 		if (!artifactStore.addReference(ref.id, holderId)) {
 			harnessLog.warn("context", "a tool output artifact was not claimed; its preview is kept", () => ({

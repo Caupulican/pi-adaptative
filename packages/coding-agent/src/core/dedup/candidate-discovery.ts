@@ -62,7 +62,6 @@ const REGISTRY = "responsibility_registry";
 export class CandidateDiscoveryService {
 	private readonly sources: readonly DiscoverySource[];
 	readonly discoveryMethods: readonly string[];
-
 	constructor({
 		registry,
 		codeSearcher,
@@ -156,7 +155,6 @@ export class CandidateDiscoveryService {
 		this.sources = sources;
 		this.discoveryMethods = Object.freeze(sources.map(({ method }) => method));
 	}
-
 	async findCandidates(proposed: ResponsibilityStatement): Promise<DiscoveredCandidates> {
 		const candidates = new Map<string, ResponsibilityCandidate>();
 		const attemptedMethods: string[] = [];
@@ -190,7 +188,6 @@ export class CandidateDiscoveryService {
 				failures.push({ method, error: error instanceof Error ? error.message : String(error) });
 			}
 		}
-
 		const sorted = [...candidates.values()].sort((a, b) => b.score - a.score).slice(0, CANDIDATE_LIMIT);
 		const coverage: CandidateDiscoveryCoverage = {
 			attemptedMethods,

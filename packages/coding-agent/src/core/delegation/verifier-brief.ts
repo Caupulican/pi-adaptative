@@ -162,7 +162,6 @@ export function verifierBrief(
 	const taskCap = Math.floor(MAX_VERIFIER_ORIGINAL_TASK_BYTES / share);
 	const summaryCap = Math.floor(MAX_VERIFIER_SUMMARY_BYTES / share);
 	const artifactCap = Math.floor(MAX_VERIFIER_ARTIFACTS_BYTES / share);
-
 	const tryBuild = (includeFileHints: boolean, compact: boolean): string | undefined => {
 		const { prefixLines, minArtifacts, scaffoldBytes } = buildVerifierScaffold(
 			subjects,
@@ -172,7 +171,6 @@ export function verifierBrief(
 			compact,
 		);
 		if (scaffoldBytes > maxBytes) return undefined;
-
 		const available = maxBytes - scaffoldBytes;
 		const taskHeaderCost = compact ? COMPACT_TASK_HEADER_BYTES : VERBOSE_TASK_HEADER_BYTES;
 		const summaryHeaderCost = compact ? COMPACT_SUMMARY_HEADER_BYTES : 0;
@@ -200,7 +198,6 @@ export function verifierBrief(
 				summaryOverhead: summaryMax > 0 ? summaryHeaderCost : 0,
 			};
 		});
-
 		const totalDesired = desired.reduce(
 			(sum, item) =>
 				sum + item.taskOverhead + item.taskMax + item.summaryOverhead + item.summaryMax + item.boundedArtifactExtra,
@@ -231,7 +228,6 @@ export function verifierBrief(
 			totalUnboundedArtifactExtra > artifactExtraRoom
 				? artifactExtraRoom / Math.max(1, totalUnboundedArtifactExtra)
 				: 1;
-
 		const lines = [
 			...prefixLines,
 			...subjects.flatMap((subject, index) => {
@@ -254,7 +250,6 @@ export function verifierBrief(
 		const brief = lines.join("\n");
 		return Buffer.byteLength(brief) <= maxBytes ? brief : undefined;
 	};
-
 	const brief =
 		tryBuild(true, false) ??
 		(reviewLoop?.newlyModifiedFiles?.length ? tryBuild(false, false) : undefined) ??

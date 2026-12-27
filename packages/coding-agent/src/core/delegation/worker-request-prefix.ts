@@ -133,7 +133,6 @@ export class WorkerRequestPrefix {
 	private runHistory: readonly AgentMessage[] | undefined;
 	private runHistoryVersion: MessageHistoryVersion | undefined;
 	private startingRun = false;
-
 	acceptSource(messages: readonly AgentMessage[]): void {
 		if (!this.scope || !branchCurrent(this.assertBranch)) return;
 		const canonical = this.runHistory;
@@ -151,7 +150,6 @@ export class WorkerRequestPrefix {
 		}
 		this.acceptedEpoch = messageContentEpoch();
 	}
-
 	beginRun(assertBranch: () => void, canonical?: readonly AgentMessage[]): this {
 		if (!branchCurrent(this.assertBranch)) this.reset();
 		this.assertBranch = assertBranch;
@@ -160,7 +158,6 @@ export class WorkerRequestPrefix {
 		this.startingRun = true;
 		return this;
 	}
-
 	private reconcileScope(model: Model<Api>, accountKey: string | undefined, context: AgentContext): void {
 		const scope = branchCurrent(this.assertBranch) ? scopeFor(model, accountKey, context) : undefined;
 		if (!sameScope(this.scope, scope)) this.reset();
@@ -171,7 +168,6 @@ export class WorkerRequestPrefix {
 		this.scope = scope;
 		this.startingRun = false;
 	}
-
 	private reanchor(history: readonly AgentMessage[]): void {
 		const { state } = this;
 		const mark = Math.max(state.sentPrefixCount, state.sanitizerSentPrefixCount);
@@ -208,7 +204,6 @@ export class WorkerRequestPrefix {
 			state.sanitizerMemory = createToolFailureContextMemory();
 		}
 	}
-
 	private reset(): void {
 		this.scope = undefined;
 		this.acceptedStable = undefined;

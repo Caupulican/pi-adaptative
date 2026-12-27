@@ -9,6 +9,7 @@ import * as path from "node:path";
 import type { AgentSession } from "../../core/agent-session.ts";
 import { getExtensionDescription } from "../../core/extension-metadata.ts";
 import { interfaceText } from "../../core/language/interface-text.ts";
+import { extensionDenial } from "../../core/resource-loader.ts";
 import { allToolNames } from "../../core/tools/index.ts";
 import { getAvailableThemesWithPaths } from "../../presentation/theme/theme.ts";
 import { parseFrontmatter } from "../../utils/frontmatter.ts";
@@ -56,7 +57,9 @@ function skillIdFromPath(skillPath: string): string {
 export async function profileResourceKinds(session: AgentSession): Promise<ProfileResourceEditorKind[]> {
 	const loader = session.resourceLoader;
 	const base = portableBasename;
-	const allDiscoverableExtensions = await loader.getDiscoverableExtensionPaths();
+	const allDiscoverableExtensions = await loader.getDiscoverableExtensionPaths({
+		getExtensionAdmissionDenial: (p, s) => extensionDenial(loader, p, s),
+	});
 	const loadedSkills = loader.getSkills().skills;
 	const loadedSkillPaths = new Set(loadedSkills.map((skill) => skill.filePath));
 	const skills = [

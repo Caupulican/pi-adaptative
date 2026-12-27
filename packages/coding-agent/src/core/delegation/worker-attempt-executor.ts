@@ -699,7 +699,6 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 		mutationFinding: () => mutations.finding(),
 		getUsage: currentUsage,
 	};
-
 	return {
 		ledger,
 		hasAcceptedRequest: () => lastRequest !== undefined,

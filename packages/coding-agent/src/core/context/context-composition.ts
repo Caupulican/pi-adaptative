@@ -230,7 +230,6 @@ function latestToolSchemaDisclosure(messages: readonly AgentMessage[]): ToolSche
 
 export function buildContextCompositionReport(input: BuildContextCompositionInput): ContextCompositionReport {
 	const systemPromptTokens = estimateStringTokens(input.systemPrompt);
-
 	const tools: ToolCompositionRow[] = input.tools
 		.map((tool) => ({
 			name: tool.name,
@@ -242,7 +241,6 @@ export function buildContextCompositionReport(input: BuildContextCompositionInpu
 	const resident = tools.filter((tool) => tool.deferred !== true);
 	const toolSchemaTokens = resident.reduce((sum, tool) => sum + tool.schemaTokens, 0);
 	const toolTokensByName = new Map(resident.map((tool) => [tool.name, tool.schemaTokens]));
-
 	const extensions: ExtensionCompositionRow[] = input.extensions
 		.map((extension) => ({
 			name: extension.name,
@@ -255,7 +253,6 @@ export function buildContextCompositionReport(input: BuildContextCompositionInpu
 			),
 		}))
 		.sort((a, b) => b.activeToolSchemaTokens - a.activeToolSchemaTokens);
-
 	const classes = new Map<string, MessageClassRow>();
 	let messageTokens = 0;
 	for (const message of input.messages) {
@@ -268,7 +265,6 @@ export function buildContextCompositionReport(input: BuildContextCompositionInpu
 		classes.set(label, row);
 	}
 	const messageClasses = [...classes.values()].sort((a, b) => b.tokens - a.tokens);
-
 	const adjustments = input.adjustments ?? {
 		memoryEvidenceTokens: 0,
 		enforcementSavedTokens: 0,
@@ -283,7 +279,6 @@ export function buildContextCompositionReport(input: BuildContextCompositionInpu
 			adjustments.enforcementSavedTokens +
 			adjustments.enforcementAddedTokens,
 	);
-
 	const observations: string[] = [...(input.extraObservations ?? [])];
 	const toolSchemaDisclosure = latestToolSchemaDisclosure(input.messages);
 	const heaviestTool = resident[0];
@@ -319,7 +314,6 @@ export function buildContextCompositionReport(input: BuildContextCompositionInpu
 			`last tool-schema disclosure had ${toolSchemaDisclosure.searchMissCount}/${toolSchemaDisclosure.searchCount} search miss(es) — refine the batched capability query before adding eager schemas`,
 		);
 	}
-
 	return {
 		systemPromptTokens,
 		systemPromptChars: input.systemPrompt.length,

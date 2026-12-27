@@ -151,7 +151,6 @@ export class BotOperatorDispatch {
 	private readonly deps: Pick<BackgroundLaneControllerDeps, "getSessionManager" | "isDisposed" | "getSettingsManager">;
 	private readonly botBindings: BotDispatchBindings;
 	private readonly host: BotOperatorDispatchHost;
-
 	constructor(
 		deps: Pick<BackgroundLaneControllerDeps, "getSessionManager" | "isDisposed" | "getSettingsManager">,
 		botBindings: BotDispatchBindings,
@@ -174,7 +173,6 @@ export class BotOperatorDispatch {
 			settled: boolean;
 		}
 	>();
-
 	async sendOperatorMessageToBot(
 		agentId: string,
 		message: string,
@@ -252,7 +250,6 @@ export class BotOperatorDispatch {
 		});
 		return result;
 	}
-
 	async sendGroupPeer(
 		agentId: string,
 		teamId: string,
@@ -280,7 +277,6 @@ export class BotOperatorDispatch {
 			messageId: result.messageId,
 		};
 	}
-
 	assertBotDispatchIdle(agentId: string): void {
 		const sessionId = this.deps.getSessionManager().getSessionId();
 		if (
@@ -293,7 +289,6 @@ export class BotOperatorDispatch {
 				`Bot ${agentId} has a pending message dispatch; wait for it before editing or retiring the bot.`,
 			);
 	}
-
 	private async dispatchOperatorMessageToBot(
 		context: BotRuntimeContext,
 		message: string,
@@ -420,9 +415,7 @@ export class BotOperatorDispatch {
 							? () => this.host.resolveModelSpec(liveAgents.find((agent) => agent.agentId === runtime)?.modelRef)
 							: undefined,
 					);
-
 		const requestedMode = options?.mode ?? "follow_up";
-
 		let existingAgent = liveAgents.find((a) => a.agentId === runtime && a.status !== "retired");
 		if (teamId && existingAgent && !isIsolatedGroupBotRuntimeId(runtime)) {
 			if (
@@ -447,7 +440,6 @@ export class BotOperatorDispatch {
 			replayedStart = this.findKeyedWorkerStart(context, keyedRuntime);
 			if (!replayedStart) throw new Error("The original keyed bot start receipt is unavailable.");
 		}
-
 		if (!replayedStart && existingAgent && (requestedMode === "follow_up" || requestedMode === "queue")) {
 			const group = this.assertMembership(store, context, "before dispatch");
 			assertAdmission();
@@ -535,7 +527,6 @@ export class BotOperatorDispatch {
 					.promptBlock,
 			);
 		}
-
 		const activeIds = Array.from(
 			new Set(
 				this.host
@@ -545,7 +536,6 @@ export class BotOperatorDispatch {
 					.filter((id): id is string => typeof id === "string" && id.length > 0 && id !== normId),
 			),
 		);
-
 		const preferredAgentId = keyedRuntime ?? (teamId ? isolatedGroupBotRuntimeId() : freshBotRuntimeId());
 		assertAdmission();
 		if (!replayedStart) {
@@ -609,7 +599,6 @@ export class BotOperatorDispatch {
 					}
 				: {}),
 		});
-
 		if (!started.started) {
 			throw new Error(`Failed to start persistent bot agent "${normId}": ${started.skipReason ?? "unknown error"}`);
 		}
@@ -635,7 +624,6 @@ export class BotOperatorDispatch {
 					: `bot-msg-${dispatchIdentity(normId, teamId, teamIncarnationId, idempotencyKey)}`,
 		};
 	}
-
 	private findKeyedWorkerStart(context: BotRuntimeContext, keyedRuntime: string): LaneRecord | undefined {
 		const { agentId, teamId, teamIncarnationId } = context;
 		if (this.botBindings.runtime(agentId, teamId, teamIncarnationId) !== keyedRuntime) {
@@ -649,7 +637,6 @@ export class BotOperatorDispatch {
 				(record) => record.type === "worker" && record.laneId === keyedRuntime && record.attemptId !== undefined,
 			);
 	}
-
 	private assertMembership(
 		store: PersistentBotTeamStore,
 		{ agentId, teamId, teamIncarnationId }: BotRuntimeContext,
@@ -662,7 +649,6 @@ export class BotOperatorDispatch {
 			throw new Error(`Bot membership or selected group changed ${phase}.`);
 		return team;
 	}
-
 	private confirmWorkerBinding(
 		context: BotRuntimeContext,
 		assertCurrentBranch: () => void,
@@ -719,12 +705,10 @@ export class BotOperatorDispatch {
 		if (!team) {
 			throw new Error(`Cannot send message to nonexistent team "${teamId}". Create the team first.`);
 		}
-
 		const members = team.memberAgentIds;
 		if (members.length === 0) {
 			throw new Error(`Team "${teamId}" has no members to receive messages.`);
 		}
-
 		const incarnation = teamIncarnation(team);
 		if (expectedIncarnation !== undefined && expectedIncarnation !== incarnation)
 			throw new Error(`Group ${teamId} was replaced; the message belongs to a different generation.`);
@@ -796,7 +780,6 @@ export class BotOperatorDispatch {
 			assertContext();
 			teamMsg = store.recordTeamMessageDelivery(team, messageId, delivery);
 		}
-
 		const deliveries = targets.map((memberId) => teamMsg.deliveries.find((entry) => entry.agentId === memberId)!);
 		return {
 			teamId,

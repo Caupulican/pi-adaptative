@@ -25,7 +25,9 @@ import {
 	provePushReceipt,
 } from "../src/core/objective-execution/delivery-proof.ts";
 import { applyLocalCommitCharter } from "../src/core/objective-execution/local-commit-delivery.ts";
+import { ObjectiveExecutionController } from "../src/core/objective-execution/objective-execution-controller.ts";
 import { createRepoReleaseDelivery } from "../src/core/objective-execution/release-delivery.ts";
+import { emptyProjection } from "../src/core/orchestration/task-runtime-projection.ts";
 import { withoutInheritedGitLocation } from "../src/core/util/exec.ts";
 
 const upstream = { remote: "origin", ref: "refs/heads/main" };
@@ -700,4 +702,110 @@ it.each([
 	expect(result.commit?.state === "failed" ? result.commit.candidateChangedBeforeDispatch : undefined).toBeUndefined();
 	expect(deliveryCandidateIdentityLost(result)).toBe(false);
 	expect(git.push).not.toHaveBeenCalled();
+});
+
+it.each(["sha", "indexRepairPending", "publicationIndeterminate"] as const)(
+	"retains delivery recovery receipt in ObjectiveExecutionController when signal aborts (%s) (R26 #4)",
+	async (shape) => {
+		const ac = new AbortController();
+		const at = "2026-01-01T00:00:00Z";
+		const sha = "d".repeat(40);
+		const runtime = emptyProjection();
+		runtime.objectives = {
+			work: {
+				objective: {
+					schemaVersion: 1,
+					objectiveId: "work",
+					title: "Deliver",
+					description: "Deliver",
+					status: "active",
+					constraints: [],
+					riskBudget: {},
+					acceptanceCriteria: [],
+					createdAt: at,
+					updatedAt: at,
+				},
+				taskIds: [],
+				evidence: [],
+			},
+		};
+		const commitTerminalCompletion = vi.fn(async () => {});
+		const approvedCandidate = { parent: "reviewed", tree: "tree", digest: candidateTreeDigest("tree") };
+		const gitExecutor = {
+			certifyOwnedCandidate: vi.fn(async () => approvedCandidate),
+			commit: vi.fn(async () => {
+				ac.abort(new Error("aborted_mid_delivery"));
+				if (shape === "indexRepairPending") throw new CommitIndexSyncError(sha, new Error("rename EPERM"));
+				if (shape === "publicationIndeterminate")
+					throw new CommitPublicationIndeterminateError(sha, new Error("update-ref killed"));
+				return { sha };
+			}),
+			proveDelivery: vi.fn(async () => {
+				throw new Error("aborted_after_commit");
+			}),
+		};
+		const controller = new ObjectiveExecutionController({
+			runtime: { reconcileObjective: async () => runtime, getEvidenceRevision: () => 1 },
+			completionProfile: "mechanical",
+			executionCharter: compileExecutionCharter({
+				objectiveId: "work",
+				initialGrants: { git: { commit: true } },
+				admission: { upstream: null, baselineDirty: false, detached: false },
+			}),
+			gitExecutor,
+			systemOne: { commitTerminalCompletion },
+		});
+		vi.spyOn(controller, "evaluateRouteOnce").mockResolvedValue({
+			schema_version: "1.0",
+			cycle_id: "c-r26",
+			objective_id: "work",
+			route: "completion_candidate",
+			reason_codes: [],
+		});
+		const result = await controller.runCycles("work", 1, ac.signal);
+		expect(result).toMatchObject({
+			status: "unrecoverable",
+			reasonCodes: ["delivery_interrupted"],
+		});
+		expect(commitTerminalCompletion).not.toHaveBeenCalled();
+		const receipt = controller.getDeliveryRecoveryReceipt("work");
+		expect(receipt?.commit?.state).toBe("failed");
+		if (shape === "indexRepairPending") {
+			expect(receipt?.commit).toEqual({
+				state: "failed",
+				error: `commit_index_sync_failed:${sha}`,
+				detail: { sha, indexRepairPending: true },
+			});
+		} else if (shape === "publicationIndeterminate") {
+			expect(receipt?.commit).toEqual({
+				state: "failed",
+				error: `commit_publication_indeterminate:${sha}`,
+				detail: { sha, publicationIndeterminate: true },
+			});
+		} else {
+			expect(receipt?.commit).toEqual({
+				state: "failed",
+				error: "aborted_after_commit",
+				detail: { sha },
+			});
+		}
+	},
+);
+
+it("preserves post-push failure receipt when proveDelivery throws after git.push (R26 #4)", async () => {
+	const { input, git } = fixture(false);
+	const proveError = new ObjectiveExecutionInterruptedError("goal_changed");
+	git.push.mockResolvedValueOnce({ ...upstream, endpoint: "https://good.example/repo.git" });
+	git.proveDelivery.mockRejectedValueOnce(proveError);
+	const result = await executeDelivery(input);
+	expect(result.push).toEqual({
+		state: "failed",
+		error: proveError.message,
+		detail: {
+			...upstream,
+			endpoint: "https://good.example/repo.git",
+			observedSha: "",
+		},
+	});
+	expect(deliveryCandidateIdentityLost(result)).toBe(false);
 });

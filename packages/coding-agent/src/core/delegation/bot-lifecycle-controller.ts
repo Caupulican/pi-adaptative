@@ -105,7 +105,6 @@ export class BotLifecycleController {
 	private readonly botBindings: BotRuntimeBindings;
 	private readonly host: BotLifecycleHost;
 	private readonly ownedBotStarts = new Map<string, Promise<unknown>>();
-
 	constructor(
 		deps: Pick<
 			BackgroundLaneControllerDeps,
@@ -118,7 +117,6 @@ export class BotLifecycleController {
 		this.botBindings = botBindings;
 		this.host = host;
 	}
-
 	private readonly canStartOwnedBot = (agentId: string) =>
 		contractGrantsChildren(this.host.workerLifecycle().getAgentTurnDispatch(agentId)?.executionContract);
 
@@ -153,7 +151,6 @@ export class BotLifecycleController {
 		});
 		return run;
 	}
-
 	private async runOwnedBotChildStart(
 		leaderAgentId: string,
 		leaderAlias: string,
@@ -298,7 +295,6 @@ export class BotLifecycleController {
 			throw new Error("Group peer runtime was replaced.");
 		this.host.getBotTeamStore().requireGroupBot(context.agentId, context.teamId, context.teamIncarnationId);
 	}
-
 	private botWorkers(agentId: string, agents: readonly WorkerAgentView[]): WorkerAgentView[] {
 		const runtimes = new Set(this.botBindings.runtimes(agentId));
 		return agents.filter((agent) => runtimes.has(agent.agentId));
@@ -312,7 +308,6 @@ export class BotLifecycleController {
 		this.host.botSessions.recordChanged(saved);
 		return saved;
 	}
-
 	upsertPersistentBot(rawInput: UpsertPersistentBotInput): PersistentBotRecord {
 		const store = this.host.getBotTeamStore();
 		const agentId = normalizeBotOrTeamId(rawInput.agentId, "agentId");
@@ -463,7 +458,6 @@ export class BotLifecycleController {
 		const prepared = this.prepareNewBot(store, request, owner, goalLeader, false);
 		return this.createdBot(store.createBotIfAbsent(prepared.input, prepared.limit));
 	}
-
 	private prepareNewBot(
 		store: PersistentBotTeamStore,
 		request: BotCreationRequest,
@@ -524,7 +518,6 @@ export class BotLifecycleController {
 			...(owner.max === undefined ? {} : { limit: { createdBy, max: owner.max } }),
 		};
 	}
-
 	private createdBot(bot: PersistentBotRecord): CreatedBotView {
 		harnessLog.info("bots", "a bot was created", () => ({
 			agentId: bot.agentId,
@@ -589,7 +582,6 @@ export class BotLifecycleController {
 			return { retired: false, detail: error instanceof Error ? error.message : String(error) };
 		}
 	}
-
 	stopPersistentBot(agentId: string): { stopped: boolean; detail: string } {
 		// The bot's own session runs the owner's direct conversation: its turn stops first, whatever the worker runtime holds.
 		// A session another host runs is stopped there; this process's runs of the bot stop all the same.

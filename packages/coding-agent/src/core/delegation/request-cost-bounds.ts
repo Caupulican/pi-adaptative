@@ -130,7 +130,6 @@ export class RequestCostBounds {
 				mailRevision: object | undefined;
 		  }
 		| undefined;
-
 	constructor(deps: RequestCostBoundsDeps) {
 		this.deps = deps;
 		this.billing = { isUsingSubscription: (model) => deps.isSubscription(model) };
@@ -224,7 +223,6 @@ export class RequestCostBounds {
 			},
 		};
 	}
-
 	private hasCostRoom(bounds: readonly DelegationRecord[], reservationId: string, usd: number): boolean {
 		return bounds.every(
 			(bound) =>
@@ -243,7 +241,6 @@ export class RequestCostBounds {
 			},
 		};
 	}
-
 	private mailSeed(
 		records: readonly DelegationRecord[],
 		objectiveId: string,
@@ -257,7 +254,6 @@ export class RequestCostBounds {
 			},
 		};
 	}
-
 	private synchronizeDelegations(snapshot: TaskRuntimeProjection) {
 		if (this.synchronized?.snapshot === snapshot) {
 			if (!this.synchronized.bounded.length) return this.synchronized;
@@ -286,7 +282,6 @@ export class RequestCostBounds {
 		this.synchronized = { snapshot, records, bounded, liabilities, mailRevision };
 		return this.synchronized;
 	}
-
 	private delegationDefinition(
 		record: DelegationRecord,
 		snapshot: TaskRuntimeProjection,

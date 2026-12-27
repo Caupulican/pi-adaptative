@@ -198,6 +198,7 @@ export async function loadExtension(
 		agentDir?: string;
 		/** Tool names a worker launch profile granted from this file; the extension then loads tool-only. */
 		toolOnly?: readonly string[];
+		assertAdmitted?: () => void;
 	},
 ): Promise<{ extension: Extension | null; error: string | null }> {
 	if (opts?.toolOnly !== undefined && opts.toolOnly.length === 0) {
@@ -210,10 +211,12 @@ export async function loadExtension(
 	const transformCacheAgentDir = opts?.agentDir ? resolvedAgentDir : undefined;
 
 	try {
+		opts?.assertAdmitted?.();
 		const factory = await loadExtensionModule(resolvedPath, transformCacheAgentDir, opts);
 		if (!factory) {
 			return { extension: null, error: `Extension does not export a valid factory function: ${extensionPath}` };
 		}
+		opts?.assertAdmitted?.();
 
 		const extension = createExtension(extensionPath, resolvedPath);
 		await runExtensionFactory(factory, extension, runtime, cwd, eventBus, resolvedAgentDir, opts);
@@ -410,6 +413,7 @@ export async function loadExtensions(
 			...(options.alreadyResolved ? { alreadyResolved: true } : {}),
 			...(options.agentDir ? { agentDir: resolvedAgentDir } : {}),
 			...(toolOnly ? { toolOnly } : {}),
+			...(normalized.assertAdmitted ? { assertAdmitted: normalized.assertAdmitted } : {}),
 		});
 		await yieldToEventLoop();
 

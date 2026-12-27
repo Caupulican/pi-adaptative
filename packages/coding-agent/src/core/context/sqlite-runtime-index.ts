@@ -23,7 +23,6 @@ export function migrateSqliteRuntimeIndex(database: SqliteDatabase | SqliteStore
 			`Unsupported Pi context runtime-index schema version ${version}; current runtime supports ${SQLITE_RUNTIME_INDEX_SCHEMA_VERSION}`,
 		);
 	}
-
 	withStoreTransaction(
 		database,
 		() => {

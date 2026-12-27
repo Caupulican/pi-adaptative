@@ -56,7 +56,6 @@ export function collectCurrentWorkMemory(input: CurrentWorkMemoryInput): MemoryT
 			score: 1,
 		});
 	}
-
 	if (input.activePlanPath !== undefined && input.activePlanPath.trim().length > 0) {
 		candidates.push({
 			id: `plan:${input.activePlanPath}`,
@@ -66,7 +65,6 @@ export function collectCurrentWorkMemory(input: CurrentWorkMemoryInput): MemoryT
 			score: 0.9,
 		});
 	}
-
 	if (input.latestTopic !== undefined && input.latestTopic.trim().length > 0) {
 		candidates.push({
 			id: "topic:latest",
@@ -76,6 +74,5 @@ export function collectCurrentWorkMemory(input: CurrentWorkMemoryInput): MemoryT
 			score: 0.8,
 		});
 	}
-
 	return candidates;
 }

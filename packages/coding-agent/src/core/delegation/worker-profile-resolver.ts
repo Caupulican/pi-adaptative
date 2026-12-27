@@ -183,11 +183,9 @@ export function workerProfileRoleRefusal(profile: OrchestrationProfile, verifier
 export class WorkerProfileResolver {
 	private readonly options: WorkerProfileResolverOptions;
 	private readonly warnedDiagnostics = new Set<string>();
-
 	constructor(options: WorkerProfileResolverOptions) {
 		this.options = options;
 	}
-
 	catalog(): Array<{ profileId: string; role: string; description: string }> {
 		return Array.from(this.loadProfiles().values(), (profile) => ({
 			profileId: profile.profileId,
@@ -195,7 +193,6 @@ export class WorkerProfileResolver {
 			description: profile.description,
 		}));
 	}
-
 	resolve(
 		request: WorkerDelegationRequest,
 		defaultProfileId: string | undefined,
@@ -203,7 +200,6 @@ export class WorkerProfileResolver {
 		const preset = this.resolvePreset(request, defaultProfileId);
 		return preset.ok ? this.bindPreset(preset.resolved) : preset;
 	}
-
 	resolvePreset(
 		request: WorkerDelegationRequest,
 		defaultProfileId: string | undefined,
@@ -233,7 +229,6 @@ export class WorkerProfileResolver {
 		const reason = workerProfileRoleRefusal(selected.resolved.profile, verifierSubject);
 		return reason ? { ok: false, reason } : selected;
 	}
-
 	resolveVerifier(
 		workerProfile: OrchestrationProfile,
 		pin?: OrchestrationModelBinding,
@@ -289,7 +284,6 @@ export class WorkerProfileResolver {
 		const { profile } = selection;
 		return this.bindRolePreset(active, { profile, resourcePointers: [] }, pin, peerProviders, selection.agentId);
 	}
-
 	private bindRolePreset(
 		active: CompiledOrchestratorProfile,
 		preset: ResolvedWorkerProfilePreset,
@@ -304,7 +298,6 @@ export class WorkerProfileResolver {
 			bound.resolved.verifierProviderPolicy = eligible.verifierProviderPolicy;
 		return bound;
 	}
-
 	private eligibleRoleProfile(
 		active: CompiledOrchestratorProfile | undefined,
 		profile: OrchestrationProfile,
@@ -346,7 +339,6 @@ export class WorkerProfileResolver {
 			verifierProviderPolicy,
 		};
 	}
-
 	resolveVerifierPreset(
 		workerProfile: OrchestrationProfile,
 	): { ok: true; resolved: ResolvedWorkerProfilePreset } | { ok: false; reason: string } {
@@ -375,7 +367,6 @@ export class WorkerProfileResolver {
 			subjectModels,
 		);
 	}
-
 	resolvePlanVerifierPreset(
 		subject: WorkerProfileExecutionContract | undefined,
 		defaultProfileId: string | undefined,
@@ -454,7 +445,6 @@ export class WorkerProfileResolver {
 		if (!base.ok) return { ok: false, reason: `${PLAN_VERIFIER_UNAVAILABLE}:${base.reason}` };
 		return { ok: true, resolved: readOnlyVerifierPreset(base.resolved) };
 	}
-
 	bindPreset(
 		preset: ResolvedWorkerProfilePreset,
 		modelPin?: OrchestrationModelBinding,
@@ -464,7 +454,6 @@ export class WorkerProfileResolver {
 			result.resolved.profile.modelPolicy = { mode: "fixed", candidates: [result.resolved.modelBinding] };
 		return result;
 	}
-
 	private bindModel(
 		preset: ResolvedWorkerProfilePreset,
 		pin?: OrchestrationModelBinding,
@@ -508,7 +497,6 @@ export class WorkerProfileResolver {
 			},
 		};
 	}
-
 	resolveContract(
 		contract: WorkerProfileExecutionContract,
 		skipModelRefs?: ReadonlySet<string>,
@@ -545,7 +533,6 @@ export class WorkerProfileResolver {
 		if (contract.botSoul) result.resolved.botSoul = contract.botSoul;
 		return result;
 	}
-
 	private resolveProfilePresetId(
 		profileId: string,
 	): { ok: true; resolved: ResolvedWorkerProfilePreset } | { ok: false; reason: string } {
@@ -577,7 +564,6 @@ export class WorkerProfileResolver {
 			},
 		};
 	}
-
 	private reportOnce(diagnostic: string, path?: string): void {
 		const key = `${path ?? "session"}\0${diagnostic}`;
 		if (this.warnedDiagnostics.has(key)) return;
@@ -585,7 +571,6 @@ export class WorkerProfileResolver {
 		const label = path === undefined ? "Session task profile ignored" : `Orchestration profile ignored (${path})`;
 		this.options.onDiagnostic(`${label}: ${diagnostic}`);
 	}
-
 	private loadProfiles(): ReadonlyMap<string, OrchestrationProfile> {
 		const loaded = loadOwnerProfiles(this.options);
 		for (const { path, message } of loaded.diagnostics) this.reportOnce(message, path);

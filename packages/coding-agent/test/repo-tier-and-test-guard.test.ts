@@ -2061,7 +2061,8 @@ describe("repo-tier base-directory rules and owner grants", () => {
 		]) {
 			expect(classes(command), command).toContain("destructive.fs");
 		}
-		expect(classify('X=/tmp/safe; Y="$X" X=/home/me/data >/dev/null; rm -f "$Y"')).toEqual([]);
+		expect(classify('X=/tmp/safe; Y="$X" X=/home/me/data >/dev/null && rm -f "$Y"')).toEqual([]);
+		expect(classify('X=/tmp/safe; Y="$X" X=/home/me/data; rm -f "$Y"')).toEqual([]);
 
 		// #6(b,c): two-state { ok, fail }, failed cd, and ! pipeline negation
 		for (const command of [
@@ -2117,6 +2118,101 @@ describe("repo-tier base-directory rules and owner grants", () => {
 		for (const command of [
 			'X=/tmp/safe; printf "%s\\n" /home/me/data; rm -f "$X"',
 			'X=/tmp/safe; printf -- "$OPT" /home/me/data; rm -f "$X"',
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+	});
+
+	it("Round 26: guards for-loop nameref/int, pre-dispatch redir failures, background & subshells, arith adj/sign/printf %n, and $'1'", () => {
+		const repoCwd = process.cwd();
+		const classify = (command: string, effectiveCwd = repoCwd) =>
+			classifyTier1BoundaryOperations({
+				toolName: "bash",
+				args: { command },
+				cwd: effectiveCwd,
+				scopeCwd: repoCwd,
+				repoTier: "personal",
+			});
+		const classes = (command: string, effectiveCwd = repoCwd) =>
+			classify(command, effectiveCwd).map((op) => op.class);
+
+		// #7(a): for-loop empty condition preserves state, nameref triggers Pass 2, integer loop var runs arith mutations
+		expect(classify('X=/tmp/safe; for i in 1 2; do :; done; rm -f "$X"')).toEqual([]);
+		expect(classes('X=/tmp/safe; declare -n i=X; for i in /home/me/data; do rm -f "$X"; done')).toContain(
+			"destructive.fs",
+		);
+		expect(
+			classes(
+				'export GIT_CONFIG_COUNT=0; declare -i i=0; for i in "GIT_CONFIG_COUNT=1"; do :; done; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			),
+		).toContain("settings.authority");
+		expect(
+			classify(
+				"export GIT_CONFIG_COUNT=0; declare -i i=0; for i in 1 2; do :; done; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
+			),
+		).toEqual([]);
+
+		// #7(b): pre-dispatch redirection failures on assignment-only, builtins, and cd
+		for (const command of [
+			'X=/home/me/data; X=/tmp/safe </missing-input || rm -f "$X"',
+			'X=/home/me/data; export X=/tmp/safe </missing-input || rm -f "$X"',
+			'X=/home/me/data; declare X=/tmp/safe </missing-input || rm -f "$X"',
+			'X=/home/me/data; unset X </missing-input || rm -f "$X"',
+			'cd /tmp/safe </missing-input || rm -f "$PWD/foo"',
+		]) {
+			expect(classes(command), command).toContain("destructive.fs");
+		}
+		expect(classify('X=/home/me/data; X=/tmp/safe >/dev/null && rm -f "$X"')).toEqual([]);
+
+		// #7(c): background & subshell isolation for simple, &&, multiline, and Tier 1 command inside background
+		for (const command of [
+			'cd /tmp/safe & rm -f "$PWD/foo"',
+			'X=/home/me/data; true && X=/tmp/safe & rm -f "$X"',
+			'X=/home/me/data\ntrue &&\nX=/tmp/safe &\nrm -f "$X"',
+			"git push --force origin main &",
+		]) {
+			const expected = command.includes("git push") ? "git.publish" : "destructive.fs";
+			expect(classes(command), command).toContain(expected);
+		}
+		expect(classify('X=/tmp/safe; true && X=/home/me/data & rm -f "$X"')).toEqual([]);
+		expect(classify('X=/tmp/safe\nX=/home/me/data &\nrm -f "$X"')).toEqual([]);
+
+		// #8(a,c) + CI $'1': adjoining arith expansions, sign-splitting vars, and quoted $'1'
+		for (const command of [
+			'export GIT_CONFIG_COUNT=0; echo "$(( a$((1)) ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			'export GIT_CONFIG_COUNT=0; echo "$(( a$[1] ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			'export GIT_CONFIG_COUNT=0; echo "$(( a$(echo 1) ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			'export GIT_CONFIG_COUNT=0; echo "$(( a`echo 1` ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			'export GIT_CONFIG_COUNT=0; echo "$(( a$? ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'export GIT_CONFIG_COUNT=0; op="+"; echo "$(( GIT_CONFIG_COUNT +${op} ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'export GIT_CONFIG_COUNT=0; op=1; echo "$(( GIT_CONFIG_COUNT +${op}+ ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			"export GIT_CONFIG_COUNT=0; echo \"$(( $'1' ))\"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			"export GIT_CONFIG_COUNT=0; echo \"$(( ${x:-$'1'} ))\"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
+		]) {
+			expect(classes(command), command).toContain("settings.authority");
+		}
+		for (const command of [
+			'export GIT_CONFIG_COUNT=0; op=-5; echo "$(( 1 + op ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+			'export GIT_CONFIG_COUNT=0; echo "$(( $((1)) + $? ))"; GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x',
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+
+		// #8(b): printf %n and unresolved post--- formats
+		for (const command of [
+			"X=/tmp/safe; printf 'x%n' X; rm -f \"$X\"",
+			"X=/tmp/safe; printf -- 'x%1$ln' X; rm -f \"$X\"",
+			'X=/tmp/safe; printf -- "$FMT" X; rm -f "$X"',
+			'X=/tmp/safe; printf -- $OPT /home/me/data; rm -f "$X"',
+		]) {
+			expect(classes(command), command).toContain("destructive.fs");
+		}
+		for (const command of [
+			'X=/tmp/safe; printf -- "%%n\\n" X; rm -f "$X"',
+			'X=/tmp/safe; printf -- "%s\\n" X; rm -f "$X"',
 		]) {
 			expect(classify(command), command).toEqual([]);
 		}

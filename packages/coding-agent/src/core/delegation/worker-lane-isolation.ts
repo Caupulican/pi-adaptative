@@ -156,7 +156,6 @@ export class WorkerLaneIsolation {
 	private readonly deps: WorkerLaneIsolationDeps;
 	/** Checkout each live lane moves session paths from, keyed by real root (`sourceKey`). */
 	private readonly laneSources = new Map<string, { readonly laneRoot: string; readonly checkout: string }>();
-
 	constructor(deps: WorkerLaneIsolationDeps) {
 		this.deps = deps;
 	}
@@ -263,7 +262,6 @@ export class WorkerLaneIsolation {
 	async laneKeyAt(cwd: string): Promise<string | undefined> {
 		return (await this.laneAt(cwd))?.laneKey;
 	}
-
 	private laneEngine(cwd: string): WorktreeSyncEngineDeps | undefined {
 		const engine = this.deps.engineDeps(cwd);
 		return engine && isUnderLaneRoot(engine, cwd) ? engine : undefined;
@@ -489,7 +487,6 @@ export class WorkerLaneIsolation {
 		)
 			throw new Error(`Cannot hand off ${cwd}: the source has no transferable worker binding.`);
 	}
-
 	private async transferEngine(cwd: string): Promise<WorktreeSyncEngineDeps | undefined> {
 		const engine = this.deps.engineDeps(cwd);
 		if (!engine) throw new Error("Cannot resolve the worktree engine for the worker handoff.");

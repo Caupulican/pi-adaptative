@@ -223,7 +223,6 @@ export interface JournalStandingOutcome {
  */
 export class SemanticUsageJournalError extends Error {
 	readonly reason: "unavailable" | "corrupt" | "capacity";
-
 	constructor(reason: "unavailable" | "corrupt" | "capacity", message: string) {
 		super(message);
 		this.name = "SemanticUsageJournalError";

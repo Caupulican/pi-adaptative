@@ -46,15 +46,12 @@ export class CoworkReviewState implements CoworkReviewStatePort {
 	private readonly acceptedHashes = new Map<string, string>();
 	private readonly blockedFiles = new Map<string, CoworkBlockRecord>();
 	private holdReason: string | undefined;
-
 	private readonly store?: CoworkReviewStore;
 	private readonly readDiff?: DiffHashReader;
-
 	constructor(store?: CoworkReviewStore, readDiff?: DiffHashReader) {
 		this.store = store;
 		this.readDiff = readDiff;
 	}
-
 	private restore(): void {
 		if (!this.store) return;
 		const state = this.store.load();
@@ -66,21 +63,18 @@ export class CoworkReviewState implements CoworkReviewStatePort {
 			this.acceptedHashes.delete(key);
 		}
 	}
-
 	private save(): void {
 		this.store?.save({
 			blockedFiles: [...this.blockedFiles.values()],
 			...(this.holdReason ? { holdReason: this.holdReason } : {}),
 		});
 	}
-
 	applyVerdict(event: CoworkVerdictEvent): CoworkVerdictOutcome {
 		this.restore();
 		const repoRoot = resolve(event.repoRoot);
 		const accepted = new Map<string, string>();
 		const clearedBlocks: string[] = [];
 		let blockedFile: string | undefined;
-
 		switch (event.verdict) {
 			case "accept": {
 				const rel = requireRelFile(event.file, "accept");
@@ -137,7 +131,6 @@ export class CoworkReviewState implements CoworkReviewStatePort {
 			...(this.holdReason ? { holdReason: this.holdReason } : {}),
 		};
 	}
-
 	isCompletionBlocked(repoRoot: string, getCurrentDiffHash: DiffHashReader): CoworkBlockRecord[] {
 		this.restore();
 		let changed = false;
@@ -163,22 +156,18 @@ export class CoworkReviewState implements CoworkReviewStatePort {
 		if (changed) this.save();
 		return active;
 	}
-
 	isHeld(): boolean {
 		return this.getHoldReason() !== undefined;
 	}
-
 	getHoldReason(): string | undefined {
 		this.restore();
 		return this.holdReason;
 	}
-
 	getAcceptedHash(repoRoot: string, file: string): string | undefined {
 		this.restore();
 		const rel = normalizeCoworkRelPath(file);
 		return rel ? this.acceptedHashes.get(reviewKey(repoRoot, rel)) : undefined;
 	}
-
 	clearAllBlocks(): number {
 		this.restore();
 		const count = this.blockedFiles.size;
@@ -186,7 +175,6 @@ export class CoworkReviewState implements CoworkReviewStatePort {
 		if (count) this.save();
 		return count;
 	}
-
 	snapshot(): CoworkReviewSnapshot {
 		this.restore();
 		return {

@@ -513,13 +513,29 @@ function matchUnquotedRedirOp(src, i, limit) {
 	return 0;
 }
 
-function stepNestedSubst(command, j, end, nest, budget, includeParam = false, insideDouble = false) {
+function stepNestedSubst(
+	command,
+	j,
+	end,
+	nest,
+	budget,
+	includeParam = false,
+	insideDouble = false,
+	substSink = null,
+) {
 	const ch = command[j];
-	if (ch === "`") return findSubstClose(command, j + 1, end, true, nest + 1, budget);
-	if (ch === "$" && j + 1 < end && command[j + 1] === "(")
-		return findSubstClose(command, j + 2, end, false, nest + 1, budget);
+	if (ch === "`") {
+		const closeIdx = findSubstClose(command, j + 1, end, true, nest + 1, budget);
+		if (substSink) substSink.out.push({ text: command.slice(j + 1, closeIdx), start: substSink.baseOffset + j + 1 });
+		return closeIdx;
+	}
+	if (ch === "$" && j + 1 < end && command[j + 1] === "(") {
+		const closeIdx = findSubstClose(command, j + 2, end, false, nest + 1, budget);
+		if (substSink) substSink.out.push({ text: command.slice(j + 2, closeIdx), start: substSink.baseOffset + j + 2 });
+		return closeIdx;
+	}
 	if (includeParam && ch === "$" && j + 1 < end && command[j + 1] === "{")
-		return findParamSubstClose(command, j + 2, end, nest + 1, budget, insideDouble);
+		return findParamSubstClose(command, j + 2, end, nest + 1, budget, insideDouble, substSink);
 	return -1;
 }
 
@@ -537,7 +553,15 @@ function stepSubstEscapeOrSingleQuote(command, j, end, scan) {
 	return -1;
 }
 
-function findParamSubstClose(command, bodyStart, end, nest = 0, budget = null, insideDouble = false) {
+function findParamSubstClose(
+	command,
+	bodyStart,
+	end,
+	nest = 0,
+	budget = null,
+	insideDouble = false,
+	substSink = null,
+) {
 	if (nest >= MAX_EXEC_SUBST_DEPTH) {
 		if (budget) budget.incomplete = true;
 		return end;
@@ -551,7 +575,16 @@ function findParamSubstClose(command, bodyStart, end, nest = 0, budget = null, i
 			j = nextJ;
 			continue;
 		}
-		const nested = stepNestedSubst(command, j, end, nest, budget, true, insideDouble);
+		const nested = stepNestedSubst(
+			command,
+			j,
+			end,
+			nest,
+			budget,
+			true,
+			insideDouble || scan.quote === '"',
+			substSink,
+		);
 		if (nested !== -1) {
 			j = nested;
 			continue;
@@ -573,6 +606,7 @@ function findParamSubstClose(command, bodyStart, end, nest = 0, budget = null, i
 			if (braceDepth === 0) return j;
 		}
 	}
+	if (budget) budget.incomplete = true;
 	return end;
 }
 
@@ -662,6 +696,7 @@ function readShellToken(
 		appendChar(ch, ch);
 		i++;
 	}
+	if (quote !== null && budget) budget.incomplete = true;
 	return { raw, unquoted, end: i, redir };
 }
 
@@ -884,23 +919,37 @@ function stepShellWrapper(state, text, readNextArg, { mode = "receiver", hasQuot
 	return SHELL_RECEIVER_RE.test(base) ? "shell" : "reject";
 }
 
-function matchShellReceiverAt(command, start, limit = command.length, budget = null) {
-	const recvBudget = { incomplete: false };
-	const state = createReceiverState(command, start, limit, recvBudget);
-	const readNext = () => readNextReceiverArg(state, limit);
-	let matchedEnd = -1;
+function scanReceiverPrefix(command, start, limit = command.length, budget = null, onRedir = null) {
+	const state = createReceiverState(command, start, limit, budget);
+	const readNext = () => readNextReceiverArg(state, limit, onRedir);
+	let matchedTok = null;
+	let resolved = false;
 	for (let steps = 0; steps < 32; steps++) {
 		const tok = readNext();
-		if (!tok) break;
-		const action = stepShellWrapper(state, tok.unquoted, readNext, { mode: "receiver" });
-		if (action === "shell") {
-			matchedEnd = tok.end;
+		if (!tok) {
+			resolved = true;
 			break;
 		}
-		if (action === "reject") break;
+		const action = stepShellWrapper(state, tok.unquoted, readNext, { mode: "receiver" });
+		if (action === "shell") {
+			matchedTok = tok;
+			resolved = true;
+			break;
+		}
+		if (action === "reject") {
+			resolved = true;
+			break;
+		}
 	}
+	if (!resolved && budget) budget.incomplete = true;
+	return { state, readNext, matchedTok };
+}
+
+function matchShellReceiverAt(command, start, limit = command.length, budget = null) {
+	const recvBudget = { incomplete: false };
+	const { matchedTok } = scanReceiverPrefix(command, start, limit, recvBudget);
 	if (recvBudget.incomplete && budget) budget.incomplete = true;
-	return matchedEnd;
+	return matchedTok ? matchedTok.end : -1;
 }
 
 const PRODUCER_CURL_CMD_RE = /^(?:curl|wget)(?:\.exe)?$/i;
@@ -908,31 +957,6 @@ const PRODUCER_BASE64_CMD_RE = /^base64(?:\.exe)?$/i;
 const BASE64_DECODE_WORD_RE = /^(?:-[A-Za-z]*d[A-Za-z]*|--decode)$/i;
 const OUTPUT_CMD_NAME_RE = /^(?:echo|printf)$/i;
 const PRODUCER_WS_RE = /[ \t\r\n\f\v\u00a0]/;
-
-function collectSubstsInParam(src, bodyStart, closeIdx, baseOffset, out, budget, insideDouble = false) {
-	const scan = { quote: insideDouble ? '"' : null, escapedChar: false };
-	for (let j = bodyStart; j < closeIdx; j++) {
-		const nextJ = stepSubstEscapeOrSingleQuote(src, j, closeIdx, scan);
-		if (nextJ !== -1) {
-			j = nextJ;
-			continue;
-		}
-		const ch = src[j];
-		if (ch === "`" || (ch === "$" && j + 1 < closeIdx && src[j + 1] === "(")) {
-			const isBacktick = ch === "`";
-			const innerStart = j + (isBacktick ? 1 : 2);
-			const innerClose = findSubstClose(src, innerStart, closeIdx, isBacktick, 0, budget);
-			out.push({ text: src.slice(innerStart, innerClose), start: baseOffset + innerStart });
-			j = innerClose;
-			continue;
-		}
-		if (scan.quote === '"') {
-			if (ch === '"') scan.quote = null;
-		} else if (ch === "'" || ch === '"') {
-			scan.quote = ch;
-		}
-	}
-}
 
 function tokenizeProducerSegment(rawSeg, segStart, insideDouble = false, budget = null) {
 	const words = [];
@@ -1011,11 +1035,13 @@ function tokenizeProducerSegment(rawSeg, segStart, insideDouble = false, budget 
 					return true;
 				}
 				if (ch === "$" && i + 1 < len && rawSeg[i + 1] === "{") {
-					const closeIdx = findParamSubstClose(rawSeg, i + 2, len, 0, budget, inDouble);
+					const nested = [];
+					const closeIdx = findParamSubstClose(rawSeg, i + 2, len, 0, budget, inDouble, {
+						out: nested,
+						baseOffset: segStart,
+					});
 					const end = closeIdx < len ? closeIdx + 1 : len;
 					text += rawSeg.slice(i, end);
-					const nested = [];
-					collectSubstsInParam(rawSeg, i + 2, closeIdx, segStart, nested, budget, inDouble);
 					if (nested.length > 0) {
 						hasSubst = true;
 						(substs ??= []).push(...nested);
@@ -1338,6 +1364,7 @@ function splitSubstSegments(text, baseOffset, budget = null) {
 		markCaseWord(caseState);
 		canStartComment = false;
 	}
+	if (quote !== null && budget) budget.incomplete = true;
 	if (segStart < len) segments.push({ text: text.slice(segStart), start: baseOffset + segStart });
 	return segments;
 }
@@ -1395,7 +1422,7 @@ function scanPipeProducer(
 	}
 }
 
-function findSubstClose(command, bodyStart, end, isBacktick, nest = 0, budget = null) {
+function findSubstClose(command, bodyStart, end, isBacktick, nest = 0, budget = null, markUnclosed = true) {
 	if (nest >= MAX_EXEC_SUBST_DEPTH) {
 		if (budget) budget.incomplete = true;
 		return end;
@@ -1409,6 +1436,7 @@ function findSubstClose(command, bodyStart, end, isBacktick, nest = 0, budget = 
 			}
 			if (ch === "`") return j;
 		}
+		if (markUnclosed && budget) budget.incomplete = true;
 		return end;
 	}
 	let parenDepth = 1;
@@ -1435,7 +1463,10 @@ function findSubstClose(command, bodyStart, end, isBacktick, nest = 0, budget = 
 		}
 		if (ch === "#" && canStartComment) {
 			const nl = findNewlineBounded(command, j + 1, end);
-			if (nl === -1) return end;
+			if (nl === -1) {
+				if (markUnclosed && budget) budget.incomplete = true;
+				return end;
+			}
 			j = nl;
 			resetCaseCmdStart(caseState);
 			canStartComment = true;
@@ -1520,6 +1551,7 @@ function findSubstClose(command, bodyStart, end, isBacktick, nest = 0, budget = 
 		markCaseWord(caseState);
 		canStartComment = false;
 	}
+	if (markUnclosed && budget) budget.incomplete = true;
 	return end;
 }
 
@@ -1536,9 +1568,9 @@ function findSuspiciousScriptMatches(command, budget = { incomplete: false }) {
 		}
 		return " ".repeat(stop - openIdx);
 	};
-	const scanMaskedSubst = (openIdx, openLen, isBacktick, end, quoteDepth, execDepth) => {
+	const scanMaskedSubst = (openIdx, openLen, isBacktick, end, quoteDepth, execDepth, markUnclosed = true) => {
 		const bodyStart = openIdx + openLen;
-		const substEnd = findSubstClose(command, bodyStart, end, isBacktick, 0, budget);
+		const substEnd = findSubstClose(command, bodyStart, end, isBacktick, 0, budget, markUnclosed);
 		let innerMasked = "";
 		if (substEnd > bodyStart) {
 			if (execDepth < MAX_EXEC_SUBST_DEPTH) {
@@ -1684,6 +1716,7 @@ function findSuspiciousScriptMatches(command, budget = { incomplete: false }) {
 					end,
 					quoteDepth,
 					execDepth,
+					!inQuotedLiteral,
 				);
 				appendMasked(substMasked);
 				markCaseWord(caseState);
@@ -1807,28 +1840,25 @@ function isPipedToShellAt(command, pipeIdx, isPipeStderr, unquotedSeg, budget = 
 	if (prodBudget.incomplete && budget) budget.incomplete = true;
 	if (!hitsPipe) return false;
 	const recvBudget = { incomplete: false };
-	const state = createReceiverState(command, pipeIdx + (isPipeStderr ? 2 : 1), command.length, recvBudget);
-	let matchedShell = false;
 	const recvFds = new Map([["0", "pipe"]]);
 	const onRedir = (resolved) =>
 		applyReceiverRedir(recvFds, resolved.fd, resolved.op, resolved.operand, resolved.operandRaw);
-	const readNext = () => readNextReceiverArg(state, command.length, onRedir);
-	for (let steps = 0; matchedShell || steps < 32; steps++) {
-		const tok = readNext();
-		if (!tok) {
-			if (state.missingRedir && matchedShell) recvFds.set("0", "unknown");
-			break;
-		}
-		if (matchedShell) continue;
-		const action = stepShellWrapper(state, tok.unquoted, readNext, { mode: "receiver" });
-		if (action === "shell") matchedShell = true;
-		else if (action === "reject") break;
+	const { state, readNext, matchedTok } = scanReceiverPrefix(
+		command,
+		pipeIdx + (isPipeStderr ? 2 : 1),
+		command.length,
+		recvBudget,
+		onRedir,
+	);
+	if (matchedTok) {
+		while (readNext()) {}
+		if (state.missingRedir) recvFds.set("0", "unknown");
 	}
 	if (recvBudget.incomplete) {
 		if (budget) budget.incomplete = true;
 		return true;
 	}
-	if (!matchedShell) return false;
+	if (!matchedTok) return false;
 	const stdin = recvFds.get("0");
 	return stdin === "pipe" || stdin === "unknown";
 }

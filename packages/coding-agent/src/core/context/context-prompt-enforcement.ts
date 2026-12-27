@@ -317,7 +317,6 @@ export function enforcePromptPolicy(
 ): EnforcePromptPolicyResult {
 	const previews = context?.previews;
 	if (!settings.enabled) return rawPromptPolicyResult(messages, shadowReport.turnIndex, previews);
-
 	const sourceMessages = context?.sourceMessages ?? messages;
 	const frozenBelow = Math.min(Math.max(0, Math.floor(context?.frozenBelow ?? 0)), messages.length);
 	const gcReport = context?.gcReport;
@@ -360,7 +359,6 @@ export function enforcePromptPolicy(
 	const transientMessages: AgentMessage[] = [];
 	let getPackedRecord: ReturnType<typeof packedRecordLookup> | undefined;
 	const items: PromptEnforcementItemReport[] = [];
-
 	const queryAware = Boolean(settings.brainRelevance);
 	function preliminarySkip(
 		item: Parameters<typeof skip>[0],
@@ -558,7 +556,6 @@ export function enforcePromptPolicy(
 			});
 			continue;
 		}
-
 		if (decision.selected === "full") {
 			items.push({
 				itemId: planItem.itemId,
@@ -597,7 +594,6 @@ export function enforcePromptPolicy(
 			});
 			continue;
 		}
-
 		const existingDetails =
 			typeof projectedMessage.details === "object" && projectedMessage.details !== null
 				? projectedMessage.details
@@ -665,7 +661,6 @@ export function enforcePromptPolicy(
 			advisory: decision.advisory,
 		});
 	}
-
 	let detailed: PromptEnforcementItemReport[] | undefined;
 	const report: PromptEnforcementReport = {
 		turnIndex: shadowReport.turnIndex,

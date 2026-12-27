@@ -81,7 +81,6 @@ export class WorkerProjectDirectory {
 			(!entry.reference || this.follows(homes, entry.reference.parentSessionId))
 		);
 	}
-
 	private inspectProjectContext(
 		reference: WorkerProjectContextReference,
 		specializationKey: string,
@@ -95,7 +94,6 @@ export class WorkerProjectDirectory {
 			throw new Error("Worker project specialization changed.");
 		return binding;
 	}
-
 	admit(input: {
 		specializationKey: string;
 		owner: SpecialistContextOwner;
@@ -278,26 +276,22 @@ export class WorkerProjectDirectory {
 		});
 		return sessionId;
 	}
-
 	private settleUnboundEntry(allocation: WorkerProjectAllocation, entry: DirectoryEntry, release: () => void): void {
 		if (entry.reference || entry.phase !== "allocating")
 			throw new Error("Bound worker allocation requires reconciliation.");
 		if (entry.preparation === undefined) throw new Error("Worker preparation evidence is missing.");
 		this.recovery.settleUnbound(allocation, entry.preparation, "preparation_failed", release);
 	}
-
 	private settledSetupEntry(entry: DirectoryEntry, enrolled: boolean): DirectoryEntry | undefined {
 		if (!enrolled && entry.phase === "published") throw new Error("Published worker enrollment is missing.");
 		return enrolled ? { ...entry, phase: "published" } : undefined;
 	}
-
 	private updateAllocation(
 		allocation: WorkerProjectAllocation,
 		update: (entry: DirectoryEntry) => DirectoryEntry | undefined,
 	): void {
 		this.withAllocation(allocation, (entry, save) => save(update(entry)));
 	}
-
 	private withAllocation<T>(
 		allocation: WorkerProjectAllocation,
 		operation: (entry: DirectoryEntry, save: (next: DirectoryEntry | undefined) => void) => T,
@@ -321,7 +315,6 @@ export class WorkerProjectDirectory {
 			{ borrowedScope },
 		);
 	}
-
 	private write(file: string, entries: readonly DirectoryEntry[]): void {
 		const content = JSON.stringify({ schemaVersion: 1, entries });
 		if (Buffer.byteLength(content) > MAX_DIRECTORY_BYTES)

@@ -68,7 +68,6 @@ export class WorkerResourceMaterializer {
 	private readonly maxResourceBytes: number;
 	private readonly maxTotalBytes: number;
 	private totalBytes = 0;
-
 	constructor(options: WorkerResourceMaterializerOptions) {
 		this.maxResourceBytes = validLimit(
 			options.maxResourceBytes ?? DEFAULT_WORKER_RESOURCE_MAX_BYTES,
@@ -80,7 +79,6 @@ export class WorkerResourceMaterializer {
 		);
 		this.pointersById = new Map(options.resources.map((pointer) => [pointer.id, structuredClone(pointer)]));
 	}
-
 	materialize(pointerId: string): WorkerResourceMaterialization {
 		const pointer = this.pointersById.get(pointerId);
 		if (!pointer) return { ok: false, code: "unknown_pointer", pointerId };

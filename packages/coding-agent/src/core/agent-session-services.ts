@@ -215,7 +215,7 @@ export async function createAgentSessionServices(
 		applyPendingProviders(
 			extensionsResult.runtime,
 			extensionsResult.extensions.filter((extension) =>
-				isExtensionAllowedAtRuntime(settingsManager, extension, undefined, cwd),
+				isExtensionAllowedAtRuntime(settingsManager, extension, undefined, cwd, agentDir),
 			),
 			(name, config) => {
 				modelRegistry.registerProvider(name, config);

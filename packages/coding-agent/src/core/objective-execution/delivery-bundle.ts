@@ -193,3 +193,49 @@ export function buildDeliveryBundle(input: {
 		...(input.sideEffects !== undefined ? { side_effects: input.sideEffects } : {}),
 	};
 }
+
+export function enrichDeliveryBundle(
+	bundleBase: DeliveryBundle,
+	sideEffects: DeliverySideEffects,
+	completionAdvice: readonly string[] = [],
+	snapshotIdentity?: DeliveryBundle["candidate_snapshot"],
+	steeringCertRefs: readonly string[] = [],
+): DeliveryBundle {
+	const commitDetail = sideEffectSucceeded(sideEffects.commit) ? sideEffects.commit.detail : undefined;
+	const pushDetail = sideEffectSucceeded(sideEffects.push) ? sideEffects.push.detail : undefined;
+	return {
+		...bundleBase,
+		limitations: [...bundleBase.limitations, ...completionAdvice],
+		...(commitDetail
+			? {
+					final_commit: commitDetail.sha,
+					artifacts: [
+						...bundleBase.artifacts,
+						{ path: "git:commit", description: `Commit ${commitDetail.sha}`, hash: commitDetail.sha },
+					],
+				}
+			: {}),
+		...(pushDetail ? { push_refs: [pushDetail.ref] } : {}),
+		side_effects: sideEffects,
+		...(snapshotIdentity ? { candidate_snapshot: snapshotIdentity, diff_digest: snapshotIdentity.digest } : {}),
+		...(steeringCertRefs.length ? { steering_certificate_refs: steeringCertRefs } : {}),
+	};
+}
+
+export function interruptedDeliveryResult(
+	bundle: DeliveryBundle,
+	goalCompletionKey: string | undefined,
+	cycleCount: number,
+) {
+	return {
+		status: "unrecoverable" as const,
+		goalCompletionKey,
+		reasonCodes: ["delivery_interrupted"],
+		cycleCount,
+		deliveryBundle: {
+			...bundle,
+			terminal_status: "unrecoverable" as const,
+			failed_gates: [...(bundle.failed_gates ?? []), "delivery_interrupted"],
+		},
+	};
+}

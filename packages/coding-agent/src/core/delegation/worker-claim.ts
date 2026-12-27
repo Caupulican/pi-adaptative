@@ -724,7 +724,6 @@ export function validateWorkerClaim(args: WorkerClaimReview): GateOutcome {
 function assessClaim(args: WorkerClaimReview, claim: WorkerClaim): GateOutcome {
 	const { request } = args;
 	const baseDir = args.cwd ?? process.cwd();
-
 	if (claim.requestId !== request.id) {
 		return {
 			outcome: "block",
@@ -733,7 +732,6 @@ function assessClaim(args: WorkerClaimReview, claim: WorkerClaim): GateOutcome {
 			message: `Claim requestId '${claim.requestId}' does not match request id '${request.id}'.`,
 		};
 	}
-
 	if (claim.status === "partial") {
 		return {
 			outcome: "ask-user",
@@ -743,7 +741,6 @@ function assessClaim(args: WorkerClaimReview, claim: WorkerClaim): GateOutcome {
 			details: claim.blockers && claim.blockers.length > 0 ? { blockers: [...claim.blockers] } : undefined,
 		};
 	}
-
 	if (claim.status !== "completed") {
 		return {
 			outcome: "block",
@@ -753,7 +750,6 @@ function assessClaim(args: WorkerClaimReview, claim: WorkerClaim): GateOutcome {
 			details: claim.blockers && claim.blockers.length > 0 ? { blockers: [...claim.blockers] } : undefined,
 		};
 	}
-
 	if (!claim.usageReportId) {
 		return {
 			outcome: "block",
@@ -762,7 +758,6 @@ function assessClaim(args: WorkerClaimReview, claim: WorkerClaim): GateOutcome {
 			message: "Completed worker claim is missing usageReportId.",
 		};
 	}
-
 	if (claim.blockers && claim.blockers.length > 0) {
 		return {
 			outcome: "ask-user",
@@ -772,10 +767,8 @@ function assessClaim(args: WorkerClaimReview, claim: WorkerClaim): GateOutcome {
 			details: { blockers: [...claim.blockers] },
 		};
 	}
-
 	const inconclusiveItems = allInconclusiveItems(claim);
 	if (claim.changedFiles.length > 0) return changedFilesGate(claim, request.envelope, baseDir, inconclusiveItems);
-
 	const hasBoundInconclusive = (claim.report?.inconclusiveRequirements?.length ?? 0) > 0;
 	if (hasBoundInconclusive || (inconclusiveItems.length > 0 && !isReadOnlySurveyClaim({ ...args, claim }))) {
 		return inconclusiveReview(inconclusiveItems);
@@ -872,7 +865,6 @@ function changedFilesGate(
 	for (const changedFile of claim.changedFiles) {
 		let isInsideAny = false;
 		let isDenied = false;
-
 		const scopedChangedFile = path.resolve(baseDir, changedFile);
 		for (const root of resolvedAllowed) {
 			const decision = checkPathScope(
@@ -883,7 +875,6 @@ function changedFilesGate(
 				},
 				scopedChangedFile,
 			);
-
 			if (decision.kind === "denied") {
 				isDenied = true;
 				break;
@@ -892,7 +883,6 @@ function changedFilesGate(
 				isInsideAny = true;
 			}
 		}
-
 		if (isDenied) {
 			return {
 				outcome: "block",
@@ -901,7 +891,6 @@ function changedFilesGate(
 				message: `Worker changed file '${changedFile}' which matches a denied path.`,
 			};
 		}
-
 		if (!isInsideAny) {
 			return {
 				outcome: "block",
@@ -911,7 +900,6 @@ function changedFilesGate(
 			};
 		}
 	}
-
 	if (inconclusiveItems.length > 0) return inconclusiveReview(inconclusiveItems);
 	// The host checked the submitted report against its own receipts and recorded changes and accepted it: the
 	// files and checks are verified, so an extra explicit review would only latch the parent.

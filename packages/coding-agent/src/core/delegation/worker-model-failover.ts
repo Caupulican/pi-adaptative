@@ -43,7 +43,6 @@ export interface WorkerModelFailoverPorts {
 
 export class WorkerModelFailover {
 	private readonly ports: WorkerModelFailoverPorts;
-
 	constructor(ports: WorkerModelFailoverPorts) {
 		this.ports = ports;
 	}

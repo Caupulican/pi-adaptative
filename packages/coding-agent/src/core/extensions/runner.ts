@@ -297,6 +297,7 @@ export class ExtensionRunner {
 			setProviderModelScope?: (provider: string, modelIds: Iterable<string> | undefined) => void;
 		},
 	): void {
+		this.runtime.assertResourceMutation = actions.assertResourceMutation ?? (() => {});
 		this.runtime.sendMessage = actions.sendMessage;
 		this.runtime.sendUserMessage = actions.sendUserMessage;
 		this.runtime.appendEntry = actions.appendEntry;
@@ -386,26 +387,23 @@ export class ExtensionRunner {
 		return this.extensions.map((e) => e.path);
 	}
 
+	ownsExtension(ext: Extension): boolean {
+		return this.extensions.some((e) => e === ext || e.disposers === ext.disposers);
+	}
+	private assertExtensionExecutable(ext: Extension): void {
+		this.assertActive();
+		const active = this.ownsExtension(ext) && !isExtensionGenerationInactive(ext);
+		if (!active || !isExtensionOwnerActive(this.runtime, ext.disposers))
+			throw new Error(`Extension generation is no longer active: ${ext.path}`);
+		const denial = this.getLazyExtensionDenial?.(ext);
+		if (denial !== undefined) throw new Error(denial);
+	}
 	private guardLazyTool(ext: Extension, tool: RegisteredTool): RegisteredTool {
 		if (!ext.lazy) return tool;
-		const getDenial = this.getLazyExtensionDenial;
 		const def = tool.definition;
 		const name = def.name;
 		const wasLoaded = Boolean(ext.lazy.loaded);
-		const assertExtensionAdmitted = () => {
-			if (isExtensionGenerationInactive(ext)) {
-				throw new Error(`Lazy extension generation is no longer active: ${ext.path}`);
-			}
-			const denial = getDenial?.(ext);
-			if (denial !== undefined) throw new Error(denial);
-		};
-		const assertExecutable = () => {
-			this.assertActive();
-			if (!this.extensions.includes(ext) || !isExtensionOwnerActive(this.runtime, ext.disposers)) {
-				throw new Error(`Lazy extension generation is no longer active: ${ext.path}`);
-			}
-			assertExtensionAdmitted();
-		};
+		const assertExecutable = () => this.assertExtensionExecutable(ext);
 		return {
 			sourceInfo: tool.sourceInfo,
 			definition: {
@@ -414,7 +412,7 @@ export class ExtensionRunner {
 					assertExecutable();
 					if (ext.lazy && !ext.lazy.loaded) {
 						if (ext.lazy.loading) await ext.lazy.loading;
-						else await ext.lazy.load(assertExtensionAdmitted);
+						else await ext.lazy.load(assertExecutable);
 					}
 					assertExecutable();
 					const active = ext.tools.get(name)?.definition;
@@ -469,7 +467,13 @@ export class ExtensionRunner {
 	}
 	getShortcuts(resolvedKeybindings: KeybindingsConfig): Map<KeyId, ExtensionShortcut> {
 		this.shortcutDiagnostics = [];
-		return resolveExtensionShortcuts(this.extensions, resolvedKeybindings, this.hasUI(), this.shortcutDiagnostics);
+		return resolveExtensionShortcuts(
+			this.extensions,
+			resolvedKeybindings,
+			this.hasUI(),
+			this.shortcutDiagnostics,
+			(e) => this.assertExtensionExecutable(e),
+		);
 	}
 	getShortcutDiagnostics(): ResourceDiagnostic[] {
 		return this.shortcutDiagnostics;
@@ -540,17 +544,17 @@ export class ExtensionRunner {
 		return current;
 	}
 	private resolveRegisteredCommands(): ResolvedCommand[] {
-		const commands: RegisteredCommand[] = [];
+		const commands: Array<{ ext: Extension; command: RegisteredCommand }> = [];
 		const counts = new Map<string, number>();
 		for (const ext of this.extensions) {
 			for (const command of ext.commands.values()) {
-				commands.push(command);
+				commands.push({ ext, command });
 				counts.set(command.name, (counts.get(command.name) ?? 0) + 1);
 			}
 		}
 		const seen = new Map<string, number>();
 		const takenInvocationNames = new Set<string>();
-		return commands.map((command) => {
+		return commands.map(({ ext, command }) => {
 			const occurrence = (seen.get(command.name) ?? 0) + 1;
 			seen.set(command.name, occurrence);
 			let invocationName = (counts.get(command.name) ?? 0) > 1 ? `${command.name}:${occurrence}` : command.name;
@@ -565,6 +569,12 @@ export class ExtensionRunner {
 			return {
 				...command,
 				invocationName,
+				handler: (args, ctx) => {
+					this.assertExtensionExecutable(ext);
+					if (ext.commands.get(command.name) !== command)
+						throw new Error(`Extension command "${command.name}" is no longer registered by ${ext.path}`);
+					return command.handler(args, ctx);
+				},
 			};
 		});
 	}
@@ -922,6 +932,7 @@ export class ExtensionRunner {
 
 	/** Granular load/unload affects only the selected extension. */
 	emitToExtension(extension: Extension, event: RunnerEmitEvent): Promise<void> {
+		if (!this.ownsExtension(extension)) return Promise.resolve();
 		return this.dispatchLifecycle(event, undefined, [extension]);
 	}
 	async emitMessageEnd(event: MessageEndEvent): Promise<AgentMessage | undefined> {

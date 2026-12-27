@@ -46,12 +46,10 @@ export function shouldQueryLongTermMemory(input: LongTermMemoryTriggerInput): Lo
 	const text = input.latestUserText.trim();
 	if (input.budget !== undefined && !input.budget.enabled) return { shouldQuery: false, reason: "budget_disabled" };
 	if (hasSecretLikeMemoryText(text)) return { shouldQuery: false, reason: "secret_like_query" };
-
 	if (EXPLICIT_RECALL_RE.test(text)) return { shouldQuery: true, reason: "explicit_recall" };
 	if (PREFERENCE_RE.test(text)) return { shouldQuery: true, reason: "user_or_project_preference" };
 	if (DURABLE_ID_RE.test(text)) return { shouldQuery: true, reason: "durable_identifier" };
 	if (MISSING_BACKGROUND_RE.test(text)) return { shouldQuery: true, reason: "missing_background" };
-
 	const activeGoal =
 		input.goalState !== undefined && isGoalExecutionActive(input.goalState.status) ? input.goalState : undefined;
 	if (
@@ -61,7 +59,6 @@ export function shouldQueryLongTermMemory(input: LongTermMemoryTriggerInput): Lo
 	) {
 		return { shouldQuery: true, reason: "goal_continuation_missing_context" };
 	}
-
 	if ((activeGoal && input.budget?.compact) || !substantial(text)) {
 		return { shouldQuery: false, reason: "short_or_grounded_turn" };
 	}

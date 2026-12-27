@@ -174,15 +174,30 @@ async function pushCandidate(
 			(frozen.endpoint !== undefined && !endpointMatchesPinned(pushed.endpoint, frozen.endpoint))
 		)
 			return { state: "failed", error: "push_upstream_drift" };
-		const observation = await git.proveDelivery(
-			{ candidateUntrackedPaths: input.candidateUntrackedPaths, push: target },
-			signal,
-		);
 		const receiptTarget =
 			target.endpoint === undefined && pushed.endpoint !== undefined
 				? { ...target, endpoint: pushed.endpoint }
 				: target;
-		return provePushReceipt(receiptTarget, observation);
+		try {
+			const observation = await git.proveDelivery(
+				{ candidateUntrackedPaths: input.candidateUntrackedPaths, push: target },
+				signal,
+			);
+			return provePushReceipt(receiptTarget, observation);
+		} catch (proveError) {
+			return {
+				state: "failed",
+				error: deliveryFailureMessage(proveError),
+				detail: {
+					remote: receiptTarget.remote,
+					ref: receiptTarget.ref,
+					...(receiptTarget.endpoint !== undefined
+						? { endpoint: formatDeliveryReceiptEndpoint(receiptTarget.endpoint) }
+						: {}),
+					observedSha: "",
+				},
+			};
+		}
 	} catch (error) {
 		return gitFailure(error, prior);
 	}
@@ -416,6 +431,21 @@ export function deliveryReceiptFailed(sideEffects: DeliverySideEffects): boolean
 		sideEffects.publish?.state === "failed" ||
 		sideEffects.github_release?.state === "failed" ||
 		(sideEffects.deploy ?? []).some((receipt) => receipt.state === "failed")
+	);
+}
+
+/** True when any delivery effect succeeded/was attempted or recorded a post-dispatch detail. */
+export function deliveryHasRecordedReceipt(sideEffects: DeliverySideEffects): boolean {
+	const has = (receipt: SideEffectReceipt<unknown> | undefined) =>
+		receipt !== undefined && (receipt.state !== "failed" || receipt.detail !== undefined);
+	return (
+		has(sideEffects.commit) ||
+		has(sideEffects.tag) ||
+		has(sideEffects.tag_push) ||
+		has(sideEffects.push) ||
+		has(sideEffects.publish) ||
+		(sideEffects.github_release !== undefined && sideEffects.github_release.state !== "failed") ||
+		(sideEffects.deploy ?? []).some((d) => d.state !== "failed" || Boolean(d.detail?.deploymentId))
 	);
 }
 

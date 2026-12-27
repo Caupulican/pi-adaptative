@@ -108,7 +108,6 @@ export function memoryTextFitsBudget(text: string, budget: MemoryPromptBudget): 
 export function resolveMemoryPromptBudget(input: MemoryPromptBudgetInput): MemoryPromptBudget {
 	const contextWindow = input.contextWindow ?? 0;
 	if (!Number.isFinite(contextWindow) || contextWindow <= 0) return disabled("missing_context_window");
-
 	const compact = contextWindow <= COMPACT_CONTEXT_WINDOW_MAX;
 	const currentPromptTokens = Math.max(0, Math.trunc(input.currentPromptTokens ?? 0));
 	if (!Number.isFinite(currentPromptTokens)) return disabled("invalid_current_prompt_tokens");
@@ -123,7 +122,6 @@ export function resolveMemoryPromptBudget(input: MemoryPromptBudgetInput): Memor
 		remainingTokenAllowance === undefined ? Number.POSITIVE_INFINITY : Math.floor(remainingTokenAllowance),
 	);
 	if (availableTokens <= 0) return disabled("no_context_headroom", compact);
-
 	const configuredMaxResults = Math.max(1, Math.trunc(input.configuredMaxResults ?? DEFAULT_MAX_RESULTS));
 	const ceiling = compact
 		? Math.min(COMPACT_MAX_TOKENS, input.ceilingTokens ?? COMPACT_MAX_TOKENS)

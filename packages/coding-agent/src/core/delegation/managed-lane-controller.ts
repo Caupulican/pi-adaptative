@@ -159,7 +159,6 @@ export class ManagedLaneController {
 	private hydrated = false;
 	/** Last adoption failure per legacy lane, so a retried failure is reported once, not on every read. */
 	private readonly legacyAdoptionFailures = new Map<string, string>();
-
 	constructor(
 		deps: ManagedLaneControllerDeps,
 		lifecycle: WorkerLifecycle,
@@ -224,7 +223,6 @@ export class ManagedLaneController {
 		}
 		return pending;
 	}
-
 	private adoptLegacyLane(legacy: LaneRecord): void {
 		this.lifecycle.prepareManaged({
 			laneId: legacy.laneId,
@@ -251,7 +249,6 @@ export class ManagedLaneController {
 			...(legacy.worktreeLaneKey ? { worktreeLaneKey: legacy.worktreeLaneKey } : {}),
 		});
 	}
-
 	resolve(callerLaneId: string): string | undefined {
 		this.ensureHydrated();
 		const record = this.lifecycle.getManagedRecord(callerLaneId);
@@ -374,7 +371,6 @@ export class ManagedLaneController {
 				runtimeLease?.release();
 			}
 		}
-
 		if (event.phase === "lifecycle") {
 			// "retained" is the state every dispatched lane already starts in, so only a closure carries
 			// new information. Nothing here touches the turn: no claim, no usage, no parent handoff.
@@ -403,7 +399,6 @@ export class ManagedLaneController {
 			}
 			return record;
 		}
-
 		const attempt = this.lifecycle.getManagedAttempt(event.laneId);
 		const handle = this.lifecycle.getManagedHandle(event.laneId);
 		if (!attempt) throw new Error(`Unknown managed worker '${event.laneId}'.`);
@@ -687,17 +682,14 @@ export class ManagedLaneController {
 			});
 		this.worktreeLaneSteps.set(laneId, next);
 	}
-
 	release(): void {
 		for (const laneId of [...this.deregisterByLane.keys()]) this.releaseRegistration(laneId);
 		this.protectedPathWatches.clear();
 	}
-
 	private ensureRegistration(laneId: string): void {
 		if (this.deregisterByLane.has(laneId)) return;
 		this.deregisterByLane.set(laneId, registerInFlightWork(this.deps.getAgentDir(), "lane", `managed:${laneId}`));
 	}
-
 	private releaseRegistration(laneId: string): void {
 		const deregister = this.deregisterByLane.get(laneId);
 		this.deregisterByLane.delete(laneId);
@@ -725,7 +717,6 @@ export class ManagedLaneController {
 			) !== undefined
 		);
 	}
-
 	private compileGrant(
 		target: { objectiveId: string; taskId: string; attemptId: string },
 		laneId: string,

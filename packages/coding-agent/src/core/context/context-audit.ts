@@ -104,7 +104,6 @@ function evaluateRow(
 		if (!primaryRef) primaryRef = transcriptRef;
 		else evidenceRefs.push(transcriptRef);
 	}
-
 	const item: ContextItem = {
 		id: row.itemId,
 		kind: "tool_output",
@@ -288,7 +287,6 @@ export class ContextAuditHistory {
 	private index = emptyIndex();
 	private version: MessageHistoryVersion | undefined;
 	private length = 0;
-
 	capture(
 		messages: readonly AgentMessage[],
 		options: Omit<ContextAuditOptions, "sessionEntryIdForToolCallId">,
@@ -315,7 +313,6 @@ export class ContextAuditHistory {
 		this.index = index;
 		return captureReport(index, messages, snapshotOptions, true, transients);
 	}
-
 	clear(): void {
 		this.index = emptyIndex();
 		this.version = undefined;

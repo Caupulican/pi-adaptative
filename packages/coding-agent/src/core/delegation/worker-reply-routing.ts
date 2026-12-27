@@ -54,11 +54,9 @@ export class WorkerReplyRouting {
 	private readonly port: WorkerReplyRoutingPort;
 	private readonly rootFailures = new Map<string, string>();
 	private readonly workerFailures = new Map<string, string>();
-
 	constructor(port: WorkerReplyRoutingPort) {
 		this.port = port;
 	}
-
 	openWorkerReplyRequests(
 		sourceAgentId: string,
 		authorizeRequest: (request: Pick<WorkerAgentMessage, "senderAgentId" | "threadId">) => void,
@@ -74,7 +72,6 @@ export class WorkerReplyRouting {
 			authorizeRequest,
 		);
 	}
-
 	replyToWorkerAgentMessage(
 		sourceAgentId: string,
 		message: string,
@@ -125,7 +122,6 @@ export class WorkerReplyRouting {
 		}
 		return this.routeWorkerReply(source, mailbox, request, message, activeId);
 	}
-
 	routeWorkerReply(
 		source: AgentBindingContract,
 		sourceMailbox: WorkerAgentMailbox,
@@ -304,7 +300,6 @@ export class WorkerReplyRouting {
 			...(reconciliation.skipReason ? { skipReason: reconciliation.skipReason } : {}),
 		};
 	}
-
 	private routeWorkerReplyToSessionRoot(
 		source: AgentBindingContract,
 		sourceMailbox: WorkerAgentMailbox,
@@ -360,7 +355,6 @@ export class WorkerReplyRouting {
 		this.port.notifyStateChangedBestEffort();
 		return { destination: "session_root", messageId: accepted.messageId };
 	}
-
 	private rollbackReplyReservationAfterTargetRejection(
 		sourceMailbox: WorkerAgentMailbox,
 		requestMessageId: string,
@@ -382,7 +376,6 @@ export class WorkerReplyRouting {
 		}
 		throw targetError;
 	}
-
 	reconcileSessionRootReplies(): void {
 		let replies: SessionRootReply[];
 		try {
@@ -397,7 +390,6 @@ export class WorkerReplyRouting {
 			this.reconcileSessionRootReply(reply);
 		}
 	}
-
 	private reconcileSessionRootReply(reply: SessionRootReply): void {
 		try {
 			const source = this.port.options.getLifecycle().getAgent(reply.sourceAgentId);
@@ -463,7 +455,6 @@ export class WorkerReplyRouting {
 			this.recordReconciliationFailure("root", reply.messageId, error);
 		}
 	}
-
 	private recordReconciliationFailure(destination: "root" | "worker", key: string, error: unknown): void {
 		const failures = destination === "root" ? this.rootFailures : this.workerFailures;
 		const reason = error instanceof Error ? error.message : String(error);
@@ -481,7 +472,6 @@ export class WorkerReplyRouting {
 			// Diagnostic failures never interfere with durable acknowledgements.
 		}
 	}
-
 	private releaseSessionRootSourceReceiptBestEffort(messageId: string): void {
 		try {
 			this.port.sessionRootMailbox.releaseSourceReplayReceipt(messageId);
@@ -490,11 +480,9 @@ export class WorkerReplyRouting {
 			this.recordReconciliationFailure("root", `receipt:${messageId}`, error);
 		}
 	}
-
 	reconcileWorkerReplyOutboxes(agents: readonly AgentBindingContract[]): void {
 		for (const agent of agents) this.reconcileWorkerReplyAcknowledgements(agent);
 	}
-
 	reconcileWorkerReplyOutboxesBestEffort(): void {
 		try {
 			this.reconcileWorkerReplyOutboxes(this.port.replyReconciliationAgents());
@@ -503,7 +491,6 @@ export class WorkerReplyRouting {
 			this.recordReconciliationFailure("worker", "worker-reply-outbox-snapshot", error);
 		}
 	}
-
 	private reconcileWorkerReplyAcknowledgements(source: AgentBindingContract): void {
 		const sourceMailbox = this.port.getMailbox(source.agentId);
 		let acknowledgements: ReturnType<WorkerAgentMailbox["listReplyAcknowledgements"]>;
@@ -573,7 +560,6 @@ export class WorkerReplyRouting {
 		this.port.notifyStateChangedBestEffort();
 		throw cause;
 	}
-
 	reconcileCompletedWorkerReplyAcknowledgement(
 		sourceMailbox: WorkerAgentMailbox,
 		requestMessageId: string,
@@ -584,7 +570,6 @@ export class WorkerReplyRouting {
 		if (!this.port.getMailbox(targetAgentId).hasDeliveredControlReceipt(replyMessageId)) return false;
 		return sourceMailbox.commitReplyAcknowledgement(requestMessageId, replyMessageId);
 	}
-
 	beginWorkerReplyAcknowledgement(
 		target: AgentBindingContract,
 		reply: WorkerAgentMessage,

@@ -44,7 +44,6 @@ export function resolveWorkerContextInheritanceMode(
 	);
 	const workerModel = canonicalIdentity(input.worker.model, MAX_ORCHESTRATION_MODEL_ID_LENGTH, "Worker model");
 	const sameBoundary = parentProvider === workerProvider && parentModel === workerModel;
-
 	if (input.mode === undefined) return { kind: "none" };
 	const mode = parseSanitizedContextForkMode(input.mode);
 	if (!sameBoundary && mode.kind !== "none") {

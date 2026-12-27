@@ -75,11 +75,9 @@ export class SpecialistSettlement {
 	private pending = false;
 	private deferred = false;
 	private readonly sweep: () => void;
-
 	constructor(sweep: () => void) {
 		this.sweep = sweep;
 	}
-
 	signal(): void {
 		if (this.pending) return;
 		this.pending = true;
@@ -92,7 +90,6 @@ export class SpecialistSettlement {
 			this.sweep();
 		});
 	}
-
 	async admit<T>(prepare: () => Promise<T>): Promise<T> {
 		this.admissions++;
 		try {

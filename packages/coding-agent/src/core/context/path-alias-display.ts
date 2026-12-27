@@ -82,12 +82,10 @@ interface DisplaySpan {
 export class StreamingPathAliasDisplay {
 	private entries?: PathAliasTable["entries"];
 	private readonly spans: DisplaySpan[] = [];
-
 	clear(): void {
 		this.entries = undefined;
 		this.spans.length = 0;
 	}
-
 	expand<TMessage extends AgentMessage>(table: PathAliasTable, message: TMessage): TMessage {
 		if (this.entries !== table.entries) {
 			this.clear();

@@ -106,7 +106,6 @@ export function createLocalGraphMemoryProvider(options: { cwd: string; agentDir:
 	if (resolvedPath === undefined) return undefined;
 	const graphPath: string = resolvedPath;
 	let cache: CachedGraph | undefined;
-
 	function items(): MemoryItem[] {
 		let mtimeMs = 0;
 		try {
@@ -119,7 +118,6 @@ export function createLocalGraphMemoryProvider(options: { cwd: string; agentDir:
 		cache = { mtimeMs, items: next };
 		return next;
 	}
-
 	return {
 		id: LOCAL_GRAPH_PROVIDER_ID,
 		label: "Local graph memory",

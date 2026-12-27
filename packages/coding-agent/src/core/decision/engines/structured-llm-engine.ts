@@ -104,12 +104,10 @@ export class StructuredLlmDecisionEngine implements SemanticDecisionEngine {
 	readonly id = "structured-llm";
 	readonly model: string;
 	private readonly runner: LlmCompletionRunner;
-
 	constructor(model: string, runner: LlmCompletionRunner) {
 		this.model = model;
 		this.runner = runner;
 	}
-
 	capabilities(): DecisionEngineCapabilities {
 		return {
 			requestBudget: this.runner.requestBudget === true,
@@ -124,7 +122,6 @@ export class StructuredLlmDecisionEngine implements SemanticDecisionEngine {
 			maxStateTokens: this.runner.maxStateTokens,
 		};
 	}
-
 	async evaluate(program: DecisionProgram, state: unknown, options?: DecisionOptions): Promise<DecisionEvaluation> {
 		if (options?.budget && !this.runner.requestBudget)
 			throw new RequestSpendRefusal("The selected semantic runner cannot enforce a request budget.");

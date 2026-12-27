@@ -108,7 +108,6 @@ export function parseBotRecord(value: unknown): PersistentBotRecord | undefined 
 	) {
 		return undefined;
 	}
-
 	const parsedRecentOutcomeKeys = Array.isArray(recentOutcomeKeys)
 		? Array.from(
 				new Set(
@@ -118,7 +117,6 @@ export function parseBotRecord(value: unknown): PersistentBotRecord | undefined 
 				),
 			).slice(-MAX_RECENT_OUTCOME_KEYS)
 		: [];
-
 	return {
 		agentId,
 		displayName,
@@ -180,7 +178,6 @@ export function parseTeamRecord(value: unknown): PersistentTeamRecord | undefine
 		acknowledgedMessageIds,
 		memoryFilePath,
 	} = value;
-
 	if (
 		typeof teamId !== "string" ||
 		!BOT_OR_TEAM_ID_REGEX.test(teamId) ||
@@ -192,7 +189,6 @@ export function parseTeamRecord(value: unknown): PersistentTeamRecord | undefine
 	) {
 		return undefined;
 	}
-
 	const receipt = parseCreationReceipt(value.creationReceipt);
 	const validMembers: string[] = [];
 	for (const id of memberAgentIds) {
@@ -201,7 +197,6 @@ export function parseTeamRecord(value: unknown): PersistentTeamRecord | undefine
 		}
 	}
 	if (!validTeamCoordinator(coordinatorAgentId, validMembers)) return undefined;
-
 	return {
 		teamId,
 		...(receipt ? { creationReceipt: receipt } : {}),
@@ -265,7 +260,6 @@ export function parseTeamMessage(value: unknown): PersistentTeamMessage | undefi
 			Buffer.from(roomContext, "utf8").toString("utf8") !== roomContext)
 	)
 		throw new Error("Stored group room context is invalid; refusing to discard replay evidence.");
-
 	if (
 		typeof messageId !== "string" ||
 		typeof teamId !== "string" ||
@@ -279,7 +273,6 @@ export function parseTeamMessage(value: unknown): PersistentTeamMessage | undefi
 	) {
 		return undefined;
 	}
-
 	let parsedSender: PersistentTeamMessage["sender"] | undefined;
 	if (sender.kind === "operator") {
 		parsedSender = { kind: "operator" };
@@ -291,14 +284,12 @@ export function parseTeamMessage(value: unknown): PersistentTeamMessage | undefi
 	if (!parsedSender) {
 		return undefined;
 	}
-
 	const validTargets: string[] = [];
 	for (const t of targetAgentIds) {
 		if (typeof t === "string") {
 			validTargets.push(t);
 		}
 	}
-
 	const validDeliveries: PersistentTeamMemberDelivery[] = [];
 	for (const d of deliveries) {
 		if (isRecordObject(d) && typeof d.agentId === "string" && isDeliveryOutcome(d.outcome)) {
@@ -310,7 +301,6 @@ export function parseTeamMessage(value: unknown): PersistentTeamMessage | undefi
 			});
 		}
 	}
-
 	return {
 		messageId,
 		teamId,

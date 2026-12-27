@@ -67,11 +67,13 @@ import {
 	type DeliveryBundle,
 	type DeliverySideEffects,
 	type DeliveryTerminalStatus,
-	sideEffectSucceeded,
+	enrichDeliveryBundle,
+	interruptedDeliveryResult,
 } from "./delivery-bundle.ts";
 import {
 	type DeliveryReleaseExecutor,
 	deliveryCandidateIdentityLost,
+	deliveryHasRecordedReceipt,
 	executeDelivery,
 } from "./delivery-coordinator.ts";
 import type { ApprovedCandidateTree, DeliveryGitExecutor } from "./delivery-proof.ts";
@@ -318,6 +320,7 @@ export class ObjectiveExecutionController {
 	private readonly routeAcknowledgments = new WeakMap<ObjectiveRoute, RouteAcknowledgment>();
 	private readonly routeWaitAttempts = new WeakMap<ObjectiveRoute, readonly AttemptRuntimeState[]>();
 	private readonly completedVerificationRecoveries = new Map<string, string>();
+	private readonly deliveryRecoveryReceipts = new Map<string, DeliverySideEffects>();
 	private readonly pendingResponsibilityChecks = new Map<string, PendingResponsibilityCheck>();
 	private responsibilityStoreUnreadable = false;
 	private cycleCounter = 0;
@@ -359,6 +362,9 @@ export class ObjectiveExecutionController {
 	private ownerBlockerSink?: (blocker: string | undefined) => void;
 	getLastRoute(): ObjectiveRoute | undefined {
 		return this._lastRoute;
+	}
+	getDeliveryRecoveryReceipt(objectiveId: string): DeliverySideEffects | undefined {
+		return this.deliveryRecoveryReceipts.get(objectiveId);
 	}
 	/** Explicit owner resumption grants another recovery attempt without resolving its findings. */
 	resetVerificationRecovery(objectiveId: string): void {
@@ -1539,38 +1545,28 @@ export class ObjectiveExecutionController {
 							worktreeClean,
 							expectedArtifactDigest: packageArtifact?.integrity,
 						});
-						this.assertExecutionCurrent(objectiveId, signal);
+						const hasReceipt = deliveryHasRecordedReceipt(sideEffects);
+						if (hasReceipt) this.deliveryRecoveryReceipts.set(objectiveId, sideEffects);
+						let interrupted = false;
+						try {
+							this.assertExecutionCurrent(objectiveId, signal);
+						} catch (error) {
+							if (!hasReceipt) throw error;
+							interrupted = true;
+						}
 						const directive = this.deps.systemOne?.peekControlDirective?.();
 						const pendingVerification = isSameLaneVerificationDirective(directive)
 							? directive?.reasonCodes
 							: undefined;
-						if (!pendingVerification && deliveryCandidateIdentityLost(sideEffects)) continue;
-						const bundleBase = evalResult.deliveryBundle;
-						const commitDetail = sideEffectSucceeded(sideEffects.commit) ? sideEffects.commit.detail : undefined;
-						const pushDetail = sideEffectSucceeded(sideEffects.push) ? sideEffects.push.detail : undefined;
-						const enrichedBundle: DeliveryBundle = {
-							...bundleBase,
-							limitations: [...bundleBase.limitations, ...completionAdvice],
-							...(commitDetail
-								? {
-										final_commit: commitDetail.sha,
-										artifacts: [
-											...bundleBase.artifacts,
-											{
-												path: "git:commit",
-												description: `Commit ${commitDetail.sha}`,
-												hash: commitDetail.sha,
-											},
-										],
-									}
-								: {}),
-							...(pushDetail ? { push_refs: [pushDetail.ref] } : {}),
-							side_effects: sideEffects,
-							...(snapshotIdentity
-								? { candidate_snapshot: snapshotIdentity, diff_digest: snapshotIdentity.digest }
-								: {}),
-							...(steeringCertRefs.length ? { steering_certificate_refs: steeringCertRefs } : {}),
-						};
+						if (!interrupted && !pendingVerification && deliveryCandidateIdentityLost(sideEffects)) continue;
+						const enrichedBundle = enrichDeliveryBundle(
+							evalResult.deliveryBundle,
+							sideEffects,
+							completionAdvice,
+							snapshotIdentity,
+							steeringCertRefs,
+						);
+						if (interrupted) return interruptedDeliveryResult(enrichedBundle, admission?.key, this.cycleCounter);
 						const terminal = this.deps.systemOne;
 						const finished = await finalizeDelivery({
 							...correctionScope,

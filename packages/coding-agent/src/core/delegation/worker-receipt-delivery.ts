@@ -42,7 +42,6 @@ export class WorkerReceiptDelivery {
 	private readonly loop: ReceiptDeliveryLoop;
 	private readonly reported = new Set<string>();
 	private readonly parentLedger = new WorkerReceiptParentLedger();
-
 	constructor(deps: WorkerReceiptDeliveryDeps) {
 		this.deps = deps;
 		this.loop = new ReceiptDeliveryLoop({
@@ -66,11 +65,9 @@ export class WorkerReceiptDelivery {
 			failureMessage: "Worker receipt recovery remains pending",
 		});
 	}
-
 	signal(): void {
 		this.loop.signal();
 	}
-
 	private flush(): void {
 		if (!this.loop.active) return;
 		const attemptIds = Object.keys(this.deps.runtime.getSnapshot().attempts);
@@ -105,7 +102,6 @@ export class WorkerReceiptDelivery {
 			}
 		}
 	}
-
 	dispose(): void {
 		this.loop.dispose();
 	}

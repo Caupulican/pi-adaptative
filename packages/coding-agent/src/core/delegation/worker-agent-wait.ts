@@ -60,11 +60,9 @@ interface WorkerAgentWaitPort {
 /** Settles one wait over durable agent projections; the coordinator owns the state it reads and the admission around it. */
 export class WorkerAgentWaiter {
 	private readonly port: WorkerAgentWaitPort;
-
 	constructor(port: WorkerAgentWaitPort) {
 		this.port = port;
 	}
-
 	waitForAgents(
 		canonicalAgentIds: string[],
 		mode: WorkerAgentWaitMode,

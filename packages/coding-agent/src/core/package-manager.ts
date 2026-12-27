@@ -127,7 +127,11 @@ export interface ConfiguredPackage {
 export interface PackageManager {
 	resolve(
 		onMissing?: (source: string) => Promise<MissingSourceAction>,
-		options?: { additionalDiscoveredProfiles?: Record<string, ResourceProfileSettings> },
+		options?: {
+			additionalDiscoveredProfiles?: Record<string, ResourceProfileSettings>;
+			getExtensionAdmissionDenial?: (path: string, scope?: PathMetadata["scope"]) => string | undefined;
+			skipEmbeddedProfileSync?: boolean;
+		},
 	): Promise<ResolvedPaths>;
 	install(source: string, options?: { local?: boolean }): Promise<void>;
 	installAndPersist(source: string, options?: { local?: boolean }): Promise<void>;
@@ -432,6 +436,7 @@ export class DefaultPackageManager implements PackageManager {
 		options?: {
 			additionalDiscoveredProfiles?: Record<string, ResourceProfileSettings>;
 			getExtensionAdmissionDenial?: (path: string, scope?: PathMetadata["scope"]) => string | undefined;
+			skipEmbeddedProfileSync?: boolean;
 		},
 	): Promise<ResolvedPaths> {
 		const accumulator = this.createAccumulator();
@@ -481,11 +486,13 @@ export class DefaultPackageManager implements PackageManager {
 			);
 		}
 		this.addAutoDiscoveredResources(accumulator, globalSettings, projectSettings, globalBaseDir, projectBaseDir);
-		this.collectEmbeddedResourceProfiles(
-			accumulator,
-			options?.additionalDiscoveredProfiles,
-			options?.getExtensionAdmissionDenial,
-		);
+		if (!options?.skipEmbeddedProfileSync) {
+			this.collectEmbeddedResourceProfiles(
+				accumulator,
+				options?.additionalDiscoveredProfiles,
+				options?.getExtensionAdmissionDenial,
+			);
+		}
 		this.applyResourceProfileFilters(accumulator);
 		return this.toResolvedPaths(accumulator);
 	}
@@ -1501,10 +1508,12 @@ export class DefaultPackageManager implements PackageManager {
 		if (!resourceProfileAllowsPath(filter, resourcePath, baseDirs)) return false;
 		const resolvedPath = resolve(resourcePath);
 		const canonicalPath = canonicalizePath(resolvedPath);
-		if (canonicalPath !== resolvedPath && filter.block.length > 0) {
-			if (
-				matchesResourceProfilePattern(canonicalPath, filter.block, this.getResourceBaseDirs(canonicalPath, entry))
-			) {
+		if (canonicalPath !== resolvedPath) {
+			const canonicalBases = this.getResourceBaseDirs(canonicalPath, entry);
+			if (filter.block.length > 0 && matchesResourceProfilePattern(canonicalPath, filter.block, canonicalBases)) {
+				return false;
+			}
+			if (this.settingsManager.isResourceExplicitlyDisabled(resourceType, canonicalPath, canonicalBases, options)) {
 				return false;
 			}
 		}

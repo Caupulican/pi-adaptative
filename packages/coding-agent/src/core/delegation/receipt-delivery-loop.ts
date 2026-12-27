@@ -19,7 +19,6 @@ export class ReceiptDeliveryLoop {
 	private scheduled = false;
 	private flushing = false;
 	private readonly retry: DeliveryRetry;
-
 	constructor(deps: ReceiptDeliveryLoopDeps) {
 		this.deps = deps;
 		this.retry = new DeliveryRetry({
@@ -31,16 +30,13 @@ export class ReceiptDeliveryLoop {
 		this.unsubscribe = deps.subscribe(() => this.signal());
 		this.signal();
 	}
-
 	get active(): boolean {
 		return !this.disposed && !this.deps.isDisposed();
 	}
-
 	signal(): void {
 		this.retry.reset();
 		this.schedule();
 	}
-
 	private schedule(): void {
 		if (!this.active || this.scheduled) return;
 		this.scheduled = true;
@@ -62,7 +58,6 @@ export class ReceiptDeliveryLoop {
 	retryFailure(): void {
 		if (this.active && !this.scheduled) this.retry.schedule();
 	}
-
 	warn(message: string): void {
 		try {
 			this.deps.warn(message);
@@ -70,7 +65,6 @@ export class ReceiptDeliveryLoop {
 			/* Diagnostics cannot consume a receipt obligation. */
 		}
 	}
-
 	dispose(): void {
 		if (this.disposed) return;
 		this.disposed = true;

@@ -1335,6 +1335,8 @@ export interface ExtensionRuntimeState {
 	loadingGenerationOwners?: Set<object>;
 	/** Throws when this extension instance is stale after runtime replacement. */
 	assertActive: () => void;
+	/** Throws when resource mutation is disallowed (e.g. stale runner or competing writer). */
+	assertResourceMutation?: () => void;
 	/** Marks this extension instance as stale after runtime replacement or reload. */
 	invalidate: (message?: string) => void;
 	/** Register or unregister a provider. Before bindCore(): queues registrations / removes from queue. After bindCore(): calls ModelRegistry directly for immediate effect. */
@@ -1355,6 +1357,7 @@ export interface ExtensionRuntimeState {
 }
 /** Action implementations for pi.* API methods. Provided to runner.initialize(), copied into the shared runtime. */
 export interface ExtensionActions {
+	assertResourceMutation?: () => void;
 	queueSessionMutation(commit: () => void): Promise<void>;
 	sendMessage: SendMessageHandler;
 	sendUserMessage: SendUserMessageHandler;

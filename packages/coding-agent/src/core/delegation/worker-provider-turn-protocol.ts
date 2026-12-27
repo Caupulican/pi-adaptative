@@ -105,7 +105,6 @@ export class WorkerProviderTurnProtocol {
 	private requestClosed = true;
 	private successfulPreflights = 0;
 	private consumedPreflights = 0;
-
 	constructor(options: {
 		/** `request`: the provider request about to be sent, offered to a budget that prices it. */
 		acquireReservation(request?: RequestPreflightContext): Promise<ProviderBudgetReservation>;
@@ -124,7 +123,6 @@ export class WorkerProviderTurnProtocol {
 		this.signal = options.signal;
 		this.onFailure = options.onFailure;
 	}
-
 	async requestPreflight(request?: RequestPreflightContext): Promise<RequestPreflightResult> {
 		if (this.closed || this.inFlight || (this.held && !this.heldConsumed)) {
 			const error = new WorkerCompletionProtocolError(
@@ -188,7 +186,6 @@ export class WorkerProviderTurnProtocol {
 		this.settleRequest();
 		this.releaseHeldReservation();
 	}
-
 	accountAssistantUsage(usage: Usage, settled = true): void {
 		this.assertOutstandingReservation();
 		if (this.assistantUsageAccounted) {
@@ -202,7 +199,6 @@ export class WorkerProviderTurnProtocol {
 		if (settled && this.hasFinalPricedUsage(usage, this.heldUnpriced, this.heldMayCost)) this.settleRequest();
 		this.assistantUsageAccounted = true;
 	}
-
 	accountAssistantMessage(message: { usage: Usage; stopReason: string }): void {
 		this.accountAssistantUsage(message.usage, settledResponse(message.stopReason));
 	}
@@ -216,7 +212,6 @@ export class WorkerProviderTurnProtocol {
 		if (settled && this.hasFinalPricedUsage(usage, this.lateUnpriced, this.lateMayCost)) this.settleRequest();
 		this.lateAssistantPending = false;
 	}
-
 	accountLateAssistantMessage(message: { usage: Usage; stopReason: string }): void {
 		this.accountLateAssistantUsage(message.usage, settledResponse(message.stopReason));
 	}
@@ -231,7 +226,6 @@ export class WorkerProviderTurnProtocol {
 	consumeTerminalAssistantAndHold(): void {
 		this.consumeAccountedAssistant();
 	}
-
 	assertEverySuccessfulPreflightConsumed(): void {
 		if (
 			!this.inFlight &&
@@ -246,7 +240,6 @@ export class WorkerProviderTurnProtocol {
 			),
 		);
 	}
-
 	assertProviderOutputPreflight(kind: "completion" | "compaction" = "completion"): void {
 		if (this.successfulPreflights > 0) return;
 		this.fail(
@@ -257,11 +250,9 @@ export class WorkerProviderTurnProtocol {
 			),
 		);
 	}
-
 	hasSuccessfulPreflight(): boolean {
 		return this.successfulPreflights > 0;
 	}
-
 	hasOutstandingAssistantReservation(): boolean {
 		return this.held !== undefined && !this.heldConsumed;
 	}
@@ -270,7 +261,6 @@ export class WorkerProviderTurnProtocol {
 	accountUnverifiedResultUsageDelta(reported: Usage): boolean {
 		return this.chargeCumulativeUsage(reported, this.successfulPreflights === 0 || this.meteredPreflights > 0);
 	}
-
 	close(): void {
 		if (!this.closed) {
 			this.lateAssistantPending = this.hasOutstandingAssistantReservation() && !this.assistantUsageAccounted;
@@ -282,7 +272,6 @@ export class WorkerProviderTurnProtocol {
 		}
 		this.releaseHeldReservation();
 	}
-
 	private recordAssistantReceipt(usage: Usage, metered: boolean): void {
 		try {
 			usageDeltaFromProviderUsage(usage);
@@ -295,13 +284,11 @@ export class WorkerProviderTurnProtocol {
 		this.chargeCumulativeUsage(cumulative, metered);
 		addUsage(this.callbackAccountedUsage, usage);
 	}
-
 	private settleRequest(): void {
 		if (this.requestClosed) return;
 		this.requestClosed = true;
 		this.closeRequest();
 	}
-
 	private hasFinalPricedUsage(usage: Usage, unpriced: boolean, mayCost: boolean): boolean {
 		return (
 			!unpriced && hasUsage(positiveUsageDelta(usage, createEmptyUsage())) && !(mayCost && usage.cost.total === 0)
@@ -335,7 +322,6 @@ export class WorkerProviderTurnProtocol {
 			throw error;
 		}
 	}
-
 	private consumeAccountedAssistant(): void {
 		this.assertOutstandingReservation();
 		if (!this.assistantUsageAccounted) {
@@ -348,7 +334,6 @@ export class WorkerProviderTurnProtocol {
 		this.consumedPreflights += 1;
 		this.heldConsumed = true;
 	}
-
 	private assertOutstandingReservation(): void {
 		if (this.held && !this.heldConsumed) return;
 		this.fail(
@@ -357,7 +342,6 @@ export class WorkerProviderTurnProtocol {
 			),
 		);
 	}
-
 	private releaseHeldReservation(): void {
 		const held = this.held;
 		this.held = undefined;
@@ -365,7 +349,6 @@ export class WorkerProviderTurnProtocol {
 		this.assistantUsageAccounted = false;
 		held?.release();
 	}
-
 	private fail(error: WorkerCompletionProtocolError): never {
 		this.onFailure(error);
 		throw error;

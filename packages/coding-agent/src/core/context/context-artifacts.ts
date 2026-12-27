@@ -433,11 +433,9 @@ export function createFileArtifactStore(options: FileArtifactStoreOptions): Arti
 		},
 		addReference: (id, holderId) => updateReference(id, holderId, "add"),
 		removeReference: (id, holderId) => updateReference(id, holderId, "remove"),
-
 		referenceCount(id: string): number {
 			return withReferences(id, () => referenceMarkerCount(baseDir, id)) ?? 0;
 		},
-
 		cleanup(): string[] {
 			const deleted: string[] = [];
 			if (!ensureExistingBaseDir()) return deleted;

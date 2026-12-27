@@ -107,10 +107,8 @@ export function parseArgs(args: string[]): Args {
 		unknownFlags: new Map(),
 		diagnostics: [],
 	};
-
 	for (let i = 0; i < args.length; i++) {
 		const arg = args[i];
-
 		if (arg === "--") {
 			for (let j = i + 1; j < args.length; j++) {
 				const restArg = args[j];
@@ -298,7 +296,6 @@ export function parseArgs(args: string[]): Args {
 			result.messages.push(arg);
 		}
 	}
-
 	return result;
 }
 

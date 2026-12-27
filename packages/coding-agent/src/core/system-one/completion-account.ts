@@ -463,29 +463,6 @@ function boundedOccurrences(text: string, token: string): BoundedSpan[] {
 	return spans;
 }
 
-function findExtEndBeforeSuppressionVerb(target: string, cursor: number, maxTokens: number): number | undefined {
-	let pos = cursor;
-	let extEnd: number | undefined;
-	for (let k = 0; k < maxTokens; k++) {
-		const wsMatch = HORIZONTAL_WS.exec(target.slice(pos));
-		if (!wsMatch) return undefined;
-		const tokStart = pos + wsMatch[0].length;
-		const tokMatch = UNQUOTED_PATH_TOKEN.exec(target.slice(tokStart));
-		if (!tokMatch) return undefined;
-		const raw = tokMatch[0];
-		if (raw.startsWith("./") || raw.startsWith("../")) return undefined;
-		const trimmed = raw.replace(TRAILING_SENTENCE_PUNCT, "");
-		if (!trimmed) return undefined;
-		const lower = trimmed.toLowerCase();
-		if (extEnd !== undefined) return SUPPRESSION_VERBS.has(lower) ? extEnd : undefined;
-		if (CLAUSE_PREDICATE_VERBS.has(lower)) return undefined;
-		if (trimmed.length < raw.length) return undefined;
-		if (HAS_FILE_EXTENSION.test(trimmed)) extEnd = tokStart + trimmed.length;
-		pos = tokStart + raw.length;
-	}
-	return undefined;
-}
-
 /** Resolve all bounded path mentions in `claim` once, letting the longest matching span consume its interval. */
 export function resolveClaimedPaths(claim: string, allPaths: readonly string[]): Set<string> {
 	const target = process.platform === "win32" ? claim.replaceAll("\\", "/") : claim;
@@ -508,6 +485,35 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 			else if (existing !== normalized) suffixOwners.set(suffix, null);
 		}
 	}
+	const findExtEndBeforeSuppressionVerb = (start: number, cursor: number, maxTokens: number): number | undefined => {
+		let pos = cursor;
+		let matchedEnd: number | undefined;
+		let prevKnownEnd: number | undefined;
+		for (let k = 0; k < maxTokens; k++) {
+			const wsMatch = HORIZONTAL_WS.exec(target.slice(pos));
+			if (!wsMatch) return undefined;
+			const tokStart = pos + wsMatch[0].length;
+			const tokMatch = UNQUOTED_PATH_TOKEN.exec(target.slice(tokStart));
+			if (!tokMatch) return undefined;
+			const raw = tokMatch[0];
+			if (raw.startsWith("./") || raw.startsWith("../")) return undefined;
+			const trimmed = raw.replace(TRAILING_SENTENCE_PUNCT, "");
+			if (!trimmed) return undefined;
+			const lower = trimmed.toLowerCase();
+			if (matchedEnd !== undefined) return SUPPRESSION_VERBS.has(lower) ? matchedEnd : undefined;
+			if (SUPPRESSION_VERBS.has(lower) && prevKnownEnd !== undefined) return prevKnownEnd;
+			if (CLAUSE_PREDICATE_VERBS.has(lower)) return undefined;
+			if (trimmed.length < raw.length) return undefined;
+			const tokEnd = tokStart + trimmed.length;
+			if (HAS_FILE_EXTENSION.test(trimmed)) matchedEnd = tokEnd;
+			prevKnownEnd =
+				suffixOwners.has(trimmed) || normalizeRelativeMention(target.slice(start, tokEnd), byNormalized) !== null
+					? tokEnd
+					: undefined;
+			pos = tokStart + raw.length;
+		}
+		return undefined;
+	};
 	const candidates: Array<{ start: number; end: number; normalized: string | null }> = [];
 	const quotedSpans: Array<{ start: number; end: number }> = [];
 	for (const match of target.matchAll(QUOTED_RELATIVE_PATH)) {
@@ -571,7 +577,7 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 									(lastTok.length > 0 && suffixOwners.has(lastTok));
 								const lookaheadEnd = knownPrefix
 									? undefined
-									: findExtEndBeforeSuppressionVerb(target, nextStart + nextRaw.length, 6 - count);
+									: findExtEndBeforeSuppressionVerb(start, nextStart + nextRaw.length, 6 - count);
 								if (lookaheadEnd !== undefined) end = lookaheadEnd;
 								break;
 							}

@@ -48,6 +48,7 @@ export interface ProfileFilterControllerDeps {
 	getResourceLoader(): ResourceLoader;
 	getModelRegistry(): ModelRegistry;
 	getCwd(): string;
+	getAgentDir?(): string;
 	getAgent(): Agent;
 	/** The session moves to a model through the one model-apply path (`ModelSelectionController.applyModel`). */
 	applyModel(model: Model<Api>): void;
@@ -75,6 +76,9 @@ export interface ProfileFilterReloadSnapshot {
 }
 
 function createFilteredMapView<V>(source: Map<string, V>, allow: (key: string) => boolean): Map<string, V> {
+	const readOnly = (): never => {
+		throw new TypeError("Filtered extension registry view is read-only.");
+	};
 	const allowedEntries = (): Array<[string, V]> => {
 		const out: Array<[string, V]> = [];
 		for (const [k, v] of source.entries()) {
@@ -82,32 +86,44 @@ function createFilteredMapView<V>(source: Map<string, V>, allow: (key: string) =
 		}
 		return out;
 	};
-	const view: Map<string, V> = new Proxy(source, {
-		get(target, prop) {
-			if (prop === "size") return allowedEntries().length;
-			if (prop === "has") return (key: string) => allow(key) && target.has(key);
-			if (prop === "get") return (key: string) => (allow(key) ? target.get(key) : undefined);
-			if (prop === "keys")
-				return () =>
-					allowedEntries()
-						.map(([k]) => k)
-						.values();
-			if (prop === "values")
-				return () =>
-					allowedEntries()
-						.map(([, v]) => v)
-						.values();
-			if (prop === "entries" || prop === Symbol.iterator) return () => allowedEntries().values();
-			if (prop === "forEach") {
-				return (cb: (value: V, key: string, map: Map<string, V>) => void, thisArg?: unknown) => {
-					for (const [k, v] of allowedEntries()) cb.call(thisArg, v, k, view);
-				};
-			}
-			const value = Reflect.get(target, prop, target);
-			return typeof value === "function" ? value.bind(target) : value;
+	const view = {
+		get size() {
+			return allowedEntries().length;
 		},
-	});
-	return view;
+		has(key: string) {
+			return allow(key) && source.has(key);
+		},
+		get(key: string) {
+			return allow(key) ? source.get(key) : undefined;
+		},
+		keys() {
+			return allowedEntries()
+				.map(([k]) => k)
+				.values();
+		},
+		values() {
+			return allowedEntries()
+				.map(([, v]) => v)
+				.values();
+		},
+		entries() {
+			return allowedEntries().values();
+		},
+		forEach(cb: (value: V, key: string, map: Map<string, V>) => void, thisArg?: unknown) {
+			for (const [k, v] of allowedEntries()) cb.call(thisArg, v, k, view);
+		},
+		set: readOnly,
+		delete: readOnly,
+		clear: readOnly,
+		valueOf() {
+			return view;
+		},
+		[Symbol.iterator]() {
+			return allowedEntries().values();
+		},
+		[Symbol.toStringTag]: "Map",
+	} as unknown as Map<string, V>;
+	return Object.freeze(view);
 }
 
 export class ProfileFilterController {
@@ -236,19 +252,36 @@ export class ProfileFilterController {
 		baseDir: string | readonly string[] = "",
 		scope?: PathMetadata["scope"],
 	): boolean {
+		const agentDir = this.deps.getAgentDir?.();
 		const effectiveBases =
 			typeof baseDir === "string"
 				? resolveResourceProfileBaseDirs(extensionPath, {
 						scope,
 						baseDir: baseDir || undefined,
 						cwd: this.deps.getCwd(),
+						agentDir,
 					})
 				: baseDir;
-		return isExtensionPathAllowedForImport(this.deps.getSettingsManager(), extensionPath, authority, effectiveBases);
+		return isExtensionPathAllowedForImport(
+			this.deps.getSettingsManager(),
+			extensionPath,
+			authority,
+			effectiveBases,
+			undefined,
+			{ scope, cwd: this.deps.getCwd(), agentDir },
+		);
 	}
 
 	getRuntimeExtensionDenial(ext: Extension, explicitLivePaths?: ReadonlySet<string>): string | undefined {
-		if (!isExtensionAllowedAtRuntime(this.deps.getSettingsManager(), ext, explicitLivePaths, this.deps.getCwd())) {
+		if (
+			!isExtensionAllowedAtRuntime(
+				this.deps.getSettingsManager(),
+				ext,
+				explicitLivePaths,
+				this.deps.getCwd(),
+				this.deps.getAgentDir?.(),
+			)
+		) {
 			return `Extension is not allowed by the active resource profile: ${ext.path}`;
 		}
 		return undefined;
@@ -257,6 +290,7 @@ export class ProfileFilterController {
 	filterExtensionsForRuntime(extensions: Extension[], explicitLiveExtensionPaths?: ReadonlySet<string>): Extension[] {
 		const settingsManager = this.deps.getSettingsManager();
 		const cwd = this.deps.getCwd();
+		const agentDir = this.deps.getAgentDir?.();
 		const allowName = (name: string) => this.isToolOrCommandAllowedByProfile(name);
 		this._inertExtensionWarnings = [];
 		this._profileDeniedExtensionCount = 0;
@@ -271,7 +305,7 @@ export class ProfileFilterController {
 			// only runtime authorities. Discovery alone must never promote an extension into executable code.
 			// This baseline is not a profile denial, so it is not counted as withheld.
 			const allowedExtensions = extensions.filter((extension) =>
-				isExtensionAllowedAtRuntime(settingsManager, extension, explicitLiveExtensionPaths, cwd),
+				isExtensionAllowedAtRuntime(settingsManager, extension, explicitLiveExtensionPaths, cwd, agentDir),
 			);
 			if (this.getToolProfileFilters().length === 0) return allowedExtensions;
 			return allowedExtensions.map((extension) => ({
@@ -282,7 +316,7 @@ export class ProfileFilterController {
 		}
 		const hasToolOrCommandGate = this._hasToolOrCommandProfileGate();
 		const allowedExtensions = extensions.filter((extension) =>
-			isExtensionAllowedAtRuntime(settingsManager, extension, explicitLiveExtensionPaths, cwd),
+			isExtensionAllowedAtRuntime(settingsManager, extension, explicitLiveExtensionPaths, cwd, agentDir),
 		);
 		this._profileDeniedExtensionCount = extensions.length - allowedExtensions.length;
 		return allowedExtensions.map((extension) => {

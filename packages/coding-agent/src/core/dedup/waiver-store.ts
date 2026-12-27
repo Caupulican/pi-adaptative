@@ -8,7 +8,6 @@ import type { IntentionalDuplicationWaiver, ResponsibilityStatement } from "./ty
 
 export class WaiverStore {
 	private readonly waivers = new Map<string, IntentionalDuplicationWaiver>();
-
 	registerWaiver(waiver: IntentionalDuplicationWaiver): void {
 		// S1A-217: Explicit waiver required from user_objective or owner_policy; implicit waiver forbidden
 		if (!waiver.source || (waiver.source !== "user_objective" && waiver.source !== "owner_policy")) {
@@ -18,7 +17,6 @@ export class WaiverStore {
 		}
 		this.waivers.set(waiver.waiver_id, waiver);
 	}
-
 	getWaiver(waiverId: string): IntentionalDuplicationWaiver | undefined {
 		return this.waivers.get(waiverId);
 	}
@@ -39,7 +37,6 @@ export class WaiverStore {
 				waiver.responsibility_scope === "*" ||
 				statement.statement.toLowerCase().includes(waiver.responsibility_scope.toLowerCase()) ||
 				waiver.responsibility_scope.toLowerCase().includes(statement.statement.toLowerCase());
-
 			if (!scopeMatches) continue;
 
 			// Location matching if restricted
@@ -47,13 +44,10 @@ export class WaiverStore {
 				const locMatches = waiver.allowed_locations.some((loc) => location.includes(loc) || loc.includes(location));
 				if (!locMatches) continue;
 			}
-
 			return waiver;
 		}
-
 		return undefined;
 	}
-
 	clear(): void {
 		this.waivers.clear();
 	}

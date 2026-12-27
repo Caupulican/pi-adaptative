@@ -5,7 +5,7 @@
 import type { KeyId } from "@caupulican/pi-tui";
 import type { ResourceDiagnostic } from "../../kernel/diagnostics.ts";
 import type { KeybindingsConfig } from "../util/keybindings.ts";
-import type { Extension, ExtensionShortcut } from "./types.ts";
+import type { Extension, ExtensionContext, ExtensionShortcut } from "./types.ts";
 
 // Extension shortcuts compete with canonical keybinding ids from keybindings.json.
 // Only editor-global shortcuts are reserved here. Picker-specific bindings are not.
@@ -63,6 +63,7 @@ export function resolveExtensionShortcuts(
 	resolvedKeybindings: KeybindingsConfig,
 	hasUI: boolean,
 	diagnostics: ResourceDiagnostic[],
+	assertExecutable?: (ext: Extension) => void,
 ): Map<KeyId, ExtensionShortcut> {
 	const builtinKeybindings = buildBuiltinKeybindings(resolvedKeybindings);
 	const extensionShortcuts = new Map<KeyId, ExtensionShortcut>();
@@ -101,7 +102,20 @@ export function resolveExtensionShortcuts(
 					shortcut.extensionPath,
 				);
 			}
-			extensionShortcuts.set(normalizedKey, shortcut);
+			const guardedShortcut = assertExecutable
+				? {
+						...shortcut,
+						handler: (ctx: ExtensionContext) => {
+							assertExecutable(ext);
+							if (ext.shortcuts.get(shortcut.shortcut) !== shortcut)
+								throw new Error(
+									`Extension shortcut "${shortcut.shortcut}" is no longer registered by ${ext.path}`,
+								);
+							return shortcut.handler(ctx);
+						},
+					}
+				: shortcut;
+			extensionShortcuts.set(normalizedKey, guardedShortcut);
 		}
 	}
 	return extensionShortcuts;

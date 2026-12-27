@@ -110,7 +110,6 @@ export async function retrieveMemoryForContext(
 ): Promise<MemoryRetrievalReport> {
 	const providerReports: MemoryProviderRetrievalReport[] = [];
 	const collected: MemorySearchResult[] = [];
-
 	for (const provider of providers) {
 		assertMemoryReadActive(options.readContext);
 		const policy = defaultPolicyForProvider(provider, options);
@@ -124,7 +123,6 @@ export async function retrieveMemoryForContext(
 			});
 			continue;
 		}
-
 		try {
 			const results = await provider.search(request, options.readContext);
 			assertMemoryReadActive(options.readContext);
@@ -146,12 +144,10 @@ export async function retrieveMemoryForContext(
 			});
 		}
 	}
-
 	const results = dedupeResults(collected).slice(0, options.maxResults);
 	for (const result of results) {
 		options.memoryIndexStore?.upsert(memoryIndexRecordForResult(result, options.createdAtTurn));
 	}
-
 	return {
 		request,
 		providerReports,

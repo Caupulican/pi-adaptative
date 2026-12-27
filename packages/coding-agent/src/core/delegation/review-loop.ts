@@ -86,7 +86,6 @@ export function selectReviewerSubagentModel(
 			return { mode: "distinct_subagent", modelRef: formatModelRef(configured), selection: "configured_peer" };
 		}
 	}
-
 	const distinctModels = available.filter((candidate) => !isExcluded(candidate));
 	const excludedProviders = new Set(excluded.map((item) => item.provider));
 	const excludedFamilies = new Set(
@@ -114,13 +113,11 @@ export function selectReviewerSubagentModel(
 			return { mode: "distinct_subagent", modelRef: formatModelRef(distinctFamily), selection: "distinct_family" };
 		}
 	}
-
 	const distinctModel =
 		distinctModels.find((candidate) => !excludedProviders.has(candidate.provider)) ?? distinctModels[0];
 	if (distinctModel) {
 		return { mode: "distinct_subagent", modelRef: formatModelRef(distinctModel), selection: "distinct_model" };
 	}
-
 	const leadAvailable = available.find((candidate) => isExcluded(candidate));
 	if (leadAvailable) {
 		const ref = formatModelRef(leadAvailable);
@@ -130,7 +127,6 @@ export function selectReviewerSubagentModel(
 			warning: isolatedReviewerWarning(ref),
 		};
 	}
-
 	return {
 		mode: "unavailable",
 		warning: "No authenticated model is available to run a reviewer subagent.",
@@ -174,7 +170,6 @@ export function renderReviewLoopDirectives(
 		`Review loop (round ${round}, consecutive failed rounds: ${failedRounds}):`,
 		"- Flag similar bugs together. Check siblings in scope. For interacting actions, show the failing order, broken invariant and a passing control from supplied evidence or name the missing proof.",
 	];
-
 	if (round > 1) {
 		const focus = includeFileHints ? normalizeFiles(context.newlyModifiedFiles) : [];
 		let files = "";
@@ -195,13 +190,11 @@ export function renderReviewLoopDirectives(
 			`- Focus subsequent reviews on newly modified code: check the changes since the last round, direct callers and regressions${files}.`,
 		);
 	}
-
 	if (failedRounds >= MAX_FAILED_REVIEW_ROUNDS) {
 		lines.push(
 			`- APPROACH RECONSIDERATION REQUIRED: Reconsider the approach after ${MAX_FAILED_REVIEW_ROUNDS} failed rounds. Identify recurring defects and reassess the design before another cycle.`,
 		);
 	}
-
 	return lines.join("\n");
 }
 

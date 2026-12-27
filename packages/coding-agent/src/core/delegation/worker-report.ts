@@ -728,7 +728,6 @@ export function judgeSubmittedReport(input: {
 	const contradicted: string[] = [];
 	const missing: string[] = [];
 	const reasons: string[] = [];
-
 	for (const reported of submitted.report.checks) {
 		if (reported.result === "not_run") continue;
 		const check = citedByCommand(reported, input.receipts);
@@ -860,7 +859,6 @@ export function judgeSubmittedReport(input: {
 		missing.push("a verifier's report names at least one reason code for its verdict (reasonCodes)");
 		reasons.push("verifier_without_reason_codes");
 	}
-
 	if (contradicted.length > 0) {
 		return verdict(
 			"rejected",

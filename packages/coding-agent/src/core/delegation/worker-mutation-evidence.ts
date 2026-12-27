@@ -113,14 +113,12 @@ export class WorkerMutationEvidence {
 	private readonly inFlight = new Map<string, { writeId: string; target: string } | "process" | "carrier">();
 	private uncertain: boolean;
 	private uncertaintyPersisted: boolean;
-
 	constructor(options: WorkerMutationEvidenceOptions) {
 		this.options = options;
 		const progress = options.store.getMutationProgress(options.attemptId);
 		this.changedFiles = new Set(progress.changedFiles);
 		this.uncertain = this.uncertaintyPersisted = progress.uncertain;
 	}
-
 	start(toolCallId: string, toolName: string, args: unknown): void {
 		const target = writeTarget(this.options.cwd, toolName, args);
 		if (target !== undefined) {
@@ -179,7 +177,6 @@ export class WorkerMutationEvidence {
 		this.options.onOwnedWrite?.(write.target);
 		return { recordedPath };
 	}
-
 	restoreActions(options: Omit<Parameters<typeof readWorkerActionMutationProgress>[0], "cwd" | "attemptId">): void {
 		try {
 			const progress = readWorkerActionMutationProgress({
@@ -194,12 +191,10 @@ export class WorkerMutationEvidence {
 			this.options.onPersistenceFailure(`Worker action progress could not be read: ${String(error)}`);
 		}
 	}
-
 	recordActions(report: AppliedActionsReport): void {
 		for (const filePath of report.changedFiles) this.recordChangedFile(filePath);
 		if (report.inspectionRequired.length > 0) this.noteUncertainty();
 	}
-
 	seal(): void {
 		if (this.inFlight.size > 0) {
 			this.inFlight.clear();
@@ -208,11 +203,9 @@ export class WorkerMutationEvidence {
 		}
 		this.persistUncertainty();
 	}
-
 	finding(): WorkerHostFinding | undefined {
 		return this.uncertain ? uncertainWorkerMutationFinding() : undefined;
 	}
-
 	private recordChangedFile(filePath: string): void {
 		this.changedFiles.add(filePath);
 		try {
@@ -221,12 +214,10 @@ export class WorkerMutationEvidence {
 			this.options.onPersistenceFailure(`Worker changed-file progress could not be persisted: ${String(error)}`);
 		}
 	}
-
 	private noteUncertainty(): void {
 		this.uncertain = true;
 		this.persistUncertainty();
 	}
-
 	private persistUncertainty(): void {
 		if (!this.uncertain || this.uncertaintyPersisted) return;
 		try {

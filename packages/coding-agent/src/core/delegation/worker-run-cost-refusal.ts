@@ -15,7 +15,6 @@ import { BoundedCompletionFailureError } from "../autonomy/bounded-completion.ts
 export class WorkerRunCostRefusal extends BoundedCompletionFailureError {
 	/** The refusing aggregate's key: the identity a reader attributes the refusal to. */
 	readonly treeKey: string;
-
 	constructor(treeKey: string, reasonCode: string, message: string) {
 		super("budget_exhausted", reasonCode, message);
 		this.name = "WorkerRunCostRefusal";

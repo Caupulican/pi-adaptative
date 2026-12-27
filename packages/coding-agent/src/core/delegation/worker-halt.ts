@@ -60,7 +60,6 @@ export class WorkerLaneHalts {
 		halt.deadline = undefined;
 		return { ...buildWorkerHaltRequest(halt.reason), firstDelivery };
 	}
-
 	has(laneId: string): boolean {
 		return this.halts.has(laneId);
 	}
@@ -70,7 +69,6 @@ export class WorkerLaneHalts {
 		const halt = this.halts.get(laneId);
 		return halt?.delivered ? { reason: halt.reason } : undefined;
 	}
-
 	clear(laneId: string): void {
 		const halt = this.halts.get(laneId);
 		if (!halt) return;

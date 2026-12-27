@@ -139,7 +139,6 @@ export function decideNextAction(facts: LadderFacts): LadderDecision {
 	const askOwner = (exit: string, question: string): LadderDecision =>
 		done(exit, { kind: "ask_owner", question, signature: askSignature(facts.nodeId, facts.blocker) });
 	const { blocker, coverage } = facts;
-
 	if (facts.status === "succeeded") return done("E0", { kind: "accept" });
 	if (facts.status === "cancelled")
 		return done("E1", { kind: "abandon", reason: ABANDON_BY_BLOCKER[blocker] ?? "cancelled" });

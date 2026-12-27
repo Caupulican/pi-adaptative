@@ -41,6 +41,7 @@ import {
 import { thirdPartyProtectedWritePaths } from "./lane-private-paths.ts";
 import type { LocalTestPermission, WorkerTestCaller } from "./local-test-permission.ts";
 import {
+	applyArithAssignMutations,
 	applyPwdChange,
 	applyShellDeclBuiltin,
 	applyShellPrefixes,
@@ -801,13 +802,17 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 				? expandCallerPosixWords(rawSeg, ts.vars, ts.envCleared, (tok) => visitWord(tok, ts, touched))
 				: [];
 		if (rawSeg.length === 0 || expandedSeg.length === 0) {
+			const preAssign = redirs?.length ? cloneShellWalkState(ts) : undefined;
 			applyShellPrefixes(prefix, ts, scratchDirs, touched, true, wordHooks(ts));
 			if (redirs) execRedirs(redirs, ts, touched);
-			return sameOf(ts);
+			return preAssign ? { ok: ts, fail: join(preAssign, ts, touched) } : sameOf(ts);
 		}
 		applyShellPrefixes(prefix, ts, scratchDirs, touched, false, wordHooks(ts));
 		const preRedirVars = redirs?.length && prefix.length > 0 ? new Map(ts.vars) : undefined;
 		if (redirs) execRedirs(redirs, ts, touched);
+		const preDispatch = redirs?.length ? cloneShellWalkState(ts) : undefined;
+		const withRedirFail = (out: ShellOutcome): ShellOutcome =>
+			preDispatch ? { ok: out.ok, fail: join(preDispatch, out.fail, touched) } : out;
 		const peeled = peelInProcessBuiltinWrappers(expandedSeg);
 		if (peeled.kind === "noop") return sameOf(ts);
 		if (peeled.kind === "unresolved") {
@@ -841,9 +846,9 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 						() => budget.visits <= MAX_COMPOUND_VISITS,
 					),
 			});
-			return sameOf(ts);
+			return withRedirFail(sameOf(ts));
 		}
-		if (applySetOptions(args, ts)) return sameOf(ts);
+		if (applySetOptions(args, ts)) return withRedirFail(sameOf(ts));
 		const envOpts = (exportedOnly: boolean) => ({
 			exportedOnly,
 			envCleared: ts.envCleared,
@@ -903,8 +908,14 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 		if (node.kind === "if" || node.kind === "case" || node.kind === "loop") {
 			const bt = new Set<string>(node.kind === "loop" && node.variable ? [node.variable.value] : []);
 			let patState = cur;
-			if (node.kind === "loop") for (const w of node.words) visitWord(w, cur, bt);
-			else if (node.kind === "case") {
+			if (node.kind === "loop") {
+				const vn = node.variable?.value;
+				const intLoop = vn !== undefined && (cur.integerVars.has(vn) || cur.integerVars.has("*"));
+				for (const w of node.words) {
+					visitWord(w, cur, bt);
+					if (intLoop) applyArithAssignMutations(w.value, cur, bt, wordHooks(cur));
+				}
+			} else if (node.kind === "case") {
 				visitWord(node.word, cur, t);
 				patState = cloneShellWalkState(cur);
 				for (const p of node.patterns) visitWord(p, patState, bt);
@@ -940,7 +951,8 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 					nextPhysical !== cur.physical ||
 					nextAllexport !== cur.allexport ||
 					shellWalkSetsChanged(cur, nextNamerefs, nextTransformed, nextIntegerVars);
-				const newTaint = changed || [...bt].some((n) => n === "*" || cur.vars.get(n)?.kind !== "unknown");
+				const newTaint =
+					changed || [...bt].some((n) => n === "*" || cur.vars.get(n)?.kind !== "unknown" || cur.namerefs.has(n));
 				if (budget.visits <= MAX_COMPOUND_VISITS && newTaint) {
 					const it: ShellWalkState = {
 						cwd: nextCwd,
@@ -974,6 +986,7 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 		return stages[0]!.negated ? { ok: out.fail, fail: out.ok } : out;
 	};
 	const walkNodes = (nodes: readonly ShellCompoundNode[], cur: ShellWalkState, t?: Set<string>) => {
+		if (nodes.length === 0) return sameOf(cur);
 		const pipes: Array<{ listOp?: "&&" | "||"; stages: ShellCompoundNode[] }> = [];
 		for (const n of nodes)
 			if (n.piped && pipes.length > 0) pipes[pipes.length - 1]!.stages.push(n);

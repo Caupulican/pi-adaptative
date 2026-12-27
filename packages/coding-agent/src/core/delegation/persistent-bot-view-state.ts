@@ -101,7 +101,6 @@ export function indexBotViewState(
 	const state = new Map<string, { teamIds: string[]; routineCount: number }>();
 	for (const agentId of botIds) state.set(agentId, { teamIds: [], routineCount: 0 });
 	if (state.size === 0) return state;
-
 	const teamRoutines = new Map<string, number>();
 	for (const { enabled, target } of routines) {
 		if (!enabled) continue;

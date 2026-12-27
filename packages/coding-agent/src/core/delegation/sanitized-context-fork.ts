@@ -239,14 +239,12 @@ export function selectSanitizedContextFork(
 	const maxTurns = requestedTurnCount(mode);
 	if (maxTurns === 0) return [];
 	const compactionCheckpoints = compactionCheckpointsByUserIndex(messages);
-
 	let selected: SanitizedContextForkMessage[] = [];
 	let selectedTurns = 0;
 	let selectedTextBlocks = 0;
 	let reversedAssistantSuffix: AssistantMessage[] = [];
 	let reversedAssistantTextBlocks = 0;
 	let currentTurnOversized = false;
-
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const source = messages[index]!;
 		if (source.role === "assistant") {
@@ -284,7 +282,6 @@ export function selectSanitizedContextFork(
 			continue;
 		}
 		if (sanitized.kind === "oversized") break;
-
 		const checkpoint = compactionCheckpoints.get(index);
 		if (checkpoint?.kind === "invalid") break;
 		const userMessage = checkpoint ? attachCompactionCheckpoint(sanitized.message, checkpoint) : sanitized.message;
@@ -306,6 +303,5 @@ export function selectSanitizedContextFork(
 		reversedAssistantSuffix = [];
 		reversedAssistantTextBlocks = 0;
 	}
-
 	return selected;
 }

@@ -91,7 +91,7 @@ import { isWorkerProcessToolAllowed } from "./execution/worker-tool-ceiling.ts";
 import { PeerReviewController } from "./expert-routing/peer-review.ts";
 import { createPeerReviewRuntime, filterAdditionalVerificationScopes } from "./expert-routing/peer-review-context.ts";
 import type { ExtensionBindingController } from "./extension-binding-controller.ts";
-import type { ExtensionImportAuthority } from "./extension-import-authority.ts";
+import { assertExtensionAdmitted, type ExtensionImportAuthority } from "./extension-import-authority.ts";
 import { type ContinuousChatAudit, createCoreDiagnosticsToolDefinitions } from "./extensions/builtin.ts";
 import {
 	type ContextUsage,
@@ -2311,7 +2311,7 @@ export class RuntimeBuilder {
 				newRunner = candidateRunner;
 				if (requiredExtensionPath !== undefined) {
 					const req = loader.getLoadedExtension(requiredExtensionPath);
-					if (!req || !candidateRunner.activeExtensions.some((e) => e.disposers === req.disposers)) {
+					if (!req || !candidateRunner.ownsExtension(req)) {
 						this._assertExtensionLoadAllowed(requiredExtensionPath, "explicit", deps.getCwd());
 						throw new Error(`Extension reload was denied for: ${requiredExtensionPath}`);
 					}
@@ -2565,10 +2565,10 @@ export class RuntimeBuilder {
 		const loader = this.deps.getResourceLoader();
 		const baseDir = this.deps.getCwd();
 		const meta: PathMetadata = metadata ?? { source: "local", scope: "temporary", origin: "top-level", baseDir };
-		const denial = extensionDenial(loader, extensionPath, meta.scope);
-		if (denial !== undefined) throw new Error(denial);
+		const assertAdmitted = () => assertExtensionAdmitted(loader, extensionPath, meta.scope);
+		assertAdmitted();
 		const { extension, error, displaced } = await writer.runCandidateCallback(this.deps.getExtensionRunner(), () =>
-			loader.loadSingleExtension(extensionPath, { exact: true, metadata: meta }),
+			loader.loadSingleExtension(extensionPath, { exact: true, metadata: meta, assertAdmitted }),
 		);
 		if (error || !extension) throw new Error(error || `Failed to load extension: ${extensionPath}`);
 		return { extension, displaced: displaced ?? [] };

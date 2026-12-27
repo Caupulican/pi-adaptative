@@ -429,7 +429,6 @@ function collectRoutedWorkerEntries(
 	const isSubscription = (provider: string): boolean => modelRegistry.authStorage.get(provider)?.type === "oauth";
 	const isForegroundExact = (model: Model<Api>): boolean =>
 		model.provider === foregroundModel.provider && model.id === foregroundModel.id;
-
 	const selectDynamicForProvider = (
 		provider: string,
 		options: { explicit: boolean; allowForegroundProvider: boolean },
@@ -446,14 +445,12 @@ function collectRoutedWorkerEntries(
 			requireBackgroundLanes: true,
 		});
 	};
-
 	const selectExact = (provider: string, modelId: string, explicit: boolean): Model<Api> | undefined => {
 		if (!explicit && !isSubscription(provider)) return undefined;
 		const model = modelRegistry.find(provider, modelId);
 		if (!model || isForegroundExact(model) || !isEligibleRoutedWorkerModel(model, input)) return undefined;
 		return model;
 	};
-
 	if (configuredOrder.length > 0) {
 		for (const entry of configuredOrder) {
 			const slash = entry.indexOf("/");
@@ -473,7 +470,6 @@ function collectRoutedWorkerEntries(
 			}
 		}
 	}
-
 	const seen = new Set<string>();
 	for (const model of available) {
 		if (seen.has(model.provider)) continue;
@@ -867,7 +863,6 @@ export function resolveWorkerAuthority(input: WorkerAuthorityResolutionInput): W
 			reason: `worker_model_pin_conflict:${defaultWorkerRole(input.authority, input.base)}`,
 		};
 	}
-
 	const inheritedForegroundToolNames = mapToolNamesForPlatform(
 		input.foregroundToolNames ?? input.foregroundEnvelope?.allowedTools ?? DEFAULT_TOOL_NAMES,
 	).filter(

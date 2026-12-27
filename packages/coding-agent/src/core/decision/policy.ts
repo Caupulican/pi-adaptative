@@ -15,7 +15,6 @@ export interface DecisionEnginePolicy {
 export class DefaultDecisionEnginePolicy implements DecisionEnginePolicy {
 	private readonly allowedProvenances: readonly string[];
 	private readonly requireCalibratedForHighConsequence: boolean;
-
 	constructor(
 		allowedProvenances: readonly string[] = [
 			"native_calibrated",
@@ -29,20 +28,16 @@ export class DefaultDecisionEnginePolicy implements DecisionEnginePolicy {
 		this.allowedProvenances = allowedProvenances;
 		this.requireCalibratedForHighConsequence = requireCalibratedForHighConsequence;
 	}
-
 	allowed(engine: SemanticDecisionEngine, consequence: Consequence = "medium"): boolean {
 		const caps = engine.capabilities();
 		if (!this.allowedProvenances.includes(caps.confidenceProvenance)) {
 			return false;
 		}
-
 		if (this.requireCalibratedForHighConsequence && (consequence === "high" || consequence === "critical")) {
 			return caps.confidenceProvenance === "native_calibrated";
 		}
-
 		return true;
 	}
-
 	score(engine: SemanticDecisionEngine, consequence: Consequence = "medium"): number {
 		const caps = engine.capabilities();
 		let score = 0;
@@ -59,7 +54,6 @@ export class DefaultDecisionEnginePolicy implements DecisionEnginePolicy {
 		} else {
 			score += 10;
 		}
-
 		if (caps.fullDistributions) score += 10;
 		if (caps.parallelIndependentDecisions) score += 10;
 
@@ -67,7 +61,6 @@ export class DefaultDecisionEnginePolicy implements DecisionEnginePolicy {
 		if ((consequence === "high" || consequence === "critical") && caps.confidenceProvenance === "native_calibrated") {
 			score += 50;
 		}
-
 		return score;
 	}
 }

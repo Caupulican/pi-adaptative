@@ -223,7 +223,6 @@ export function startBotDaemon(input: BotDaemonInput): BotDaemonRun {
 	let credentialStamp = credentialFilesStamp(agentDir);
 	// A credential change the bots' account listing has not read yet (a tick whose reload was still running skipped it).
 	let botCredentialsChanged = false;
-
 	const stop = (end?: Omit<BotDaemonEnd, "at">): Promise<number> => {
 		stopping ??= (async () => {
 			ticker.stop();
@@ -275,7 +274,6 @@ export function startBotDaemon(input: BotDaemonInput): BotDaemonRun {
 		})();
 		return stopping;
 	};
-
 	const tick = (): void => {
 		if (stopping) return;
 		const now = clock.now();

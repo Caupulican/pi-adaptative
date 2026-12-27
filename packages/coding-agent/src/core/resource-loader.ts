@@ -36,7 +36,10 @@ import {
 } from "./context/skills.ts";
 import { readWorkerExtensionToolGrants } from "./execution/worker-extension-grants.ts";
 import {
+	assertExtensionAdmitted,
+	denialForPathAndCanonical,
 	type ExtensionImportAuthority,
+	extensionDenial,
 	hasProfileExtensionImportAuthority,
 	isDefaultOnBundledExtension,
 	isExtensionPathAllowedForImport,
@@ -44,6 +47,9 @@ import {
 	isWorkerSafeExtensionPath,
 	resolveResourceProfileBaseDirs,
 } from "./extension-import-authority.ts";
+
+export { extensionDenial };
+
 import { assertNoExtensionReloadErrors, disposeExtensionEventSubscriptions } from "./extensions/lifecycle.ts";
 import {
 	createExtensionRuntime,
@@ -162,7 +168,7 @@ export interface ResourceLoader {
 	removeLoadedExtension(path: string): Extension | undefined;
 	loadSingleExtension(
 		path: string,
-		options?: { exact?: boolean; metadata?: PathMetadata },
+		options?: { exact?: boolean; metadata?: PathMetadata; assertAdmitted?: () => void },
 	): Promise<{ extension: Extension | null; error: string | null; displaced?: Extension[] }>;
 	restoreDisplacedExtensions?(
 		candidate: Extension,
@@ -209,20 +215,6 @@ interface ResourceLoaderSnapshot {
 	extensionThemeSourceInfos: Map<string, SourceInfo>;
 	lastPromptPaths: string[];
 	lastThemePaths: string[];
-}
-
-/** Pure extension admission denial helper shared across loaders with or without `getExtensionAdmissionDenial`. */
-export function extensionDenial(
-	loader: Pick<ResourceLoader, "getExtensionAdmissionDenial" | "isExtensionPathAdmitted">,
-	extensionPath: string,
-	scope?: PathMetadata["scope"],
-): string | undefined {
-	const denial = loader.getExtensionAdmissionDenial?.(extensionPath, scope);
-	if (denial !== undefined) return denial;
-	if (loader.isExtensionPathAdmitted && !loader.isExtensionPathAdmitted(extensionPath, scope)) {
-		return `Extension path is not admitted: ${extensionPath}`;
-	}
-	return undefined;
 }
 
 const WORKER_EXTENSION_CEILING_MESSAGE =
@@ -692,41 +684,41 @@ export class DefaultResourceLoader implements ResourceLoader {
 		});
 	}
 	private composeDenial(outer?: ResourceReloadOptions["getExtensionAdmissionDenial"]) {
-		return (p: string, s?: PathMetadata["scope"]) => outer?.(p, s) ?? extensionDenial(this, p, s);
+		return (p: string, s?: PathMetadata["scope"]) =>
+			denialForPathAndCanonical(p, (c) => outer?.(c, s) ?? extensionDenial(this, c, s));
 	}
 	/** The configured packages' resources; a loader that installs nothing skips each package that is not installed. */
 	private async resolveConfiguredPackages(
 		skipSettings = false,
 		roots?: readonly string[],
 		outerDenial?: ResourceReloadOptions["getExtensionAdmissionDenial"],
+		readOnlyDiscovery = false,
 	) {
 		if (!skipSettings) await this.settingsManager.reload();
-		const { rawAgentsFiles, agentEmbeddedProfiles } = this.collectAdmittedAgentsProfiles(roots);
+		const { rawAgentsFiles, agentEmbeddedProfiles } = readOnlyDiscovery
+			? { rawAgentsFiles: [], agentEmbeddedProfiles: {} }
+			: this.collectAdmittedAgentsProfiles(roots);
 		const onMissing = this.installMissingPackages ? undefined : async () => "skip" as const;
 		const resolvedPaths = await this.packageManager.resolve(onMissing, {
 			additionalDiscoveredProfiles: agentEmbeddedProfiles,
 			getExtensionAdmissionDenial: this.composeDenial(outerDenial),
+			skipEmbeddedProfileSync: readOnlyDiscovery,
 		});
 		const resolvedAdditionalExtensionPaths = this.resolveAdditionalExtensionSources();
 		const additionalExtensionPaths = this.filterInstructionPaths(resolvedAdditionalExtensionPaths);
-		const cliExtensionPaths = await this.packageManager.resolveExtensionSources(additionalExtensionPaths, {
-			temporary: true,
-			exact: true,
-		});
-		return {
-			resolvedPaths,
-			additionalExtensionPaths,
-			resolvedAdditionalExtensionPaths,
-			cliExtensionPaths,
-			rawAgentsFiles,
-		};
+		const opts = { temporary: true, exact: true };
+		const cliExtensionPaths = await this.packageManager.resolveExtensionSources(additionalExtensionPaths, opts);
+		const out = { resolvedPaths, additionalExtensionPaths, resolvedAdditionalExtensionPaths, cliExtensionPaths };
+		return { ...out, rawAgentsFiles };
 	}
 	/** The profile editor also needs paths disabled in the active profile. */
 	async getDiscoverableExtensionPaths(options?: AdmissionOpt): Promise<string[]> {
+		const roots = collectProjectInstructionRoots(this.cwd);
 		const { resolvedPaths, cliExtensionPaths } = await this.resolveConfiguredPackages(
 			false,
-			collectProjectInstructionRoots(this.cwd),
+			roots,
 			options?.getExtensionAdmissionDenial,
+			true,
 		);
 		const allPaths = new Set<string>();
 		for (const { extensions } of [resolvedPaths, cliExtensionPaths])
@@ -822,31 +814,28 @@ export class DefaultResourceLoader implements ResourceLoader {
 		const hasProfile = hasProfileExtensionImportAuthority(this.settingsManager);
 		const extFilter = this.settingsManager.getResourceProfileFilter("extensions");
 		const bases = (p: string, b: string, m = metadataByPath.get(p)) => this.profileBases(p, m, b);
-		const allowCwd = (p: string) => resourceProfileAllowsPath(extFilter, p, bases(p, this.cwd));
+		const { cwd, agentDir, settingsManager: sm } = this;
 		const allow = (p: string, a: ExtensionImportAuthority, b: string, m = metadataByPath.get(p)) =>
-			isExtensionPathAllowedForImport(this.settingsManager, p, a, bases(p, b, m));
+			isExtensionPathAllowedForImport(sm, p, a, bases(p, b, m), undefined, { scope: m?.scope, cwd, agentDir });
 		const rawCandidates: ReconcilableExtensionCandidate[] = [];
 		const push = (path: string, authority: ExtensionImportAuthority, baseDir: string) =>
 			rawCandidates.push({ path, authority, baseDir, metadata: metadataByPath.get(path) });
 		for (const p of [...cliEnabledExtensions, ...workerGrantedExtensionPaths])
-			if (allowCwd(p)) push(p, "explicit", this.cwd);
+			if (allow(p, "explicit", cwd)) push(p, "explicit", cwd);
 		if (!this.noExtensions) {
 			const bundledDir = getBundledExtensionsDir();
-			for (const p of bundledExtensions) {
+			for (const p of bundledExtensions)
 				if (isDefaultOnBundledExtension(p, "bundled") && allow(p, "default-on", bundledDir))
 					push(p, "default-on", bundledDir);
-			}
-			if (hasProfile && extFilter.allow.length > 0)
-				for (const p of bundledExtensions) if (allowCwd(p)) push(p, "profile", this.cwd);
 			if (hasProfile) {
+				if (extFilter.allow.length > 0)
+					for (const p of bundledExtensions) if (allow(p, "profile", cwd)) push(p, "profile", cwd);
 				for (const p of enabledExtensions) {
 					const m = metadataByPath.get(p);
-					const b = resolve(
-						m?.baseDir ?? (m?.scope === "project" ? join(this.cwd, CONFIG_DIR_NAME) : this.agentDir),
-					);
+					const b = resolve(m?.baseDir ?? (m?.scope === "project" ? join(cwd, CONFIG_DIR_NAME) : agentDir));
 					if (allow(p, "profile", b, m)) push(p, "profile", b);
 				}
-				for (const p of externalExtensions) if (allow(p, "profile", this.cwd)) push(p, "profile", this.cwd);
+				for (const p of externalExtensions) if (allow(p, "profile", cwd)) push(p, "profile", cwd);
 			}
 		}
 		const seen = new Set<string>();
@@ -923,22 +912,21 @@ export class DefaultResourceLoader implements ResourceLoader {
 	/** Load one extension with a fresh import on the shared runtime; returns null plus error on failure. */
 	async loadSingleExtension(
 		extensionPath: string,
-		options?: { exact?: boolean; metadata?: PathMetadata },
+		options?: { exact?: boolean; metadata?: PathMetadata; assertAdmitted?: () => void },
 	): Promise<{ extension: Extension | null; error: string | null; displaced?: Extension[] }> {
+		const { exact, metadata, assertAdmitted } = options ?? {};
+		const opt = { exact, scope: metadata?.scope, assertAdmitted };
 		const result = await this.loadAdmittedExtension(
 			extensionPath,
 			this.cwd,
 			this.eventBus,
 			this.extensionsResult.runtime,
-			{ exact: options?.exact, scope: options?.metadata?.scope },
+			opt,
 		);
 		let displaced: Extension[] | undefined;
 		if (result.extension && !result.error) {
 			const loaded = result.extension;
-			if (options?.metadata) {
-				this.applyExtensionSourceInfo([loaded], new Map([[loaded.path, options.metadata]]));
-			}
-			// Drop any stale generation at the same path before registering the fresh one for _buildRuntime().
+			if (metadata) this.applyExtensionSourceInfo([loaded], new Map([[loaded.path, metadata]]));
 			const previousOrder = [...this.extensionsResult.extensions];
 			const same = (e: Extension) => e.path === loaded.path || e.resolvedPath === loaded.resolvedPath;
 			displaced = previousOrder.filter(same);
@@ -983,17 +971,27 @@ export class DefaultResourceLoader implements ResourceLoader {
 		cwd: string,
 		eventBus: EventBus,
 		runtime: ExtensionRuntime,
-		options?: { exact?: boolean; scope?: PathMetadata["scope"] },
+		options?: { exact?: boolean; scope?: PathMetadata["scope"]; assertAdmitted?: () => void },
 	): Promise<{ extension: Extension | null; error: string | null }> {
-		const admission = this.checkExtensionAdmission(extensionPath, cwd, options?.scope, options);
-		if (admission.error !== null) return { extension: null, error: admission.error };
-		const denial = extensionDenial(this, admission.finalPath, options?.scope);
-		if (denial !== undefined) return { extension: null, error: denial };
-		return loadExtension(admission.finalPath, cwd, eventBus, runtime, {
+		const check = () => this.checkExtensionAdmission(extensionPath, cwd, options?.scope, options);
+		const { finalPath, toolOnly } = check();
+		const assertAdmitted = () => {
+			const recheck = check();
+			if (recheck.error !== null) throw new Error(recheck.error);
+			assertExtensionAdmitted(this, recheck.finalPath, options?.scope);
+			options?.assertAdmitted?.();
+		};
+		try {
+			assertAdmitted();
+		} catch (error) {
+			return { extension: null, error: error instanceof Error ? error.message : String(error) };
+		}
+		return loadExtension(finalPath, cwd, eventBus, runtime, {
 			fresh: true,
 			alreadyResolved: true,
 			agentDir: this.agentDir,
-			...(admission.toolOnly ? { toolOnly: admission.toolOnly } : {}),
+			assertAdmitted,
+			...(toolOnly ? { toolOnly } : {}),
 		});
 	}
 	/** Read the live filter once per list. Built-in themes have no path and always remain available. */

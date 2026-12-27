@@ -82,7 +82,6 @@ export function auditSkillHygiene(description: string, body: string): SkillHygie
 			warnings: [],
 		};
 	}
-
 	const warnings: string[] = [];
 	if (description.length > FRONT_LOADED_TRIGGER_CHARS) {
 		warnings.push(
@@ -260,7 +259,6 @@ function prepareSkillRepairLocked(
 	}
 	const currentDigest = computeSkillDigest(raw);
 	const currentVersion = `${currentStat.mtimeMs}:${currentDigest}`;
-
 	if (input.expectedVersion !== currentVersion) {
 		return {
 			ok: false,
@@ -268,7 +266,6 @@ function prepareSkillRepairLocked(
 			message: `Skill source has changed on disk since last read (expected version ${JSON.stringify(input.expectedVersion)}, found ${JSON.stringify(currentVersion)}).`,
 		};
 	}
-
 	const parsed = parseFrontmatter<SkillFrontmatter>(raw);
 	const description = input.description?.trim() || parsed.frontmatter.description || fallbackDescription || "";
 	if (description.length > MAX_SKILL_DESCRIPTION_LENGTH) {
@@ -278,7 +275,6 @@ function prepareSkillRepairLocked(
 			message: `Repaired skill description exceeds ${MAX_SKILL_DESCRIPTION_LENGTH} characters.`,
 		};
 	}
-
 	const hygiene = auditSkillHygiene(description, trimmedBody);
 	if (hygiene.error) {
 		return {
@@ -287,7 +283,6 @@ function prepareSkillRepairLocked(
 			message: hygiene.error,
 		};
 	}
-
 	const frontmatterObj: Record<string, unknown> = {
 		...parsed.frontmatter,
 		name: input.name,
@@ -307,7 +302,6 @@ function prepareSkillRepairLocked(
 			message: `Repaired skill frontmatter exceeds ${MAX_SKILL_FRONTMATTER_BYTES} bytes.`,
 		};
 	}
-
 	const newContent = `${frontmatterText}\n\n${trimmedBody}\n`;
 	const totalBytes = Buffer.byteLength(newContent, "utf8");
 	if (totalBytes > MAX_ACTIVE_SKILL_BODY_BYTES + MAX_SKILL_FRONTMATTER_BYTES) {
@@ -317,7 +311,6 @@ function prepareSkillRepairLocked(
 			message: `Repaired skill file exceeds ${MAX_ACTIVE_SKILL_BODY_BYTES + MAX_SKILL_FRONTMATTER_BYTES} bytes.`,
 		};
 	}
-
 	return {
 		ok: true,
 		filePath,

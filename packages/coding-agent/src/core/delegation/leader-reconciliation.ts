@@ -19,7 +19,6 @@ export class LeaderReconciliation {
 	private readonly passRetry: RetryBackoff;
 	private readonly effectRetries = new Map<string, EffectRetry>();
 	private timer: { handle: unknown; at: number } | undefined;
-
 	constructor(
 		deps: Pick<LeaderControllerDeps, "now" | "timers">,
 		reconcile: () => Promise<void>,
@@ -30,11 +29,9 @@ export class LeaderReconciliation {
 		this.nextDeadline = nextDeadline;
 		this.passRetry = new RetryBackoff(() => deps.timers.now());
 	}
-
 	get disposed(): boolean {
 		return this.state === "disposed";
 	}
-
 	trigger(): void {
 		if (this.disposed || (this.passRetry.at !== undefined && this.deps.timers.now() < this.passRetry.at)) return;
 		if (this.state !== "idle") {
@@ -45,7 +42,6 @@ export class LeaderReconciliation {
 		this.state = "running";
 		void this.run();
 	}
-
 	dispose(): void {
 		this.state = "disposed";
 		if (this.timer) this.deps.timers.clearTimeout(this.timer.handle);
@@ -53,7 +49,6 @@ export class LeaderReconciliation {
 		this.effectRetries.clear();
 		this.passRetry.reset();
 	}
-
 	async retryEffect(key: string, effect: () => Promise<boolean>): Promise<boolean> {
 		if (this.disposed) return false;
 		let retry = this.effectRetries.get(key);
@@ -84,7 +79,6 @@ export class LeaderReconciliation {
 		this.effectRetries.set(key, retry);
 		return false;
 	}
-
 	private async run(): Promise<void> {
 		try {
 			do {
@@ -111,11 +105,9 @@ export class LeaderReconciliation {
 			if (!this.disposed) this.state = "idle";
 		}
 	}
-
 	private requested(): boolean {
 		return this.state === "requested";
 	}
-
 	private armAlarm(deadline?: number): void {
 		if (this.disposed) return;
 		const now = this.deps.timers.now();

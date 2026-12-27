@@ -25,7 +25,6 @@ export class LaneMemoryCapacityTracker {
 	private readonly options: LaneMemoryCapacityTrackerOptions;
 	private lastAccepted: Context | undefined;
 	private revision = 0;
-
 	constructor(options: LaneMemoryCapacityTrackerOptions) {
 		this.options = options;
 	}

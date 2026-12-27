@@ -142,7 +142,6 @@ export class WorkerDispatchScheduler {
 	private reservationAvailabilityRequested = false;
 	private queueCapacityNotificationPending = false;
 	private unsubscribeRuntimeAvailability: (() => void) | undefined;
-
 	constructor(options: WorkerDispatchSchedulerOptions) {
 		this.options = options;
 		this.queued = options.queue;
@@ -158,11 +157,9 @@ export class WorkerDispatchScheduler {
 				),
 		});
 	}
-
 	queueRanks() {
 		return workerQueueRanks(this.queued.ordered());
 	}
-
 	get queuedCount(): number {
 		return this.queued.size;
 	}
@@ -192,7 +189,6 @@ export class WorkerDispatchScheduler {
 	noteWait(laneId: string, wait: Extract<WorkerDispatchAdmission, { action: "wait" }>): void {
 		if (this.queued.has(laneId)) this.recordWait(laneId, wait);
 	}
-
 	private recordWait(laneId: string, admission: Extract<WorkerDispatchAdmission, { action: "wait" }>): void {
 		const reason = admission.reason ?? "unspecified";
 		const current = this.waitStates.get(laneId);
@@ -203,7 +199,6 @@ export class WorkerDispatchScheduler {
 			since: new Date().toISOString(),
 		});
 	}
-
 	hasQueueCapacity(priority = false): boolean {
 		return this.options.queueHasCapacity(this.queued.size, priority);
 	}
@@ -212,7 +207,6 @@ export class WorkerDispatchScheduler {
 	onQueueCapacityAvailable(listener: () => void): () => void {
 		return this.queueCapacityListeners.subscribe(listener);
 	}
-
 	enqueue(
 		record: LaneRecord,
 		request: WorkerDelegationRequest,
@@ -295,7 +289,6 @@ export class WorkerDispatchScheduler {
 		}
 		return observed;
 	}
-
 	private settleLaneObservers(laneId: string, outcome: WorkerLaneOutcome, deferredGeneration = false): void {
 		const observers = this.laneObservers.get(laneId);
 		if (!observers) return;
@@ -306,7 +299,6 @@ export class WorkerDispatchScheduler {
 		}
 		if (observers.size === 0) this.laneObservers.delete(laneId);
 	}
-
 	private promoteDeferredObservers(laneId: string): void {
 		const observers = this.laneObservers.get(laneId);
 		if (!observers) return;
@@ -314,7 +306,6 @@ export class WorkerDispatchScheduler {
 			if (observer.deferredGeneration) observer.deferredGeneration = false;
 		}
 	}
-
 	private notifyStart(laneId: string, onStarted: (record: LaneRecord) => void, record: LaneRecord): void {
 		try {
 			onStarted(record);
@@ -337,7 +328,6 @@ export class WorkerDispatchScheduler {
 			}
 		}
 	}
-
 	track(
 		laneId: string,
 		promise: Promise<WorkerDelegationRunOutcome>,
@@ -375,7 +365,6 @@ export class WorkerDispatchScheduler {
 			(error: unknown) => settle({ state: "failed", error }),
 		);
 	}
-
 	private retainPendingCancellation(
 		laneId: string,
 		reasonCode: string,
@@ -390,7 +379,6 @@ export class WorkerDispatchScheduler {
 		this.cancellationRetries.retain(laneId, laneId, cause);
 		harnessLog.info("delegation", "a worker cancellation was retained for its own retry", () => ({ reasonCode }));
 	}
-
 	private registerPendingCancellation(laneId: string, pending: PendingCancellation): void {
 		if (pending.deregister) return;
 		try {
@@ -437,7 +425,6 @@ export class WorkerDispatchScheduler {
 		this.redrainBestEffort(laneId);
 		return undefined;
 	}
-
 	private removePendingCancellation(laneId: string): void {
 		const pending = this.pendingCancellations.get(laneId);
 		if (!pending) return;
@@ -484,7 +471,6 @@ export class WorkerDispatchScheduler {
 			this.cancelling.delete(laneId);
 		}
 	}
-
 	private finishTrackedRun(laneId: string): void {
 		this.running.delete(laneId);
 		this.runningDispatchTokens.delete(laneId);
@@ -532,7 +518,6 @@ export class WorkerDispatchScheduler {
 			if (this.draining) this.redrainRequested = true;
 		}
 	}
-
 	private redrainBestEffort(laneId: string): void {
 		try {
 			this.drain();
@@ -542,7 +527,6 @@ export class WorkerDispatchScheduler {
 			);
 		}
 	}
-
 	private warnBestEffort(message: string): void {
 		try {
 			this.options.warn(message);
@@ -550,7 +534,6 @@ export class WorkerDispatchScheduler {
 			// Diagnostics cannot retain a completed promise in the running set.
 		}
 	}
-
 	private resolveQueuedRecord(laneId: string): LaneRecord | undefined {
 		// A retained control cancellation also supersedes any preflight already in flight.
 		if (this.pendingCancellations.has(laneId) || this.cancelling.has(laneId)) return undefined;
@@ -574,7 +557,6 @@ export class WorkerDispatchScheduler {
 		);
 		return undefined;
 	}
-
 	private beginPreflight(request: WorkerDelegationRequest, record: LaneRecord): void {
 		const laneId = record.laneId;
 		if (this.preflights.has(laneId)) return;
@@ -626,7 +608,6 @@ export class WorkerDispatchScheduler {
 			.finally(() => runtimeLease.release())
 			.then(terminal.resolve, terminal.reject);
 	}
-
 	drain(reservationAvailable = false): void {
 		if (this.stopped || this.options.isDisposed()) return;
 		if (reservationAvailable) this.reservationAvailabilityRequested = true;
@@ -819,7 +800,6 @@ export class WorkerDispatchScheduler {
 			this.notifyQueueCapacityAvailable();
 		}
 	}
-
 	private notifyQueueCapacityAvailable(): void {
 		if (this.queueCapacityNotificationPending || this.queueCapacityListeners.size === 0) return;
 		this.queueCapacityNotificationPending = true;

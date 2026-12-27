@@ -153,7 +153,6 @@ export function createWorkerReportFollowUp(options: WorkerReportFollowUpOptions)
 		lastSubmittedReport = undefined;
 		staleCapture = capture.submitted;
 	};
-
 	const read = (submitted?: SubmittedWorkerReport) => {
 		try {
 			return options.receipts(submitted?.report);
@@ -169,14 +168,12 @@ export function createWorkerReportFollowUp(options: WorkerReportFollowUpOptions)
 			changedFiles: options.changedFiles(),
 			cwd: options.cwd,
 		});
-
 	const denied = (reason: string, correction: string, failureCode: string): BeforeToolCallResult => ({
 		block: true,
 		reason,
 		correction,
 		failureCode,
 	});
-
 	const budgetAvailable = (): boolean => {
 		try {
 			return options.initiativeBudgetAvailable?.() ?? true;
@@ -184,7 +181,6 @@ export function createWorkerReportFollowUp(options: WorkerReportFollowUpOptions)
 			return false;
 		}
 	};
-
 	const followUp = (state: FollowUpState): AgentMessage[] => {
 		const budgetLeft = state.providerTurnLimit <= 0 || state.providerTurns < state.providerTurnLimit;
 		const message = (content: string): AgentMessage[] => [{ role: "user", content, timestamp: Date.now() }];
@@ -290,7 +286,6 @@ export function createWorkerReportFollowUp(options: WorkerReportFollowUpOptions)
 		reportRequests++;
 		return message(buildReportRequest({ ...evidence, repeat: reportRequests > 1 }));
 	};
-
 	const settle = (): WorkerReportSettlement => {
 		if (dirtyRequest) markStale();
 		const submittedReport =
@@ -318,7 +313,6 @@ export function createWorkerReportFollowUp(options: WorkerReportFollowUpOptions)
 			outdated: outdated && !submittedReport,
 		};
 	};
-
 	const restrictToolCall = (toolName: string, args: unknown): BeforeToolCallResult | undefined => {
 		const active = restriction;
 		if (!active) return undefined;
@@ -367,7 +361,6 @@ export function createWorkerReportFollowUp(options: WorkerReportFollowUpOptions)
 			"worker_initiative_restricted",
 		);
 	};
-
 	return {
 		followUp,
 		settle,

@@ -30,9 +30,7 @@ export function evaluateRetentionEligibility(item: ContextItem): RetentionEligib
 			reasonCodes: [item.retentionClass === "pinned" ? "pinned_hard_retained" : "hard_retained_kind"],
 		};
 	}
-
 	const retrievable = item.primaryRef !== undefined || (item.evidenceRefs?.length ?? 0) > 0;
-
 	switch (item.retentionClass) {
 		case "active":
 		case "decision_bearing":

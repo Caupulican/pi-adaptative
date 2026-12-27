@@ -158,7 +158,6 @@ export class AutoLearnAccounting {
 		sessionId: string;
 		childSessionId: string;
 	}) => boolean;
-
 	constructor(
 		directory: string,
 		workRun: WorkRunLease,
@@ -171,12 +170,10 @@ export class AutoLearnAccounting {
 		this.warn = warn;
 		this.hasPublishedHandoff = hasPublishedHandoff;
 	}
-
 	private file(runId: string): string {
 		if (!validId(runId)) throw new Error("Invalid Auto Learn accounting run");
 		return join(this.directory, `${runId}.json`);
 	}
-
 	private read(runId: string): Obligation {
 		const value: unknown = JSON.parse(
 			readBoundedTextFileSync(this.file(runId), MAX_RECORD_BYTES, "Auto Learn obligation"),
@@ -221,7 +218,6 @@ export class AutoLearnAccounting {
 		}
 		return value as unknown as Obligation;
 	}
-
 	private write(record: Obligation): void {
 		const text = JSON.stringify(record);
 		if (Buffer.byteLength(text) > MAX_RECORD_BYTES) throw new Error("Auto Learn accounting record exceeds its bound");
@@ -229,11 +225,9 @@ export class AutoLearnAccounting {
 		if (JSON.stringify(this.read(record.runId)) !== text)
 			throw new Error("Auto Learn accounting publication changed");
 	}
-
 	private locked<T>(operation: () => T): T {
 		return withFileLockSync(this.directory, operation, { retries: 0, realpath: true });
 	}
-
 	register(input: {
 		runId: string;
 		tenant: string;
@@ -278,7 +272,6 @@ export class AutoLearnAccounting {
 			}
 		});
 	}
-
 	started(runId: string, pid: number): void {
 		this.locked(() => {
 			const record = this.read(runId);
@@ -287,7 +280,6 @@ export class AutoLearnAccounting {
 			this.write({ ...record, pid, phase: "running" });
 		});
 	}
-
 	terminal(runId: string, pid: number, code: number | null): void {
 		this.locked(() => {
 			const record = this.read(runId);
@@ -304,7 +296,6 @@ export class AutoLearnAccounting {
 			});
 		});
 	}
-
 	handoffPersisted(runId: string): void {
 		this.locked(() => {
 			let record: Obligation;
@@ -317,7 +308,6 @@ export class AutoLearnAccounting {
 			if (!record.handoffPersisted) this.write({ ...record, handoffPersisted: true });
 		});
 	}
-
 	cancelBeforeSpawn(runId: string): void {
 		this.locked(() => {
 			const record = this.read(runId);
@@ -326,13 +316,11 @@ export class AutoLearnAccounting {
 			this.cancelRecord(record);
 		});
 	}
-
 	private cancelRecord(record: Obligation): void {
 		if (record.phase !== "not_spawned") this.write({ ...record, phase: "not_spawned" });
 		releaseWorkRunHold(this.workRun, record.hold);
 		unlinkSync(this.file(record.runId));
 	}
-
 	async recover(owner: AutoLearnAccountingOwner): Promise<void> {
 		let names: string[];
 		try {
@@ -350,7 +338,6 @@ export class AutoLearnAccounting {
 			this.deliver(name.slice(0, -5), owner);
 		}
 	}
-
 	deliver(runId: string, owner: AutoLearnAccountingOwner): void {
 		try {
 			let record = this.locked(() => this.read(runId));
@@ -570,7 +557,6 @@ export class AutoLearnAccounting {
 			`An Auto Learn accounting record expired: ${EXPIRY_REASON_WORDS[record.expiry.from]}. ${EXPIRY_USAGE_WORDS[record.expiry.usage]}. Its record is kept for review.`,
 		);
 	}
-
 	private sessionDirectory(record: Obligation): string {
 		return join(this.workRun.path, "tenants", record.tenant, "sessions", record.runId);
 	}

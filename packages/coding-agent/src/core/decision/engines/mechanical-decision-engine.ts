@@ -31,7 +31,6 @@ export interface MechanicalObjectiveState {
 export class MechanicalDecisionEngine implements SemanticDecisionEngine {
 	readonly id = "mechanical";
 	readonly model = "deterministic-runtime-rules";
-
 	capabilities(): DecisionEngineCapabilities {
 		return {
 			boolean: true,
@@ -44,15 +43,12 @@ export class MechanicalDecisionEngine implements SemanticDecisionEngine {
 			maxStateTokens: undefined,
 		};
 	}
-
 	async evaluate(program: DecisionProgram, state: unknown, _options?: DecisionOptions): Promise<DecisionEvaluation> {
 		const mechState = (state ?? {}) as MechanicalObjectiveState;
 		const results: Record<string, DecisionResult> = {};
-
 		const rawObjective = (mechState as any).objective;
 		const rawRuntime = (mechState as any).runtime;
 		const rawIntegrity = (mechState as any).integrity;
-
 		const readyTask =
 			rawRuntime?.ready_tasks?.length > 0 ? { status: "ready" } : mechState.tasks?.find((t) => t.status === "ready");
 		const retryableTask =
@@ -60,11 +56,9 @@ export class MechanicalDecisionEngine implements SemanticDecisionEngine {
 				? { status: "failed", retriesRemaining: 1 }
 				: mechState.tasks?.find((t) => t.status === "failed" && (t.retriesRemaining ?? 0) > 0);
 		const runningAttempts = rawRuntime?.running_attempts?.length ?? (mechState as any).activeAttempts?.length ?? 0;
-
 		const objectiveCriteria: readonly any[] =
 			rawObjective?.required_criteria ?? rawObjective?.objective?.acceptanceCriteria ?? [];
 		const objectiveEvidence: readonly any[] = rawIntegrity?.fresh_evidence ?? rawObjective?.evidence ?? [];
-
 		const criteria =
 			mechState.acceptance ??
 			(objectiveCriteria.length > 0
@@ -83,7 +77,6 @@ export class MechanicalDecisionEngine implements SemanticDecisionEngine {
 						};
 					})
 				: []);
-
 		const correctedOutcomePending = rawObjective?.corrected_outcome_pending === true;
 		const allSatisfied =
 			!correctedOutcomePending &&
@@ -94,15 +87,12 @@ export class MechanicalDecisionEngine implements SemanticDecisionEngine {
 						(rawRuntime.failed_retryable_tasks?.length ?? 0) === 0 &&
 						runningAttempts === 0
 					: (mechState.tasks?.length ?? 0) === 0 || mechState.tasks?.every((t) => t.status === "completed"));
-
 		for (const decision of program.decisions) {
 			if (decision.id === "__function__" && decision.kind === "choice") {
 				let selectedFunc = "dispatch_worker";
-
 				const missingProof = criteria.find(
 					(a) => a.required && (a as any).mechanicalProofRequired && !(a as any).mechanicalProofPassed,
 				);
-
 				if (allSatisfied) {
 					selectedFunc = "completion_candidate";
 				} else if (missingProof || (correctedOutcomePending && !readyTask && !retryableTask)) {
@@ -114,7 +104,6 @@ export class MechanicalDecisionEngine implements SemanticDecisionEngine {
 				} else {
 					selectedFunc = "dispatch_worker";
 				}
-
 				if (!decision.options[selectedFunc]) {
 					results[decision.id] = {
 						kind: "unsupported",
@@ -122,7 +111,6 @@ export class MechanicalDecisionEngine implements SemanticDecisionEngine {
 					};
 					continue;
 				}
-
 				results[decision.id] = {
 					kind: "choice",
 					selected: selectedFunc,
@@ -136,12 +124,10 @@ export class MechanicalDecisionEngine implements SemanticDecisionEngine {
 				};
 			} else if (decision.kind === "choice") {
 				let selected: string | undefined;
-
 				if (decision.id === "missing_work_class") {
 					const missingProof = criteria.find(
 						(a) => a.required && (a as any).mechanicalProofRequired && !(a as any).mechanicalProofPassed,
 					);
-
 					if (allSatisfied) {
 						selected = "none";
 					} else if (missingProof || (correctedOutcomePending && !readyTask && !retryableTask)) {
@@ -159,7 +145,6 @@ export class MechanicalDecisionEngine implements SemanticDecisionEngine {
 				} else if (decision.id.endsWith("__reason") && decision.options.strategy_failed) {
 					selected = "strategy_failed";
 				}
-
 				if (selected && decision.options[selected]) {
 					results[decision.id] = {
 						kind: "choice",
@@ -189,7 +174,6 @@ export class MechanicalDecisionEngine implements SemanticDecisionEngine {
 				} else if (decision.id === "current_worker_can_continue") {
 					val = Boolean(mechState.requiredWorkerInFlight);
 				}
-
 				if (val !== undefined) {
 					results[decision.id] = certainBooleanResult(val, decision.direction ?? "required_true", {
 						value: 1.0,
@@ -228,7 +212,6 @@ export class MechanicalDecisionEngine implements SemanticDecisionEngine {
 				};
 			}
 		}
-
 		return createDecisionEvaluation({
 			programId: program.id,
 			programVersion: program.version,

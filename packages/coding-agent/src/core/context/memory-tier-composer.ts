@@ -105,7 +105,6 @@ export function composeTieredMemoryPromptBlock(
 			includedIds.push(candidate.id);
 			continue;
 		}
-
 		const pointer = candidate.pointerSummary?.trim();
 		if (pointer) {
 			const pointerLine = candidateLine(candidate, pointer);
@@ -116,7 +115,6 @@ export function composeTieredMemoryPromptBlock(
 				continue;
 			}
 		}
-
 		const wouldFitAlone = includedLines.length > 0 && memoryTextFitsBudget([header, line].join("\n"), budget);
 		diagnostics.push({
 			candidateId: candidate.id,
@@ -124,7 +122,6 @@ export function composeTieredMemoryPromptBlock(
 			reason: wouldFitAlone ? "budget_exhausted" : "oversized_item",
 		});
 	}
-
 	return {
 		text: includedLines.length ? [header, ...includedLines].join("\n") : undefined,
 		includedCount: includedLines.length,

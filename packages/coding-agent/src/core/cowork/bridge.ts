@@ -85,7 +85,6 @@ export class CoworkBridge {
 	private readonly sockets: Set<Socket>;
 	private readonly onExit: () => void;
 	private closed = false;
-
 	private constructor(socketPath: string, token: string, server: Server, sockets: Set<Socket>) {
 		this.socketPath = socketPath;
 		this.token = token;
@@ -94,7 +93,6 @@ export class CoworkBridge {
 		this.onExit = () => this.server.close();
 		process.on("exit", this.onExit);
 	}
-
 	static async start(options: CoworkBridgeOptions): Promise<CoworkBridge> {
 		const socketPath = options.socketPath ?? coworkSocketPath(options.agentDir, options.sessionId);
 		const namedPipe = isCoworkPipe(socketPath);
@@ -159,7 +157,6 @@ export class CoworkBridge {
 		if (!started) throw new Error(`Cowork endpoint is already in use or unavailable: ${socketPath}`);
 		return new CoworkBridge(socketPath, token, server, sockets);
 	}
-
 	envForWindow(windowId?: string): Record<string, string> {
 		return {
 			[COWORK_SOCKET_ENV]: this.socketPath,
@@ -167,7 +164,6 @@ export class CoworkBridge {
 			...(windowId ? { [COWORK_WINDOW_ID_ENV]: windowId } : {}),
 		};
 	}
-
 	async close(): Promise<void> {
 		if (this.closed) return;
 		this.closed = true;

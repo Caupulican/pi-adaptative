@@ -202,7 +202,6 @@ export function previewMemoryWrite(
 		rejectionReasons.push("secret_write_rejected");
 	}
 	if (request.evidenceRefs.length === 0) rejectionReasons.push("missing_evidence");
-
 	const requiresApproval =
 		request.scope === "project" ||
 		request.scope === "user" ||
@@ -214,7 +213,6 @@ export function previewMemoryWrite(
 	if (requiresApproval && provider.source === "external_provider") {
 		rejectionReasons.push("external_write_requires_approval");
 	}
-
 	return { request, requiresApproval, rejectionReasons };
 }
 
@@ -244,7 +242,6 @@ export function memorySearchResultToContextItem(result: MemorySearchResult, crea
 		scope: item.scope,
 		kind: item.kind,
 	};
-
 	return {
 		id: `memory:${item.providerId}:${item.id}`,
 		kind: "memory_item",

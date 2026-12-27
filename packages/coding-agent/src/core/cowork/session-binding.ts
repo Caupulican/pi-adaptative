@@ -49,11 +49,9 @@ export class SessionCoworkBinding implements SessionCoworkPort {
 	private current?: CoworkSession;
 	private retired = Promise.resolve();
 	private disposed = false;
-
 	constructor(deps: SessionCoworkBindingDeps) {
 		this.deps = deps;
 	}
-
 	private session(): CoworkSession {
 		if (this.disposed) throw new Error("Cowork session is disposed.");
 		const id = this.deps.getSessionId?.() ?? this.deps.sessionId;
@@ -68,11 +66,9 @@ export class SessionCoworkBinding implements SessionCoworkPort {
 		};
 		return this.current;
 	}
-
 	get reviewState(): CoworkReviewState {
 		return this.session().review;
 	}
-
 	ensureStarted(): Promise<void> {
 		if (this.disposed) return Promise.resolve();
 		const session = this.session();
@@ -84,7 +80,6 @@ export class SessionCoworkBinding implements SessionCoworkPort {
 		});
 		return session.starting;
 	}
-
 	private async start(session: CoworkSession): Promise<void> {
 		await this.retired;
 		if (this.current !== session) return;
@@ -108,11 +103,9 @@ export class SessionCoworkBinding implements SessionCoworkPort {
 			onWarning: this.deps.onWarning,
 		});
 	}
-
 	getWindowManager(): ManagedWindowManager | undefined {
 		return this.disposed ? undefined : this.session().manager;
 	}
-
 	handleVerdict(event: CoworkVerdictEvent): CoworkVerdictOutcome {
 		const outcome = this.reviewState.applyVerdict(event);
 		const scope = event.file ? `${event.file} (${event.repoRoot})` : event.repoRoot;
@@ -155,7 +148,6 @@ export class SessionCoworkBinding implements SessionCoworkPort {
 	activeBlocks(repoRoot?: string) {
 		return this.reviewState.isCompletionBlocked(repoRoot ?? "", computeFileDiffHashSync);
 	}
-
 	private readonly windowManager: CoworkWindowManagerPort = {
 		open: async (spec) => {
 			const session = this.session();
@@ -174,13 +166,11 @@ export class SessionCoworkBinding implements SessionCoworkPort {
 		},
 		status: () => this.getWindowManager()?.status() ?? { windows: [], activeCount: 0 },
 	};
-
 	readonly commandPort: CoworkCommandPort = {
 		windowManager: this.windowManager,
 		getSettings: () => this.deps.getSettings(),
 		handleVerdict: (event) => this.handleVerdict(event),
 	};
-
 	createToolDefinition() {
 		const binding = this;
 		return createCoworkWindowToolDefinition({
@@ -194,7 +184,6 @@ export class SessionCoworkBinding implements SessionCoworkPort {
 				this.deps.onWarning?.(`Cowork review requested for ${info.path}${info.reason ? ` (${info.reason})` : ""}.`),
 		});
 	}
-
 	private retire(): void {
 		const session = this.current;
 		if (!session) return;
@@ -214,7 +203,6 @@ export class SessionCoworkBinding implements SessionCoworkPort {
 			}
 		});
 	}
-
 	dispose(): Promise<void> {
 		this.disposed = true;
 		this.retire();

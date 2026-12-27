@@ -536,7 +536,6 @@ export class SessionRootMailbox {
 	 * reader clones what it returns.
 	 */
 	private parsed: { readonly text: string; readonly state: SessionRootMailboxState } | undefined;
-
 	constructor(options: SessionRootMailboxOptions) {
 		this.orchestrationHome = options.orchestrationHome;
 		this.parentSessionId = requiredIdentity(options.parentSessionId, "parent session id");
@@ -547,7 +546,6 @@ export class SessionRootMailbox {
 	assertReplyInput(input: SessionRootReplyInput): void {
 		createSessionRootReply(this.parentSessionId, input);
 	}
-
 	enqueueReply(input: SessionRootReplyInput): SessionRootReplyAcceptance {
 		return this.enqueueReplyWithAuthority(input, false);
 	}
@@ -556,7 +554,6 @@ export class SessionRootMailbox {
 	enqueueSourceOwnedReply(input: SessionRootReplyInput): SessionRootReplyAcceptance {
 		return this.enqueueReplyWithAuthority(input, true);
 	}
-
 	private enqueueReplyWithAuthority(input: SessionRootReplyInput, sourceOwned: boolean): SessionRootReplyAcceptance {
 		const reply = createSessionRootReply(this.parentSessionId, input);
 		const { sourceAgentId, requestMessageId, threadId, content } = reply;
@@ -618,7 +615,6 @@ export class SessionRootMailbox {
 			created,
 		};
 	}
-
 	pendingReplies(query: SessionRootReplyQuery = {}): SessionRootReply[] {
 		const normalized = normalizeQuery(query);
 		return this.read()
@@ -640,21 +636,17 @@ export class SessionRootMailbox {
 			.replies.filter((reply) => reply.expiredAt === undefined)
 			.map((reply) => structuredClone(reply));
 	}
-
 	getReply(messageId: string): SessionRootReply | undefined {
 		const normalized = requiredIdentity(messageId, "message id");
 		const reply = this.read().replies.find((candidate) => candidate.messageId === normalized);
 		return reply ? structuredClone(reply) : undefined;
 	}
-
 	markSourceReconciled(messageId: string): boolean {
 		return this.markReply(messageId, "sourceReconciledAt");
 	}
-
 	acknowledge(messageId: string, ackToken: string): boolean {
 		return this.markReply(messageId, "acknowledgedAt", ackToken);
 	}
-
 	private markReply(messageId: string, field: "sourceReconciledAt" | "acknowledgedAt", ackToken?: string): boolean {
 		const normalized = requiredIdentity(messageId, "message id");
 		const token = field === "acknowledgedAt" ? inputAckToken(ackToken) : undefined;
@@ -733,7 +725,6 @@ export class SessionRootMailbox {
 		if (expired.length > 0) replyChanges.notify(this.file);
 		return expired;
 	}
-
 	releaseSourceReplayReceipt(messageId: string): boolean {
 		const normalized = requiredIdentity(messageId, "message id");
 		let released = false;
@@ -748,7 +739,6 @@ export class SessionRootMailbox {
 		if (released) replyChanges.notify(this.file);
 		return released;
 	}
-
 	async waitForReplies(options: SessionRootReplyWaitOptions = {}): Promise<SessionRootReplyWaitResult> {
 		const query = normalizeQuery(options);
 		const timeoutMs = options.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
@@ -780,7 +770,6 @@ export class SessionRootMailbox {
 		if (end.kind === "aborted" && signal) throw abortReason(signal);
 		throw new Error(`Session root reply wait ended ${end.kind} without a reply.`);
 	}
-
 	private read(): SessionRootMailboxState {
 		const text = readOptionalBoundedTextFileSync(
 			this.file,
@@ -800,7 +789,6 @@ export class SessionRootMailbox {
 		this.parsed = { text, state };
 		return state;
 	}
-
 	private update(
 		mutator: (state: SessionRootMailboxState) => SessionRootMailboxState,
 		defaultAdmission = false,
