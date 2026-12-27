@@ -8649,6 +8649,28 @@ it("preserves Git grant references, denial keys and force-push precedence", () =
 		outcome: "deny",
 		missingAuthority: "git:force_push",
 	});
+	expect(evaluateCharterAuthority(denied, { kind: "package_install" })).toMatchObject({
+		outcome: "deny",
+		missingAuthority: "acquisition:package_installs",
+	});
+	expect(evaluateCharterAuthority(denied, { kind: "external:package_install" }, { package_installs: true })).toEqual({
+		outcome: "allow",
+		grantRef: "grant:acquisition.package_installs",
+	});
+	expect(
+		evaluateCharterAuthority(denied, { kind: "package_install", networkRequested: true }, { package_installs: true }),
+	).toMatchObject({ outcome: "deny", missingAuthority: "acquisition:network_downloads" });
+	expect(evaluateCharterAuthority(denied, { kind: "external_network_download" }, { network_downloads: true })).toEqual(
+		{ outcome: "allow", grantRef: "grant:acquisition.network_downloads" },
+	);
+	expect(evaluateCharterAuthority(denied, { kind: "external:shell_execution" }, { shell_execution: true })).toEqual({
+		outcome: "allow",
+		grantRef: "grant:acquisition.shell_execution",
+	});
+	expect(evaluateCharterAuthority(denied, { kind: "external:custom" })).toMatchObject({
+		outcome: "deny",
+		missingAuthority: "action:external:custom",
+	});
 });
 
 it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwrite custody (5B-8a)", async () => {
@@ -9204,16 +9226,49 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				"do not tools\\git.exe pull origin main or deploy to staging",
 				"do not ~/bin/git pull origin main or deploy to staging",
 				"do not bin/git pull origin main or deploy to staging",
+				"do not bin/publish/git pull origin main or deploy to staging",
+				'do not "tools/Git Tools/git" pull origin main or deploy to staging',
+				'do not git -c "core.worktree=C:\\repo\\" pull origin main or deploy to staging',
 				'do not git -C "C:\\repo\\" pull origin main or deploy to staging',
 				"do not git -c core.worktree=C:\\repo\\ pull origin main or deploy to staging",
 				"do not push HEAD:no to origin or deploy to staging",
 				"do not push feature.no onto main or deploy to staging",
 				"do not push to git.no main or deploy to staging",
 				"do not push to git.no new/feature or deploy to staging",
+				"do not push to git.no publish-docs or commit",
+				"do not push to git.no deploy-preview or deploy to staging",
+				"do not push to git.no release/v1 or deploy to staging",
+				"do not push to git.no git-main or deploy to staging",
+				"source:never smoke-test or commit",
+				"note:do not dry-run or deploy to staging",
+				"do not push origin:never commit",
+				"do not push origin:never run tests or deploy to staging",
+				"do not push origin:never npm install lodash or commit",
 				'push, but do not push/"git" pull origin main',
 				"do not git push origin main or deploy to staging",
 				"do not git commit or deploy to staging",
 				"do not git branch or deploy to staging",
+				"do not git.exe push origin main or deploy to staging",
+				"do not git -C repo push origin main or deploy to staging",
+				"do not git branch feature/new or commit",
+				'do not git commit -m "build" or deploy to staging',
+				'do not git commit -m "fix \\" and docs" or deploy to staging',
+				'do not git commit -m "fix \\" ) and docs" or deploy to staging',
+				'do not git.exe -C ".\\" pull origin main or deploy to staging',
+				"do not git push(fast-forward) or deploy to staging",
+				"do not git commit(wip) or deploy to staging",
+				"do not git branch(temp) or deploy to staging",
+				"do not git push origin tag v1 or deploy to staging",
+				"do not git -C repo push origin tag v1 or deploy to staging",
+				"do not git commit -m tag v1 or deploy to staging",
+				"push, but do not push/tools\\git.exe pull origin main",
+				"push, but do not push/C:\\Tools\\git.exe pull origin main",
+				"do not commit/bin/git pull origin main or deploy to staging",
+				"do not push/bin/git push origin main or deploy to staging",
+				'do not git.exe -C "repo\\" pull origin main or deploy to staging',
+				'do not git -C "repo\\" push origin main or deploy to staging',
+				'do not git commit -m \\\\"a or b" or deploy to staging',
+				'do not git commit -m "C:\\repo\\" or deploy to staging',
 				"do not create tag\ngit pull origin\nmain or deploy to staging",
 				"do not create tag\ngit pull origin/main (fast-forward only) or deploy to staging",
 				"do not create tag\ngit pull origin/main(fast-forward only) or deploy to staging",
@@ -9322,6 +9377,18 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				'git.exe -C "C:\\work\\publish\\" -c user.name="a\\" publish" pull origin main',
 				'"./git" pull origin publish',
 				'"tools\\git.exe" pull origin publish',
+				"bin/publish/git pull origin main",
+				'"tools/Git Tools/git" pull origin publish',
+				'git -c "core.worktree=C:\\work\\publish\\" pull origin main',
+				'git.exe -c "core.worktree=C:\\work\\publish\\" pull origin main',
+				'git.exe -C ".\\work\\publish\\" pull origin main',
+				'git -c "core.worktree=\\\\host\\publish\\" pull origin main',
+				'git -C "publish\\" pull origin main',
+				'git.exe -C "publish\\" pull origin main',
+				'git -C "my repo\\publish\\" pull origin main',
+				'git -c user.name="a\\b\\" publish" pull origin main',
+				'git.exe -c user.name="a\\b\\" publish" pull origin main',
+				'git.exe -c x=\\\\"a publish" pull origin main',
 			]) {
 				const result = compileExecutionCharter({ objectiveId: "r42-pull-ref", prompt: `${prompt} and commit` });
 				expect(result.release.package_publish).toBe(false);
@@ -9375,6 +9442,63 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 			expect(
 				compileExecutionCharter({ objectiveId: "r45-escaped-space", prompt: "git -C my\\ pull push" }).git.push,
 			).toBe(true);
+			expect(
+				compileExecutionCharter({
+					objectiveId: "r46-repeated-escaped-quotes",
+					prompt: `${'git.exe -c x=\\"word '.repeat(128)}status and commit`,
+				}).git.commit,
+			).toBe(true);
+			expect(
+				compileExecutionCharter({
+					objectiveId: "r47-unconfirmed-comma-deploy",
+					prompt: "do not commit, git push origin:never deploy to staging",
+				}),
+			).toMatchObject({ git: { commit: false, push: true }, release: { deploy_targets: [] } });
+			expect(
+				compileExecutionCharter({
+					objectiveId: "r47-unconfirmed-comma-push",
+					prompt: "push, do not commit, git push origin:never push",
+				}).git,
+			).toMatchObject({ commit: false, push: false });
+			expect(
+				compileExecutionCharter({
+					objectiveId: "r47-unconfirmed-comma-branch",
+					prompt: "do not commit, push origin:never branch, push main",
+				}).git,
+			).toMatchObject({ commit: false, create_branch: false });
+			expect(
+				compileExecutionCharter({
+					objectiveId: "r47-unconfirmed-comma-paren",
+					prompt: "do not commit, git push origin(foo:never deploy to staging, build, and publish)",
+				}),
+			).toMatchObject({
+				git: { commit: false },
+				release: { deploy_targets: [], package_publish: false },
+				acquisition: { shell_execution: false },
+			});
+			expect(
+				compileExecutionCharter({
+					objectiveId: "r47-unconfirmed-comma-linear",
+					prompt: `do not commit${", git push origin:never push".repeat(128)}`,
+				}).git,
+			).toMatchObject({ commit: false, push: false });
+			expect(
+				compileExecutionCharter({ objectiveId: "r47-nl-git-commit-push", prompt: "do not git commit\ngit push" })
+					.git,
+			).toMatchObject({ commit: false, push: true });
+			expect(
+				compileExecutionCharter({ objectiveId: "r47-nl-git-push-commit", prompt: "do not git push\ngit commit" })
+					.git,
+			).toMatchObject({ push: false, commit: true });
+			expect(
+				compileExecutionCharter({
+					objectiveId: "r47-nl-git-branch-commit",
+					prompt: "do not git branch feature/x\ngit commit",
+				}).git,
+			).toMatchObject({ create_branch: false, commit: true });
+			expect(
+				compileExecutionCharter({ objectiveId: "r47-nl-run-git-push", prompt: "do not run tests\ngit push" }),
+			).toMatchObject({ acquisition: { shell_execution: false }, git: { push: true } });
 			expect(
 				compileExecutionCharter({
 					objectiveId: "r44-pull-backslash-redos",
