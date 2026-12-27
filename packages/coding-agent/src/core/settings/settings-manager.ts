@@ -243,6 +243,7 @@ export class SettingsManager {
 	private inlineResourceProfileDefinitions: Record<string, ProfileDefinitionInput> = {};
 	private inlineResourceProfileDefinitionsVersion = 0;
 	private discoveredResourceProfileDefinitions: Record<string, ResourceProfileSettings> = {};
+	private projectDiscoveredResourceProfileDefinitions: Record<string, ResourceProfileSettings> = {};
 	settings: Settings;
 	private projectTrusted: boolean;
 	private projectTrustedVersion = 0;
@@ -360,10 +361,26 @@ export class SettingsManager {
 		}
 		return next;
 	}
+	private effectiveDiscoveredResourceProfileDefinitions(): Record<string, ResourceProfileSettings> {
+		if (
+			!this.projectTrusted ||
+			!this.areProjectInstructionsEnabled() ||
+			Object.keys(this.projectDiscoveredResourceProfileDefinitions).length === 0
+		) {
+			return this.discoveredResourceProfileDefinitions;
+		}
+		return mergeResourceProfileMap(
+			this.discoveredResourceProfileDefinitions,
+			this.projectDiscoveredResourceProfileDefinitions,
+		);
+	}
 	private buildProfileRegistry(
 		{ external, names } = this.profileSelection(this.configuredProfileNames()),
 		cwd = this.storage.getProfileResolutionBaseDir?.() ?? process.cwd(),
-		discoveredDefinitions: Record<string, ResourceProfileSettings> = this.discoveredResourceProfileDefinitions,
+		discoveredDefinitions: Record<
+			string,
+			ResourceProfileSettings
+		> = this.effectiveDiscoveredResourceProfileDefinitions(),
 	) {
 		const inlineResourceProfileDefinitions = this.runtimeOverrides.resourceProfiles
 			? this.mergeInlineDefinitions(this.inlineResourceProfileDefinitions, this.runtimeOverrides.resourceProfiles)
@@ -659,6 +676,7 @@ export class SettingsManager {
 		if (!trusted) {
 			this.projectSettings = {};
 			this.projectSettingsLoadError = null;
+			this.projectDiscoveredResourceProfileDefinitions = {};
 			this.recomputeSettings();
 			return;
 		}
@@ -687,6 +705,7 @@ export class SettingsManager {
 		this.modifiedNestedFields.clear();
 		this.modifiedProjectFields.clear();
 		const projectLoad = SettingsManager.tryLoadFromStorage(this.storage, "project", this.projectTrusted);
+		if (!this.projectTrusted) this.projectDiscoveredResourceProfileDefinitions = {};
 		if (!projectLoad.error) {
 			this.projectSettings = projectLoad.settings;
 			this.projectSettingsLoadError = null;
@@ -721,6 +740,7 @@ export class SettingsManager {
 			inlineResourceProfileDefinitions: structuredClone(this.inlineResourceProfileDefinitions),
 			inlineResourceProfileDefinitionsVersion: this.inlineResourceProfileDefinitionsVersion,
 			discoveredResourceProfileDefinitions: structuredClone(this.discoveredResourceProfileDefinitions),
+			projectDiscoveredResourceProfileDefinitions: structuredClone(this.projectDiscoveredResourceProfileDefinitions),
 			effectiveSettings: structuredClone(this.settings),
 			orchestratorSelection: this.orchestratorSelection,
 			projectTrusted: this.projectTrusted,
@@ -756,6 +776,9 @@ export class SettingsManager {
 			this.projectTrusted = snapshot.projectTrusted;
 			this.modifiedProjectFields = new Set(snapshot.modifiedProjectFields);
 			this.projectSettingsLoadError = snapshot.projectSettingsLoadError;
+			this.projectDiscoveredResourceProfileDefinitions = structuredClone(
+				snapshot.projectDiscoveredResourceProfileDefinitions ?? {},
+			);
 		}
 		this.directoryProfileSettings = structuredClone(snapshot.directoryProfileSettings);
 		if (!keepOverrides) this.runtimeOverrides = structuredClone(snapshot.runtimeOverrides ?? {});
@@ -807,16 +830,30 @@ export class SettingsManager {
 		this.refreshProfileRegistry();
 	}
 	/** Replace profile definitions discovered inside loaded resource files. Never writes to disk. */
-	replaceDiscoveredResourceProfileDefinitions(profiles: Record<string, ResourceProfileSettings>): void {
+	replaceDiscoveredResourceProfileDefinitions(
+		profiles: Record<string, ResourceProfileSettings>,
+		projectProfiles: Record<string, ResourceProfileSettings> = {},
+	): void {
 		this.discoveredResourceProfileDefinitions = { ...profiles };
+		this.projectDiscoveredResourceProfileDefinitions =
+			this.projectTrusted && this.areProjectInstructionsEnabled() ? { ...projectProfiles } : {};
 		this.refreshProfileRegistry();
 	}
 	/** Add profile definitions discovered after resource resolution, e.g. context agent files. Never writes to disk. */
-	addDiscoveredResourceProfileDefinitions(profiles: Record<string, ResourceProfileSettings>): void {
+	addDiscoveredResourceProfileDefinitions(
+		profiles: Record<string, ResourceProfileSettings>,
+		projectProfiles: Record<string, ResourceProfileSettings> = {},
+	): void {
 		this.discoveredResourceProfileDefinitions = mergeResourceProfileMap(
 			this.discoveredResourceProfileDefinitions,
 			profiles,
 		);
+		if (this.projectTrusted && this.areProjectInstructionsEnabled()) {
+			this.projectDiscoveredResourceProfileDefinitions = mergeResourceProfileMap(
+				this.projectDiscoveredResourceProfileDefinitions,
+				projectProfiles,
+			);
+		}
 		this.refreshProfileRegistry();
 	}
 	private rewriteProfileSelections(scope: "session" | "reusable-file", oldName: string, newName?: string): void {

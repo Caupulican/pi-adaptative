@@ -29,9 +29,7 @@ import type {
 } from "./types.ts";
 
 export const EXTENSION_FACTORY_TIMEOUT_MS = 30_000;
-
 class ExtensionFactoryTimeoutError extends Error {}
-
 /** Create the shared pre-bind state used by both file-backed and inline extension factories. */
 export function createExtensionRuntime(): ExtensionRuntime {
 	const notInitialized = () => {
@@ -42,11 +40,10 @@ export function createExtensionRuntime(): ExtensionRuntime {
 		if (state.staleMessage) throw new Error(state.staleMessage);
 	};
 	const providerRegistrations: ExtensionRuntime["providerRegistrations"] = new Map();
-	const memoryProvidersByExtension = new Map<string, Set<Parameters<ExtensionRuntime["registerMemoryProvider"]>[0]>>();
-	const contextMemoryProvidersByExtension = new Map<
-		string,
-		Set<Parameters<ExtensionRuntime["registerContextMemoryProvider"]>[0]>
-	>();
+	const memoryProvidersByExtension = new Map<string, Set<MemoryProviderEntry>>();
+	const contextMemoryProvidersByExtension = new Map<string, Set<ContextMemoryProviderEntry>>();
+	const memoryProvidersByOwner = new WeakMap<object, Set<MemoryProviderEntry>>();
+	const contextMemoryProvidersByOwner = new WeakMap<object, Set<ContextMemoryProviderEntry>>();
 	const extensionStorageOwners = new Map<string, Extension>();
 	const runtime: ExtensionRuntime = {
 		sendMessage: notInitialized,
@@ -104,11 +101,12 @@ export function createExtensionRuntime(): ExtensionRuntime {
 		},
 		memoryProvidersByExtension,
 		contextMemoryProvidersByExtension,
+		memoryProvidersByOwner,
+		contextMemoryProvidersByOwner,
 		extensionStorageOwners,
 	};
 	return runtime;
 }
-
 export function isExtensionOwnerActive(runtime: ExtensionRuntime, owner: object): boolean {
 	return (
 		!runtime.activeGenerationOwners ||
@@ -116,7 +114,6 @@ export function isExtensionOwnerActive(runtime: ExtensionRuntime, owner: object)
 		Boolean(runtime.loadingGenerationOwners?.has(owner))
 	);
 }
-
 export function assertActiveProviderOwner(
 	runtime: ExtensionRuntime,
 	extensionPath: string | undefined,
@@ -127,7 +124,6 @@ export function assertActiveProviderOwner(
 		throw new Error(`Extension generation is no longer active: ${extensionPath}`);
 	}
 }
-
 /** Startup needs models before bindCore. Both phases admit only the selected generation
  * and record the last successful owner for rollback and live unload. */
 export function applyPendingProviders(
@@ -160,7 +156,6 @@ export function applyPendingProviders(
 	}
 	return apply;
 }
-
 /** Bind provider registration/unregistration, transaction hooks, and live admission defense-in-depth onto `runtime`. */
 export function bindProviderRuntime(
 	runtime: ExtensionRuntime,
@@ -228,7 +223,6 @@ export function bindProviderRuntime(
 		if (applied) runtime.providerRegistrations.delete(name);
 	};
 }
-
 export function createExtension(extensionPath: string, resolvedPath: string): Extension {
 	const source = syntheticSourceName(extensionPath) ?? "local";
 	const baseDir = extensionPath.startsWith("<") ? undefined : path.dirname(resolvedPath);
@@ -247,7 +241,6 @@ export function createExtension(extensionPath: string, resolvedPath: string): Ex
 		disposers: [],
 	};
 }
-
 type StagedProviderOp =
 	| { kind: "register"; name: string; config: ProviderConfig }
 	| { kind: "unregister"; name: string };
@@ -264,7 +257,10 @@ type BoundProviderEntry = NonNullable<ReturnType<ExtensionRuntime["providerRegis
 type PendingProviderUndoEntry =
 	| { kind: "pending-add"; entries: Set<PendingProviderEntry> }
 	| { kind: "pending-remove"; entries: PendingProviderEntry[] };
-
+type MemoryUndoEntry<T> =
+	| { kind: "add"; provider: T }
+	| { kind: "adopt"; provider: T }
+	| { kind: "replace"; previous: T; next: T };
 interface StagedFactoryState {
 	ext: Extension;
 	flagValues: Map<string, boolean | string>;
@@ -273,14 +269,12 @@ interface StagedFactoryState {
 	providerOps: StagedProviderOp[];
 	eventSubscriptions: StagedEventSub[];
 }
-
 interface FactoryRegistrationState {
 	state: "pending" | "live" | "discarded";
 	staged?: StagedFactoryState;
 	assertAdmitted?: () => void;
 	assertAttemptActive?: () => void;
 }
-
 interface AttemptJournal {
 	recordFlag(name: string, value: boolean | string): void;
 	registerMemoryProvider(provider: MemoryProviderEntry): void;
@@ -290,11 +284,10 @@ interface AttemptJournal {
 	commit(): void;
 	rollback(): void;
 }
-
 function createAttemptJournal(runtime: ExtensionRuntime, extension: Extension): AttemptJournal {
 	const addedFlags: Array<{ name: string; value: boolean | string }> = [];
-	const addedMem: MemoryProviderEntry[] = [];
-	const addedCtxMem: ContextMemoryProviderEntry[] = [];
+	const memUndo: MemoryUndoEntry<MemoryProviderEntry>[] = [];
+	const ctxMemUndo: MemoryUndoEntry<ContextMemoryProviderEntry>[] = [];
 	const pendingOps: PendingProviderUndoEntry[] = [];
 	const boundByName = new Map<
 		string,
@@ -306,38 +299,121 @@ function createAttemptJournal(runtime: ExtensionRuntime, extension: Extension): 
 		if (!committed && tx === undefined) tx = runtime.providerTx?.begin();
 		return tx;
 	};
-	const deleteFromSet = <T>(map: Map<string, Set<T>>, item: T) => {
-		const set = map.get(extension.path);
-		if (!set) return;
-		set.delete(item);
-		if (set.size === 0) map.delete(extension.path);
+	const removeEntry = <K, T>(m: { get(k: K): Set<T> | undefined; delete(k: K): boolean }, k: K, x: T) => {
+		const s = m.get(k);
+		if (s?.delete(x) && s.size === 0) m.delete(k);
 	};
-	const ownedByAny = <T>(map: Map<string, Set<T>>, item: T) => {
-		for (const set of map.values()) if (set.has(item)) return true;
+	const addEntry = <K, T>(m: { get(k: K): Set<T> | undefined; set(k: K, v: Set<T>): unknown }, k: K, x: T) => {
+		const s = m.get(k) ?? new Set<T>();
+		const added = !s.has(x);
+		s.add(x);
+		m.set(k, s);
+		return added;
+	};
+	const ownedByAny = <T>(m: Map<string, Set<T>>, x: T) => [...m.values()].some((s) => s.has(x));
+	const ownedByOther = <T>(m: Map<string, Set<T>>, match: (x: T) => boolean) => {
+		for (const [p, s] of m) if (p !== extension.path) for (const x of s) if (match(x)) return true;
 		return false;
+	};
+	const tryRestore = <T>(register: (p: T) => boolean | undefined, p: T) => {
+		try {
+			register(p);
+		} catch {}
+	};
+	const memSpec = () =>
+		[
+			runtime.memoryProvidersByExtension,
+			runtime.memoryProvidersByOwner,
+			memUndo,
+			(p: MemoryProviderEntry) => p.name,
+			(p: MemoryProviderEntry) => runtime.registerMemoryProvider(p),
+			runtime.unregisterMemoryProvider,
+		] as const;
+	const ctxSpec = () =>
+		[
+			runtime.contextMemoryProvidersByExtension,
+			runtime.contextMemoryProvidersByOwner,
+			ctxMemUndo,
+			(p: ContextMemoryProviderEntry) => p.id,
+			(p: ContextMemoryProviderEntry) => runtime.registerContextMemoryProvider(p),
+			runtime.unregisterContextMemoryProvider,
+		] as const;
+	const registerTracked = <T>(
+		provider: T,
+		byPath: Map<string, Set<T>>,
+		byOwner: WeakMap<object, Set<T>> | undefined,
+		undo: MemoryUndoEntry<T>[],
+		getKey: (p: T) => string,
+		register: (p: T) => boolean | undefined,
+		unregister: ((p: T) => void) | undefined,
+	) => {
+		const key = getKey(provider);
+		const pathSet = byPath.get(extension.path);
+		const ownerSet = byOwner?.get(extension.disposers);
+		const prior = pathSet ? [...pathSet].find((e) => e === provider || getKey(e) === key) : undefined;
+		if (
+			prior !== undefined &&
+			!ownerSet?.has(prior) &&
+			!ownedByOther(byPath, (x) => x === prior || getKey(x) === key)
+		) {
+			if (prior === provider) {
+				if (byOwner && addEntry(byOwner, extension.disposers, provider) && !committed)
+					undo.push({ kind: "adopt", provider });
+				return;
+			}
+			if (unregister) {
+				unregister(prior);
+				let inserted: boolean | undefined;
+				try {
+					inserted = register(provider);
+				} catch (error) {
+					tryRestore(register, prior);
+					throw error;
+				}
+				if (inserted === false) return tryRestore(register, prior);
+				pathSet!.delete(prior);
+				addEntry(byPath, extension.path, provider);
+				if (byOwner) addEntry(byOwner, extension.disposers, provider);
+				if (!committed) undo.push({ kind: "replace", previous: prior, next: provider });
+				return;
+			}
+		}
+		const inserted = register(provider);
+		if (inserted === false || (inserted === undefined && ownedByAny(byPath, provider))) return;
+		const addedToPath = addEntry(byPath, extension.path, provider);
+		if (byOwner) addEntry(byOwner, extension.disposers, provider);
+		if (!committed && addedToPath) undo.push({ kind: "add", provider });
+	};
+	const rollbackTracked = <T>(
+		byPath: Map<string, Set<T>>,
+		byOwner: WeakMap<object, Set<T>> | undefined,
+		undo: MemoryUndoEntry<T>[],
+		_getKey: (p: T) => string,
+		register: (p: T) => boolean | undefined,
+		unregister: ((p: T) => void) | undefined,
+	) => {
+		for (let i = undo.length - 1; i >= 0; i--) {
+			const op = undo[i]!;
+			if (op.kind === "adopt") {
+				if (byOwner) removeEntry(byOwner, extension.disposers, op.provider);
+				continue;
+			}
+			const target = op.kind === "add" ? op.provider : op.next;
+			try {
+				unregister?.(target);
+			} catch {}
+			removeEntry(byPath, extension.path, target);
+			if (byOwner) removeEntry(byOwner, extension.disposers, target);
+			if (op.kind === "replace") {
+				tryRestore(register, op.previous);
+				addEntry(byPath, extension.path, op.previous);
+			}
+		}
 	};
 	return {
 		recordFlag: (name, value) => addedFlags.push({ name, value }),
-		registerMemoryProvider: (provider) => {
-			const inserted = runtime.registerMemoryProvider(provider);
-			if (inserted === false) return;
-			if (inserted === undefined && ownedByAny(runtime.memoryProvidersByExtension, provider)) return;
-			const set = runtime.memoryProvidersByExtension.get(extension.path) ?? new Set();
-			const had = set.has(provider);
-			set.add(provider);
-			runtime.memoryProvidersByExtension.set(extension.path, set);
-			if (!committed && !had) addedMem.push(provider);
-		},
-		registerContextMemoryProvider: (provider) => {
-			const inserted = runtime.registerContextMemoryProvider(provider);
-			if (inserted === false) return;
-			if (inserted === undefined && ownedByAny(runtime.contextMemoryProvidersByExtension, provider)) return;
-			const set = runtime.contextMemoryProvidersByExtension.get(extension.path) ?? new Set();
-			const had = set.has(provider);
-			set.add(provider);
-			runtime.contextMemoryProvidersByExtension.set(extension.path, set);
-			if (!committed && !had) addedCtxMem.push(provider);
-		},
+		registerMemoryProvider: (provider) => registerTracked(provider, ...memSpec()),
+		registerContextMemoryProvider: (provider) => registerTracked(provider, ...ctxSpec()),
 		registerProvider: (name, config) => {
 			const activeTx = ensureTx();
 			const prevPending = new Set(runtime.pendingProviderRegistrations);
@@ -376,8 +452,8 @@ function createAttemptJournal(runtime: ExtensionRuntime, extension: Extension): 
 			}
 			boundByName.clear();
 			pendingOps.length = 0;
-			addedMem.length = 0;
-			addedCtxMem.length = 0;
+			memUndo.length = 0;
+			ctxMemUndo.length = 0;
 			addedFlags.length = 0;
 		},
 		rollback: () => {
@@ -418,25 +494,14 @@ function createAttemptJournal(runtime: ExtensionRuntime, extension: Extension): 
 					for (const entry of op.entries) if (!cur.has(entry)) runtime.pendingProviderRegistrations.push(entry);
 				}
 			}
-			for (const p of addedMem) {
-				try {
-					runtime.unregisterMemoryProvider?.(p);
-				} catch {}
-				deleteFromSet(runtime.memoryProvidersByExtension, p);
-			}
-			for (const p of addedCtxMem) {
-				try {
-					runtime.unregisterContextMemoryProvider?.(p);
-				} catch {}
-				deleteFromSet(runtime.contextMemoryProvidersByExtension, p);
-			}
+			rollbackTracked(...memSpec());
+			rollbackTracked(...ctxSpec());
 			for (const { name, value } of addedFlags) {
 				if (runtime.flagValues.get(name) === value) runtime.flagValues.delete(name);
 			}
 		},
 	};
 }
-
 function createExtensionAPI(
 	extension: Extension,
 	runtime: ExtensionRuntime,
@@ -534,14 +599,16 @@ function createExtensionAPI(
 					`Tool "${tool.name}" registered by extension "${extension.path}" must define an object parameter schema.`,
 				);
 			}
-			if (tool.promptSnippet !== undefined && typeof tool.promptSnippet !== "string") {
+			const promptSnippet = tool.promptSnippet;
+			if (promptSnippet !== undefined && typeof promptSnippet !== "string") {
 				throw new Error(
 					`Tool "${tool.name}" registered by extension "${extension.path}" has a non-string promptSnippet.`,
 				);
 			}
+			const promptGuidelines = tool.promptGuidelines;
 			if (
-				tool.promptGuidelines !== undefined &&
-				(!Array.isArray(tool.promptGuidelines) || tool.promptGuidelines.some((line) => typeof line !== "string"))
+				promptGuidelines !== undefined &&
+				(!Array.isArray(promptGuidelines) || promptGuidelines.some((line) => typeof line !== "string"))
 			) {
 				throw new Error(
 					`Tool "${tool.name}" registered by extension "${extension.path}" must define promptGuidelines as an array of strings.`,
@@ -557,11 +624,16 @@ function createExtensionAPI(
 			const previousTool = extension.tools.get(tool.name);
 			extension.tools.set(tool.name, registered);
 			let refreshed = false;
-			try {
-				runtime.refreshTools();
-				refreshed = true;
+			let postRefreshChecked = false;
+			const assertCommitted = () => {
+				postRefreshChecked = true;
 				runtime.assertActive();
 				assertRegistrationAdmitted();
+			};
+			try {
+				runtime.refreshTools(assertCommitted);
+				refreshed = true;
+				if (!postRefreshChecked) assertCommitted();
 			} catch (error) {
 				if (previousTool !== undefined) extension.tools.set(tool.name, previousTool);
 				else extension.tools.delete(tool.name);
@@ -874,7 +946,9 @@ export async function runExtensionFactory(
 	const wasLazyLoaded = Boolean(extension.lazy?.loaded);
 	const localSnapshot = snapshotLocalExtensionState(extension);
 	const journal = createAttemptJournal(runtime, extension);
-	let toolsCommitted = false;
+	let toolsCommitted = false,
+		postRefreshChecked = false,
+		refreshed = false;
 	const checkRuntimeDenial = () => registration.state !== "pending" || Boolean(extension.lazy) || !assertAdmitted;
 	const assertCurrent = () => {
 		runtime.assertActive();
@@ -936,9 +1010,14 @@ export async function runExtensionFactory(
 				extension.messageRenderers.set(customType, renderer);
 			extension.markdownTransformers.push(...stagedExt.markdownTransformers);
 			if (extension.lazy) extension.lazy.loaded = true;
+			const assertCommitted = () => {
+				postRefreshChecked = true;
+				assertCurrent();
+			};
 			toolsCommitted = true;
-			runtime.refreshTools?.();
-			assertCurrent();
+			runtime.refreshTools?.(assertCommitted);
+			refreshed = true;
+			if (!postRefreshChecked) assertCommitted();
 			journal.commit();
 			registration.state = "live";
 			registration.staged = undefined;
@@ -955,7 +1034,7 @@ export async function runExtensionFactory(
 		if (extension.lazy) extension.lazy.loaded = wasLazyLoaded;
 		restoreLocalExtensionState(extension, localSnapshot);
 		journal.rollback();
-		if (!extension.lazy || toolsCommitted) {
+		if (!extension.lazy || (toolsCommitted && (!postRefreshChecked || refreshed))) {
 			try {
 				runtime.refreshTools?.();
 			} catch {}

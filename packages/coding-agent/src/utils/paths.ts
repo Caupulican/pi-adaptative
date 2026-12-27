@@ -1,5 +1,5 @@
-import { realpathSync } from "node:fs";
-import { relative } from "node:path";
+import { lstatSync, realpathSync } from "node:fs";
+import { basename, dirname, join, relative } from "node:path";
 import { isRelativeContained, resolvePath, toPosixPath } from "../kernel/utils/paths.ts";
 import { spawnProcessSync } from "./child-process.ts";
 
@@ -19,6 +19,38 @@ export function canonicalizePath(path: string): string {
 	} catch {
 		return path;
 	}
+}
+
+/**
+ * Walk the longest existing parent prefix strictly before the leaf via `realpathSync.native`,
+ * preserving leaf symlinks and any nonexistent trailing segments.
+ */
+export function canonicalizeParentPath(filePath: string): string {
+	const parent = dirname(filePath);
+	if (parent === filePath) return filePath;
+	const tail: string[] = [basename(filePath)];
+	let cur = parent;
+	while (true) {
+		try {
+			return join(realpathSync.native(cur), ...tail);
+		} catch {
+			const next = dirname(cur);
+			if (next === cur) return filePath;
+			tail.unshift(basename(cur));
+			cur = next;
+		}
+	}
+}
+
+/**
+ * Canonicalize a path without dereferencing a leaf symlink: existing non-symlinks are
+ * canonicalized directly; symlinks and missing entries canonicalize only their parent prefix.
+ */
+export function canonicalizePathWithoutLeafSymlink(filePath: string): string {
+	try {
+		if (!lstatSync(filePath).isSymbolicLink()) return canonicalizePath(filePath);
+	} catch {}
+	return canonicalizeParentPath(filePath);
 }
 
 /**

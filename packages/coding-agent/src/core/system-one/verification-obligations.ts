@@ -6,9 +6,7 @@ import { MAX_SESSION_HEADER_BYTES } from "../../kernel/session/session-manager.t
 import { sha256Json } from "../../kernel/utils/sha256.ts";
 import { deepFreeze } from "../util/deep-freeze.ts";
 import { isNonNegativeSafeInteger, isRecordObject, isSha256Hex } from "../util/value-guards.ts";
-
 export const VERIFICATION_OBLIGATIONS_CUSTOM_TYPE = "pi_semantic_verification_obligations";
-
 const SNAPSHOT_VERSION = 1;
 const MAX_OBLIGATIONS = 32;
 const MAX_RECEIPTS = 64;
@@ -39,7 +37,6 @@ const READ_INSPECTION_TOOLS: ReadonlySet<string> = new Set([
 const MAX_REMEDIATION_RECEIPTS = 16;
 
 export { MIN_REPAIRED_RESOLUTION_CONFIDENCE, MIN_RESOLUTION_CONFIDENCE };
-
 export type VerificationReceiptRole = "reproduction" | "repair" | "recheck";
 export type VerificationDisposition = "rejected" | "repaired";
 /**
@@ -48,7 +45,6 @@ export type VerificationDisposition = "rejected" | "repaired";
  */
 export type VerificationResolutionKind = VerificationDisposition | "superseded" | "waived";
 const MAX_RESOLUTION_NOTE_LENGTH = 500;
-
 export type OpenVerificationObligationInput = {
 	source: string;
 	reason: string;
@@ -57,7 +53,6 @@ export type OpenVerificationObligationInput = {
 	candidateId: string;
 	scope: string;
 };
-
 export type SemanticVerificationObligation = OpenVerificationObligationInput & {
 	id: string;
 	reportId?: string;
@@ -72,9 +67,7 @@ export type SemanticVerificationObligation = OpenVerificationObligationInput & {
 		note?: string;
 	};
 };
-
 export type SemanticVerificationObligationView = Readonly<SemanticVerificationObligation>;
-
 export type SemanticVerificationReceipt = {
 	id: string;
 	callId: string;
@@ -91,15 +84,12 @@ export type SemanticVerificationReceipt = {
 	eligibleThrough?: number;
 	createdAt: string;
 };
-
 export type PreparedVerificationReceipt = SemanticVerificationReceipt & { role: VerificationReceiptRole };
-
 export type VerificationJudgedProof = {
 	obligationId: string;
 	candidateId?: string;
 	fingerprint: string;
 };
-
 export type SemanticVerificationSnapshot = {
 	version: 1;
 	branchKey: string;
@@ -111,7 +101,6 @@ export type SemanticVerificationSnapshot = {
 	/** Retained until the report owner durably acknowledges registration. Older snapshots omit this field. */
 	reportRegistrations?: { id: string; receiverId: string; digest: string }[];
 };
-
 export interface VerificationStoragePort {
 	/** Stable session identity for the active branch family, not the mutable leaf id. */
 	getBranchKey(): string;
@@ -122,12 +111,10 @@ export interface VerificationStoragePort {
 	readRecords(branchKey: string): SemanticVerificationSnapshot | undefined;
 	appendRecord(branchKey: string, snapshot: SemanticVerificationSnapshot): void;
 }
-
 export interface VerificationObligationsOptions {
 	createId?: () => string;
 	now?: () => string;
 }
-
 interface VerificationReceiptInput {
 	callId: string;
 	eligibleThrough?: number;
@@ -139,7 +126,6 @@ interface VerificationReceiptInput {
 	args: ReturnType<typeof captureVerificationArguments>;
 	output: unknown;
 }
-
 function hasOpenFields(input: Record<string, unknown>): input is OpenVerificationObligationInput {
 	return (
 		isBoundedText(input.source, MAX_SOURCE_LENGTH) &&
@@ -150,7 +136,6 @@ function hasOpenFields(input: Record<string, unknown>): input is OpenVerificatio
 		isBoundedText(input.scope, MAX_SCOPE_LENGTH)
 	);
 }
-
 function validateOpenInput(input: OpenVerificationObligationInput): void {
 	if (!hasOpenFields(input)) {
 		throw new Error(
@@ -158,7 +143,6 @@ function validateOpenInput(input: OpenVerificationObligationInput): void {
 		);
 	}
 }
-
 /** Only resolved history may be displaced. Judged tokens always belong to active findings. */
 function appendObligations(snapshot: SemanticVerificationSnapshot, additions: SemanticVerificationObligation[]) {
 	const retained = [...snapshot.obligations];
@@ -170,11 +154,9 @@ function appendObligations(snapshot: SemanticVerificationSnapshot, additions: Se
 	}
 	return [...retained, ...additions];
 }
-
 function matchesOpenInput(item: SemanticVerificationObligation, input: OpenVerificationObligationInput): boolean {
 	return item.candidateId === input.candidateId && item.scope === input.scope && matchesOpenFinding(item, input);
 }
-
 // Report identity survives a repair. Do not rebind the original candidate or carry proof to its replacement.
 function matchesOpenFinding(item: SemanticVerificationObligation, input: OpenVerificationObligationInput): boolean {
 	return (
@@ -186,12 +168,10 @@ function matchesOpenFinding(item: SemanticVerificationObligation, input: OpenVer
 		canonicalPathScopeIdentity(item.scope) === canonicalPathScopeIdentity(input.scope)
 	);
 }
-
 export type VerificationEvidenceSelection = {
 	receiptId: string;
 	role: VerificationReceiptRole;
 };
-
 export type PrepareVerificationResolutionInput = {
 	id: string;
 	receiverId: string;
@@ -199,7 +179,6 @@ export type PrepareVerificationResolutionInput = {
 	disposition: VerificationDisposition;
 	evidence: readonly VerificationEvidenceSelection[];
 };
-
 export type VerificationResolutionRemediation = {
 	requiredEvidence: {
 		reproduction: "exactly one";
@@ -216,7 +195,6 @@ export type VerificationResolutionRemediation = {
 	}[];
 	nextAction: string;
 };
-
 export type PreparedVerificationResolution =
 	| {
 			ready: true;
@@ -226,7 +204,6 @@ export type PreparedVerificationResolution =
 			token: string;
 	  }
 	| { ready: false; reason: string; remediation: VerificationResolutionRemediation };
-
 export type ResolveVerificationInput = PrepareVerificationResolutionInput & {
 	judgment: {
 		id: string;
@@ -236,9 +213,7 @@ export type ResolveVerificationInput = PrepareVerificationResolutionInput & {
 		confidence: number;
 	};
 };
-
 export type ResolveVerificationResult = { resolved: boolean; reason?: string };
-
 function isBoundedText(value: unknown, maxLength: number, allowEmpty = false): value is string {
 	return (
 		typeof value === "string" &&
@@ -247,7 +222,6 @@ function isBoundedText(value: unknown, maxLength: number, allowEmpty = false): v
 		!/\p{Cc}/u.test(value)
 	);
 }
-
 /**
  * A receiving or branch identity: any non-blank text whose UTF-8 encoding fits the physical envelope a session file's header is
  * read in (MAX_SESSION_HEADER_BYTES counts bytes). A session id is the common case; a lane's receiver (`worker:<shell key>`) is
@@ -259,7 +233,6 @@ function isVerificationIdentity(value: unknown): value is string {
 		Buffer.byteLength(value as string, "utf8") <= MAX_SESSION_HEADER_BYTES
 	);
 }
-
 function isBoundedReason(value: unknown): value is string {
 	return (
 		typeof value === "string" &&
@@ -271,10 +244,8 @@ function isBoundedReason(value: unknown): value is string {
 		})
 	);
 }
-
 // Only this decoder's own detached, immutable results can cross the storage boundary again without parsing.
 const validatedSnapshots = new WeakSet<object>();
-
 export function normalizeSnapshot(candidate: unknown, branchKey: string): SemanticVerificationSnapshot {
 	if (candidate === undefined) {
 		return {
@@ -361,7 +332,6 @@ export function normalizeSnapshot(candidate: unknown, branchKey: string): Semant
 	validatedSnapshots.add(deepFreeze(snapshot));
 	return snapshot;
 }
-
 function readJudgedProof(candidate: unknown): VerificationJudgedProof | undefined {
 	if (!isRecordObject(candidate)) return undefined;
 	if (!isBoundedText(candidate.obligationId, MAX_ID_LENGTH)) return undefined;
@@ -373,7 +343,6 @@ function readJudgedProof(candidate: unknown): VerificationJudgedProof | undefine
 		fingerprint: candidate.fingerprint,
 	};
 }
-
 function readObligation(candidate: unknown): SemanticVerificationObligation | undefined {
 	if (!isRecordObject(candidate)) return undefined;
 	const { id, reportId, sequence, status, resolution } = candidate;
@@ -431,7 +400,6 @@ function readObligation(candidate: unknown): SemanticVerificationObligation | un
 		},
 	};
 }
-
 function readReceipt(candidate: unknown): SemanticVerificationReceipt | undefined {
 	if (!isRecordObject(candidate)) return undefined;
 	const { id, callId, receiverId, candidateBefore, candidateAfter, succeeded } = candidate;
@@ -469,7 +437,6 @@ function readReceipt(candidate: unknown): SemanticVerificationReceipt | undefine
 		createdAt,
 	};
 }
-
 function safeBoundedJson(value: unknown, maxLength: number): { text: string; truncated: boolean } {
 	let serialized: string;
 	try {
@@ -480,12 +447,10 @@ function safeBoundedJson(value: unknown, maxLength: number): { text: string; tru
 	if (serialized.length <= maxLength) return { text: serialized, truncated: false };
 	return { text: `${serialized.slice(0, maxLength - 1)}…`, truncated: true };
 }
-
 /** Bound the authorized argument snapshot before handing its execution copy to the tool. */
 export function captureVerificationArguments(args: unknown) {
 	return safeBoundedJson(args, MAX_RECEIPT_ARGUMENTS_LENGTH);
 }
-
 function compactReceiptOutput(output: unknown): unknown {
 	if (!isRecordObject(output) || !Array.isArray(output.content)) return output;
 	const textParts: string[] = [];
@@ -507,7 +472,6 @@ function compactReceiptOutput(output: unknown): unknown {
 		...(error !== undefined ? { error } : {}),
 	};
 }
-
 function resolutionProofFingerprint(
 	branchKey: string,
 	snapshot: SemanticVerificationSnapshot,
@@ -536,7 +500,6 @@ function resolutionProofFingerprint(
 		})),
 	});
 }
-
 function cloneObligation(obligation: SemanticVerificationObligation): SemanticVerificationObligation {
 	return {
 		...obligation,
@@ -545,12 +508,10 @@ function cloneObligation(obligation: SemanticVerificationObligation): SemanticVe
 			: {}),
 	};
 }
-
 function canonicalEvidenceSelections(input: PrepareVerificationResolutionInput): VerificationEvidenceSelection[] {
 	const roleOrder: Record<VerificationReceiptRole, number> = { reproduction: 0, repair: 1, recheck: 2 };
 	return [...input.evidence].sort((left, right) => roleOrder[left.role] - roleOrder[right.role]);
 }
-
 function resolutionRemediation(
 	input: PrepareVerificationResolutionInput,
 	reason: string,
@@ -598,7 +559,6 @@ function resolutionRemediation(
 		nextAction,
 	};
 }
-
 /**
  * Session-backed owner of explicit semantic verification obligations. This is separate from the
  * deterministic failed-command ledger: candidates are semantic claims, and close only through
@@ -610,13 +570,11 @@ export class SemanticVerificationObligationTracker {
 	private readonly now: () => string;
 	private lastBranchKey: string | undefined;
 	private branchGeneration = 0;
-
 	constructor(storage: VerificationStoragePort, options: VerificationObligationsOptions = {}) {
 		this.storage = storage;
 		this.createId = options.createId ?? randomUUID;
 		this.now = options.now ?? (() => new Date().toISOString());
 	}
-
 	private load(): { branchKey: string; snapshot: SemanticVerificationSnapshot } {
 		const branchKey = this.storage.getBranchKey();
 		if (!isVerificationIdentity(branchKey)) throw new Error("Invalid verification obligation branch key.");
@@ -655,7 +613,6 @@ export class SemanticVerificationObligationTracker {
 		}
 		return { branchKey, snapshot: normalizeSnapshot(stored, branchKey) };
 	}
-
 	private save(
 		branchKey: string,
 		snapshot: SemanticVerificationSnapshot,
@@ -674,7 +631,6 @@ export class SemanticVerificationObligationTracker {
 		this.storage.appendRecord(branchKey, next);
 		return next;
 	}
-
 	open(input: OpenVerificationObligationInput): SemanticVerificationObligationView {
 		validateOpenInput(input);
 		const { branchKey, snapshot } = this.load();
@@ -696,7 +652,6 @@ export class SemanticVerificationObligationTracker {
 		const next = this.save(branchKey, { ...snapshot, obligations }, true);
 		return cloneObligation(next.obligations.find((item) => item.id === obligation.id)!);
 	}
-
 	/** One durable append owns both report registration and every finding, including evidence gaps. */
 	openReport(reportId: string, receiverId: string, inputs: readonly OpenVerificationObligationInput[]): void {
 		if (
@@ -750,7 +705,6 @@ export class SemanticVerificationObligationTracker {
 			additions.length > 0,
 		);
 	}
-
 	/** Recover ownership of historical `reportId`-less peer obligations from durable review receipts; reject ambiguity. */
 	adoptLegacyReportIds(
 		receiverId: string,
@@ -768,7 +722,6 @@ export class SemanticVerificationObligationTracker {
 				(item.source === "peer_review" || item.source === "peer_review_evidence"),
 		);
 		if (legacyPeerObligations.length === 0) return 0;
-
 		const assignments = new Map<string, string>();
 		for (const obligation of legacyPeerObligations) {
 			const matchedReportIds = new Set<string>();
@@ -795,14 +748,12 @@ export class SemanticVerificationObligationTracker {
 		this.save(branchKey, { ...snapshot, obligations }, false);
 		return assignments.size;
 	}
-
 	/** The caller must first persist its acknowledgement; removing a marker before that permits replay. */
 	releaseReport(reportId: string, receiverId: string): void {
 		if (!isBoundedText(reportId, MAX_ID_LENGTH) || !isVerificationIdentity(receiverId))
 			throw new Error("Invalid semantic verification report acknowledgement.");
 		this.removeReports(receiverId, (id) => id === reportId);
 	}
-
 	private removeReports(receiverId: string, remove: (id: string) => boolean): void {
 		const { branchKey, snapshot } = this.load();
 		const registrations = snapshot.reportRegistrations ?? [];
@@ -810,7 +761,6 @@ export class SemanticVerificationObligationTracker {
 		if (retained.length !== registrations.length)
 			this.save(branchKey, { ...snapshot, reportRegistrations: retained }, false);
 	}
-
 	/** Reconcile one report owner's complete durable inventory before it can publish another report. */
 	reconcileReports(
 		prefix: string,
@@ -839,7 +789,6 @@ export class SemanticVerificationObligationTracker {
 			return !retainedIds.has(id);
 		});
 	}
-
 	status(): {
 		status: "obligations";
 		obligations: readonly SemanticVerificationObligationView[];
@@ -852,7 +801,6 @@ export class SemanticVerificationObligationTracker {
 			receipts: snapshot.receipts,
 		};
 	}
-
 	peek(id?: string): SemanticVerificationObligationView | undefined {
 		const obligations = this.load().snapshot.obligations;
 		const obligation =
@@ -861,7 +809,6 @@ export class SemanticVerificationObligationTracker {
 				: obligations.find((item) => item.id === id);
 		return obligation ? cloneObligation(obligation) : undefined;
 	}
-
 	recordReceipt(input: VerificationReceiptInput): string {
 		if (
 			!isBoundedText(input.callId, MAX_ID_LENGTH) ||
@@ -937,7 +884,6 @@ export class SemanticVerificationObligationTracker {
 		this.save(branchKey, { ...snapshot, receipts }, true);
 		return receipt.id;
 	}
-
 	/**
 	 * Closes active obligations by a decision that is not receipt proof: a later evaluation of the same question replaced them
 	 * (`superseded`), or the owner waived them (`waived`). The closing is recorded on each obligation with its reference.
@@ -985,7 +931,6 @@ export class SemanticVerificationObligationTracker {
 		);
 		return closed.map(cloneObligation);
 	}
-
 	prepareResolution(input: PrepareVerificationResolutionInput): PreparedVerificationResolution {
 		const { branchKey, snapshot } = this.load();
 		const unresolved = (
@@ -1002,7 +947,6 @@ export class SemanticVerificationObligationTracker {
 		if (!isBoundedText(input.candidateId, MAX_ID_LENGTH)) return unresolved("candidate_identity_missing");
 		if (input.disposition !== "rejected" && input.disposition !== "repaired")
 			return unresolved("unknown_disposition");
-
 		const roles = canonicalEvidenceSelections(input);
 		if (roles.some((item) => item.role !== "reproduction" && item.role !== "repair" && item.role !== "recheck"))
 			return unresolved("unknown_evidence_role", roles);
@@ -1016,7 +960,6 @@ export class SemanticVerificationObligationTracker {
 			return unresolved("repair_chain_and_one_recheck_required", roles);
 		if (input.disposition === "rejected" && (repairSelections.length !== 0 || recheckSelections.length !== 0))
 			return unresolved("unexpected_repair_receipts", [...repairSelections, ...recheckSelections]);
-
 		const selected: PreparedVerificationReceipt[] = [];
 		for (const { role, receiptId } of roles) {
 			const record = snapshot.receipts.find((item) => item.id === receiptId);
@@ -1101,7 +1044,6 @@ export class SemanticVerificationObligationTracker {
 			token: `${this.branchGeneration}.${proofFingerprint}`,
 		};
 	}
-
 	resolve(input: ResolveVerificationInput): ResolveVerificationResult {
 		const { branchKey, snapshot } = this.load();
 		const prepared = this.prepareResolution(input);

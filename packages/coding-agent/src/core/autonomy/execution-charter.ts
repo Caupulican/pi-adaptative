@@ -124,9 +124,33 @@ export interface CompileExecutionCharterInput {
 	admission?: DeliveryAdmission;
 }
 
-const TAG_DIRECTIVE_RE =
-	/\b(?:(create\s+and\s+push|push|create)\s+)?tag(?:[ \t\r\n]+|[^\S \t\r\n]+[ \t\r\n]*)((?:"[^"\r\n]*"|'[^'\r\n]*'|`[^`\r\n]*`)(?=[.,;)]?(?:\s|$))|[^ \t\r\n]+)/gi;
+const NEG_PREFIX_SRC = "(?:do\\s+not|don'?t|never|no|without)";
+const ACTION_VERB_SRC =
+	"(?:create|creating|commit|committing|tag|tagging|push|pushing|publish|publishing|release|releasing|deploy|deploying|build|building)";
+const TAG_MOD_SRC = "(?:(?:the|a|an|this|that|new)\\s+)?(?:git\\s+)?";
+const TAG_TOKEN_SEP_SRC = "(?:[ \\t\\r\\n]+|[^\\S \\t\\r\\n]+[ \\t\\r\\n]*)";
+const TAG_TOKEN_SRC = "((?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|`[^`\\r\\n]*`)(?=[.,;)]?(?:\\s|$))|[^ \\t\\r\\n]+)";
+const TAG_DIRECTIVE_RE = new RegExp(
+	`\\b(?:(?:(create(?:\\s+(?:and|or|&)\\s+push)?|creating(?:\\s+(?:and|or|&)\\s+pushing)?|push|pushing)\\s+)?(?:${TAG_MOD_SRC})tag${TAG_TOKEN_SEP_SRC}${TAG_TOKEN_SRC}|(?:create(?:\\s*,\\s*|\\s+(?:and|or|&)\\s+))?(tag\\s+(?:and|or|&)\\s+push(?:ing)?)(?:\\s+${TAG_MOD_SRC}tag)?${TAG_TOKEN_SEP_SRC}${TAG_TOKEN_SRC})`,
+	"gi",
+);
+const DIRECT_NEG_TAIL_RE = new RegExp(`\\b${NEG_PREFIX_SRC}\\s+$`, "i");
+const COMPOUND_NEG_TAIL_RE = new RegExp(
+	`\\b${NEG_PREFIX_SRC}\\s+(?:${ACTION_VERB_SRC}(?:\\s*,\\s*${ACTION_VERB_SRC})*\\s*,?\\s+(?:and|or|&)\\s+)$`,
+	"i",
+);
+const UNNAMED_TAG_PUSH_RE = new RegExp(
+	`\\b(?:(?:create|creating)\\s+(?:and|or|&)\\s+)?push(?:ing)?\\s+${TAG_MOD_SRC}tags?\\b`,
+	"gi",
+);
 const TAG_STOPWORDS = new Set(["and", "to", "when", "the", "a"]);
+
+function denyAction(text: string, verbPattern: string): boolean {
+	return new RegExp(
+		`\\b${NEG_PREFIX_SRC}\\s+(?:${ACTION_VERB_SRC}(?:\\s*,\\s*${ACTION_VERB_SRC})*\\s*,?\\s+(?:and|or|&)\\s+)?${verbPattern}\\b`,
+		"i",
+	).test(text);
+}
 
 function hasUnclosedParen(text: string): boolean {
 	let depth = 0;
@@ -172,26 +196,33 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 	const rawPrompt = input.prompt ?? "";
 	const prompt = rawPrompt.toLowerCase();
 
-	// Check explicit denials first
-	const denyPush = /\b(do\s+not\s+push|don't\s+push|no\s+push|never\s+push|without\s+push)\b/i.test(prompt);
-	const denyCommit = /\b(do\s+not\s+commit|don't\s+commit|no\s+commit|without\s+commit)\b/i.test(prompt);
-	const denyPublish = /\b(do\s+not\s+publish|don't\s+publish|no\s+publish|without\s+publish)\b/i.test(prompt);
-
-	// Check authorizations. Work verbs do not grant commit: fix, implement, repair, refactor, build.
 	// Mask all non-stopword tag directive spans before scanning unrelated grants or branch push.
 	const tagSpans: [number, number][] = [];
 	const distinctTagTokens = new Set<string>();
 	const promptPushTagTokens = new Set<string>();
 	let hasPromptTagDirective = false;
 	let anyTagInvalid = false;
+	let denyTagCreate = false;
+	let denyTagPush = false;
 	TAG_DIRECTIVE_RE.lastIndex = 0;
 	for (let match = TAG_DIRECTIVE_RE.exec(rawPrompt); match !== null; match = TAG_DIRECTIVE_RE.exec(rawPrompt)) {
-		const verb = match[1]?.toLowerCase() ?? "";
+		const verb = (match[1] ?? match[3] ?? "").toLowerCase();
+		const rawToken = (match[2] ?? match[4])!;
 		const isPush = verb.includes("push");
-		const parsed = normalizePromptTagToken(match[2]!, rawPrompt.slice(0, match.index));
+		const prefixBeforeMatch = rawPrompt.slice(0, match.index);
+		const parsed = normalizePromptTagToken(rawToken, prefixBeforeMatch);
 		if (!parsed.quoted && TAG_STOPWORDS.has(parsed.token.toLowerCase())) continue;
+		const directNeg = DIRECT_NEG_TAIL_RE.exec(prefixBeforeMatch);
+		const isNegated = directNeg !== null || COMPOUND_NEG_TAIL_RE.test(prefixBeforeMatch);
+		const prevEnd = tagSpans.length > 0 ? tagSpans[tagSpans.length - 1]![1] : 0;
+		const spanStart = Math.max(prevEnd, directNeg ? match.index - directNeg[0].length : match.index);
+		tagSpans.push([spanStart, match.index + match[0].length]);
+		if (isNegated) {
+			if (isPush) denyTagPush = true;
+			if (!verb || verb.includes("creat") || verb.includes("tag")) denyTagCreate = true;
+			continue;
+		}
 		hasPromptTagDirective = true;
-		tagSpans.push([match.index, match.index + match[0].length]);
 		if (isPush) promptPushTagTokens.add(parsed.token);
 		if (parsed.invalid) anyTagInvalid = true;
 		distinctTagTokens.add(parsed.token);
@@ -202,7 +233,23 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 		maskedPrompt = `${maskedPrompt.slice(0, start)} ${maskedPrompt.slice(end)}`;
 	}
 	const maskedLower = maskedPrompt.toLowerCase();
-	const branchPushPrompt = maskedPrompt.replace(/\b(?:create\s+and\s+)?push\s+tag\b/gi, " ");
+	const branchPushPrompt = maskedPrompt
+		.replace(UNNAMED_TAG_PUSH_RE, " ")
+		.replace(/\btag(?:ging)?\s+(?:and|or|&)\s+push(?:ing)?\b/gi, " ");
+
+	// Check explicit denials on masked text (compound denials supported; branch push excludes tag push phrases).
+	const denyCommit = denyAction(maskedLower, "commit(?:ting)?");
+	const denyPublish = denyAction(maskedLower, "publish(?:ing)?");
+	denyTagCreate ||= denyAction(
+		maskedLower,
+		`(?:(?:create|creating)(?:\\s+(?:and|or|&)\\s+push(?:ing)?)?\\s+)?(?:${TAG_MOD_SRC})tags?`,
+	);
+	denyTagPush ||=
+		denyAction(maskedLower, `push(?:ing)?\\s+${TAG_MOD_SRC}tags?`) ||
+		denyAction(maskedLower, "tag(?:ging)?\\s+(?:and|or|&)\\s+push(?:ing)?");
+	const denyPush = denyAction(branchPushPrompt.toLowerCase(), "push(?:ing)?");
+
+	// Check authorizations. Work verbs do not grant commit: fix, implement, repair, refactor, build.
 	const grantPush = !denyPush && (/\bpush\b/i.test(branchPushPrompt) || Boolean(input.initialGrants?.git?.push));
 	const grantCommit = !denyCommit && (/\bcommit\b/i.test(maskedLower) || Boolean(input.initialGrants?.git?.commit));
 	const grantPublish =
@@ -240,13 +287,16 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 		promptPushTagTokens.has(explicitTagName);
 	const grantTagPush =
 		!denyPush &&
+		!denyTagPush &&
+		!denyTagCreate &&
 		!tagConflict &&
 		(structuredTagPush === false ? false : structuredTagPush === true || promptPushesResolvedTag);
 	const grantCreateTag =
-		Boolean(explicitTagName) ||
-		tagConflict ||
-		(structuredTagName === undefined && hasPromptTagDirective) ||
-		Boolean(input.initialGrants?.git?.create_tag);
+		!denyTagCreate &&
+		(Boolean(explicitTagName) ||
+			tagConflict ||
+			(structuredTagName === undefined && hasPromptTagDirective) ||
+			Boolean(input.initialGrants?.git?.create_tag));
 	const grantCreateBranch =
 		/\b(branch|create\s+branch)\b/i.test(maskedLower) || Boolean(input.initialGrants?.git?.create_branch);
 	const grantForcePush = Boolean(input.initialGrants?.git?.force_push); // force push is never granted from bare prompt text

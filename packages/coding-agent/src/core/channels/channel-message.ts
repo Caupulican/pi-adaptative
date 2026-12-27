@@ -2,7 +2,6 @@
  * The shapes a channel event takes on its way in and its reply on its way out: strict validation of what a provider
  * hands the core, the one fenced message a batch becomes, and a reply cut to the transport's capabilities.
  */
-
 import { harnessLog } from "../../kernel/harness-log.ts";
 import {
 	type HarnessNoticeKind,
@@ -62,7 +61,6 @@ import {
 import { channelAwayNotice, channelStateNotice, senderNotice, type Worded } from "./owner-notice-text.ts";
 
 export { clearReplyPendingFence, type ExpectedChannelHolder, matchesHolder } from "./control-fence-store.ts";
-
 export {
 	adoptChannelControlRecovery,
 	applyPendingControlRollback,
@@ -88,7 +86,6 @@ export {
 
 /** New senders per channel the owner is told about in 24 hours, each once. */
 const MAX_SENDER_NOTICES_PER_DAY = 3;
-
 const MAX_ID_CHARS = 256;
 const MAX_ADDRESS_CHARS = 1024;
 /** One inbound message's text in the journal and the turn; longer text is cut with a visible marker. */
@@ -99,7 +96,6 @@ const MAX_LABEL_CHARS = 120;
 export const MAX_REPLY_CHARS = 8000;
 const DEFAULT_MAX_MESSAGE_CHARS = 4000;
 const MAX_REPLY_PARTS = 10;
-
 export function readChannelReply(
 	source: BatchBranchSource,
 	name: string,
@@ -110,17 +106,13 @@ export function readChannelReply(
 	if (outcome.kind !== "answered" || !outcome.truncated) return outcome;
 	return withBatchOutcomeText(outcome, `${interfaceText().notices.channels.partialReply}\n\n${outcome.text}`);
 }
-
 /** A validated inbound event, before admission decides whether it may wake. */
 export type InboundChannelEvent = ChannelPendingOwnerControl["event"];
-
 export type InboundChannelParse =
 	| { readonly ok: true; readonly event: InboundChannelEvent }
 	| { readonly ok: false; readonly reason: string };
-
 const boundedId = (value: unknown, max: number): value is string =>
 	typeof value === "string" && value.length > 0 && value.length <= max;
-
 /** The text on one line: control characters and line separators as spaces, runs of white space as one, trimmed. */
 export function plainLine(value: string): string {
 	return Array.from(value, (char) => {
@@ -131,17 +123,14 @@ export function plainLine(value: string): string {
 		.replace(/\s+/g, " ")
 		.trim();
 }
-
 /** One line, no control characters, bounded: what a self-declared label may look like where it is shown. */
 export function plainLabel(value: string): string {
 	const flat = plainLine(value);
 	return flat.length > MAX_LABEL_CHARS ? `${flat.slice(0, MAX_LABEL_CHARS - 1)}…` : flat;
 }
-
 function boundedText(text: string): string {
 	return text.length > MAX_INBOUND_TEXT_CHARS ? `${text.slice(0, MAX_INBOUND_TEXT_CHARS)} [cut by the harness]` : text;
 }
-
 /** Validate what a provider handed the core. Nothing in `meta` is read. */
 export function parseInboundChannelEvent(value: unknown, now: number): InboundChannelParse {
 	if (!isPlainRecord(value)) return { ok: false, reason: "not an object" };
@@ -178,7 +167,6 @@ export function parseInboundChannelEvent(value: unknown, now: number): InboundCh
 		},
 	};
 }
-
 /** The one message a batch becomes, and the owner-visible form of it. */
 export interface ComposedChannelBatch {
 	/** What the model reads: harness facts outside, the third party's words inside one fence. */
@@ -190,7 +178,6 @@ export interface ComposedChannelBatch {
 	/** Every sender was verified and allowlisted. */
 	readonly verified: boolean;
 }
-
 export function composeChannelBatch(channel: string, messages: readonly ChannelPendingMessage[]): ComposedChannelBatch {
 	const lines = messages.map((message) =>
 		message.kind === "reaction"
@@ -216,7 +203,6 @@ export function composeChannelBatch(channel: string, messages: readonly ChannelP
 		verified: messages.every((message) => message.verified),
 	};
 }
-
 /**
  * The one message an owner batch becomes: one header line of harness facts, then the owner's own words unfenced (they
  * are the owner's, admitted by `ownerAdmission`). The owner-input plane reads everything after the first line as the
@@ -230,7 +216,6 @@ export function composeOwnerBatch(channel: string, messages: readonly ChannelPen
 		`latest at ${new Date(latest).toISOString()}). Your final answer in this turn is sent back to that chat.`;
 	return `${header}\n${messages.map((message) => message.text).join("\n")}`;
 }
-
 /** Markdown a plain-text transport would show literally, reduced to its text. */
 function plainText(markdown: string): string {
 	return markdown
@@ -245,7 +230,6 @@ function plainText(markdown: string): string {
 		)
 		.join("\n");
 }
-
 /** Cut at a paragraph, then a line, then a space, then anywhere: never past `max`. */
 function splitText(text: string, max: number): string[] {
 	const parts: string[] = [];
@@ -262,12 +246,10 @@ function splitText(text: string, max: number): string[] {
 	if (rest.length > 0) parts.push(rest);
 	return parts;
 }
-
 /** The reply as the transport accepts it, or why it cannot be sent as is. */
 export type FormattedChannelReply =
 	| { readonly ok: true; readonly parts: readonly string[] }
 	| { readonly ok: false; readonly reason: "empty" | "too_long" };
-
 export function formatChannelReply(text: string, capabilities: ChannelCapabilities | undefined): FormattedChannelReply {
 	const shaped = (capabilities?.markdown === true ? text : plainText(text)).trim();
 	if (!shaped) return { ok: false, reason: "empty" };
@@ -281,7 +263,6 @@ export function formatChannelReply(text: string, capabilities: ChannelCapabiliti
 	const parts = splitText(shaped, max);
 	return parts.length > MAX_REPLY_PARTS ? { ok: false, reason: "too_long" } : { ok: true, parts };
 }
-
 /** Admit, hold, ignore, or refuse one validated inbound non-control event into `state`. */
 export function admitInboundChannelMessage(options: {
 	readonly state: ChannelJournalState;
@@ -343,7 +324,6 @@ export function admitInboundChannelMessage(options: {
 	state.seen.push({ d: eventDigest, at: now, outcome: "pending" });
 	return "pending";
 }
-
 /** Pick the next waiting conversation batch (or report busy/idle/capped) and mark its offered entries. */
 export function pickWaitingChannelBatch(options: {
 	readonly name: string;
@@ -413,7 +393,6 @@ export function pickWaitingChannelBatch(options: {
 	}
 	return { kind: "deliver", batch: structuredClone(batch), batchId, owner };
 }
-
 /** Offer one waiting third-party conversation batch to the foreground session, recording or unmarking on settle. */
 export function offerThirdPartyChannelBatch(options: {
 	readonly name: string;
@@ -494,7 +473,6 @@ export function offerThirdPartyChannelBatch(options: {
 			},
 		);
 }
-
 /** Offer one waiting owner conversation batch to `ownerDelivery`, recording or unmarking on settle. */
 export function offerOwnerChannelBatch(options: {
 	readonly name: string;
@@ -580,7 +558,6 @@ export function offerOwnerChannelBatch(options: {
 		},
 	);
 }
-
 /** Record an ignored unparsable inbound event when `expectedHolder` still holds `journal`. */
 export function recordIgnoredInboundEvent(
 	journal: ChannelJournal,
@@ -600,7 +577,6 @@ export function recordIgnoredInboundEvent(
 	harnessLog.warn("channels", "an inbound event could not be read; it is ignored", { channel: name, reason });
 	return true;
 }
-
 /** Schedule an immediate inbound owner control execution on a microtask with fault-wake fallback on rejection. */
 export function enqueueInboundOwnerControl(
 	name: string,
@@ -622,14 +598,12 @@ export function enqueueInboundOwnerControl(
 				}),
 	);
 }
-
 /** Sessions of this process that serve a channel: a holder with this process's pid is live only while listed here. */
 export const liveHolders = new Map<string, { readonly sessionId: string; readonly gen?: string }>();
 /** Active draft sends awaiting `sendReplyParts()` in this process, mapping `${sessionId}\0${draftId}` to the claimant token. */
 export const activeDraftSends = new Map<string, symbol>();
 const localChannelSessions = new Set<{ sessionId(): string; hasOwnedGen?(gen: string): boolean }>();
 const OFFER_STALE_MS = 60 * 60 * 1000;
-
 /** Register or unregister a started channel session in this process for cross-session liveness checks. */
 export function setLocalChannelSession(
 	session: { sessionId(): string; hasOwnedGen?(gen: string): boolean },
@@ -638,7 +612,6 @@ export function setLocalChannelSession(
 	if (active) localChannelSessions.add(session);
 	else localChannelSessions.delete(session);
 }
-
 /** Delete `journalPath`'s local-holder entry only when it still matches `{ sessionId, gen }`. */
 export function deleteLiveHolder(
 	journalPath: string,
@@ -648,7 +621,6 @@ export function deleteLiveHolder(
 	if (entry && entry.sessionId === expected.sessionId && (expected.gen === undefined || entry.gen === expected.gen))
 		liveHolders.delete(journalPath);
 }
-
 /** Whether the journal's holder still serves: one of this process's is live only while listed in `liveHolders`. */
 export function holderLive(journalPath: string, holder: NonNullable<ChannelJournalState["holder"]>): boolean {
 	if (holder.pid !== process.pid) return isProcessAlive(holder.pid);
@@ -658,7 +630,6 @@ export function holderLive(journalPath: string, holder: NonNullable<ChannelJourn
 		(holder.gen === undefined || entry.gen === undefined || entry.gen === holder.gen)
 	);
 }
-
 /** Whether a session in this process or another process still runs. */
 export function sessionLive(sessionId: string, pid: number | undefined): boolean {
 	if (pid === undefined) return false;
@@ -666,7 +637,6 @@ export function sessionLive(sessionId: string, pid: number | undefined): boolean
 	for (const session of localChannelSessions) if (session.sessionId() === sessionId) return true;
 	return false;
 }
-
 /** Whether a producer `(sessionId, pid, holderGen?)` still runs locally (verifying `holderGen`) or externally. */
 export function producerLive(sessionId: string, pid: number | undefined, holderGen?: string): boolean {
 	if (pid === undefined) return false;
@@ -677,12 +647,10 @@ export function producerLive(sessionId: string, pid: number | undefined, holderG
 	}
 	return sessionLive(sessionId, pid);
 }
-
 /** Whether an accepted batch's turn may still answer: its producer runs by `pid`/`holderGen`; with no known process, for its day. */
 export function batchMayAnswer(batch: ChannelBatchRecord, pid: number | undefined, now: number): boolean {
 	return pid === undefined ? now - batch.acceptedAt < DAY_MS : producerLive(batch.sessionId, pid, batch.holderGen);
 }
-
 /** Whether a message's offer still holds: the session it is offered to runs and the offer is not stale. */
 export function offerHolds(entry: ChannelPendingMessage, now: number): boolean {
 	return (
@@ -691,7 +659,6 @@ export function offerHolds(entry: ChannelPendingMessage, now: number): boolean {
 		now - (entry.offeredAt ?? 0) < OFFER_STALE_MS
 	);
 }
-
 /** Whether a draft's claimed send is still in flight: the session that claimed it still runs in its process. */
 export function sendInFlight(draft: ChannelDraftRecord): boolean {
 	const by = draft.sendingBy;
@@ -699,7 +666,6 @@ export function sendInFlight(draft: ChannelDraftRecord): boolean {
 	if (by.pid === process.pid) return activeDraftSends.has(`${by.sessionId}\0${draft.id}`);
 	return sessionLive(by.sessionId, by.pid);
 }
-
 /** Collect view snapshots for every registered channel and any invalid built-in channel. */
 export function collectChannelStates(
 	channelNames: Iterable<string>,
@@ -717,7 +683,6 @@ export function collectChannelStates(
 		};
 	});
 }
-
 /** Update a channel runtime's connection/armed/suspended state from its `registry.start` lifecycle result. */
 export function applyChannelStartOutcome(
 	runtime: { state: string; connection?: string },
@@ -737,7 +702,6 @@ export function applyChannelStartOutcome(
 	const shown = reason === undefined ? undefined : shippedChannelDiagnostic(provider, reason);
 	setState("suspended", outcome === "timed_out" ? "its start timed out" : (shown ?? "its start failed"));
 }
-
 /** Update a channel runtime's connection/armed/suspended state from a live provider status notification. */
 export function applyChannelStatusUpdate(
 	runtime: { state: string; connection?: string },
@@ -759,7 +723,6 @@ export function applyChannelStatusUpdate(
 	runtime.connection = reason;
 	if (runtime.state !== "starting") setState("suspended", reason);
 }
-
 /** Record an owner notice for an unlisted verified sender whose id could not be shown by name. */
 export function observeUnknownChannelSender(
 	observeNotice: (kind: HarnessNoticeKind, observe: () => HarnessNoticeObservation) => void,
@@ -774,13 +737,11 @@ export function observeUnknownChannelSender(
 		state: senderNotice(`sender:${name}:${sender}:${at}`, name, namedId),
 	}));
 }
-
 type ObserveNoticeFn = (
 	kind: HarnessNoticeKind,
 	observe: () => HarnessNoticeObservation,
 	onLost?: () => void,
 ) => boolean;
-
 /** Record an owner notice for a channel message gap. */
 export function observeChannelGapNotice(
 	observeNotice: ObserveNoticeFn,
@@ -793,7 +754,6 @@ export function observeChannelGapNotice(
 	);
 	return observeNotice("channel-gap", () => ({ scope: `${name}:${gap.id}`, state }), onLost);
 }
-
 /** Update a channel runtime's state, emit its diagnostic log, and publish its notice. */
 export function updateChannelRuntimeState(options: {
 	readonly name: string;
@@ -818,7 +778,6 @@ export function updateChannelRuntimeState(options: {
 		harnessLog.warn("channels", "a channel changed to a degraded state", fields);
 	else harnessLog.info("channels", "a channel changed state", fields);
 }
-
 /** Record an owner notice summarizing what a preempted daemon host left behind. */
 export function observeChannelAwayNotice(
 	observeNotice: ObserveNoticeFn,
@@ -834,7 +793,6 @@ export function observeChannelAwayNotice(
 	if (!notice) return true;
 	return observeNotice("channel-gap", () => ({ scope: `${name}:away:${id}`, state: notice }), onLost);
 }
-
 /** Log, record state notice, and throw when a channel journal hits `MAX_PENDING_MESSAGES`. */
 export function throwFullChannelJournal(
 	name: string,
@@ -850,7 +808,6 @@ export function throwFullChannelJournal(
 	}));
 	throw new Error(`Channel ${name} journal is full.`);
 }
-
 function unmarkChannelTold(
 	name: string,
 	journal: ChannelJournal,
@@ -867,7 +824,6 @@ function unmarkChannelTold(
 		);
 	}
 }
-
 /** Tell the owner what the channel journal holds that no session has told yet. */
 export function tellChannelUntold(options: {
 	readonly name: string;
@@ -920,7 +876,6 @@ export function tellChannelUntold(options: {
 		);
 	}
 }
-
 /** Register shipped transports for explicit built-in channels not covered by wrappers and retire removed ones. */
 export function syncBuiltInChannels(
 	options: BuiltInChannelProviderDeps & {
@@ -960,7 +915,6 @@ export function syncBuiltInChannels(
 			options.observeNotice("channel-state", () => ({ scope: name, state: "clear" }));
 	}
 }
-
 /** Refresh the stored `ownerPolicy` digest on a held channel journal. */
 export function refreshChannelTaskAuthority(
 	journal: ChannelJournal,
@@ -972,7 +926,6 @@ export function refreshChannelTaskAuthority(
 		if (matchesHolder(state.holder, holder) && state.holder) state.holder.ownerPolicy = ownerPolicyHash;
 	});
 }
-
 /** Return true when `name` is eligible to adopt orphaned or persisted control recovery for `sessionId`. */
 export function canAdoptChannelRecovery(options: {
 	readonly started: boolean;
@@ -995,7 +948,6 @@ export function canAdoptChannelRecovery(options: {
 		return options.runtimeState !== "served_elsewhere";
 	}
 }
-
 /** Check eligibility and adopt orphaned or persisted control recovery for `channel`. */
 export function adoptSessionChannelRecovery(options: {
 	readonly agentDir: string;
@@ -1023,7 +975,6 @@ export function adoptSessionChannelRecovery(options: {
 		onFault: options.onFault,
 	});
 }
-
 /** Check held channels for pending controls or persisted recovery; returns `{ wake, failed }`. */
 export function checkHeldControlWake(
 	agentDir: string,
@@ -1047,7 +998,6 @@ export function checkHeldControlWake(
 	}
 	return { wake, failed };
 }
-
 /** Log and emit the owner notice when a reply could not be delivered immediately and waits as a draft. */
 export function observeChannelDraftNotice(
 	observeNotice: ObserveNoticeFn,
@@ -1067,7 +1017,6 @@ export function observeChannelDraftNotice(
 		),
 	}));
 }
-
 /** Emit the owner notice and push notification when an owner turn finishes unanswered. */
 export function observeOwnerUnansweredNotice(
 	observeNotice: ObserveNoticeFn,
@@ -1085,14 +1034,12 @@ export function observeOwnerUnansweredNotice(
 	if (reason !== "aborted" && reason !== "owner_channel_joined")
 		push(name, `unanswered:${batchId}`, `Your message got no answer (${reason.replaceAll("_", " ")}).`);
 }
-
 /** Whether another live session/process (different `sessionId`, `pid`, or `gen`) holds `journal`. */
 export function isChannelServedElsewhere(journal: ChannelJournal, expected: string | ExpectedChannelHolder): boolean {
 	const holder = journal.read().result.holder;
 	const target = typeof expected === "string" ? { sessionId: expected, pid: process.pid } : expected;
 	return holder !== undefined && !matchesHolder(holder, target) && holderLive(journal.path, holder);
 }
-
 /** Whether another live session/process holds the channel that `{ sessionId, pid, gen, away }` may not preempt. */
 export function isChannelHeldAgainst(
 	journalPath: string,
@@ -1108,7 +1055,6 @@ export function isChannelHeldAgainst(
 		(away || !holder.away)
 	);
 }
-
 /** Return whether `preempted` still has an answerable batch/offer in `journal`, or `undefined` on read failure. */
 export function isPreemptedHostBusy(
 	name: string,
@@ -1135,7 +1081,6 @@ export function isPreemptedHostBusy(
 		return undefined;
 	}
 }
-
 /** Claim journal custody unless held against `expected`, settling dead batches and recording `liveHolders`. */
 export function takeChannelHold(options: {
 	readonly journal: ChannelJournal;

@@ -91,7 +91,7 @@ export interface ExtensionBindingControllerDeps {
 	getActiveToolNames(): string[];
 	getAllTools(): ToolInfo[];
 	setActiveToolsByName(toolNames: string[], assertCurrent?: () => void): void;
-	refreshToolRegistry(): void;
+	refreshToolRegistry(options?: { assertCommitted?: () => void }): void;
 	rebuildSystemPrompt(toolNames: string[]): string;
 	setBaseSystemPrompt(prompt: string): void;
 	readonly commandResources: SlashCommandResources;
@@ -296,6 +296,8 @@ export class ExtensionBindingController {
 		};
 		pruneSet(runtime.memoryProvidersByExtension, ownedMem);
 		pruneSet(runtime.contextMemoryProvidersByExtension, ownedCtxMem);
+		runtime.memoryProvidersByOwner?.delete(ext.disposers);
+		runtime.contextMemoryProvidersByOwner?.delete(ext.disposers);
 	}
 
 	/** Load/replace one extension in a provider tx, retiring displaced generations only after validation. */
@@ -366,10 +368,16 @@ export class ExtensionBindingController {
 			for (const oldExt of loaded.displaced) {
 				assertCandidateAdmitted(candidateRunner, loadedExt);
 				retiringDisplaced = true;
+				const priorMem = savedMem.get(oldExt.path) ?? new Set<MemoryProvider>();
+				const priorCtx = savedCtxMem.get(oldExt.path) ?? new Set<ContextMemoryProvider>();
+				const candidateMem = runtime.memoryProvidersByOwner?.get(loadedExt.disposers);
+				const candidateCtx = runtime.contextMemoryProvidersByOwner?.get(loadedExt.disposers);
+				const ownedMem = candidateMem ? new Set([...priorMem].filter((p) => !candidateMem.has(p))) : priorMem;
+				const ownedCtx = candidateCtx ? new Set([...priorCtx].filter((p) => !candidateCtx.has(p))) : priorCtx;
 				await this.retireLoadedExtension(previousRunner, runtime, oldExt, writer, {
 					tx,
-					ownedMemoryProviders: savedMem.get(oldExt.path),
-					ownedContextMemoryProviders: savedCtxMem.get(oldExt.path),
+					ownedMemoryProviders: ownedMem,
+					ownedContextMemoryProviders: ownedCtx,
 					pruneMemory: hooks.pruneMemory,
 					abortIfRetiring: true,
 					onDisposalStart: () => {
@@ -416,6 +424,10 @@ export class ExtensionBindingController {
 						};
 						deleteNew(runtime.memoryProvidersByExtension, newMem, loaded.extension.path);
 						deleteNew(runtime.contextMemoryProvidersByExtension, newCtxMem, loaded.extension.path);
+						for (const ext of [loaded.extension, ...loaded.displaced]) {
+							runtime.memoryProvidersByOwner?.delete(ext.disposers);
+							runtime.contextMemoryProvidersByOwner?.delete(ext.disposers);
+						}
 						loader.removeLoadedExtension(loaded.extension.path);
 					}
 				} catch {}
@@ -428,6 +440,10 @@ export class ExtensionBindingController {
 				for (const [k, v] of savedProviders) runtime.providerRegistrations.set(k, v);
 				restoreSets(runtime.memoryProvidersByExtension, savedMem);
 				restoreSets(runtime.contextMemoryProvidersByExtension, savedCtxMem);
+				if (loaded) {
+					runtime.memoryProvidersByOwner?.delete(loaded.extension.disposers);
+					runtime.contextMemoryProvidersByOwner?.delete(loaded.extension.disposers);
+				}
 				const activeRunner = newRunner ?? this.deps.getExtensionRunner();
 				if (activeRunner && activeRunner !== previousRunner) activeRunner.retire();
 				if (loaded) {
@@ -628,9 +644,9 @@ export class ExtensionBindingController {
 					assertResourceMutation();
 					this.deps.setActiveToolsByName(toolNames, assertResourceMutation);
 				},
-				refreshTools: () => {
+				refreshTools: (assertCommitted) => {
 					assertResourceMutation();
-					this.deps.refreshToolRegistry();
+					this.deps.refreshToolRegistry(assertCommitted ? { assertCommitted } : undefined);
 				},
 				getCommands: () => listSlashCommands(runner.getRegisteredCommands(), this.deps.commandResources),
 				setModel: async (model) => {

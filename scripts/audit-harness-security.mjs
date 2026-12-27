@@ -50,6 +50,8 @@ const PRODUCER_CURL_RE = /\b(?:curl|wget)\b/i;
 const PRODUCER_BASE64_RE = /\bbase64\b/i;
 const BASE64_DECODE_FLAG_RE = /(?:^|\s)(?:-[A-Za-z]*d[A-Za-z]*|--decode)(?:\s|$)/i;
 const EVAL_FETCH_RE = /\beval\s+["']?\$\(\s*(?:curl|wget)\b/gi;
+const EVAL_SINGLE_QUOTED_RE = /\beval\s+'([^']*)'/gi;
+const EVAL_SINGLE_PAYLOAD_RE = /^\$\(\s*(?:curl|wget)\b/i;
 
 function isPlainObject(value) {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -1590,6 +1592,347 @@ function findSubstClose(command, bodyStart, end, isBacktick, nest = 0, budget = 
 	return end;
 }
 
+function buildLogicalShellStream(command) {
+	const len = command.length;
+	let text = "";
+	const map = [];
+	const stack = [];
+	let topCanStartComment = true;
+	let inComment = false;
+
+	const emit = (ch, srcIdx) => {
+		map.push(srcIdx);
+		text += ch;
+	};
+	const emitPair = (srcIdx) => {
+		emit(command[srcIdx], srcIdx);
+		emit(command[srcIdx + 1], srcIdx + 1);
+	};
+	const getTop = () => stack.at(-1);
+	const setCanStartComment = (val) => {
+		const top = getTop();
+		if (top && (top.kind === "cmd" || top.kind === "backtick")) top.canStartComment = val;
+		else if (!top) topCanStartComment = val;
+	};
+	const canStartComment = () => {
+		const top = getTop();
+		if (top && (top.kind === "cmd" || top.kind === "backtick")) return top.canStartComment;
+		return !top && topCanStartComment;
+	};
+	const flushCmdWord = (frame, rightOk) => {
+		if (!frame || frame.kind !== "cmd" || !frame.word) return;
+		if (frame.wordLeftOk && rightOk && /^[A-Za-z_]/.test(frame.word)) {
+			stepCaseWord(frame.word, frame.caseState);
+		} else {
+			markCaseWord(frame.caseState);
+		}
+		frame.word = "";
+	};
+	const markEnclosingCmd = (frame) => {
+		if (frame && frame.kind === "cmd") {
+			markCaseWord(frame.caseState);
+			frame.prevIsLeftBoundary = false;
+			frame.canStartComment = false;
+		} else {
+			setCanStartComment(false);
+		}
+	};
+	const pushDollarSubst = (dollarIdx, insideDoubleParam, flushFrame) => {
+		const nextIdx = nextLogicalIdx(command, dollarIdx + 1, len);
+		if (nextIdx >= len || (command[nextIdx] !== "(" && command[nextIdx] !== "{")) return -1;
+		if (flushFrame) flushCmdWord(flushFrame, false);
+		emit("$", dollarIdx);
+		emit(command[nextIdx], nextIdx);
+		stack.push(
+			command[nextIdx] === "("
+				? {
+						kind: "cmd",
+						parenDepth: 1,
+						caseState: { caseStack: [], atCmdStart: true },
+						word: "",
+						wordLeftOk: true,
+						prevIsLeftBoundary: true,
+						canStartComment: true,
+					}
+				: { kind: "param", insideDouble: insideDoubleParam },
+		);
+		return nextIdx;
+	};
+	const emitRedir = (start, redirLen) => {
+		for (let k = start; k < start + redirLen; k++) {
+			const rc = skipLineContinuation(command, k, len);
+			if (rc > k) {
+				k = rc - 1;
+				continue;
+			}
+			emit(command[k], k);
+		}
+		return start + redirLen - 1;
+	};
+
+	for (let i = 0; i < len; i++) {
+		const ch = command[i];
+		const top = getTop();
+
+		if (inComment) {
+			emit(ch, i);
+			if (ch === "\n") {
+				inComment = false;
+				setCanStartComment(true);
+				if (top?.kind === "cmd") {
+					resetCaseCmdStart(top.caseState);
+					top.prevIsLeftBoundary = true;
+				}
+			}
+			continue;
+		}
+		if (top?.kind === "single") {
+			emit(ch, i);
+			if (ch === "'") {
+				stack.pop();
+				markEnclosingCmd(getTop());
+			}
+			continue;
+		}
+		const cont = skipLineContinuation(command, i, len);
+		if (cont > i) {
+			i = cont - 1;
+			continue;
+		}
+		if (ch === "\\" && i + 1 < len) {
+			if (top?.kind === "cmd") {
+				flushCmdWord(top, false);
+				markCaseWord(top.caseState);
+				top.prevIsLeftBoundary = false;
+				top.canStartComment = false;
+			} else {
+				setCanStartComment(false);
+			}
+			emitPair(i);
+			i++;
+			continue;
+		}
+		if (top?.kind === "double") {
+			if (ch === '"') {
+				emit(ch, i);
+				stack.pop();
+				markEnclosingCmd(getTop());
+				continue;
+			}
+			if (ch === "`") {
+				emit(ch, i);
+				stack.push({ kind: "backtick", canStartComment: true });
+				continue;
+			}
+			if (ch === "$") {
+				const endIdx = pushDollarSubst(i, true, undefined);
+				if (endIdx >= 0) {
+					i = endIdx;
+					continue;
+				}
+			}
+			emit(ch, i);
+			continue;
+		}
+		if (top?.kind === "backtick" && ch === "`") {
+			emit(ch, i);
+			stack.pop();
+			markEnclosingCmd(getTop());
+			continue;
+		}
+		if (top?.kind === "param" && ch === "}") {
+			emit(ch, i);
+			stack.pop();
+			markEnclosingCmd(getTop());
+			continue;
+		}
+		if (ch === "#" && (!top || top.kind === "cmd" || top.kind === "backtick") && canStartComment()) {
+			if (top?.kind === "cmd") flushCmdWord(top, true);
+			emit(ch, i);
+			inComment = true;
+			continue;
+		}
+		const insideDoubleParam = top?.kind === "param" && top.insideDouble;
+		if (ch === "'" && !insideDoubleParam) {
+			if (top?.kind === "cmd") flushCmdWord(top, false);
+			emit(ch, i);
+			stack.push({ kind: "single" });
+			continue;
+		}
+		if (ch === '"') {
+			if (top?.kind === "cmd") flushCmdWord(top, false);
+			emit(ch, i);
+			stack.push({ kind: "double" });
+			continue;
+		}
+		if (ch === "`") {
+			if (top?.kind === "cmd") flushCmdWord(top, false);
+			emit(ch, i);
+			stack.push({ kind: "backtick", canStartComment: true });
+			continue;
+		}
+		if (ch === "$") {
+			const endIdx = pushDollarSubst(i, insideDoubleParam, top?.kind === "cmd" ? top : undefined);
+			if (endIdx >= 0) {
+				i = endIdx;
+				continue;
+			}
+		}
+		if (top?.kind === "cmd") {
+			if (ch === "(") {
+				flushCmdWord(top, true);
+				emit(ch, i);
+				if (isCasePatternState(top.caseState)) markCaseWord(top.caseState);
+				else {
+					top.parenDepth++;
+					resetCaseCmdStart(top.caseState);
+				}
+				top.canStartComment = true;
+				top.prevIsLeftBoundary = true;
+				continue;
+			}
+			if (ch === ")") {
+				flushCmdWord(top, true);
+				emit(ch, i);
+				if (tryStepCasePatternClose(top.caseState)) {
+					top.canStartComment = true;
+					top.prevIsLeftBoundary = true;
+					continue;
+				}
+				top.parenDepth--;
+				if (top.parenDepth === 0) {
+					stack.pop();
+					markEnclosingCmd(getTop());
+				} else {
+					top.canStartComment = true;
+					top.prevIsLeftBoundary = true;
+				}
+				continue;
+			}
+			const redirLen = matchUnquotedRedirOp(command, i, len);
+			if (redirLen > 0) {
+				flushCmdWord(top, true);
+				i = emitRedir(i, redirLen);
+				markCaseWord(top.caseState);
+				top.canStartComment = false;
+				top.prevIsLeftBoundary = false;
+				continue;
+			}
+			if (ch === ";") {
+				flushCmdWord(top, true);
+				const i1 = nextLogicalIdx(command, i + 1, len);
+				if (i1 < len && (command[i1] === ";" || command[i1] === "&")) {
+					emit(";", i);
+					emit(command[i1], i1);
+					i = i1;
+					if (command[i1] === ";") {
+						const i2 = nextLogicalIdx(command, i1 + 1, len);
+						if (i2 < len && command[i2] === "&") {
+							emit("&", i2);
+							i = i2;
+						}
+					}
+					if (top.caseState.caseStack.at(-1) === "body") {
+						top.caseState.caseStack[top.caseState.caseStack.length - 1] = "pat-start";
+					}
+				} else {
+					emit(";", i);
+				}
+				resetCaseCmdStart(top.caseState);
+				top.canStartComment = true;
+				top.prevIsLeftBoundary = true;
+				continue;
+			}
+			if (ch === "|" || ch === "&") {
+				flushCmdWord(top, true);
+				const i1 = nextLogicalIdx(command, i + 1, len);
+				const nextCh = i1 < len ? command[i1] : "";
+				if (isCasePatternPipe(ch, nextCh, top.caseState)) {
+					emit(ch, i);
+					markCaseWord(top.caseState);
+				} else if ((ch === "&" && nextCh === "&") || (ch === "|" && (nextCh === "|" || nextCh === "&"))) {
+					emit(ch, i);
+					emit(nextCh, i1);
+					i = i1;
+					resetCaseCmdStart(top.caseState);
+				} else {
+					emit(ch, i);
+					resetCaseCmdStart(top.caseState);
+				}
+				top.canStartComment = true;
+				top.prevIsLeftBoundary = true;
+				continue;
+			}
+			if (ch === "\n") {
+				flushCmdWord(top, true);
+				emit(ch, i);
+				resetCaseCmdStart(top.caseState);
+				top.canStartComment = true;
+				top.prevIsLeftBoundary = true;
+				continue;
+			}
+			if (ch === " " || ch === "\t" || ch === "\r") {
+				flushCmdWord(top, true);
+				emit(ch, i);
+				top.canStartComment = true;
+				top.prevIsLeftBoundary = true;
+				continue;
+			}
+			if ((ch === "!" || ch === "{") && top.caseState.atCmdStart && !top.word) {
+				emit(ch, i);
+				top.canStartComment = false;
+				top.prevIsLeftBoundary = false;
+				continue;
+			}
+			if (/[A-Za-z0-9_-]/.test(ch)) {
+				if (!top.word) top.wordLeftOk = top.prevIsLeftBoundary;
+				top.word += ch;
+				emit(ch, i);
+				top.canStartComment = false;
+				top.prevIsLeftBoundary = false;
+				continue;
+			}
+			flushCmdWord(top, false);
+			emit(ch, i);
+			markCaseWord(top.caseState);
+			top.canStartComment = false;
+			top.prevIsLeftBoundary = false;
+			continue;
+		}
+		if (!top || top.kind === "backtick") {
+			const redirLen = matchUnquotedRedirOp(command, i, len);
+			if (redirLen > 0) {
+				i = emitRedir(i, redirLen);
+				setCanStartComment(false);
+				continue;
+			}
+			setCanStartComment(/[\s;&|()]/.test(ch));
+		}
+		emit(ch, i);
+	}
+	map.push(len);
+	return { text, map };
+}
+
+function scanEvalFetch(src, offsetMap, matches) {
+	const push = (s, e) => {
+		const start = offsetMap ? offsetMap[s] : s;
+		const end = e > s ? (offsetMap ? offsetMap[e - 1] + 1 : e) : start;
+		matches.push({ label: "eval-fetch", start, end });
+	};
+	EVAL_FETCH_RE.lastIndex = 0;
+	for (let m = EVAL_FETCH_RE.exec(src); m !== null; m = EVAL_FETCH_RE.exec(src)) {
+		push(m.index, m.index + m[0].length);
+	}
+	EVAL_SINGLE_QUOTED_RE.lastIndex = 0;
+	for (let m = EVAL_SINGLE_QUOTED_RE.exec(src); m !== null; m = EVAL_SINGLE_QUOTED_RE.exec(src)) {
+		const argLogical = buildLogicalShellStream(m[1]);
+		if (EVAL_SINGLE_PAYLOAD_RE.test(argLogical.text)) {
+			push(m.index, m.index + m[0].length);
+		}
+	}
+}
+
 function findSuspiciousScriptMatches(command, budget = { incomplete: false }) {
 	const matches = [];
 	const isOutputSeg = (segStart) => {
@@ -1780,6 +2123,15 @@ function findSuspiciousScriptMatches(command, budget = { incomplete: false }) {
 				while (close < end && command[close] !== "'") close++;
 				if (quoteDepth < MAX_QUOTE_DEPTH && close > i + 1) {
 					scanRange(i + 1, close, quoteDepth + 1, execDepth, false, true);
+					const inner = command.slice(i + 1, close);
+					if (/\\\r?\n/.test(inner)) {
+						const innerLogical = buildLogicalShellStream(inner);
+						scanEvalFetch(
+							innerLogical.text,
+							innerLogical.map.map((p) => i + 1 + p),
+							matches,
+						);
+					}
 				}
 				const stop = close < end ? close + 1 : end;
 				appendMasked(maskQuotedWord(i, 1, close, stop, segStart));
@@ -1944,11 +2296,7 @@ function findSuspiciousScriptMatches(command, budget = { incomplete: false }) {
 		return outMasked;
 	};
 	scanRange(0, command.length, 0, 0, false, false);
-
-	EVAL_FETCH_RE.lastIndex = 0;
-	for (let m = EVAL_FETCH_RE.exec(command); m !== null; m = EVAL_FETCH_RE.exec(command)) {
-		matches.push({ label: "eval-fetch", start: m.index, end: m.index + m[0].length });
-	}
+	scanEvalFetch(command, null, matches);
 	matches.sort((a, b) => a.start - b.start);
 	return { matches, incomplete: budget.incomplete };
 }
@@ -2216,8 +2564,17 @@ function auditPackageJson(cwdReal, coverage, findings) {
 		for (const [name, command] of Object.entries(pkg.scripts)) {
 			if (typeof command !== "string") continue;
 			const budget = { incomplete: false };
-			const quotedSpans = findQuotedOutputSpans(command, budget);
-			const { matches, incomplete } = findSuspiciousScriptMatches(command, budget);
+			const logical = buildLogicalShellStream(command);
+			const quotedSpans = findQuotedOutputSpans(logical.text, budget).map(([s, e]) => [
+				logical.map[s],
+				logical.map[e],
+			]);
+			const { matches: logicalMatches, incomplete } = findSuspiciousScriptMatches(logical.text, budget);
+			const matches = logicalMatches.map((m) => ({
+				...m,
+				start: logical.map[m.start],
+				end: m.end > m.start ? logical.map[m.end - 1] + 1 : logical.map[m.start],
+			}));
 			if (incomplete) {
 				coverage.skipped++;
 				findings.push({

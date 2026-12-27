@@ -56,11 +56,8 @@ export {
 	WORKER_ROLES,
 	type WorkerRole,
 };
-
 /** Versioned control-plane contracts. These records are the durable truth exchanged between the deterministic kernel/runtime and replaceable execution-plane workers. They deliberately do not contain callbacks, provider objects, tool implementations, or transcript messages. */
-
 export const ORCHESTRATION_SCHEMA_VERSION = 1 as const;
-
 /** Shared durable-control bounds. Keep persisted orchestration records small enough to replay safely. */
 export const MAX_ORCHESTRATION_MODEL_PROVIDER_LENGTH = 128;
 export const MAX_ORCHESTRATION_MODEL_ID_LENGTH = 512;
@@ -73,7 +70,6 @@ export const MAX_ORCHESTRATION_ACCEPTANCE_CRITERIA = 256;
 export const MAX_ORCHESTRATION_DISPATCH_INSTRUCTIONS_LENGTH = 16 * 1024;
 /** Shared bound for durable worker mailbox replay keys and first-contact dispatches. */
 export const MAX_MAILBOX_IDEMPOTENCY_KEY_CHARS = 2_048;
-
 /** Whether a dispatch's task text states its brief: the brief's own rendering is in the text, whole and unchanged. A brief and its text are one fact stated twice, so a record whose text does not state its brief would name a task the worker was not given. A task started from a brief alone has that rendering as its whole text. The host may frame it instead: a plan step's text puts its header, the plan's title and its inputs around the step's brief, and a rerun's text puts the lines about what is left before the original task. */
 export function dispatchTextStatesBrief(instructions: string, brief: TaskBrief): boolean {
 	return instructions.includes(renderTaskBrief(brief));
@@ -109,18 +105,15 @@ export const MAX_ORCHESTRATION_PROJECTION_SNAPSHOT_BYTES = 32 * 1024 * 1024;
 export const MAX_ORCHESTRATION_PROCESS_OUTPUT_BYTES = 512 * 1024;
 export const MAX_WORKER_AUTHORITY_PATHS = 64;
 export const MAX_WORKER_SOUL_LENGTH = 16 * 1024;
-
 export interface OrchestrationModelBinding {
 	provider: string;
 	modelId: string;
 	thinkingLevel: OrchestrationThinkingLevel;
 }
-
 export interface OrchestrationModelPolicy {
 	mode: "fixed" | "ordered-fallback";
 	candidates: readonly OrchestrationModelBinding[];
 }
-
 /** Legacy lineage limits retained in immutable snapshots; newly compiled native profiles use zeros. */
 export interface OrchestrationDelegationLimits {
 	/** Greatest recovered AgentBindingContract.depth the durable host may retain. */
@@ -130,15 +123,12 @@ export interface OrchestrationDelegationLimits {
 	/** Greatest number of recovered non-root identities across this durable session. */
 	maxNestedAgentsPerSession?: number;
 }
-
 /** Whether an objective is paused: its held work waits until it is resumed (or closed, which releases it). */
 export function objectiveIsPaused(objective: { readonly status: ObjectiveStatus } | undefined): boolean {
 	return objective?.status === "paused";
 }
-
 export const TASK_STATUSES = ["pending", "ready", "running", "blocked", "completed", "failed", "cancelled"] as const;
 export type OrchestrationTaskStatus = (typeof TASK_STATUSES)[number];
-
 export const ATTEMPT_STATUSES = [
 	"queued",
 	"leased",
@@ -152,10 +142,8 @@ export const ATTEMPT_STATUSES = [
 	"expired",
 ] as const;
 export type AttemptStatus = (typeof ATTEMPT_STATUSES)[number];
-
 export const WORKER_RESULT_STATUSES = ["completed", "partial", "blocked", "failed", "cancelled"] as const;
 export type WorkerResultContractStatus = (typeof WORKER_RESULT_STATUSES)[number];
-
 /** What an agent's later turns read from turns retention released; written only by `retention.pruned`. */
 export interface AgentPrunedTurns {
 	/** Native turns released so far; the next turn sequence is count + live native attempts + 1. */
@@ -175,7 +163,6 @@ export interface AgentPrunedTurns {
 		readonly dispatch: OrchestrationDispatchRequest;
 	};
 }
-
 /** Durable logical identity. A replacement OS process resumes this same binding after interruption. */
 export interface AgentBindingContract extends AgentIdentityContract {
 	schemaVersion: typeof ORCHESTRATION_SCHEMA_VERSION;
@@ -195,7 +182,6 @@ export interface AgentBindingContract extends AgentIdentityContract {
 	createdAt: string;
 	updatedAt: string;
 }
-
 export interface RiskBudget {
 	/** Budget-counted tokens, not raw provider totals: input/output/cache-write tokens charge at face value, prompt-cache reads at CACHE_READ_BUDGET_WEIGHT (see capability-gateway.ts). Charging cache reads fully would turn this into a request counter, since every request re-reads the fixed system prompt. */
 	maxTokens?: number;
@@ -206,14 +192,12 @@ export interface RiskBudget {
 	/** Dollar ceiling for metered spend only: work on a model whose credential is metered (an API key) is held to it as to `maxCostUsd`; a subscription model is bounded by its plan's usage windows instead (`costCeilingUsd`). Read from the legacy name `requireApprovalAboveCostUsd`; written only under this one. */
 	maxMeteredCostUsd?: number;
 }
-
 export interface AcceptanceCriterion {
 	id: string;
 	description: string;
 	required: boolean;
 	evaluator?: string;
 }
-
 export interface ObjectiveContract {
 	schemaVersion: typeof ORCHESTRATION_SCHEMA_VERSION;
 	objectiveId: string;
@@ -226,7 +210,6 @@ export interface ObjectiveContract {
 	createdAt: string;
 	updatedAt: string;
 }
-
 export interface TaskContract {
 	schemaVersion: typeof ORCHESTRATION_SCHEMA_VERSION;
 	taskId: string;
@@ -246,12 +229,10 @@ export interface TaskContract {
 	createdAt: string;
 	updatedAt: string;
 }
-
 /** Bounded metadata-only resources retained in one worker execution contract. */
 export const MAX_WORKER_RESOURCE_POINTERS = 64;
 export const MAX_WORKER_RESOURCE_PATH_LENGTH = 4096;
 export const MAX_WORKER_RESOURCE_METADATA_NAME_LENGTH = 256;
-
 export interface OrchestrationProfile {
 	schemaVersion: typeof ORCHESTRATION_SCHEMA_VERSION;
 	profileId: string;
@@ -294,13 +275,11 @@ export interface OrchestrationProfile {
 	createdAt: string;
 	updatedAt: string;
 }
-
 /** The exact verifier role and its admission-time constraint survive profile changes and model failover. */
 export interface WorkerVerifierProviderPolicy {
 	readonly agentId: string;
 	readonly requireIndependentProvider: boolean;
 }
-
 /** Admission-time worker profile materialization. Profile files are never consulted after this is persisted. */
 export interface WorkerProfileExecutionContract {
 	schemaVersion: typeof ORCHESTRATION_SCHEMA_VERSION;
@@ -317,7 +296,6 @@ export interface WorkerProfileExecutionContract {
 	/** The soul of the persistent bot this worker runs as. It opens the worker's system prompt before `soul` and belongs to this worker alone: a child inherits `soul`, never this. */
 	botSoul?: string;
 }
-
 /** Effective authority admitted for one materialized worker profile. */
 export interface WorkerExecutionAuthorityContract {
 	/** Process cwd fixed at admission. Legacy contracts omit it and recover from the session cwd. */
@@ -329,7 +307,6 @@ export interface WorkerExecutionAuthorityContract {
 	deniedPaths: readonly string[];
 	budget: RiskBudget;
 }
-
 /** Immutable execution contract owned by the runtime, including any mandatory verifier. */
 export interface WorkerExecutionContract {
 	schemaVersion: typeof ORCHESTRATION_SCHEMA_VERSION;
@@ -341,7 +318,6 @@ export interface WorkerExecutionContract {
 import { WORKER_MODEL_ROUTE_SOURCES, type WorkerModelRouteSource } from "../../kernel/orchestration-contracts.ts";
 
 export { WORKER_MODEL_ROUTE_SOURCES, type WorkerModelRouteSource };
-
 /** A managed lane's placement identity, or a native plan attempt’s host-captured step and target. It is host-owned durable correlation. */
 export interface ManagedLanePlacement {
 	readonly idempotencyKey: string;
@@ -349,14 +325,12 @@ export interface ManagedLanePlacement {
 	/** A named local bot that admitted a native plan attempt; never set by a remote placer. */
 	readonly botId?: string;
 }
-
 /** Frozen host-captured review scope persisted at admission, immutable across retries and recovery. */
 export interface ReviewScopeSnapshot {
 	readonly subjectTaskIds: readonly string[];
 	readonly reviewedFiles: readonly string[];
 	readonly subjectModels?: ReadonlyArray<{ readonly provider: string; readonly modelId: string }>;
 }
-
 export interface OrchestrationDispatchRequest {
 	/** Host-admitted peer envelope for a group worker's first turn, retained for mailbox recovery. */
 	initialPeer?: {
@@ -434,14 +408,12 @@ export interface OrchestrationDispatchRequest {
 import type { CapabilityEnforcementKind } from "../../kernel/tool-contracts/tool-capability-policy.ts";
 
 export type { CapabilityEnforcementKind };
-
 export interface CapabilityDecision {
 	capability: HarnessCapability;
 	outcome: "allow" | "deny";
 	reasonCode: string;
 	source: string;
 }
-
 export interface ExecutionGrant {
 	schemaVersion: typeof ORCHESTRATION_SCHEMA_VERSION;
 	grantId: string;
@@ -462,7 +434,6 @@ export interface ExecutionGrant {
 	issuedAt: string;
 	expiresAt?: string;
 }
-
 export interface AttemptLease {
 	leaseId: string;
 	attemptId: string;
@@ -471,7 +442,6 @@ export interface AttemptLease {
 	issuedAt: string;
 	expiresAt: string;
 }
-
 /** Restart-durable host retry ladder state for one resumable worker attempt. */
 export interface AttemptRetryState {
 	/** Scheduled retries already consumed; the initial execution is not included. */
@@ -481,7 +451,6 @@ export interface AttemptRetryState {
 	/** Of `retriesUsed`, the retries that waited out a subscription's usage reset; absent when none did. They do not spend the attempt ceiling: the work did not fail, its plan's usage window was used up. */
 	resetWaits?: number;
 }
-
 /** Complete cumulative active usage for one execution attempt. Restart downtime is never included. */
 export interface AttemptUsageSnapshot {
 	toolCalls: number;
@@ -503,14 +472,12 @@ export interface AttemptUsageSnapshot {
 	providerRequestsClosed?: number;
 	activeWallClockMs: number;
 }
-
 export interface WorkerCheckpointInput {
 	summary: string;
 	artifactIds?: readonly string[];
 	evidenceIds?: readonly string[];
 	usage?: AttemptUsageSnapshot;
 }
-
 export interface AttemptCheckpoint {
 	checkpointId: string;
 	attemptId: string;
@@ -522,7 +489,6 @@ export interface AttemptCheckpoint {
 	usage?: AttemptUsageSnapshot;
 	createdAt: string;
 }
-
 export interface ArtifactContract {
 	artifactId: string;
 	kind: "diff" | "file" | "report" | "test-result" | "log" | "structured-data";
@@ -532,7 +498,6 @@ export interface ArtifactContract {
 	createdAt: string;
 	metadata?: JsonObject;
 }
-
 export interface EvidenceContract {
 	evidenceId: string;
 	criterionId?: string;
@@ -543,14 +508,12 @@ export interface EvidenceContract {
 	createdAt: string;
 	metadata?: JsonObject;
 }
-
 export interface WorkerErrorContract {
 	code: string;
 	message: string;
 	retryable: boolean;
 	details?: JsonObject;
 }
-
 export interface WorkerUsageContract {
 	inputTokens?: number;
 	outputTokens?: number;
@@ -559,14 +522,12 @@ export interface WorkerUsageContract {
 	wallClockMs: number;
 	toolCalls: number;
 }
-
 /** A cost bound's refusal of one provider request: the aggregate it refused, by key, and the refusal code it reported. */
 export interface WorkerBudgetRefusalContract {
 	/** The refusing aggregate's key, such as `delegation:<objectiveId>` for a delegation's own budget. */
 	treeKey: string;
 	reasonCode: string;
 }
-
 export interface WorkerResultContract {
 	schemaVersion: typeof ORCHESTRATION_SCHEMA_VERSION;
 	resultId: string;
@@ -597,7 +558,6 @@ export interface WorkerResultContract {
 	progress?: WorkerReportProgress;
 	createdAt: string;
 }
-
 export interface ApprovalRequestContract {
 	schemaVersion: typeof ORCHESTRATION_SCHEMA_VERSION;
 	approvalId: string;
@@ -611,10 +571,8 @@ export interface ApprovalRequestContract {
 	reversible: boolean;
 	createdAt: string;
 }
-
 export const APPROVAL_OUTCOMES = ["approved", "rejected"] as const;
 export type ApprovalOutcome = (typeof APPROVAL_OUTCOMES)[number];
-
 /** Human decision only. Approval is not an execution grant; policy must compile a new grant afterward. */
 export interface ApprovalResolutionContract {
 	schemaVersion: typeof ORCHESTRATION_SCHEMA_VERSION;
@@ -623,11 +581,9 @@ export interface ApprovalResolutionContract {
 	reasonCode: string;
 	resolvedAt: string;
 }
-
 /** Lifetime of the external process behind a managed-process attempt. This is a fact about the process, not about its work: a turn can reach terminal on a process that stays open, and a process can close long after its last turn settled. Retirement is final for the generation that observed it; a later real dispatch mints a new attempt, which starts retained again. */
 export const MANAGED_LANE_LIFETIMES = ["retained", "retired"] as const;
 export type ManagedLaneLifetime = (typeof MANAGED_LANE_LIFETIMES)[number];
-
 export const ORCHESTRATION_EVENT_TYPES = [
 	"host_source.registered",
 	"host_source.catchup_started",
@@ -703,18 +659,15 @@ export const ORCHESTRATION_EVENT_TYPES = [
 	"plan.closed",
 	"retention.pruned",
 ] as const;
-
 export type OrchestrationEventType = (typeof ORCHESTRATION_EVENT_TYPES)[number];
 export const ORCHESTRATION_ACTORS = ["human", "kernel", "runtime", "policy", "router", "worker"] as const;
 export type OrchestrationActorKind = (typeof ORCHESTRATION_ACTORS)[number];
-
 export interface OrchestrationEvent extends AppendOrchestrationEventInput {
 	schemaVersion: typeof ORCHESTRATION_SCHEMA_VERSION;
 	ordinal: number;
 	eventId: string;
 	occurredAt: string;
 }
-
 export interface AppendOrchestrationEventInput {
 	type: OrchestrationEventType;
 	aggregateId: string;
@@ -724,11 +677,9 @@ export interface AppendOrchestrationEventInput {
 	idempotencyKey?: string;
 	payload: JsonObject;
 }
-
 function isNonEmptyString(value: unknown): value is string {
 	return typeof value === "string" && value.length > 0;
 }
-
 function isJsonValue(value: unknown, depth = 0): value is JsonValue {
 	if (depth > 30) return false;
 	if (value === null || typeof value === "string" || typeof value === "boolean") return true;
@@ -737,15 +688,12 @@ function isJsonValue(value: unknown, depth = 0): value is JsonValue {
 	if (!isPlainRecord(value)) return false;
 	return Object.values(value).every((entry) => isJsonValue(entry, depth + 1));
 }
-
 function includesString<const T extends readonly string[]>(values: T, value: unknown): value is T[number] {
 	return typeof value === "string" && values.includes(value);
 }
-
 export function isHarnessCapability(value: unknown): value is HarnessCapability {
 	return includesString(HARNESS_CAPABILITIES, value);
 }
-
 /** Clone a runtime value into the persisted JSON domain, rejecting unsupported or over-deep data. */
 export function toJsonObject(value: unknown): JsonObject {
 	if (!isPlainRecord(value) || !isJsonValue(value)) {
@@ -753,7 +701,6 @@ export function toJsonObject(value: unknown): JsonObject {
 	}
 	return structuredClone(value);
 }
-
 export function isOrchestrationEvent(value: unknown): value is OrchestrationEvent {
 	if (!isPlainRecord(value)) return false;
 	return (

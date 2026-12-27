@@ -7,7 +7,6 @@
  * the offline hold, a revoke, the owner's cancel). The managed lane then emits the terminal notification to this
  * session like any other worker. Everything is driven by store and fleet events and wall alarms; nothing polls.
  */
-
 import { randomUUID } from "node:crypto";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { alarmAt, SYSTEM_TIMER_PORT, type TimerPort, type WallAlarm } from "../../kernel/timer-port.ts";
@@ -72,14 +71,12 @@ const REMOTE_JOB_LANE_TOOLS = ["read", "grep", "find", "ls"] as const;
 export const DEFAULT_JOB_DEADLINE_MS = 30 * 60_000;
 /** A conversation turn with a machine's own session is answered in minutes or not at all. */
 export const DEFAULT_ASK_DEADLINE_MS = 10 * 60_000;
-
 /** Only a definitive admission refusal with no observed progress proves this placed leader never started. */
 export function neverStartedPlacedJobUsage(record: PlacerJobRecord) {
 	return record.state === "refused" && record.refusal && record.lastSeq === 0 && !record.progress
 		? neverStartedJobUsage(record.offer, record.refusal)
 		: undefined;
 }
-
 /** Time for the offer to travel and wait in the executor's queue, past the job's own deadline. */
 const PLACER_GRACE_MS = 60_000;
 /** The refusal reason for a placed record this build cannot read: the record stays as it is, never overwritten or offered again from here. */
@@ -89,22 +86,18 @@ const TURN_UNREADABLE_REASON = "the placement's turn record cannot be read by th
 /** The first retry of a lane end that could not be recorded; each later retry waits twice as long, up to the cap. */
 const APPLY_RETRY_MS = 30_000;
 const APPLY_RETRY_MAX_MS = 10 * 60_000;
-
 export type RemoteJobEvent =
 	| { readonly kind: "progress"; readonly phase: JobPhase; readonly line?: string }
 	| { readonly kind: "ended"; readonly record: PlacerJobRecord };
-
 export interface RemoteJobHandle {
 	readonly jobId: string;
 	readonly laneId: string;
 	subscribe(listener: (event: RemoteJobEvent) => void): () => void;
 	cancel(reason: JobCancelReason): void;
 }
-
 export type PlaceResult =
 	| { readonly kind: "placed"; readonly handle: RemoteJobHandle }
 	| { readonly kind: "refused"; readonly reason: string };
-
 /** A placement's preparation: the record a job id already has, or the offer a new job writes. */
 export type PreparedOffer =
 	| { readonly kind: "existing"; readonly record: PlacerJobRecord }
@@ -123,14 +116,12 @@ export type PreparedOffer =
 			/** The third party's origin the job's dispatch carries (`dispatchTurnOrigin`). */
 			readonly turnOrigin?: TurnOriginRecord;
 	  };
-
 /** A committed offer: the job's record, the attempt and task its managed lane runs under, or why it is not placed here. */
 export type PlacementCommit =
 	| { readonly kind: "placed"; readonly record: PlacerJobRecord; readonly attemptId: string; readonly taskId: string }
 	| { readonly kind: "attempt_unknown" }
 	| { readonly kind: "runtime_replacing" }
 	| { readonly kind: "refused"; readonly code: RemoteRefusalCode; readonly reason: string };
-
 /** What writing a job's lane and record takes: the job, its offer, and the state the record starts in. */
 interface OfferWrite {
 	readonly machine: FleetMachine;
@@ -147,12 +138,10 @@ interface OfferWrite {
 	/** The third party's origin the job's dispatch carries: its lane's attempt carries it, so the plan's later steps do. */
 	readonly turnOrigin?: TurnOriginRecord;
 }
-
 /** What writing a job's lane and record came to: the record with its attempt, or the refusal that wrote no record and sent nothing. */
 type LaneWrite =
 	| { readonly kind: "written"; readonly record: PlacerJobRecord; readonly attemptId: string; readonly taskId: string }
 	| { readonly kind: "refused"; readonly code: RemoteRefusalCode; readonly reason: string };
-
 export interface PlaceOptions {
 	readonly label?: string;
 	/** The checkout the task is about; the executor must offer the same project. Absent: an answer-only job. */
@@ -162,12 +151,10 @@ export interface PlaceOptions {
 	/** Only the objective owner requests a linked leader turn. Never derived from dispatch instructions. */
 	readonly leader?: LeaderTurn;
 }
-
 export interface AskOptions {
 	readonly deadlineMs?: number;
 	readonly goalId?: string;
 }
-
 /**
  * A placed job's id: a hash of this machine, the target machine, the placement's idempotency key and the placement's turn. A step's
  * placements on one machine are numbered turns (`placementTurn`): a replay of a placement derives the same id and finds the same job,
@@ -176,14 +163,12 @@ export interface AskOptions {
  */
 const placedJobId = (selfId: string, machineId: string, idempotencyKey: string, turn: number): string =>
 	sha256Base64Url(JSON.stringify([selfId, machineId, idempotencyKey, turn])).slice(0, 22);
-
 /** A placement's turn: its number, the job id that turn runs under, and the placed record that id holds now. */
 interface PlacementTurn {
 	readonly turn: number;
 	readonly jobId: string;
 	readonly record: RecordRead<PlacerJobRecord>;
 }
-
 /**
  * The turn a placement of `idempotencyKey` on `machineId` is at, read without a write. The turn ledger (`JobStore.readPlacementTurn`) holds
  * the highest turn ever raised for the key, and it is never released by retention, so a spent turn stays spent after its record and its
@@ -220,7 +205,6 @@ function placementTurn(
 	}
 	return undefined;
 }
-
 /** The placement key a dispatch's record carries: its idempotency key and, for a plan step, the step it belongs to. */
 function placementKeyOf(dispatch: Pick<FleetDispatch, "idempotencyKey" | "plan">): PlacementKey {
 	return {
@@ -236,7 +220,6 @@ function placementKeyOf(dispatch: Pick<FleetDispatch, "idempotencyKey" | "plan">
 			: {}),
 	};
 }
-
 function runtimeRetry<T>(run: () => T): Promise<T> {
 	try {
 		return Promise.resolve(run());
@@ -250,7 +233,6 @@ function runtimeRetry<T>(run: () => T): Promise<T> {
 		});
 	}
 }
-
 /** The write a prepared offer makes: its job and offer, the record pending until the transport sends the offer. */
 function offerWrite(prepared: Extract<PreparedOffer, { readonly kind: "offer" }>): OfferWrite {
 	return {
@@ -266,7 +248,6 @@ function offerWrite(prepared: Extract<PreparedOffer, { readonly kind: "offer" }>
 		...(prepared.turnOrigin ? { turnOrigin: prepared.turnOrigin } : {}),
 	};
 }
-
 /** Leadership keys identify fixed work. Replays retain the durable job's cap and deadline. */
 function linkedReplayRefusal(
 	record: PlacerJobRecord,
@@ -299,7 +280,6 @@ function linkedReplayRefusal(
 		return conflict("The existing leadership job cannot take a reduced budget or earlier deadline.");
 	return undefined;
 }
-
 /**
  * Ends the placed job `jobId` on `machineId` in its record, unless it already ended, applied or was refused: the executor
  * is told from the record, by the process following it. True when this call ended it.
@@ -323,12 +303,10 @@ export function endPlacedRecord(
 	if (ended) journalJob(agentDir, { side: "placer", jobId, peer: machineId, event: "ended", code: ending });
 	return ended;
 }
-
 /** Whether a placed job's record is still the placer's to end: it has not applied, is not ending, and was neither refused nor ended. */
 function placedRecordEndable(record: PlacerJobRecord): boolean {
 	return record.appliedAt === undefined && !record.ending && record.state !== "refused" && record.state !== "terminal";
 }
-
 /**
  * Whether a job the sessions `sessionIds` placed is still to end ({@link endPlacedJobsOfSessions} would end it): read
  * only, from the records that read.
@@ -339,10 +317,8 @@ export function placedJobsOfSessionsLeft(agentDir: string, sessionIds: ReadonlyS
 		if (sessionIds.has(record.ownerSession) && placedRecordEndable(record)) return true;
 	return false;
 }
-
 /** Which placed jobs an end names, by when each was placed and the attempt that placed it. */
 export type PlacedJobCover = (job: Pick<PlacerJobRecord, "createdAt" | "attemptId">) => boolean;
-
 /**
  * Ends every job the sessions `sessionIds` placed that `covers` names whose record reads, with no client of those
  * sessions running (they are closed): the owner's stop of a bot's placed jobs, of every session its home holds. A session's lanes end from these
@@ -378,7 +354,6 @@ export function endPlacedJobsOfSessions(
 		);
 	return ended;
 }
-
 export class RemoteJobClient {
 	private readonly agentDir: string;
 	private readonly selfId: () => string;
@@ -401,7 +376,6 @@ export class RemoteJobClient {
 	private readonly applyRetries = new Map<string, WallAlarm>();
 	private readonly applyAttempts = new Map<string, number>();
 	private started = false;
-
 	constructor(options: {
 		agentDir: string;
 		selfId: () => string;
@@ -429,7 +403,6 @@ export class RemoteJobClient {
 		});
 		this.watch = new DirectoryWatch([outDir(options.agentDir)], () => this.reconcile());
 	}
-
 	/** Starts following this session's placed jobs (ends left from before a restart are applied now). Idempotent. */
 	start(): void {
 		if (this.started) return;
@@ -439,7 +412,6 @@ export class RemoteJobClient {
 		endAbandonedPlacements(this.session, this.store);
 		this.reconcile();
 	}
-
 	dispose(): void {
 		this.started = false;
 		this.watch.stop();
@@ -452,12 +424,10 @@ export class RemoteJobClient {
 		this.receipts.stop();
 		this.listeners.clear();
 	}
-
 	/** Every job this machine placed, newest first. */
 	list(): PlacerJobRecord[] {
 		return this.store.out.list().sort((a, b) => b.createdAt - a.createdAt);
 	}
-
 	/** Why the job cannot be placed on `machine`, in a fixed order of code facts; undefined when it can. */
 	private refusal(
 		machine: FleetMachine | undefined,
@@ -482,7 +452,6 @@ export class RemoteJobClient {
 			};
 		return undefined;
 	}
-
 	/**
 	 * Why the job's durable lane cannot take a placement on `machineId`.The job id names the target machine, so a lane bound to
 	 * another machine is not reachable from a placement here: the check is a guard against a broken invariant. Undefined otherwise.
@@ -496,7 +465,6 @@ export class RemoteJobClient {
 			return { code: "lane_bound_elsewhere", reason: "the job's lane is bound to another machine" };
 		return undefined;
 	}
-
 	/**
 	 * The asynchronous half of a placement: the existing record a job id replays, or the offer a new job writes. Every
 	 * refusal is a code fact and nothing is written here.
@@ -594,7 +562,6 @@ export class RemoteJobClient {
 			...(turnOrigin ? { turnOrigin } : {}),
 		};
 	}
-
 	/**
 	 * The synchronous half of a placement, run by the fleet's admit: the record an existing job id already has, or the job's
 	 * managed lane and pending record written now. A replay of a job whose lane a crash left durable reads that lane's attempt
@@ -645,7 +612,6 @@ export class RemoteJobClient {
 			throw error;
 		}
 	}
-
 	async place(
 		dispatch: Pick<
 			FleetDispatch,
@@ -661,17 +627,14 @@ export class RemoteJobClient {
 		if (write.kind === "refused") return { kind: "refused", reason: write.reason };
 		return { kind: "placed", handle: this.handle(write.record) };
 	}
-
 	/** Whether this machine placed the job: its record is in this machine's placer store, readable or not. */
 	placedHere(jobId: string): boolean {
 		return this.store.placedMachineOf(jobId) !== undefined;
 	}
-
 	/** Jobs this machine placed on `machineId` that are not sent yet: they will take that machine's room. */
 	pendingCount(machineId: string): number {
 		return this.store.pendingPlacedCount(machineId, this.timers.now(), loadLinkSettings(this.agentDir).offlineHoldMs);
 	}
-
 	/**
 	 * A conversation turn with a linked machine's own session, placed like a job so it is a lane: the message goes now as
 	 * an ordinary chat message under the job's id (a machine of any build answers it), and the machine's reply under that
@@ -733,7 +696,6 @@ export class RemoteJobClient {
 		}
 		return { kind: "placed", handle: this.handle(record) };
 	}
-
 	/**
 	 * Writes a job's managed lane and then its record: a crash between the two leaves a durable lane that a replay of the same
 	 * job id finds and reads back, so the order never needs a second attempt. `pending` waits for the transport to send the
@@ -742,7 +704,6 @@ export class RemoteJobClient {
 	private async open(input: OfferWrite): Promise<LaneWrite> {
 		return runtimeRetry(() => this.writeLaneAndRecord(input));
 	}
-
 	/**
 	 * The synchronous lane-then-record write, shared by `open` and `commitOffer`. The attempt is the one the lane records or, for
 	 * a replayed dispatch whose lane is already durable, the one that lane runs under. A lane with neither is a broken invariant
@@ -845,7 +806,6 @@ export class RemoteJobClient {
 		this.reconcile();
 		return { kind: "written", record: created.record, attemptId: written.attemptId, taskId: written.taskId };
 	}
-
 	/**
 	 * The machine a placement for this idempotency key is already bound to: the machine of its placed job, the most recent when
 	 * there are several. Undefined when no placed job exists for the key. Read-only. A readable record is found by its key; an
@@ -873,7 +833,6 @@ export class RemoteJobClient {
 		for (const record of candidates) if (bound === undefined || record.createdAt > bound.createdAt) bound = record;
 		return bound?.executorId ?? unreadable;
 	}
-
 	/** The owner stops a job; it ends here at once and the executor is told to stop. True when the stop is recorded (`cancelOn`). */
 	cancel(jobId: string, reason: JobCancelReason = "owner"): boolean {
 		const machineId = this.store.placedMachineOf(jobId);

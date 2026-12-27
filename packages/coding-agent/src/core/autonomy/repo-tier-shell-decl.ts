@@ -317,6 +317,9 @@ function scanWordInOrder(
 				const nm = /^[A-Za-z_][A-Za-z0-9_]*/u.exec(rest);
 				if (nm) {
 					const name = nm[0];
+					const nameRef = resolveNamerefTarget(ctx.namerefs, name);
+					if (!nameRef.poisonAll)
+						for (const sub of nameRef.subscripts) scanArithInOrder(sub, ctx, depth + 1, curInDouble);
 					let pos = name.length;
 					let hasSub = false;
 					if (rest[pos] === "[") {
@@ -430,17 +433,23 @@ function scanWordInOrder(
 			i = close;
 			continue;
 		}
-		if (collectStripped && ch === "$") {
-			const nxt = src[i + 1] ?? "";
+		if (ch === "$") {
 			const nm = /^[A-Za-z_]\w*/u.exec(src.slice(i + 1));
-			if (/[0-9@*\-'"]/.test(nxt)) ctx.onAssignTarget("*");
-			else if (nm) {
-				if (isAdjoined(i - 1, i + 1 + nm[0].length)) ctx.onAssignTarget("*");
-			} else if (/[?$#!]/.test(nxt)) {
-				if (isAdjoined(i - 1, i + 2)) ctx.onAssignTarget("*");
-				stripped += ch + nxt;
-				i++;
-				continue;
+			if (nm) {
+				const r = resolveNamerefTarget(ctx.namerefs, nm[0]);
+				if (!r.poisonAll) for (const sub of r.subscripts) scanArithInOrder(sub, ctx, depth + 1, quote === '"');
+			}
+			if (collectStripped) {
+				const nxt = src[i + 1] ?? "";
+				if (/[0-9@*\-'"]/.test(nxt)) ctx.onAssignTarget("*");
+				else if (nm) {
+					if (isAdjoined(i - 1, i + 1 + nm[0].length)) ctx.onAssignTarget("*");
+				} else if (/[?$#!]/.test(nxt)) {
+					if (isAdjoined(i - 1, i + 2)) ctx.onAssignTarget("*");
+					stripped += ch + nxt;
+					i++;
+					continue;
+				}
 			}
 		}
 		if (quote === '"') {
@@ -459,15 +468,16 @@ function scanWordInOrder(
 }
 
 function scanArithVarValue(ident: string, ctx: WordScanCtx, depth: number, explicitBound?: ShellVarBinding): void {
-	const ref = explicitBound === undefined ? resolveNamerefTarget(ctx.namerefs, ident) : undefined;
-	if (ref?.poisonAll) {
+	const ref = resolveNamerefTarget(ctx.namerefs, ident);
+	if (ref.poisonAll) {
 		ctx.onAssignTarget("*");
 		ctx.onUnresolved?.("arithmetic reads variable with unresolved nameref");
 		return;
 	}
-	const key = ref?.isRef ? ref.target : ident;
+	for (const sub of ref.subscripts) scanArithInOrder(sub, ctx, depth + 1, false);
+	const key = ref.isRef ? ref.target : ident;
 	if (ctx.seenArithVars.has(key)) return;
-	const bound = explicitBound ?? lookupShellVarBinding(ctx.vars, key, ctx.envCleared);
+	const bound = (!ref.isRef && explicitBound) || lookupShellVarBinding(ctx.vars, key, ctx.envCleared);
 	if (bound?.kind === "unknown") {
 		if (!bound.numeric) {
 			ctx.onAssignTarget("*");
@@ -504,7 +514,11 @@ function scanArithInOrder(expr: string, ctx: WordScanCtx, depth = 0, inDouble = 
 	const hasResidualAssign = ARITH_HAS_ASSIGN_RE.test(after) || /\$\w+\$|\w\$\w/.test(after);
 	for (const m of after.matchAll(ARITH_IDENT_RE)) readIdents.push(m[1]!);
 	for (const ident of readIdents) scanArithVarValue(ident, ctx, depth);
-	for (const name of assignedNames) ctx.onAssignTarget(name, true);
+	for (const name of assignedNames) {
+		const ref = resolveNamerefTarget(ctx.namerefs, name);
+		if (!ref.poisonAll) for (const sub of ref.subscripts) scanArithInOrder(sub, ctx, depth + 1, inDouble);
+		ctx.onAssignTarget(name, true);
+	}
 	if (hasResidualAssign) ctx.onAssignTarget("*");
 }
 
@@ -592,8 +606,10 @@ export function applyShellPrefixes(
 		if (p.subscript) applyArithAssignMutations(p.subscript, ts, touched, hooks);
 		applyWordExpansionsInOrder(p.rawValue ?? p.value, ts, touched, hooks);
 		const ref = resolveNamerefTarget(ts.namerefs, p.name);
+		if (!ref.poisonAll) for (const sub of ref.subscripts) applyArithAssignMutations(sub, ts, touched, hooks);
 		const target = ref.poisonAll ? "*" : ref.isRef ? ref.target : p.name;
-		if (ts.integerVars.has(target) || ts.integerVars.has("*")) applyArithAssignMutations(p.value, ts, touched, hooks);
+		if (ts.integerVars.has(target) || ts.integerVars.has("*") || (ref.poisonAll && ts.integerVars.size > 0))
+			applyArithAssignMutations(p.value, ts, touched, hooks);
 		if (commitVars) {
 			const [raw, app, sub] = [p.rawValue, p.append, Boolean(p.subscript)];
 			applyShellAssignment(p.name, p.value, ts, scratchDirs, touched, raw, app, ts.vars, undefined, sub);
@@ -707,12 +723,15 @@ export function walkShellLoop(
 	};
 	if (concrete && forItems.length > MAX_FOR_ITEM_PROBES)
 		return void poisonOut("for-loop item list exceeds analysis limit");
+	const vnRef = concrete ? resolveNamerefTarget(cur.namerefs, vn!) : undefined;
+	const vnProtected =
+		!vnRef || vnRef.poisonAll || cur.transformed.has(vnRef.isRef ? vnRef.target : vn!) || cur.transformed.has("*");
 	const exactItems =
 		concrete &&
 		node.redirections.length === 0 &&
 		forItems.every((it) => !it.maySplit) &&
 		!node.words.some(hasUnquotedGlob);
-	const exactFor = exactItems && !bodyMayEarlyExit(node.body);
+	const exactFor = exactItems && !vnProtected && !bodyMayEarlyExit(node.body);
 	const allNum = concrete && forItems.every((it) => !it.unresolved && /^-?\d+$/.test(it.value));
 	const acc = initShellBranchAcc(cur);
 	const mergeIntoNext = (st: ShellWalkState) => mergeShellBranchInto(acc, cur, st);
@@ -723,6 +742,8 @@ export function walkShellLoop(
 	};
 	const bindForItem = (base: ShellWalkState, item: ExpandedShellArg | undefined) => {
 		const ref = resolveNamerefTarget(base.namerefs, vn!);
+		if (!ref.poisonAll)
+			for (const sub of ref.subscripts) applyArithAssignMutations(sub, base, bt, hooks.wordHooks(base));
 		const target = ref.poisonAll ? vn! : ref.isRef ? ref.target : vn!;
 		if (!ref.poisonAll && ref.isRef) bt.add(target);
 		const hadInt = base.integerVars.size > 0;
@@ -733,10 +754,16 @@ export function walkShellLoop(
 				hooks.wordHooks(base).onUnresolved?.("for-loop assigns unresolved value to integer variable");
 			} else {
 				applyArithAssignMutations(item.value, base, bt, hooks.wordHooks(base));
-				if (!ref.poisonAll) invalidateAssignTarget(vn!, base, bt, true);
+				if (!ref.poisonAll) invalidateAssignTarget(vn!, base, bt, ref.subscripts.length === 0);
 			}
 		} else if (!ref.poisonAll) {
-			if (!item || item.unresolved || base.transformed.has(target) || base.transformed.has("*"))
+			if (
+				!item ||
+				item.unresolved ||
+				ref.subscripts.length > 0 ||
+				base.transformed.has(target) ||
+				base.transformed.has("*")
+			)
 				invalidateAssignTarget(vn!, base, bt);
 			else {
 				const [pe, ax] = [base.vars.get(target)?.exported, base.allexport];
@@ -845,11 +872,13 @@ export function applyShellDeclBuiltin(
 		const target = targetOf(lhs);
 		return target === "*" || ts.integerVars.has(target) || ts.integerVars.has("*");
 	};
-	const updateIntAttr = (lhs: string) => {
+	const updateIntAttr = (lhs: string, hasSub = false) => {
 		if (!redecl || declInt === undefined) return;
-		const target = targetOf(lhs);
+		const ref = resolveNamerefTarget(ts.namerefs, lhs);
+		if (ref.poisonAll) return void (declInt && ts.integerVars.add("*"));
+		const target = ref.isRef ? ref.target : lhs;
 		if (declInt) ts.integerVars.add(target);
-		else if (!ts.integerVars.has("*")) ts.integerVars.delete(target);
+		else if (!hasSub && ref.subscripts.length === 0 && !ts.integerVars.has("*")) ts.integerVars.delete(target);
 	};
 	const markUnknown = (name: string, exp?: ShellVarExport, numeric = false) => {
 		ts.vars.set(name, unknownBinding(exp ?? ts.vars.get(name)?.exported ?? "unknown", numeric && !isProtected(name)));
@@ -869,16 +898,23 @@ export function applyShellDeclBuiltin(
 		const parsed = parseSubscriptTarget(resolved);
 		if (!parsed) return arg.expanded || resolved.includes("[") ? poisonOrFailInt() : undefined;
 		const { name, subscript } = parsed;
+		const hadInt = ts.integerVars.size > 0;
 		if (subscript !== undefined) applyArithAssignMutations(subscript, ts, touched, hooks);
 		if (cmdName === "unset" && sawN) {
 			if (subscript !== undefined) return poisonOrFailInt();
 			if (!isProtected(name)) ts.namerefs.delete(name);
 			return markUnknown(name, expOverride);
 		}
-		const ref = resolveRef(name);
-		if (!ref) return;
+		const ref = resolveNamerefTarget(ts.namerefs, name);
+		if (ref.poisonAll) {
+			if (isValBuiltin && hadInt) return failIntValue();
+			poisonAll();
+			return markUnknown(name, "unknown");
+		}
+		for (const sub of ref.subscripts) applyArithAssignMutations(sub, ts, touched, hooks);
 		const target = ref.isRef ? ref.target : name;
-		if (cmdName === "unset" && subscript === undefined) {
+		const effSub = subscript !== undefined || ref.subscripts.length > 0;
+		if (cmdName === "unset" && !effSub) {
 			if (isProtected(target)) markUnknown(target, expOverride);
 			else ts.vars.set(target, unsetBinding(false));
 			if (!ts.integerVars.has("*")) ts.integerVars.delete(target);
@@ -909,8 +945,11 @@ export function applyShellDeclBuiltin(
 		);
 		touched?.add(name);
 	};
-	const assignDecl = (name: string, val: string, raw: string | undefined, append: boolean, exp?: boolean) =>
+	const assignDecl = (name: string, val: string, raw: string | undefined, append: boolean, exp?: boolean) => {
+		const ref = resolveNamerefTarget(ts.namerefs, name);
+		if (!ref.poisonAll) for (const sub of ref.subscripts) applyArithAssignMutations(sub, ts, touched, hooks);
 		applyShellAssignment(name, val, ts, scratchDirs, touched, raw, append, ts.vars, exp);
+	};
 	if (cmdName === "let") {
 		for (let j = 1, end = false; j < args.length; j++) {
 			if (!end && args[j]!.value === "--") end = true;
@@ -972,16 +1011,36 @@ export function applyShellDeclBuiltin(
 		else if (fmt && (fmt.unresolved || PRINTF_PCT_N_RE.test(fmt.value))) for (const v of vals) drop(v);
 		for (const tgt of targets) {
 			const parsed = tgt.unresolved ? undefined : parseSubscriptTarget(tgt.value);
-			const ref = parsed ? resolveRef(parsed.name) : undefined;
-			if (!parsed) (tgt.unresolved || tgt.expanded || tgt.value.includes("[")) && poisonOrFailInt();
-			else if (ref && (ts.integerVars.has(ref.isRef ? ref.target : parsed.name) || ts.integerVars.has("*"))) {
-				if (parsed.subscript !== undefined) applyArithAssignMutations(parsed.subscript, ts, touched, hooks);
+			if (!parsed) {
+				(tgt.unresolved || tgt.expanded || tgt.value.includes("[")) && poisonOrFailInt();
+				continue;
+			}
+			const hadInt = ts.integerVars.size > 0;
+			const ref = resolveNamerefTarget(ts.namerefs, parsed.name);
+			if (parsed.subscript !== undefined) applyArithAssignMutations(parsed.subscript, ts, touched, hooks);
+			if (!ref.poisonAll) for (const sub of ref.subscripts) applyArithAssignMutations(sub, ts, touched, hooks);
+			const target = ref.poisonAll ? "*" : ref.isRef ? ref.target : parsed.name;
+			const isIntTarget = ref.poisonAll ? hadInt : ts.integerVars.has(target) || ts.integerVars.has("*");
+			if (isIntTarget) {
 				const formatted = fmt ? reconstructSimplePrintf(fmt, vals) : undefined;
 				if (formatted !== undefined) {
 					applyArithAssignMutations(formatted, ts, touched, hooks);
-					invalidateAssignTarget(parsed.name, ts, touched, true);
+					if (ref.poisonAll) failIntValue();
+					else
+						invalidateAssignTarget(
+							parsed.name,
+							ts,
+							touched,
+							parsed.subscript === undefined && ref.subscripts.length === 0,
+						);
 				} else failIntValue();
-			} else if (ref) drop(tgt);
+			} else if (ref.poisonAll) {
+				poisonAll();
+				markUnknown(parsed.name, "unknown");
+			} else {
+				markUnknown(parsed.name, ref.isRef ? "unknown" : undefined);
+				if (ref.isRef) markUnknown(ref.target, "unknown");
+			}
 		}
 		return;
 	}
@@ -996,7 +1055,7 @@ export function applyShellDeclBuiltin(
 				if (ch === "a" || "dinNptu".includes(ch)) {
 					if (ch === "a" && a.slice(k + 1)) drop(arg, k + 1);
 					else if (ch === "a" && args[j + 1]) drop(args[++j]!);
-					else if (ch !== "a" && k + 1 === a.length) j++;
+					else if (ch !== "a" && k + 1 === a.length && args[++j]?.maySplit) poisonOrFailInt();
 					break;
 				}
 			}
@@ -1029,10 +1088,12 @@ export function applyShellDeclBuiltin(
 					if (redecl && declNameref === true) {
 						ts.namerefs.set(lhs, "unknown");
 						markUnknown(lhs, effExport);
-						if (declTransform) ts.transformed.add(lhs);
+						if (effExport !== undefined) poisonAll();
+						if (declTransform) ts.transformed.add("*");
+						if (declInt === true) ts.integerVars.add("*");
 					} else if (rawAssign.append || declTransform || rawAssign.subscript !== undefined || intLhs) {
 						if (intLhs) applyArithAssignMutations(rawAssign.value, ts, touched, hooks);
-						updateIntAttr(lhs);
+						updateIntAttr(lhs, rawAssign.subscript !== undefined);
 						const keepNum = intLhs && !declTransform && rawAssign.subscript === undefined;
 						drop({ ...arg, value: lhs, unresolved: false }, 0, effExport, keepNum);
 						markRo(lhs);
@@ -1056,20 +1117,28 @@ export function applyShellDeclBuiltin(
 					continue;
 				}
 				const rhs = m && m[2] !== "+" ? m[3]! : undefined;
-				let target = "unknown";
-				if (rhs) {
-					const rp = parseSubscriptTarget(rhs);
+				let [target, targetBase] = ["unknown", "unknown"];
+				const setFromCand = (cand: string) => {
+					const rp = parseSubscriptTarget(cand);
 					if (rp?.subscript !== undefined) applyArithAssignMutations(rp.subscript, ts, touched, hooks);
-					else if (rp) target = rhs !== lhs ? rp.name : "unknown";
-					else if (rhs.includes("[")) poisonAll();
+					if (rp && rp.name !== lhs) [target, targetBase] = [cand, rp.name];
+					else if (!rp && cand.includes("[")) poisonAll();
+				};
+				if (rhs) setFromCand(rhs);
+				else if (!m) {
+					const ex = ts.namerefs.get(lhs);
+					const b = ts.vars.get(lhs);
+					const cand = ex !== undefined ? ex : b?.kind === "set" ? b.value : undefined;
+					if (cand && cand !== "unknown") setFromCand(cand);
 				}
 				ts.namerefs.set(lhs, target);
 				markUnknown(lhs, effExport);
 				if (effExport !== undefined) {
-					if (target !== "unknown") markUnknown(target, "unknown");
+					if (targetBase !== "unknown") markUnknown(targetBase, "unknown");
 					else poisonAll();
 				}
-				if (declTransform) ts.transformed.add(target !== "unknown" ? target : "*");
+				if (declTransform) ts.transformed.add(targetBase !== "unknown" ? targetBase : "*");
+				if (declInt === true) ts.integerVars.add(targetBase !== "unknown" ? targetBase : "*");
 				continue;
 			}
 			if (redecl && declNameref === false) {
@@ -1089,7 +1158,7 @@ export function applyShellDeclBuiltin(
 				const target = subAssign ? subAssign.name : a.replace(/\+?=.*/su, "");
 				const tp = parseSubscriptTarget(target);
 				if (tp) {
-					updateIntAttr(tp.name);
+					updateIntAttr(tp.name, tp.subscript !== undefined);
 					drop({ ...arg, value: target }, 0, effExport, intLhs && !declTransform && tp.subscript === undefined);
 					markRo(tp.name);
 				} else if (arg.expanded || target.includes("[")) poisonAll();
@@ -1100,7 +1169,7 @@ export function applyShellDeclBuiltin(
 					continue;
 				}
 				if (bare.subscript !== undefined) applyArithAssignMutations(bare.subscript, ts, touched, hooks);
-				updateIntAttr(bare.name);
+				updateIntAttr(bare.name, bare.subscript !== undefined);
 				if (bare.subscript === undefined && effExport !== undefined && !declTransform)
 					markExport(bare.name, effExport);
 				else if (

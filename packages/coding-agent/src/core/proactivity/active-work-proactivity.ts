@@ -3,7 +3,6 @@
  * model sits idle, injects bounded "[proactive-angle]" turns inviting read-only empirical exploration of uncovered
  * angles outside reserved worker write scopes, with strict anti-deadlock, anti-uprising, and no-promotion brakes.
  */
-
 import { collectToolActivationNames, planToolSchemaDisclosure } from "@caupulican/pi-ai";
 import { strictCanonicalDigest } from "../../kernel/canonical.ts";
 import { isProactiveDeclineText } from "../../kernel/message-phase.ts";
@@ -47,7 +46,6 @@ export { PROACTIVE_ANGLE_CUSTOM_TYPE };
 
 const MAX_RESERVED_WRITE_PATHS_SHOWN = 24;
 const ACTIVE_WORK_DEFAULTS = resolveActiveWorkProactivitySettings();
-
 export interface ActiveInFlightWorker {
 	readonly id: string;
 	readonly agentId?: string;
@@ -55,18 +53,15 @@ export interface ActiveInFlightWorker {
 	readonly summary: string;
 	readonly writeScope: readonly string[];
 }
-
 export interface ActiveInFlightTool {
 	readonly id: string;
 	readonly label: string;
 }
-
 export interface ActiveInFlightWorkSnapshot {
 	readonly workers: readonly ActiveInFlightWorker[];
 	readonly backgroundTools: readonly ActiveInFlightTool[];
 	readonly hasPendingHandoff: boolean;
 }
-
 export interface ActiveWorkProactivityDeps {
 	isDisposed(): boolean;
 	readonly standing: Pick<SessionCapabilities, "runsProactiveReview">;
@@ -85,27 +80,22 @@ export interface ActiveWorkProactivityDeps {
 	deliverParentInput(input: ParentInputDelivery, options?: ParentInputDeliveryOptions): Promise<ParentInputReceipt>;
 	timers?: TimerPort;
 }
-
 export interface ActiveWorkProactivityOutcome {
 	readonly started: boolean;
 	readonly skipReason?: string;
 	readonly workEpochKey?: string;
 	readonly angleIndex?: number;
 }
-
 const EMPTY_IN_FLIGHT_SNAPSHOT: ActiveInFlightWorkSnapshot = {
 	workers: [],
 	backgroundTools: [],
 	hasPendingHandoff: false,
 };
-
 export type ProactiveAngleKind = "ideation" | "boundary_audit" | "verification_prep";
-
 export interface ProactiveAnglePlan {
 	readonly kind: ProactiveAngleKind;
 	readonly label: string;
 }
-
 export function resolveProactiveAnglePlan(angleIndex: number, maxAngles: number): ProactiveAnglePlan {
 	if (angleIndex <= 1 && maxAngles <= 1) {
 		return { kind: "ideation", label: "Out-of-the-box empirical ideation & boundary audit" };
@@ -118,7 +108,6 @@ export function resolveProactiveAnglePlan(angleIndex: number, maxAngles: number)
 	}
 	return { kind: "verification_prep", label: "Failure-mode, integration & edge-case stress prep" };
 }
-
 const ALLOWED_PROACTIVE_ANGLE_LOCAL_INSPECTION_TOOLS = new Set([
 	"read",
 	"grep",
@@ -132,7 +121,6 @@ const ALLOWED_PROACTIVE_ANGLE_LOCAL_INSPECTION_TOOLS = new Set([
 	"skill_audit",
 ]);
 const READ_ONLY_PEER_ACTIONS = new Set(["options", "status", "obligations"]);
-
 function angleToolAccess(
 	name: string,
 	args: unknown,
@@ -149,7 +137,6 @@ function angleToolAccess(
 	)
 		return "coordination";
 }
-
 /**
  * Host-enforced tool policy for `[proactive-angle]` wakes: built-in local read-only empirical
  * inspection only via explicit positive allowlist (plus read-only `peer` status queries), blocking
@@ -168,7 +155,6 @@ export function enforceProactiveAngleToolPolicy(
 		reason: `Active-work proactive-angle turns are read-only and non-blocking; tool '${toolName}' is not permitted.`,
 	};
 }
-
 /** A nested Code Mode grant or a schema requiring tool_search cannot support a read-only wake. */
 function foregroundInspectionTools(deps: ActiveWorkProactivityDeps): string[] {
 	const surface = deps.getForegroundToolSurface();
@@ -195,11 +181,9 @@ function foregroundInspectionTools(deps: ActiveWorkProactivityDeps): string[] {
 	const activated = new Set(collectToolActivationNames(plan, history));
 	return candidates.filter((name) => activated.has(name));
 }
-
 export type ProactiveAngleWakeInput =
 	| { readonly customType?: string; readonly message?: { readonly customType?: string } }
 	| undefined;
-
 /** True iff every entry in a committed turn-wake batch is a `[proactive-angle]` prompt. */
 export function isPureProactiveAngleWake(inputs: readonly ProactiveAngleWakeInput[]): boolean {
 	return (
@@ -207,12 +191,10 @@ export function isPureProactiveAngleWake(inputs: readonly ProactiveAngleWakeInpu
 		inputs.every((input) => (input?.customType ?? input?.message?.customType) === PROACTIVE_ANGLE_CUSTOM_TYPE)
 	);
 }
-
 /** True iff any entry in a wake batch is a `[proactive-angle]` prompt (defense-in-depth gate). */
 export function batchCarriesProactiveAngle(inputs: readonly ProactiveAngleWakeInput[]): boolean {
 	return inputs.some((input) => (input?.customType ?? input?.message?.customType) === PROACTIVE_ANGLE_CUSTOM_TYPE);
 }
-
 /** Reentrant execution-policy depth tracker active only while a `[proactive-angle]` wake executes. */
 export function createProactiveAngleExecutionPolicyState(): {
 	isActive(): boolean;
@@ -232,7 +214,6 @@ export function createProactiveAngleExecutionPolicyState(): {
 		},
 	};
 }
-
 /** Build a read-only snapshot of active workers, background tools, reserved write paths, and pending handoffs. */
 export function collectInFlightWorkSnapshot(
 	lanes: readonly LaneRecord[],
@@ -276,7 +257,6 @@ export function collectInFlightWorkSnapshot(
 		hasPendingHandoff,
 	};
 }
-
 /** Stable identifier for the current set of in-flight workers, background tools, and active goal. */
 export function computeWorkEpochKey(
 	snapshot: ActiveInFlightWorkSnapshot,
@@ -291,7 +271,6 @@ export function computeWorkEpochKey(
 		toolIds: snapshot.backgroundTools.map((tool) => tool.id).sort(),
 	}).slice(0, 16);
 }
-
 /** Keep a queued prompt bound to its original attempts and the tools it advertised. */
 function openingKey(snapshot: ActiveInFlightWorkSnapshot, inspectionTools: readonly string[]): string {
 	return strictCanonicalDigest({
@@ -299,20 +278,16 @@ function openingKey(snapshot: ActiveInFlightWorkSnapshot, inspectionTools: reado
 		inspectionTools,
 	});
 }
-
 function angleDetailsOf(entry: SessionEntry): Record<string, unknown> | undefined {
 	if (entry.type !== "custom_message" || entry.customType !== PROACTIVE_ANGLE_CUSTOM_TYPE) return undefined;
 	const raw = parentInputOf(entry) && isPlainRecord(entry.details) ? entry.details.originalDetails : entry.details;
 	return isPlainRecord(raw) ? raw : undefined;
 }
-
 export const WORKER_INITIATIVE_START = "worker-initiative-start";
-
 function workerStart(entry: SessionEntry) {
 	if (entry.type === "custom" && entry.customType === WORKER_INITIATIVE_START && isPlainRecord(entry.data))
 		return entry.data;
 }
-
 /** Count proactive angle nudges on the active branch (`epochCount`, `priorAngles`) and across the whole session (`sessionCount`). */
 export function countProactiveAngles(
 	entries: readonly SessionEntry[],
@@ -344,7 +319,6 @@ export function countProactiveAngles(
 	}
 	return { epochCount, sessionCount, priorAngles };
 }
-
 /**
  * Anti-uprising brake: if the previous proactive-angle turn in this work epoch produced zero non-error,
  * read-eligible empirical tool results or explicitly returned `no_additional_angle` (without an intervening
@@ -378,7 +352,6 @@ export function lastProactiveAngleLackedEmpiricalProgress(
 		}
 	}
 	if (lastAngleIndex < 0) return false;
-
 	let sawEmpiricalToolActivity = false;
 	const toolCallArgsById = new Map<string, unknown>();
 	for (let index = lastAngleIndex + 1; index < entries.length; index += 1) {
@@ -422,7 +395,6 @@ export function lastProactiveAngleLackedEmpiricalProgress(
 	}
 	return !sawEmpiricalToolActivity;
 }
-
 function angleDirective(plan: ProactiveAnglePlan, maxAngles: number): string {
 	if (plan.kind === "ideation") {
 		const singleEpochClause =
@@ -436,11 +408,9 @@ function angleDirective(plan: ProactiveAnglePlan, maxAngles: number): string {
 	}
 	return "- Verification prep goal: trace failure, recovery, ordering, and concurrency edge cases and prepare concrete executable verification criteria for when in-flight work lands.";
 }
-
 function reservedPathsOf(snapshot: ActiveInFlightWorkSnapshot): string[] {
 	return [...new Set(snapshot.workers.flatMap((worker) => worker.writeScope).filter((path) => path.trim()))].sort();
 }
-
 /** Build the structured `[proactive-angle]` prompt grounded in live in-flight work and hard safety bounds. */
 export function buildActiveWorkAnglePrompt(input: {
 	readonly snapshot: ActiveInFlightWorkSnapshot;
@@ -466,7 +436,6 @@ export function buildActiveWorkAnglePrompt(input: {
 			1_200,
 		),
 	];
-
 	if (input.goal) {
 		lines.push("", `Active objective: ${truncateWithEllipsis(input.goal.userGoal, 400)}`);
 	}
@@ -488,7 +457,6 @@ export function buildActiveWorkAnglePrompt(input: {
 	);
 	return lines.join("\n");
 }
-
 /** One idle timer, activity subscription and run lifetime per proactive lane. */
 export class ForegroundIdleScheduler {
 	running = false;
@@ -498,19 +466,15 @@ export class ForegroundIdleScheduler {
 	private timer: unknown;
 	private unsubscribeActivity: (() => void) | undefined;
 	private readonly deps: ActiveWorkProactivityDeps;
-
 	constructor(deps: ActiveWorkProactivityDeps) {
 		this.deps = deps;
 	}
-
 	get stopped(): boolean {
 		return this.aborted || this.deps.isDisposed();
 	}
-
 	get signal(): AbortSignal {
 		return this.abortController.signal;
 	}
-
 	captureSession() {
 		const manager = this.deps.getSessionManager();
 		const branchGuard = manager.captureBranchContext();
@@ -522,13 +486,11 @@ export class ForegroundIdleScheduler {
 		};
 		return { manager, origin, isCurrent };
 	}
-
 	clear(): void {
 		if (this.timer === undefined) return;
 		(this.deps.timers ?? SYSTEM_TIMER_PORT).clearTimeout(this.timer);
 		this.timer = undefined;
 	}
-
 	abort(): void {
 		if (this.aborted) return;
 		this.aborted = true;
@@ -537,7 +499,6 @@ export class ForegroundIdleScheduler {
 		this.clear();
 		this.abortController.abort();
 	}
-
 	schedule(
 		onIdle: () => void,
 		gate: () => string | undefined,
@@ -567,29 +528,23 @@ export class ForegroundIdleScheduler {
 		if (previous !== undefined) timers.clearTimeout(previous);
 	}
 }
-
 /** Host-owned scheduler for bounded, deadlock-free empirical proactivity while background work executes. */
 export class ActiveWorkProactivityController {
 	private readonly scheduler: ForegroundIdleScheduler;
 	private readonly deps: ActiveWorkProactivityDeps;
-
 	constructor(deps: ActiveWorkProactivityDeps) {
 		this.deps = deps;
 		this.scheduler = new ForegroundIdleScheduler(deps);
 	}
-
 	getLastSkipReason(): string | undefined {
 		return this.scheduler.lastSkipReason;
 	}
-
 	abort(): void {
 		this.scheduler.abort();
 	}
-
 	clearTimer(): void {
 		this.scheduler.clear();
 	}
-
 	scheduleFromIdle(): void {
 		this.scheduler.schedule(
 			() => this.scheduleFromIdle(),
@@ -598,7 +553,6 @@ export class ActiveWorkProactivityController {
 			() => this.runScheduled(),
 		);
 	}
-
 	private async runScheduled(): Promise<void> {
 		try {
 			await this.runOnce();
@@ -606,11 +560,9 @@ export class ActiveWorkProactivityController {
 			// Best-effort idle wake: never leave an unhandled timer rejection.
 		}
 	}
-
 	private currentSnapshot(): ActiveInFlightWorkSnapshot {
 		return this.deps.getInFlightWorkSnapshot?.() ?? EMPTY_IN_FLIGHT_SNAPSHOT;
 	}
-
 	/** A pending wake still needs eligible live work, but has already counted against the start caps. */
 	private eligibleWork(target: "foreground" | "worker") {
 		const settings = this.deps.getSettingsManager().getProactivitySettings();
@@ -620,13 +572,11 @@ export class ActiveWorkProactivityController {
 		const maxSession = activeSettings?.maxAnglesPerSession ?? ACTIVE_WORK_DEFAULTS.maxAnglesPerSession;
 		if (maxEpoch <= 0 || maxSession <= 0) return { skipReason: "active_work_cap_zero" };
 		if (this.deps.hasPendingOwnerInput?.() === true) return { skipReason: "pending_owner_input" };
-
 		const snapshot = this.currentSnapshot();
 		if (snapshot.hasPendingHandoff) return { skipReason: "pending_handoff" };
 		if (snapshot.workers.length === 0 && snapshot.backgroundTools.length === 0) {
 			return { skipReason: "no_in_flight_work" };
 		}
-
 		const goal = this.deps.getGoalStateSnapshot();
 		if (target === "foreground" && goal && !isGoalExecutionActive(goal.status))
 			return { skipReason: "inactive_goal" };
@@ -638,7 +588,6 @@ export class ActiveWorkProactivityController {
 		}
 		return { snapshot, maxEpoch, maxSession, goal, inspectionTools };
 	}
-
 	/** Charge the shared budget synchronously before returning control to the worker. Never queue a late reservation. */
 	reserveWorkerInitiative(attempt: AttemptRuntimeState): boolean {
 		if (this.scheduler.stopped || this.scheduler.running) return false;
@@ -660,7 +609,6 @@ export class ActiveWorkProactivityController {
 		});
 		return !manager.isPersisted() || manager.isEntryPersisted(entryId);
 	}
-
 	private evaluateGate(target: "foreground" | "worker" = "foreground") {
 		if (!this.deps.standing.runsProactiveReview) return { skipReason: "child_session" };
 		if (this.deps.isForegroundBusy()) return { skipReason: "foreground_busy" };
@@ -689,7 +637,6 @@ export class ActiveWorkProactivityController {
 		) {
 			return { skipReason: "no_empirical_progress" };
 		}
-
 		return {
 			snapshot,
 			goal,
@@ -701,14 +648,12 @@ export class ActiveWorkProactivityController {
 			priorAngles,
 		};
 	}
-
 	/** Recheck the recorded plan until the first request binds it. The ledger protects delivery after binding. */
 	shouldSkipPendingTurnInput(input: PersistedParentInput): boolean {
 		const entry = this.deps.getSessionManager().getEntry(input.entryId);
 		if (entry?.type !== "custom_message" || entry.customType !== PROACTIVE_ANGLE_CUSTOM_TYPE) return false;
 		return this.obsoleteAngle(angleDetailsOf(entry));
 	}
-
 	private obsoleteAngle(details: Record<string, unknown> | undefined): boolean {
 		if (this.scheduler.stopped || !details) return true;
 		const work = this.eligibleWork("foreground");
@@ -717,16 +662,13 @@ export class ActiveWorkProactivityController {
 		if (details.workEpochKey !== liveEpochKey) return true;
 		return details.openingKey !== undefined && details.openingKey !== openingKey(work.snapshot, work.inspectionTools);
 	}
-
 	/** Inject one bounded active-work `[proactive-angle]` turn if every anti-deadlock & empirical gate holds. */
 	async runOnce(): Promise<ActiveWorkProactivityOutcome> {
 		if (this.scheduler.running) return { started: false, skipReason: "active_work_already_running" };
 		if (this.scheduler.stopped) return { started: false, skipReason: "session_disposed" };
-
 		const evaluated = this.evaluateGate();
 		this.scheduler.lastSkipReason = evaluated.skipReason;
 		if ("skipReason" in evaluated) return { started: false, skipReason: evaluated.skipReason };
-
 		const { origin, isCurrent } = this.scheduler.captureSession();
 		const { snapshot, goal, workEpochKey, progressKey, inspectionTools, angleIndex, maxAngles, priorAngles } =
 			evaluated;
@@ -761,7 +703,6 @@ export class ActiveWorkProactivityController {
 		const mode: ParentInputMode = "turn";
 		const payloadDigest = strictCanonicalDigest({ message, mode });
 		const deliveryId = `proactive-angle:${strictCanonicalDigest({ origin, workEpochKey, angleIndex })}`;
-
 		const signal = AbortSignal.any([this.scheduler.signal]);
 		this.scheduler.running = true;
 		try {

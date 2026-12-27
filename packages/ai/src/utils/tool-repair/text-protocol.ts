@@ -9,14 +9,12 @@ import { asRecord, isRecord } from "../value-guards.ts";
 import { schemaAlternatives } from "./analyzer.ts";
 
 export type { TextToolProtocolOptions, TextToolProtocolParseFailure, TextToolProtocolVariant };
-
 export interface ParsedTextToolCalls {
 	calls: ToolCall[];
 	text: string;
 	attempted: boolean;
 	failure?: TextToolProtocolParseFailure;
 }
-
 /** Ordered dialects used by protocol calibration, from most compact/native-like to broadest fallback. */
 export const TEXT_TOOL_PROTOCOL_VARIANTS: readonly TextToolProtocolVariant[] = [
 	"tool-tag",
@@ -24,17 +22,14 @@ export const TEXT_TOOL_PROTOCOL_VARIANTS: readonly TextToolProtocolVariant[] = [
 	"fenced-json",
 	"function-xml",
 ];
-
 const PI_CALL_TAG = "pi:call";
 const TOOL_CALL_TAG = "tool_call";
 const FUNCTION_TAG = "function";
 const FENCED_JSON_LABELS = ["tool_call", "tool", "json"] as const;
-
 export interface TextToolProtocolEnvelopeDelimiter {
 	opener: string;
 	closer: string;
 }
-
 /** Conservative streaming delimiters for every envelope dialect accepted by this parser. */
 export const TEXT_TOOL_PROTOCOL_ENVELOPE_DELIMITERS: readonly TextToolProtocolEnvelopeDelimiter[] = [
 	{ opener: `<${PI_CALL_TAG}`, closer: `</${PI_CALL_TAG}>` },
@@ -42,24 +37,19 @@ export const TEXT_TOOL_PROTOCOL_ENVELOPE_DELIMITERS: readonly TextToolProtocolEn
 	...FENCED_JSON_LABELS.map((label) => ({ opener: `\`\`\`${label}`, closer: "```" })),
 	{ opener: `<${FUNCTION_TAG}`, closer: `</${FUNCTION_TAG}>` },
 ];
-
 export function isTextToolProtocolVariant(value: unknown): value is TextToolProtocolVariant {
 	return typeof value === "string" && TEXT_TOOL_PROTOCOL_VARIANTS.includes(value as TextToolProtocolVariant);
 }
-
 export interface TextToolProtocolParseOptions {
 	callIdPrefix?: string;
 	callIndexOffset?: number;
 }
-
 export interface TextToolProtocolJsonParseDiagnostic {
 	kind: "malformed-json";
 	offset: number;
 	context: string;
 }
-
 type EnvelopeKind = "pi_call" | "tool_call" | "fenced_json" | "function_xml";
-
 interface EnvelopeMatch {
 	kind: EnvelopeKind;
 	start: number;
@@ -67,13 +57,10 @@ interface EnvelopeMatch {
 	name?: string;
 	body: string;
 }
-
 const DEFAULT_TEXT_TOOL_PROTOCOL_VARIANT: TextToolProtocolVariant = "tool-tag";
-
 export function escapeAttribute(value: string): string {
 	return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
-
 function unescapeAttribute(value: string): string {
 	return value
 		.replace(/&quot;/g, '"')
@@ -82,11 +69,9 @@ function unescapeAttribute(value: string): string {
 		.replace(/&gt;/g, ">")
 		.replace(/&amp;/g, "&");
 }
-
 function escapeXmlText(value: string): string {
 	return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
-
 function unescapeXmlText(value: string): string {
 	return value
 		.replace(/&lt;/g, "<")
@@ -95,11 +80,9 @@ function unescapeXmlText(value: string): string {
 		.replace(/&quot;/g, '"')
 		.replace(/&amp;/g, "&");
 }
-
 function knownToolNames(tools: readonly Tool[]): Set<string> {
 	return new Set(tools.map((tool) => tool.name));
 }
-
 function findJsonObjectEnd(text: string, start: number): number | undefined {
 	let index = start;
 	while (/\s/.test(text[index] ?? "")) index++;
@@ -133,11 +116,9 @@ function findJsonObjectEnd(text: string, start: number): number | undefined {
 	}
 	return undefined;
 }
-
 function isInsideMatch(index: number, matches: readonly EnvelopeMatch[]): boolean {
 	return matches.some((match) => index >= match.start && index < match.end);
 }
-
 function findToolEnvelopes(text: string): EnvelopeMatch[] {
 	const matches: EnvelopeMatch[] = [];
 	const openPiCallEnvelope = new RegExp(`<${PI_CALL_TAG}\\s+name=(["'])(.*?)\\1\\s*>`, "g");
@@ -199,7 +180,6 @@ function findToolEnvelopes(text: string): EnvelopeMatch[] {
 	}
 	return matches.sort((a, b) => a.start - b.start);
 }
-
 function hasOverlap(matches: readonly EnvelopeMatch[]): boolean {
 	let previousEnd = -1;
 	for (const match of matches) {
@@ -208,12 +188,10 @@ function hasOverlap(matches: readonly EnvelopeMatch[]): boolean {
 	}
 	return false;
 }
-
 interface ParsedMatch {
 	match: EnvelopeMatch;
 	call: ToolCall;
 }
-
 /**
  * Parallel-call parity: a batch is never discarded wholesale over one overlap. Selects the
  * MAXIMUM-cardinality set of non-overlapping, successfully-parsed envelopes - the classic
@@ -234,7 +212,6 @@ function selectNonOverlappingParsedMatches(entries: readonly ParsedMatch[]): Par
 	}
 	return kept.sort((a, b) => a.match.start - b.match.start);
 }
-
 function remainingText(text: string, matches: readonly EnvelopeMatch[]): string {
 	let cursor = 0;
 	const pieces: string[] = [];
@@ -245,7 +222,6 @@ function remainingText(text: string, matches: readonly EnvelopeMatch[]): string 
 	pieces.push(text.slice(cursor));
 	return pieces.join("");
 }
-
 function coerceArguments(value: unknown): {
 	arguments: Record<string, unknown>;
 	rawArguments?: Record<string, unknown>;
@@ -253,7 +229,6 @@ function coerceArguments(value: unknown): {
 	if (isRecord(value)) return { arguments: value };
 	return { arguments: value as Record<string, unknown>, rawArguments: { value } };
 }
-
 function normalizeSingleQuotedJson(raw: string): string | undefined {
 	const trimmed = raw.trim();
 	if (!/^\{[\s\S]*\}$/.test(trimmed)) return undefined;
@@ -262,7 +237,6 @@ function normalizeSingleQuotedJson(raw: string): string | undefined {
 		return JSON.stringify(inner.replace(/\\'/g, "'"));
 	});
 }
-
 function normalizeBareJsonObject(raw: string): string | undefined {
 	const trimmed = raw.trim();
 	if (!/^\{[\s\S]*\}$/.test(trimmed)) return undefined;
@@ -281,7 +255,6 @@ function normalizeBareJsonObject(raw: string): string | undefined {
 	});
 	return changed ? normalized : undefined;
 }
-
 function normalizedJsonCandidates(raw: string): string[] {
 	const candidates: string[] = [];
 	const objectEnd = findJsonObjectEnd(raw, 0);
@@ -294,14 +267,12 @@ function normalizedJsonCandidates(raw: string): string[] {
 	if (singleQuotedBare) candidates.push(singleQuotedBare);
 	return candidates;
 }
-
 function jsonParseOffset(error: unknown, raw: string): number {
 	const message = error instanceof Error ? error.message : "";
 	const match = /position (\d+)/i.exec(message);
 	if (match?.[1]) return Math.min(Number(match[1]), raw.length);
 	return 0;
 }
-
 function jsonParseDiagnostic(raw: string, error: unknown): TextToolProtocolJsonParseDiagnostic {
 	const offset = jsonParseOffset(error, raw);
 	const radius = 72;
@@ -309,7 +280,6 @@ function jsonParseDiagnostic(raw: string, error: unknown): TextToolProtocolJsonP
 	const end = Math.min(raw.length, offset + radius);
 	return { kind: "malformed-json", offset, context: raw.slice(start, end) };
 }
-
 function parseJsonValue(
 	raw: string,
 ): { ok: true; value: unknown } | { ok: false; diagnostic: TextToolProtocolJsonParseDiagnostic } {
@@ -327,17 +297,14 @@ function parseJsonValue(
 		return { ok: false, diagnostic };
 	}
 }
-
 function parseJsonObject(raw: string): Record<string, unknown> | undefined {
 	const parsed = parseJsonValue(raw);
 	return parsed.ok ? asRecord(parsed.value) : undefined;
 }
-
 function textToolErrorMessage(name: string, names: readonly string[]): string | undefined {
 	if (names.includes(name)) return undefined;
 	return `Unknown tool "${name}". Valid tools: ${names.join(", ")}.`;
 }
-
 /**
  * The `<tool_call>` body some models emit instead of JSON: the tool name, then one
  * `<arg_key>key</arg_key><arg_value>value</arg_value>` pair per argument. A value reads as JSON when it
@@ -361,14 +328,11 @@ function parseArgKeyValueBody(body: string): { name: string; arguments: Record<s
 	}
 	return { name: shape[1] ?? "", arguments: args };
 }
-
 function extractNameFromMalformedJson(raw: string): string | undefined {
 	const match = /"(?:name|tool)"\s*:\s*"([^"]+)"/.exec(raw);
 	return match?.[1];
 }
-
 type EnvelopeBody = Pick<ToolCall, "name" | "arguments" | "rawArguments">;
-
 function parseFunctionXmlEnvelope(match: EnvelopeMatch): EnvelopeBody | undefined {
 	if (!match.name) return undefined;
 	if (new RegExp(`<\\/?${FUNCTION_TAG}\\b`, "i").test(match.body)) return undefined;
@@ -388,7 +352,6 @@ function parseFunctionXmlEnvelope(match: EnvelopeMatch): EnvelopeBody | undefine
 	if (!sawParam) return undefined;
 	return { name: match.name, arguments: params };
 }
-
 function parseEnvelope(match: EnvelopeMatch): EnvelopeBody | undefined {
 	if (match.kind === "function_xml") return parseFunctionXmlEnvelope(match);
 	if (match.kind === "pi_call" && !match.name) return undefined;
@@ -425,7 +388,6 @@ function parseEnvelope(match: EnvelopeMatch): EnvelopeBody | undefined {
 	const args = coerceArguments(argsValue);
 	return { name: nameValue, arguments: args.arguments, rawArguments: args.rawArguments };
 }
-
 export function normalizeTextToolProtocolOptions(
 	option: boolean | TextToolProtocolOptions | undefined,
 ): TextToolProtocolOptions | undefined {
@@ -433,13 +395,11 @@ export function normalizeTextToolProtocolOptions(
 	if (option === true) return { variant: DEFAULT_TEXT_TOOL_PROTOCOL_VARIANT };
 	return { variant: option.variant ?? DEFAULT_TEXT_TOOL_PROTOCOL_VARIANT };
 }
-
 function functionXmlParamValue(value: unknown): string {
 	if (typeof value === "string") return value;
 	const json = JSON.stringify(value);
 	return json ?? String(value);
 }
-
 function formatFunctionXmlEnvelope(toolName: string, argsJson: string): string {
 	const args = parseJsonObject(argsJson) ?? {};
 	const params = Object.entries(args)
@@ -450,7 +410,6 @@ function formatFunctionXmlEnvelope(toolName: string, argsJson: string): string {
 		.join("");
 	return `<${FUNCTION_TAG} name="${escapeAttribute(toolName)}">${params}</${FUNCTION_TAG}>`;
 }
-
 /**
  * Renders one call as the wire text for `variant`. Exported read-only for the history round-trip
  * render: it reuses this so a prior text-protocol call is echoed back to the model in the
@@ -466,18 +425,15 @@ export function formatVariantEnvelope(variant: TextToolProtocolVariant, toolName
 	if (variant === "function-xml") return formatFunctionXmlEnvelope(toolName, argsJson);
 	return `<${PI_CALL_TAG} name="${escapeAttribute(toolName)}">${argsJson}</${PI_CALL_TAG}>`;
 }
-
 function firstString(value: unknown): string | undefined {
 	return typeof value === "string" ? value : undefined;
 }
-
 function schemaType(schema: Record<string, unknown>): string | undefined {
 	const type = schema.type;
 	if (typeof type === "string") return type;
 	if (!Array.isArray(type)) return undefined;
 	return type.filter(firstString).find((entry) => entry !== "null");
 }
-
 function stringExampleForProperty(propertyName: string | undefined): string {
 	if (propertyName === "path") return "src/index.ts";
 	if (propertyName === "command") return "echo ok";
@@ -486,14 +442,12 @@ function stringExampleForProperty(propertyName: string | undefined): string {
 	if (propertyName === "content") return "text";
 	return "value";
 }
-
 function exampleSchemas(schemaValue: unknown): Record<string, unknown>[] {
 	const schema = asRecord(schemaValue);
 	if (!schema) return [];
 	const records = schemaAlternatives(schema).filter(isRecord);
 	return records.length > 0 ? records : [schema];
 }
-
 function exampleValueForSchema(schemaValue: unknown, propertyName?: string): unknown {
 	const schema = asRecord(schemaValue);
 	if (!schema) return stringExampleForProperty(propertyName);
@@ -510,11 +464,9 @@ function exampleValueForSchema(schemaValue: unknown, propertyName?: string): unk
 	if (type === "object") return exampleArgumentsForParameters(schema);
 	return stringExampleForProperty(propertyName);
 }
-
 function requiredPropertyNames(parameters: Record<string, unknown> | undefined): string[] {
 	return Array.isArray(parameters?.required) ? parameters.required.filter(firstString) : [];
 }
-
 function exampleArgumentsForParameters(parametersValue: unknown): Record<string, unknown> {
 	const parameters = exampleSchemas(parametersValue)[0];
 	const properties = asRecord(parameters?.properties);
@@ -525,7 +477,6 @@ function exampleArgumentsForParameters(parametersValue: unknown): Record<string,
 	}
 	return args;
 }
-
 function typeLabel(schemaValue: unknown): string {
 	const schema = asRecord(schemaValue);
 	if (!schema) return "string";
@@ -548,7 +499,6 @@ function typeLabel(schemaValue: unknown): string {
 	}
 	return "string";
 }
-
 function orderedPropertyNames(properties: Record<string, unknown>, required: readonly string[]): string[] {
 	const requiredSet = new Set(required);
 	return [
@@ -556,12 +506,10 @@ function orderedPropertyNames(properties: Record<string, unknown>, required: rea
 		...Object.keys(properties).filter((name) => !requiredSet.has(name)),
 	];
 }
-
 function formatDefault(value: unknown): string {
 	const json = JSON.stringify(value);
 	return json ? `=${json}` : "";
 }
-
 function formatToolProjection(tool: Tool): string {
 	const signatures = exampleSchemas(tool.parameters).map((parameters) => {
 		const properties = asRecord(parameters.properties);
@@ -582,14 +530,12 @@ function formatToolProjection(tool: Tool): string {
 	const description = tool.description.replace(/\s+/g, " ").trim();
 	return `${signatures.join(" OR ")} - ${description}`;
 }
-
 function toolHasArrayParameter(tool: Tool): boolean {
 	const parameters = asRecord(tool.parameters);
 	const properties = asRecord(parameters?.properties);
 	if (!properties) return false;
 	return Object.values(properties).some((schemaValue) => schemaType(asRecord(schemaValue) ?? {}) === "array");
 }
-
 function exampleTools(tools: readonly Tool[]): Tool[] {
 	const examples: Tool[] = [];
 	const readTool = tools.find((tool) => tool.name === "read");
@@ -600,7 +546,6 @@ function exampleTools(tools: readonly Tool[]): Tool[] {
 	if (arrayTool) examples.push(arrayTool);
 	return examples;
 }
-
 function protocolHeader(variant: TextToolProtocolVariant): string[] {
 	return [
 		"Text tool-call protocol is enabled. Call tools only with this exact envelope:",
@@ -612,7 +557,6 @@ function protocolHeader(variant: TextToolProtocolVariant): string[] {
 		"File-read request: first reply one read call only, never guess. All file/directory/search/edit/write/shell work uses envelopes; never substitute prose commands/paths/invented results.",
 	];
 }
-
 export function generateTextToolProtocolPrimer(tools: readonly Tool[], options?: TextToolProtocolOptions): string {
 	if (tools.length === 0) return "";
 	const variant = options?.variant ?? DEFAULT_TEXT_TOOL_PROTOCOL_VARIANT;
@@ -628,7 +572,6 @@ export function generateTextToolProtocolPrimer(tools: readonly Tool[], options?:
 	}
 	return lines.join("\n");
 }
-
 export function parseTextToolCalls(
 	text: string,
 	knownTools: readonly Tool[],

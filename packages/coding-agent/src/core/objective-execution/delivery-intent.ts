@@ -31,6 +31,7 @@ import {
 	parseSymbolicHeadRef,
 	sanitizeDeliveryEndpoint,
 	sanitizeDeliveryErrorText,
+	sanitizeDeliveryRegistry,
 	validateExactBranchPushTarget,
 	validateExactTagPushTarget,
 } from "../../kernel/delivery-intent.ts";
@@ -68,6 +69,7 @@ export {
 	resolveAnchoredRealpathSync,
 	sanitizeDeliveryEndpoint,
 	sanitizeDeliveryErrorText,
+	sanitizeDeliveryRegistry,
 };
 
 export interface ResolvedPushTarget {
@@ -81,8 +83,8 @@ export function formatDeliveryReceiptEndpoint(endpoint: string): string {
 }
 
 export function formatDeliveryReceiptRegistry(registry: string): string {
-	const trimmed = registry.trim();
-	return trimmed ? redactKnownSecrets(sanitizeDeliveryEndpoint(trimmed)) : "";
+	const clean = sanitizeDeliveryRegistry(registry);
+	return clean ? redactKnownSecrets(clean) : "";
 }
 
 // Compare an outward reported receipt endpoint against a raw pinned target only; never authorize or substitute request targets.

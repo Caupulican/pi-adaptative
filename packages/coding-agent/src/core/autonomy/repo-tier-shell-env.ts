@@ -1,5 +1,5 @@
 /** POSIX env-prefix, inline-shell wrapper, and printf formatting helpers for repo-tier shell policy. */
-import { commandBasename } from "./edge-policy.ts";
+import { commandBasename, type EdgeOperation } from "./edge-policy.ts";
 import {
 	type ExpandedShellArg,
 	poisonVarMap,
@@ -11,11 +11,23 @@ import {
 	stripPosixLineContinuations,
 	toExpandedArg,
 	UNKNOWN_CWD,
+	UNRESOLVED_SHELL_VALUE,
 	unknownBinding,
 	unsetBinding,
 } from "./repo-tier-shell-vars.ts";
 
 export type OptFlag = boolean | "unknown";
+
+export const GIT_GLOBAL_SKIP_OPTS = new Set(
+	"-C --git-dir --work-tree --namespace --exec-path --attr-source".split(" "),
+);
+const FIND_SAFE_VALUE_PREDS = new Set(
+	"-name -iname -path -ipath -wholename -iwholename -regex -iregex -type -maxdepth -mindepth -mtime -mmin -size -user -group -perm -newer".split(
+		" ",
+	),
+);
+const PUBLISH_TOOLS = new Set(["npm", "pnpm", "yarn", "cargo", "twine", "docker"]);
+const DEPLOY_TOOLS = new Set(["wrangler", "fly", "flyctl", "terraform", "kubectl", "helm", "vercel", "netlify"]);
 
 const PRINTF_INT_RE = /^[ \t\n\r\v\f]*([+-]?)(?:0[xX]([0-9a-fA-F]+)|0([0-7]*)|([1-9]\d*))$/;
 
@@ -204,5 +216,157 @@ export function reconstructSimplePrintf(fmt: ExpandedShellArg, vals: readonly Ex
 		}
 		if (idx === startIdx) break;
 	} while (idx < vals.length);
+	return out;
+}
+
+export type PeeledBuiltinWrapper =
+	| { kind: "run"; args: ExpandedShellArg[] }
+	| { kind: "noop" }
+	| { kind: "unresolved"; reason: string };
+
+export function peelInProcessBuiltinWrappers(args: readonly ExpandedShellArg[]): PeeledBuiltinWrapper {
+	let cur = [...args];
+	for (let hop = 0; hop < 16 && cur.length > 0; hop++) {
+		const head = cur[0]!;
+		if (head.unresolved || (head.value !== "command" && head.value !== "builtin")) return { kind: "run", args: cur };
+		if (head.value === "command") {
+			let [i, isQuery] = [1, false];
+			for (; i < cur.length; i++) {
+				const a = cur[i]!;
+				if (a.unresolved) return { kind: "unresolved", reason: "command wrapper has unresolved option" };
+				if (a.value === "--") {
+					i++;
+					break;
+				}
+				if (/^-[pVv]+$/.test(a.value)) isQuery ||= /[vV]/.test(a.value);
+				else if (a.value.startsWith("-") && a.value !== "-")
+					return { kind: "unresolved", reason: "unrecognized command option" };
+				else break;
+			}
+			if (isQuery || i >= cur.length) return { kind: "noop" };
+			cur = cur.slice(i);
+		} else {
+			let i = 1;
+			const a = cur[i];
+			if (a?.unresolved) return { kind: "unresolved", reason: "builtin wrapper has unresolved option" };
+			if (a?.value === "--") i++;
+			else if (a?.value.startsWith("-") && a.value !== "-")
+				return { kind: "unresolved", reason: "unrecognized builtin option" };
+			if (i >= cur.length) return { kind: "noop" };
+			cur = cur.slice(i);
+		}
+	}
+	return { kind: "unresolved", reason: "nested in-process wrapper depth exceeded" };
+}
+
+const isSafeUnresolvedGitConfig = (arg: ExpandedShellArg, inlinePrefixLen: number): boolean => {
+	if (arg.maySplit) return false;
+	const eq = arg.value.indexOf("=", inlinePrefixLen);
+	if (eq <= inlinePrefixLen) return false;
+	const key = arg.value.slice(inlinePrefixLen, eq).trim().toLowerCase();
+	return !key.includes(UNRESOLVED_SHELL_VALUE) && key !== "core.hookspath" && !key.startsWith("alias.");
+};
+
+export function classifyUnresolvedSecurityArgs(
+	tool: string,
+	args: readonly ExpandedShellArg[],
+	repoTier: string,
+	deleteTools: ReadonlySet<string>,
+	gitWorktreeDiscardSubcmds: ReadonlySet<string>,
+): Array<{ class: EdgeOperation["class"]; reason: string }> {
+	const out: Array<{ class: EdgeOperation["class"]; reason: string }> = [];
+	const push = (cls: EdgeOperation["class"], reason: string) => out.push({ class: cls, reason });
+	const rest = args.slice(1);
+	if (tool === "git") {
+		let subIdx = -1;
+		for (let i = 0; i < rest.length; i++) {
+			const a = rest[i]!;
+			if (a.unresolved) {
+				push("settings.authority", "executes git with unresolved global option or subcommand");
+				return out;
+			}
+			if (a.value === "-c" || a.value === "--config-env") {
+				const cfg = rest[++i];
+				if (cfg?.unresolved && !isSafeUnresolvedGitConfig(cfg, 0))
+					push("settings.authority", "overrides git config with unresolved value");
+			} else if (GIT_GLOBAL_SKIP_OPTS.has(a.value)) {
+				if (rest[++i]?.maySplit) push("settings.authority", `passes splitting argument to ${a.value}`);
+			} else if (!a.value.startsWith("-")) {
+				subIdx = i;
+				break;
+			}
+		}
+		if (subIdx < 0) return out;
+		const [sub, gitRest] = [rest[subIdx]!.value, rest.slice(subIdx + 1)];
+		if (sub === "push" && gitRest.some((a) => a.unresolved))
+			push("git.publish", "runs git push with unresolved argument");
+		else if (sub === "tag") {
+			let [isList, pastDash] = [false, false];
+			for (const a of gitRest) {
+				if (!pastDash && a.value === "--") pastDash = true;
+				else if (!pastDash && /^-(?:l|-list)$/.test(a.value)) isList = true;
+				else if (a.unresolved && !(isList && pastDash && !a.maySplit)) {
+					push("git.publish", "runs git tag with unresolved argument");
+					break;
+				}
+			}
+		} else if (repoTier !== "personal" && gitWorktreeDiscardSubcmds.has(sub) && gitRest.some((a) => a.unresolved))
+			push("destructive.fs", `runs git ${sub} with unresolved argument in a ${repoTier} repository`);
+		return out;
+	}
+	if (deleteTools.has(tool) && rest.some((a) => a.unresolved)) {
+		push("destructive.fs", `runs ${tool} with unresolved argument`);
+		return out;
+	}
+	if (tool === "find") {
+		const hasDelete = rest.some((a) => a.value === "-delete");
+		for (let i = 0; i < rest.length; i++) {
+			const a = rest[i]!;
+			if (!a.unresolved) {
+				if (!hasDelete && FIND_SAFE_VALUE_PREDS.has(a.value) && rest[i + 1] && !rest[i + 1]!.maySplit) i++;
+				continue;
+			}
+			push(
+				"destructive.fs",
+				hasDelete ? "deletes via find with unresolved argument" : "runs find with unresolved argument",
+			);
+			break;
+		}
+		return out;
+	}
+	if (tool === "gh") {
+		const [topic, verb] = rest.filter((a) => !a.value.startsWith("-") || a.unresolved);
+		if (!topic || topic.unresolved) push("package.publish", "runs gh with unresolved topic");
+		else if (topic.value === "release" && (!verb || verb.unresolved || rest.some((a) => a.maySplit)))
+			push("package.publish", "runs gh release with unresolved argument");
+		else if (
+			repoTier !== "personal" &&
+			(verb?.unresolved || (topic.value === "api" && rest.some((a) => a.unresolved)))
+		)
+			push("forge.write", `runs gh with unresolved argument in a ${repoTier} repository`);
+		return out;
+	}
+	if (tool === "chmod" && rest.some((a) => a.maySplit || (a.unresolved && a !== rest[rest.length - 1]))) {
+		push("settings.authority", "runs chmod with unresolved mode or splitting argument");
+		return out;
+	}
+	if (PUBLISH_TOOLS.has(tool)) {
+		const first = rest.find((a) => !a.value.startsWith("-") || a.unresolved);
+		if (
+			first?.unresolved ||
+			rest.some((a, idx) => a.maySplit && (!first || idx <= rest.indexOf(first))) ||
+			(tool === "docker" && first?.value === "buildx" && rest.some((a) => a.unresolved && a.value.startsWith("-")))
+		)
+			push("package.publish", `runs ${tool} with unresolved subcommand or flag`);
+		return out;
+	}
+	if (DEPLOY_TOOLS.has(tool)) {
+		const first = rest.find((a) => !a.value.startsWith("-") || a.unresolved);
+		if (
+			first?.unresolved ||
+			((tool === "vercel" || tool === "netlify") && rest.some((a) => a.unresolved && a.value.startsWith("-")))
+		)
+			push("operation.irreversible", `runs ${tool} with unresolved subcommand or flag`);
+	}
 	return out;
 }

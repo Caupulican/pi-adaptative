@@ -2449,4 +2449,135 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			expect(classify(command), command).toEqual([]);
 		}
 	});
+
+	it("Round 30: enforces double-quoted variable-cardinality expansions and subscripted/unknown namerefs", () => {
+		const repoCwd = process.cwd();
+		const classify = (command: string, effectiveCwd = repoCwd) =>
+			classifyTier1BoundaryOperations({
+				toolName: "bash",
+				args: { command },
+				cwd: effectiveCwd,
+				scopeCwd: repoCwd,
+				repoTier: "personal",
+			});
+		const classes = (command: string, effectiveCwd = repoCwd) =>
+			classify(command, effectiveCwd).map((op) => op.class);
+		const forcePush = "x[$(git push --force origin main)]";
+
+		// Quoted variable-cardinality expansions force maySplit & disable exactFor
+		for (const expr of [
+			'"$@"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${@}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${@:1}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${arr[@]}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${arr[@]:1}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${!arr[@]}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${!prefix@}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${!var}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${ cmd; }"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${| cmd; }"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${U:-$@}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${U:+$@}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			"\"${U:-'$@'}\"",
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${#:+$@}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'"${u1:-${u2:-${u3:-${u4:-${u5:-x}}}}}"',
+			'"${U"',
+		]) {
+			const loopCmd = `a='${forcePush}'; for x in ${expr}; do a=0; done; declare -i i; i=$a`;
+			expect(classes(loopCmd), loopCmd).toContain("git.publish");
+			const gitCmd = `git commit -m ${expr}`;
+			expect(classes(gitCmd), gitCmd).toContain("settings.authority");
+			const chmodCmd = `chmod ${expr}`;
+			expect(classes(chmodCmd), chmodCmd).toContain("settings.authority");
+		}
+		for (const command of [
+			`a='${forcePush}'; for x; do a=0; done; declare -i i; i=$a`,
+			'readonly x=/home/me/data; for x in /tmp/safe; do :; done; rm -f "$x"',
+			"declare -i i; for i; do :; done",
+			"declare -i i; read -p $U i",
+			'declare -i i; read -p "$@" i',
+			'read -p $U x; rm -f "$x"',
+		]) {
+			expect(classes(command), command).toContain(
+				command.includes("rm -f")
+					? "destructive.fs"
+					: command.includes(forcePush)
+						? "git.publish"
+						: "settings.authority",
+			);
+		}
+
+		// Nameref to integer indexed/assoc array & chained/dynamic/unknown namerefs
+		for (const command of [
+			`declare -ia arr; declare -n r='arr[0]'; printf -v r %s '${forcePush}'`,
+			`a1='${forcePush}'; declare -ia arr; declare -n r='arr[0]'; printf -v r 'a%d' 01`,
+			`declare -iA arr; declare -n r='arr[k]'; printf -v r %s '${forcePush}'`,
+			`declare -ia arr; declare -n r='arr[0]'; r='${forcePush}'`,
+			`declare -ia arr; declare -n r='arr[0]'; declare -n s=r; printf -v s %s '${forcePush}'`,
+			`declare -ia real; declare -n arr=real; declare -n r='arr[0]'; printf -v r %s '${forcePush}'`,
+			`declare -a arr; declare -n r='arr[idx]'; idx='${forcePush}'; echo "$r"`,
+			`declare -a arr; declare -n r='arr[idx]'; idx='${forcePush}'; echo $(( r = 1 ))`,
+			`declare -ia arr; declare -n r='arr[0]'; unset r; arr[1]='${forcePush}'`,
+			`declare -ia arr; declare -n r='arr[0]'; declare +i r; arr[1]='${forcePush}'`,
+			`declare -ia arr; declare +i 'arr[0]'; arr[1]='${forcePush}'`,
+			`declare -i x; declare -n r="$U"; printf -v r %s '${forcePush}'`,
+		]) {
+			expect(classes(command), command).toContain("git.publish");
+		}
+		for (const command of [
+			"declare -ia arr; declare -n r='arr[0]'; read r <<< 1",
+			"declare -ia arr; declare -n r='arr[0]'; mapfile r <<< 1",
+			"declare -ia arr; declare -n r='arr[0]'; getopts a r",
+			"declare -ia arr; declare -n r='arr[0]'; printf -v r %b 1",
+			'declare -i x; declare -n r="$U"; printf -v r %s 1',
+			'declare -ni r="$U"; printf -v r %s 1',
+			'declare -nr r="$U"; rm -f "$x"',
+			'declare -nx r="$U"; rm -f "$x"',
+			"arr=/home/me/data; declare -n r='arr[1]'; for r in /tmp/safe; do :; done; rm -f \"$arr\"",
+		]) {
+			expect(classes(command), command).toContain(
+				command.includes("rm -f") ? "destructive.fs" : "settings.authority",
+			);
+		}
+
+		// Benign controls
+		for (const command of [
+			'for x in "$@"; do :; done',
+			'for x in "$*"; do a=0; done; declare -i i; i=$a',
+			"declare -a arr; declare -n r='arr[0]'; printf -v r %s hello",
+			"declare -ia arr; declare -n r='arr[0]'; printf -v r %s 1",
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'git commit -m "${#arr[@]}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'git commit -m "${#@}"',
+			'git commit -m "$*"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'git commit -m "${arr[*]}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'git commit -m "${!arr[*]}"',
+			// biome-ignore lint/suspicious/noTemplateCurlyInString: literal POSIX parameter expansion
+			'git commit -m "${U:-\\$@}"',
+			'git commit -m "$(echo hi)"',
+			'git commit -m "$((1+2))"',
+			'git commit -m "$1"',
+			'git commit -m ""',
+			'git commit -m "$x"',
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+	});
 });

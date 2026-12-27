@@ -614,6 +614,7 @@ export class RuntimeBuilder {
 	private _baseToolDefinitions: Map<string, ToolDefinition> = new Map();
 	/** The lane tool names the last application offered; one no longer offered is dropped from the base set. */
 	private _backgroundLaneToolNames: ReadonlySet<string> = new Set();
+	private _toolSurfaceNeedsRebuild = false;
 	private _peerReviewController: PeerReviewController | undefined;
 	/** Root's tool mechanics as the last build resolved them, shared with every worker lane. */
 	private _sharedLaneToolOptions: SharedLaneToolOptions = {};
@@ -1046,6 +1047,7 @@ export class RuntimeBuilder {
 		activeToolNames?: string[];
 		includeAllExtensionTools?: boolean;
 		assertCurrent?: () => void;
+		assertCommitted?: () => void;
 	}): void {
 		const assertCurrent = options?.assertCurrent ?? this._assertResourceMutation;
 		assertCurrent();
@@ -1212,6 +1214,7 @@ export class RuntimeBuilder {
 			this.deps.setUnboundToolGrantWarnings(nextUnboundWarnings);
 			this.deps.setActiveToolsByName([...new Set(nextActiveToolNames)], assertCurrent);
 			this.deps.setRequestedActiveToolNames([...new Set([...requestedBase, ...persistentAutoActivated])]);
+			options?.assertCommitted?.();
 		} catch (error) {
 			this._baseToolDefinitions = prev.baseDefs;
 			this._backgroundLaneToolNames = prev.laneNames;
@@ -1262,7 +1265,7 @@ export class RuntimeBuilder {
 	}
 	private _restoreReloadRuntimeSnapshot(
 		snapshot: ReloadRuntimeSnapshot,
-		options?: { skipProviders?: boolean; skipSettings?: boolean },
+		options?: { skipProviders?: boolean; skipSettings?: boolean; assertCurrent?: () => void },
 	): void {
 		const preservedSettings = options?.skipSettings
 			? true
@@ -1273,13 +1276,10 @@ export class RuntimeBuilder {
 				);
 		if (!options?.skipProviders) this.deps.getModelRegistry().restoreReloadSnapshot(snapshot.modelRegistry);
 		this.deps.profileFilter().restoreReloadSnapshot(snapshot.profileFilter);
-		this.deps.setToolProfileFilter(
-			preservedSettings
-				? this.deps.profileFilter().deriveToolProfileFilter()
-				: snapshot.toolProfileFilter
-					? { allow: [...snapshot.toolProfileFilter.allow], block: [...snapshot.toolProfileFilter.block] }
-					: undefined,
-		);
+		const restoredFilter = snapshot.toolProfileFilter
+			? { allow: [...snapshot.toolProfileFilter.allow], block: [...snapshot.toolProfileFilter.block] }
+			: undefined;
+		this.deps.setToolProfileFilter(restoredFilter);
 		this.deps.setRequestedActiveToolNames(
 			snapshot.requestedActiveToolNames ? [...snapshot.requestedActiveToolNames] : undefined,
 		);
@@ -1303,6 +1303,23 @@ export class RuntimeBuilder {
 		this.deps.setBaseSystemPrompt(snapshot.baseSystemPrompt);
 		this.deps.getSessionManager().branch(snapshot.sessionLeafId);
 		this.deps.extensionBinding().applyExtensionBindings(snapshot.extensionRunner);
+		if (preservedSettings) {
+			const profileFilter = this.deps.profileFilter();
+			const derivedFilter = profileFilter.deriveToolProfileFilter();
+			if (!profileFilter.areToolProfileFiltersEqual(restoredFilter, derivedFilter)) {
+				this.deps.setToolProfileFilter(derivedFilter);
+				try {
+					this.refreshToolRegistry({
+						activeToolNames: snapshot.requestedActiveToolNames,
+						assertCurrent: options?.assertCurrent ?? (() => {}),
+					});
+					this._toolSurfaceNeedsRebuild = true;
+				} catch (error) {
+					this.deps.setToolProfileFilter(restoredFilter);
+					throw error;
+				}
+			}
+		}
 	}
 	private _doctorReloadRuntime(): void {
 		assertNoExtensionReloadErrors(this.deps.getResourceLoader().getExtensions().errors, "doctor");
@@ -1363,6 +1380,7 @@ export class RuntimeBuilder {
 		const baseToolsOverride = this.deps.getBaseToolsOverride();
 		// A new generation decides its own omissions; names an earlier generation decided do not linger.
 		this._accessOmissions.clear();
+		this._toolSurfaceNeedsRebuild = false;
 		const toolAccess = this._createToolAccessPolicy();
 		// Artifact-producing tools must not emit a "Full output: artifact tool-output:<id>" handle nothing can resolve: when
 		// artifact_retrieve is excluded, blocked or outside an allowlist, grep/find/run_toolkit_script get no artifact store
@@ -2315,7 +2333,7 @@ export class RuntimeBuilder {
 				} finally {
 					cleanupAttempt.discard();
 				}
-				this._restoreReloadRuntimeSnapshot(snapshot, { skipProviders: true });
+				this._restoreReloadRuntimeSnapshot(snapshot, { skipProviders: true, assertCurrent: writer.assertCurrent });
 				// Restart session-owned observers only if shutdown already started and session is not disposing.
 				if (previousShutdownStarted && !this._mutationAdmissionClosed) {
 					const restoredAttempt = writer.beginCandidateAttempt();
@@ -2477,7 +2495,11 @@ export class RuntimeBuilder {
 					},
 					buildCandidate: (_ext, onError) => this.buildRuntime({ ...rebuild, onError }),
 					restoreSnapshot: () =>
-						this._restoreReloadRuntimeSnapshot(snapshot, { skipProviders: true, skipSettings: true }),
+						this._restoreReloadRuntimeSnapshot(snapshot, {
+							skipProviders: true,
+							skipSettings: true,
+							assertCurrent: writer.assertCurrent,
+						}),
 					pruneMemory,
 					onRollbackComplete,
 				});
@@ -2567,7 +2589,7 @@ export class RuntimeBuilder {
 					rebuilt = true;
 				}
 				const activeChanged = prev.size !== plans.size || [...prev].some((p) => !plans.has(p));
-				if (!rebuilt && (filterChanged || activeChanged)) {
+				if (!rebuilt && (filterChanged || activeChanged || this._toolSurfaceNeedsRebuild)) {
 					const previousRunner = this.deps.getExtensionRunner();
 					const candidateAttempt = writer.beginCandidateAttempt();
 					try {

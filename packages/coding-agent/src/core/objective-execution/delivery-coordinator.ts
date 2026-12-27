@@ -1,13 +1,13 @@
-import {
-	sanitizeDeliveryErrorText,
-	validateExactBranchPushTarget,
-	validateExactTagPushTarget,
-} from "../../kernel/delivery-intent.ts";
-import { causeHeadline } from "../../kernel/utils/error-text.ts";
+import { validateExactBranchPushTarget, validateExactTagPushTarget } from "../../kernel/delivery-intent.ts";
 import type { ExecutionCharter } from "../autonomy/execution-charter.ts";
-import { redactKnownSecrets } from "../security/secret-text.ts";
 import { ObjectiveExecutionInterruptedError } from "./current-objective-execution.ts";
-import type { CommitReceipt, DeliverySideEffects, PushReceipt, SideEffectReceipt } from "./delivery-bundle.ts";
+import {
+	type CommitReceipt,
+	type DeliverySideEffects,
+	type PushReceipt,
+	type SideEffectReceipt,
+	sanitizeDeliveryFailureText,
+} from "./delivery-bundle.ts";
 import {
 	endpointMatchesPinned,
 	formatDeliveryReceiptEndpoint,
@@ -23,6 +23,7 @@ import {
 	type DeliveryGitExecutor,
 	type DeployProofObservation,
 	type PublishProofObservation,
+	PushProofError,
 	proveCommitReceipt,
 	proveDeployReceipt,
 	provePublishReceipt,
@@ -72,7 +73,7 @@ export interface DeliveryExecutionInput {
 function deliveryFailureMessage(error: unknown, prior?: DeliverySideEffects): string {
 	// The goal loop owns a superseded admission. Once work has landed, return the partial receipts.
 	if (error instanceof ObjectiveExecutionInterruptedError && prior && Object.keys(prior).length === 0) throw error;
-	return redactKnownSecrets(sanitizeDeliveryErrorText(causeHeadline(error)));
+	return sanitizeDeliveryFailureText(error);
 }
 
 function gitFailure(error: unknown, prior: DeliverySideEffects): SideEffectReceipt<never> {
@@ -219,6 +220,20 @@ async function pushCandidate(
 			};
 		}
 	} catch (error) {
+		if (error instanceof PushProofError) {
+			return {
+				state: "failed",
+				error: deliveryFailureMessage(error),
+				detail: {
+					remote: error.remote,
+					ref: error.ref,
+					...(error.endpoint !== undefined ? { endpoint: formatDeliveryReceiptEndpoint(error.endpoint) } : {}),
+					expectedSha: error.expectedSha,
+					observedSha: error.observedSha,
+					...(error.publicationIndeterminate ? { publicationIndeterminate: true } : {}),
+				},
+			};
+		}
 		return gitFailure(error, prior);
 	}
 }
@@ -390,6 +405,7 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 								...(error.observedObjectSha !== undefined
 									? { observedObjectSha: error.observedObjectSha }
 									: {}),
+								...(error.publicationIndeterminate ? { publicationIndeterminate: true } : {}),
 							},
 						},
 					};
@@ -436,8 +452,10 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 						meta.packageName = pubRes.packageName;
 					if ("version" in pubRes && typeof pubRes.version === "string" && pubRes.version)
 						meta.version = pubRes.version;
-					if ("registry" in pubRes && typeof pubRes.registry === "string" && pubRes.registry)
-						meta.registry = formatDeliveryReceiptRegistry(pubRes.registry);
+					if ("registry" in pubRes && typeof pubRes.registry === "string" && pubRes.registry) {
+						const cleanReg = formatDeliveryReceiptRegistry(pubRes.registry);
+						if (cleanReg) meta.registry = cleanReg;
+					}
 					if ("integrity" in pubRes && typeof pubRes.integrity === "string" && pubRes.integrity) {
 						reportedIntegrity = pubRes.integrity;
 						meta.integrity = pubRes.integrity;

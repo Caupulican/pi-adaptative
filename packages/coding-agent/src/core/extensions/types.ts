@@ -1319,7 +1319,7 @@ export type ToolInfo = Pick<ToolDefinition, "name" | "description" | "parameters
 export type GetAllToolsHandler = () => ToolInfo[];
 export type GetCommandsHandler = () => SlashCommandInfo[];
 export type SetActiveToolsHandler = (toolNames: string[]) => void;
-export type RefreshToolsHandler = () => void;
+export type RefreshToolsHandler = (assertCommitted?: () => void) => void;
 export type SetModelHandler = (model: Model<any>) => Promise<boolean>;
 export type GetThinkingLevelHandler = () => ThinkingLevel;
 export type SetThinkingLevelHandler = (level: ThinkingLevel) => void;
@@ -1364,6 +1364,8 @@ export interface ExtensionRuntimeState {
 	/** Memory-provider objects owned by each extension generation, for exact live unload. */
 	memoryProvidersByExtension: Map<string, Set<MemoryProvider>>;
 	contextMemoryProvidersByExtension: Map<string, Set<ContextMemoryProvider>>;
+	memoryProvidersByOwner?: WeakMap<object, Set<MemoryProvider>>;
+	contextMemoryProvidersByOwner?: WeakMap<object, Set<ContextMemoryProvider>>;
 	/** Live admission denial check for lazy and surviving extensions. */
 	getExtensionDenial?: (extension: Extension) => string | undefined;
 	/** Active namespace owner, preventing unrelated extensions from silently sharing storage. */

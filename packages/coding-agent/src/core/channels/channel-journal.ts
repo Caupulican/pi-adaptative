@@ -5,7 +5,6 @@
  * is kept only while it waits to be delivered and in a reply draft, and a notice for the owner only until the serving
  * session sends it.
  */
-
 import { join } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
@@ -41,10 +40,8 @@ const MAX_OWNER_NOTICES = 32;
 export const DAY_MS = 24 * 60 * 60 * 1000;
 /** A waiting message is delivered within a day or becomes a gap. */
 export const PENDING_EXPIRY_MS = DAY_MS;
-
 export type ChannelHeldReason = "unverified" | "not_allowed" | "burst";
 export type ChannelSeenOutcome = "pending" | "delivered" | "held" | "ignored" | "expired";
-
 export interface ChannelPendingMessage {
 	readonly eventDigest: string;
 	readonly conversationKey: string;
@@ -78,7 +75,6 @@ export interface ChannelPendingMessage {
 	/** The persistent session running an offered owner turn when a separate session serves the channel. */
 	offeredOwnerSessionId?: string;
 }
-
 export interface ChannelBatchRecord {
 	readonly id: string;
 	readonly sessionId: string;
@@ -132,14 +128,12 @@ export interface ChannelBatchRecord {
 	/** When later usage was settled. Delivery can still be waiting for a free draft slot. */
 	lateSettledAt?: number;
 }
-
 /** An owed delivery can outlive its metered work. Only unfinished work reserves a turn. */
 export function lateSpendPending(batch: ChannelBatchRecord): boolean {
 	return (
 		batch.lateSettledAt === undefined && (batch.lateAnswerAfter !== undefined || batch.lateSpendAfter !== undefined)
 	);
 }
-
 /** Only a request awaiting both a reply and settlement can resume metered work. */
 export function hasActiveLateRun(batch: ChannelBatchRecord): boolean {
 	return (
@@ -148,7 +142,6 @@ export function hasActiveLateRun(batch: ChannelBatchRecord): boolean {
 		lateSpendPending(batch)
 	);
 }
-
 /** Recheck the same owner, chat and acceptance before claiming or sending a delayed reply. */
 export function sameOwnerReplyBatch(
 	current: ChannelBatchRecord | undefined,
@@ -168,7 +161,6 @@ export function sameOwnerReplyBatch(
 		current.conversationKey === expected.conversationKey
 	);
 }
-
 /** A private chat an owner message was admitted from: where the owner's updates are pushed. */
 export interface ChannelOwnerConversation {
 	readonly selection?: OwnerTask;
@@ -177,7 +169,6 @@ export interface ChannelOwnerConversation {
 	readonly senderDigest: string;
 	readonly at: number;
 }
-
 /**
  * One push to the owner's chat, recorded before it is sent: `k` is `push:<key>`. A held action's presentation gets
  * `c`, the conversation it was shown to, and `at` again, once its send resolved.
@@ -189,15 +180,12 @@ export interface ChannelOwnerPushRecord {
 	/** Conversation whose presentation send failed ambiguously, suppressing automatic retries without claiming proof of delivery. */
 	u?: string;
 }
-
 type JournalActor = { sessionId: string; pid: number; gen?: string };
-
 interface NoticeTargets {
 	readonly deliveredTo?: readonly string[];
 	readonly ambiguousTo?: readonly string[];
 	readonly permanentTo?: readonly string[];
 }
-
 /**
  * A notice for the owner left by a session that does not serve the channel: the serving session sends it as the push of
  * `key` and removes it. One not sent within a day is dropped: what it told of is old by then.
@@ -220,7 +208,6 @@ export interface ChannelOwnerNoticeRecord extends NoticeTargets {
 	};
 	readonly overflowTargets?: NoticeTargets & { readonly k: string };
 }
-
 export interface ChannelDraftRecord {
 	readonly id: string;
 	readonly batchId: string;
@@ -247,7 +234,6 @@ export interface ChannelDraftRecord {
 	 */
 	deliveredParts?: string[];
 }
-
 export interface ChannelGapRecord {
 	readonly id: string;
 	readonly reason: "expired" | "unanswered" | "reset";
@@ -258,10 +244,8 @@ export interface ChannelGapRecord {
 	/** An open session holding the channel told the owner of this gap; no session tells it again. */
 	told?: true;
 }
-
 /** Messages the daemon's host held, by reason, that no session told the owner of yet. */
 export type ChannelHeldCounts = Partial<Record<ChannelHeldReason, number>>;
-
 /** Owner control deferred while an away host is shutting down, replayed by the next live holder. */
 export interface ChannelPendingOwnerControl {
 	readonly event: {
@@ -291,7 +275,6 @@ export interface ChannelPendingOwnerControl {
 	replySendingAt?: number;
 	replyPendingBy?: Readonly<JournalActor & { at: number; acceptanceId?: string }>;
 }
-
 export interface ChannelJournalState {
 	version: number;
 	/** The session serving the channel; `away` marks the daemon's host, which any open session takes over. */
@@ -330,9 +313,7 @@ export interface ChannelJournalState {
 	/** Owner controls admitted during away-host shutdown and deferred for replay on the next live holder. */
 	pendingControls?: ChannelPendingOwnerControl[];
 }
-
 export const digest: (value: string) => string = sha256Hex;
-
 /**
  * A fresh journal. `holder`, `awayHeld` and the owner fields keep their key positions while unset (`JSON.stringify` omits them), so a
  * first value is written where `parseState` puts it and the next update that changes nothing writes nothing.
@@ -360,13 +341,10 @@ function emptyState(): ChannelJournalState {
 		pendingControls: undefined,
 	};
 }
-
 const isString = (value: unknown): value is string => typeof value === "string";
-
 export function isAdmittedKind(kind: unknown): kind is ChannelMessageKind {
 	return kind === "message" || kind === "reaction";
 }
-
 function isJournalActor(value: unknown, time?: "at" | "attemptAt"): value is JournalActor & Record<string, unknown> {
 	return (
 		isPlainRecord(value) &&
@@ -376,7 +354,6 @@ function isJournalActor(value: unknown, time?: "at" | "attemptAt"): value is Jou
 		(time === undefined || isNonNegativeFinite(value[time]))
 	);
 }
-
 function hasMessageFields(value: Record<string, unknown>): boolean {
 	return (
 		isString(value.conversationKey) &&
@@ -388,7 +365,6 @@ function hasMessageFields(value: Record<string, unknown>): boolean {
 		isNonNegativeFinite(value.receivedAt)
 	);
 }
-
 function isPending(value: unknown): value is ChannelPendingMessage {
 	return (
 		isPlainRecord(value) &&
@@ -406,7 +382,6 @@ function isPending(value: unknown): value is ChannelPendingMessage {
 		(value.offeredOwnerSessionId === undefined || (value.owner === true && isString(value.offeredOwnerSessionId)))
 	);
 }
-
 function isBatch(value: unknown): value is ChannelBatchRecord {
 	return (
 		isPlainRecord(value) &&
@@ -439,7 +414,6 @@ function isBatch(value: unknown): value is ChannelBatchRecord {
 		(value.lateSettledAt === undefined || (value.owner === true && isNonNegativeFinite(value.lateSettledAt)))
 	);
 }
-
 function isOwnerConversation(value: unknown): value is ChannelOwnerConversation {
 	return (
 		isPlainRecord(value) &&
@@ -450,7 +424,6 @@ function isOwnerConversation(value: unknown): value is ChannelOwnerConversation 
 		isNonNegativeFinite(value.at)
 	);
 }
-
 function isOwnerPush(value: unknown): value is ChannelOwnerPushRecord {
 	return (
 		isPlainRecord(value) &&
@@ -460,7 +433,6 @@ function isOwnerPush(value: unknown): value is ChannelOwnerPushRecord {
 		(value.u === undefined || isString(value.u))
 	);
 }
-
 function hasValidNoticeTargets(value: Record<string, unknown>): boolean {
 	return (
 		(value.deliveredTo === undefined || isStringArray(value.deliveredTo)) &&
@@ -468,7 +440,6 @@ function hasValidNoticeTargets(value: Record<string, unknown>): boolean {
 		(value.permanentTo === undefined || isStringArray(value.permanentTo))
 	);
 }
-
 function isOwnerNotice(value: unknown): value is ChannelOwnerNoticeRecord {
 	return (
 		isPlainRecord(value) &&
@@ -495,7 +466,6 @@ function isOwnerNotice(value: unknown): value is ChannelOwnerNoticeRecord {
 				hasValidNoticeTargets(value.overflowTargets)))
 	);
 }
-
 function isDraft(value: unknown): value is ChannelDraftRecord {
 	return (
 		isPlainRecord(value) &&
@@ -519,7 +489,6 @@ function isDraft(value: unknown): value is ChannelDraftRecord {
 		(value.told === undefined || value.told === true)
 	);
 }
-
 function isGap(value: unknown): value is ChannelGapRecord {
 	return (
 		isPlainRecord(value) &&
@@ -531,23 +500,19 @@ function isGap(value: unknown): value is ChannelGapRecord {
 		(value.told === undefined || value.told === true)
 	);
 }
-
 const SEEN_OUTCOMES = new Set<unknown>(["pending", "delivered", "held", "ignored", "expired"]);
 const HELD_REASONS = new Set<unknown>(["unverified", "not_allowed", "burst"]);
-
 function isHeldCounts(value: unknown): value is ChannelHeldCounts {
 	return (
 		isPlainRecord(value) &&
 		Object.entries(value).every(([key, count]) => HELD_REASONS.has(key) && isNonNegativeSafeInteger(count))
 	);
 }
-
 function isPendingControlAction(value: unknown): value is ChannelPendingOwnerControl["control"] {
 	if (!isPlainRecord(value)) return false;
 	if (value.kind === "status" || value.kind === "stop") return true;
 	return (value.kind === "approve" || value.kind === "deny") && isString(value.draftId);
 }
-
 function isPendingControlEvent(value: unknown): value is ChannelPendingOwnerControl["event"] {
 	return (
 		isPlainRecord(value) &&
@@ -558,7 +523,6 @@ function isPendingControlEvent(value: unknown): value is ChannelPendingOwnerCont
 		(value.forwarded === undefined || typeof value.forwarded === "boolean")
 	);
 }
-
 function isPendingOwnerControl(value: unknown): value is ChannelPendingOwnerControl {
 	return (
 		isPlainRecord(value) &&
@@ -582,7 +546,6 @@ function isPendingOwnerControl(value: unknown): value is ChannelPendingOwnerCont
 				(value.replyPendingBy.acceptanceId === undefined || isString(value.replyPendingBy.acceptanceId))))
 	);
 }
-
 /** Strict: any field out of shape makes the whole file unreadable, never a partly trusted journal. */
 function parseState(text: string): ChannelJournalState {
 	const value: unknown = JSON.parse(text);
@@ -678,12 +641,10 @@ function parseState(text: string): ChannelJournalState {
 			value.pendingControls === undefined ? undefined : list(value.pendingControls, isPendingOwnerControl),
 	};
 }
-
 /** A draft the owner still has to settle: waiting, or claimed by a send whose outcome is not recorded. */
 export function isDraftOpen(draft: Pick<ChannelDraftRecord, "state">): boolean {
 	return draft.state === "pending" || draft.state === "sending";
 }
-
 /** Drop what retention allows; a waiting message, an unanswered batch and an open draft are kept. */
 function prune(state: ChannelJournalState, now: number): void {
 	state.seen = state.seen.filter((entry) => now - entry.at < SEEN_RETENTION_MS).slice(-MAX_SEEN);
@@ -744,7 +705,6 @@ function prune(state: ChannelJournalState, now: number): void {
 	const pendingControls = state.pendingControls?.filter((entry) => now - entry.admittedAt < DAY_MS);
 	state.pendingControls = pendingControls && pendingControls.length > 0 ? pendingControls : undefined;
 }
-
 /**
  * Whether the gap is the reset of a journal set aside less than a day before `now`: which turns the file held is unknown,
  * so it charges the away spend bound until a day after it (`readAwayChannelCharges`).
@@ -752,7 +712,6 @@ function prune(state: ChannelJournalState, now: number): void {
 export function chargesAwayBound(gap: Pick<ChannelGapRecord, "reason" | "at">, now: number): boolean {
 	return awayBoundResetUntil(gap, now) !== undefined;
 }
-
 /**
  * When the reset's charge on the away spend bound ends, or undefined when the gap charges nothing now: a day after the
  * reset, a reset dated after `now` read as set aside now (`awayDayAllowanceUntil`).
@@ -760,7 +719,6 @@ export function chargesAwayBound(gap: Pick<ChannelGapRecord, "reason" | "at">, n
 export function awayBoundResetUntil(gap: Pick<ChannelGapRecord, "reason" | "at">, now: number): number | undefined {
 	return gap.reason === "reset" ? awayDayAllowanceUntil(gap.at, now) : undefined;
 }
-
 /**
  * The journal's file as read: absent, parsed (with its text), or unparsable: not a journal, or larger than any journal
  * this module writes (`MAX_JOURNAL_BYTES`). A read that fails otherwise throws.
@@ -769,7 +727,6 @@ type JournalFile =
 	| { readonly kind: "absent" }
 	| { readonly kind: "parsed"; readonly text: string; readonly state: ChannelJournalState }
 	| { readonly kind: "unparsable" };
-
 function readJournalFile(path: string): JournalFile {
 	let text: string | undefined;
 	try {
@@ -785,13 +742,11 @@ function readJournalFile(path: string): JournalFile {
 		return { kind: "unparsable" };
 	}
 }
-
 /** What a journal update observed besides its own result: the file was unreadable and was replaced. */
 export interface ChannelJournalUpdate<T> {
 	readonly result: T;
 	readonly reset: boolean;
 }
-
 export class ChannelJournal {
 	readonly path: string;
 	private readonly channel: string;
@@ -799,7 +754,6 @@ export class ChannelJournal {
 		this.path = join(agentDir, "channels", `${channel}.json`);
 		this.channel = channel;
 	}
-
 	/**
 	 * Read, change and write the journal under its lock. An unparsable file (`readJournalFile`) is moved aside (kept for
 	 * inspection), a fresh journal starts with one `reset` gap, and the update reports it. A throw in `change` writes
@@ -824,7 +778,6 @@ export class ChannelJournal {
 			return { result, reset };
 		});
 	}
-
 	/**
 	 * Read the journal, setting an unparsable file aside under its lock as an update does (`reset`: this read replaced
 	 * it), for a reader that decides on what it held whether or not its channel is served (the away spend bound: a
@@ -835,7 +788,6 @@ export class ChannelJournal {
 		const read = this.read();
 		return read.reset ? this.update(now, (state) => state) : read;
 	}
-
 	/** Moves the unparsable file aside, kept for inspection, and starts a fresh journal with one `reset` gap. Under the lock. */
 	private setAside(now: number): ChannelJournalState {
 		setAsideUnreadableSync(this.path, now);
@@ -844,7 +796,6 @@ export class ChannelJournal {
 		state.gaps.push({ id: digest(`${this.path}:reset:${now}`).slice(0, 16), reason: "reset", count: 0, at: now });
 		return state;
 	}
-
 	/**
 	 * A read that writes nothing and takes no lock: every write replaces the file atomically, so a reader sees one whole
 	 * journal. An unparsable file reads as an empty journal with `reset` set; the next update (or `readSettingAside`)
@@ -857,20 +808,17 @@ export class ChannelJournal {
 			: { result: emptyState(), reset: file.kind === "unparsable" };
 	}
 }
-
 /** What the daemon's host left that no session told the owner of: its gaps, its pending drafts, its held messages. */
 export interface ChannelAwayUntold {
 	readonly gaps: readonly ChannelGapRecord[];
 	readonly drafts: readonly ChannelDraftRecord[];
 	readonly held: ChannelHeldCounts;
 }
-
 /** What one tell covers: gaps told one by one, and what the daemon's host left when the tell covers it. */
 export interface ChannelUntold {
 	readonly gaps: readonly ChannelGapRecord[];
 	readonly away?: ChannelAwayUntold;
 }
-
 /** Copies of the records no session told the owner of yet; `away` only when `withAway`. Reads only. */
 export function untoldRecords(state: ChannelJournalState, withAway: boolean): ChannelUntold {
 	const gaps = state.gaps.filter((gap) => gap.told !== true && gap.away !== true).map((gap) => ({ ...gap }));
@@ -886,7 +834,6 @@ export function untoldRecords(state: ChannelJournalState, withAway: boolean): Ch
 		},
 	};
 }
-
 /**
  * Record a gap. A gap of the daemon's host joins its untold gap of the same reason, so the bounded list keeps the
  * count of a long absence; the open sessions' gaps are told one by one and are kept apart.
@@ -900,11 +847,9 @@ export function recordGap(state: ChannelJournalState, gap: ChannelGapRecord): vo
 	if (untold) state.gaps[index] = { ...untold, count: untold.count + gap.count };
 	else state.gaps.push(gap);
 }
-
 export function heldCount(held: ChannelHeldCounts): number {
 	return (held.unverified ?? 0) + (held.not_allowed ?? 0) + (held.burst ?? 0);
 }
-
 export function isUntoldEmpty(untold: ChannelUntold): boolean {
 	const away = untold.away;
 	return (
@@ -912,7 +857,6 @@ export function isUntoldEmpty(untold: ChannelUntold): boolean {
 		(away === undefined || (away.gaps.length === 0 && away.drafts.length === 0 && heldCount(away.held) === 0))
 	);
 }
-
 /**
  * Mark `untold` told in `state` (`told: true`), or, with `told: false`, take the mark back from a tell whose notice
  * was not kept. The held counts are taken off the waiting counts, or given back.
@@ -931,7 +875,6 @@ export function markTold(state: ChannelJournalState, untold: ChannelUntold, told
 	}
 	state.awayHeld = heldCount(next) > 0 ? next : undefined;
 }
-
 /**
  * The third parties' turns delivered in the last 24 hours and what they cost: the figures a channel's daily bounds are
  * read against. Owner turns charge the owner pool alone (`ownerChannelCharges`, `owner-channel.ts`).
@@ -943,7 +886,6 @@ export function channelDayUsage(
 	const recent = state.batches.filter((batch) => batch.owner !== true && now - batch.acceptedAt < DAY_MS);
 	return { wakes: recent.length, usd: recent.reduce((sum, batch) => sum + (batch.usd ?? 0), 0) };
 }
-
 /**
  * When each offer not yet accepted was made, once per offered batch, among the pending entries `counts` picks: the
  * reservations a spend pool charges from the offer on.
@@ -959,7 +901,6 @@ export function pendingOfferTimes(
 	}
 	return [...offers.values()];
 }
-
 /** Release the complete offer on a pending channel message. */
 export function clearOffer(entry: ChannelPendingMessage): void {
 	entry.offeredTo = undefined;

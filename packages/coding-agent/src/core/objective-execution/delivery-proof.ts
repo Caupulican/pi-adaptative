@@ -24,26 +24,25 @@ import { createProcessScratchDirectory, removeProcessScratchDirectory } from "..
 import {
 	assertTagSigningPolicyUnchanged,
 	type BoundCommitGitOps,
-	CommitIndexSyncError,
-	CommitPublicationIndeterminateError,
 	captureOwnedIndexState,
 	captureTagSigningPolicy,
 	dispatchBoundTagRef,
 	expectedOwnedIndexStateFromTree,
 	RECONCILE_TIMEOUT_MS,
-	TagPublicationIndeterminateError,
-	type TagPushProofDetail,
-	TagPushProofError,
 	verifyTagDispatchSync,
 	writeBoundCommit,
 } from "./delivery-bound-commit.ts";
 import {
 	type ApprovedCandidateTree,
 	type BranchPushTarget,
+	CommitIndexSyncError,
+	CommitPublicationIndeterminateError,
 	candidateTreeDigest,
 	type DeliveryProofObservation,
 	type DeployProofObservation,
 	type PublishProofObservation,
+	type PushProofDetail,
+	PushProofError,
 	type PushReceipt,
 	proveCommitReceipt,
 	proveDeployReceipt,
@@ -51,6 +50,9 @@ import {
 	provePushReceipt,
 	proveTagReceipt,
 	type TagProofObservation,
+	TagPublicationIndeterminateError,
+	type TagPushProofDetail,
+	TagPushProofError,
 } from "./delivery-bundle.ts";
 import {
 	captureRemotePushTargetsSync,
@@ -148,6 +150,8 @@ export {
 	type DeliveryProofObservation,
 	type DeployProofObservation,
 	type PublishProofObservation,
+	type PushProofDetail,
+	PushProofError,
 	proveCommitReceipt,
 	proveDeployReceipt,
 	provePublishReceipt,
@@ -675,6 +679,49 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 		redactEndpoints: [pinnedEndpoint, dispatch],
 	});
 
+	async function listPinnedRemoteRefs(
+		pinned: { readonly endpoint: string; readonly local?: LocalGitDestinationIdentity; readonly dispatch: string },
+		refs: readonly string[],
+		driftError: string,
+		signal: AbortSignal | undefined,
+	): Promise<string> {
+		await assertDirectPushEndpointSafe(deliveryRoot, pinned.endpoint, driftError, signal, pinned.dispatch);
+		assertPinnedLocalDestination(pinned.endpoint, pinned.local, driftError);
+		return gitOutput(
+			deliveryRoot,
+			["ls-remote", "--", pinned.dispatch, ...refs],
+			pinnedNetworkOptions(pinned.dispatch, pinned.endpoint, signal),
+		);
+	}
+
+	async function dispatchPush(
+		refspec: string,
+		pinned: { readonly endpoint: string; readonly local?: LocalGitDestinationIdentity; readonly dispatch: string },
+		signal: AbortSignal | undefined,
+	): Promise<{ readonly error?: unknown; readonly abnormal: boolean }> {
+		try {
+			const res = await gitExec(
+				deliveryRoot,
+				["push", "--no-follow-tags", "--", pinned.dispatch, refspec],
+				pinnedNetworkOptions(pinned.dispatch, pinned.endpoint, signal),
+			);
+			try {
+				throwIfGitResultAbnormal(res, [pinned.endpoint, pinned.dispatch]);
+			} catch (error) {
+				return { error, abnormal: true };
+			}
+			if (res.code !== 0) {
+				return {
+					error: new Error(formatGitError(res.stderr || res.stdout, [pinned.endpoint, pinned.dispatch])),
+					abnormal: false,
+				};
+			}
+			return { abnormal: false };
+		} catch (error) {
+			return { error, abnormal: true };
+		}
+	}
+
 	function assertVerifiedWorktree(): void {
 		if (!initialIds) throw new Error("delivery_repository_unverified");
 		const live = captureWorktreeIds(resolvePhysicalDeliveryIdentity(repoRoot));
@@ -911,12 +958,32 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			await verifyPushTarget();
 			assertReadyToWrite(signal, undefined, assertAuthority);
 			assertPinnedLocalDestination(pinned.endpoint, pinned.local, "push_upstream_drift");
-			await gitText(
-				deliveryRoot,
-				["push", "--no-follow-tags", "--", pinned.dispatch, `${expectedSha}:${ref}`],
-				pinnedNetworkOptions(pinned.dispatch, pinned.endpoint, signal),
-			);
-			return { remote, ref, endpoint: formatDeliveryReceiptEndpoint(pinned.endpoint) };
+			const dispatch = await dispatchPush(`${expectedSha}:${ref}`, pinned, signal);
+			const endpoint = formatDeliveryReceiptEndpoint(pinned.endpoint);
+			if (dispatch.error === undefined) return { remote, ref, endpoint };
+			let observedSha = "";
+			let reconcileError: unknown;
+			try {
+				const listed = await listPinnedRemoteRefs(
+					pinned,
+					[ref],
+					"push_upstream_drift",
+					AbortSignal.timeout(RECONCILE_TIMEOUT_MS),
+				);
+				observedSha = parseRemoteRefSha(listed, ref) ?? "";
+			} catch (error) {
+				reconcileError = error;
+			}
+			const detail = { remote, ref, endpoint, expectedSha, observedSha };
+			const msg = formatGitError(causeHeadline(dispatch.error), [pinned.endpoint, pinned.dispatch]);
+			if (reconcileError === undefined && observedSha === expectedSha) {
+				if (!signal?.aborted) return { remote, ref, endpoint };
+				throw new PushProofError(msg, detail, dispatch.error);
+			}
+			if (dispatch.abnormal || reconcileError !== undefined || signal?.aborted) {
+				throw new PushProofError(msg, { ...detail, publicationIndeterminate: true }, dispatch.error);
+			}
+			throw dispatch.error;
 		},
 		async tag(name, signal, targetSha, beforeWrite, assertAuthority) {
 			assertVerifiedWorktree();
@@ -1017,12 +1084,6 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			const objectFinal = await verifyTagRef(objectNow, true);
 			assertReadyToWrite(signal, undefined, assertAuthority);
 			assertPinnedLocalDestination(pinned.endpoint, pinned.local, "tag_push_upstream_drift");
-			const netOpts = pinnedNetworkOptions(pinned.dispatch, pinned.endpoint, signal);
-			await gitText(
-				deliveryRoot,
-				["push", "--no-follow-tags", "--", pinned.dispatch, `${objectFinal}:${ref}`],
-				netOpts,
-			);
 			const baseDetail = {
 				remote,
 				endpoint: formatDeliveryReceiptEndpoint(pinned.endpoint),
@@ -1030,48 +1091,51 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 				expectedSha,
 				expectedObjectSha: objectFinal,
 			};
+			const dispatch = await dispatchPush(`${objectFinal}:${ref}`, pinned, signal);
 			let observedSha = "";
 			let observedObjectSha: string | undefined;
+			let reconcileError: unknown;
 			try {
-				const verifySignal = AbortSignal.timeout(RECONCILE_TIMEOUT_MS);
-				await assertDirectPushEndpointSafe(
-					deliveryRoot,
-					pinned.endpoint,
+				const listed = await listPinnedRemoteRefs(
+					pinned,
+					[ref, `${ref}^{}`],
 					"tag_push_upstream_drift",
-					verifySignal,
-					pinned.dispatch,
-				);
-				assertPinnedLocalDestination(pinned.endpoint, pinned.local, "tag_push_upstream_drift");
-				const listed = await gitOutput(
-					deliveryRoot,
-					["ls-remote", "--", pinned.dispatch, ref, `${ref}^{}`],
-					pinnedNetworkOptions(pinned.dispatch, pinned.endpoint, verifySignal),
+					AbortSignal.timeout(RECONCILE_TIMEOUT_MS),
 				);
 				const parsed = parseRemoteTagShas(listed, name);
 				observedObjectSha = parsed.objectSha || undefined;
 				observedSha = parsed.commitSha;
-				if (!observedObjectSha || observedObjectSha !== objectFinal) {
-					throw new TagPushProofError("tag_push_object_mismatch", {
-						...baseDetail,
-						observedSha,
-						observedObjectSha,
-					});
-				}
-				if (!observedSha || observedSha !== expectedSha) {
-					throw new TagPushProofError("tag_push_sha_mismatch", { ...baseDetail, observedSha, observedObjectSha });
-				}
 			} catch (error) {
-				if (error instanceof TagPushProofError) throw error;
-				const msg = formatGitError(causeHeadline(error), [pinned.endpoint, pinned.dispatch]);
-				throw new TagPushProofError(msg, { ...baseDetail, observedSha, observedObjectSha }, error);
+				reconcileError = error;
 			}
-			return {
-				remote,
-				endpoint: baseDetail.endpoint,
-				tag: name,
-				observedSha,
-				observedObjectSha,
-			};
+			const detail = { ...baseDetail, observedSha, observedObjectSha };
+			if (dispatch.error !== undefined) {
+				const msg = formatGitError(causeHeadline(dispatch.error), [pinned.endpoint, pinned.dispatch]);
+				if (reconcileError === undefined && observedObjectSha === objectFinal && observedSha === expectedSha) {
+					if (!signal?.aborted) {
+						return { remote, endpoint: baseDetail.endpoint, tag: name, observedSha, observedObjectSha };
+					}
+					throw new TagPushProofError(msg, detail, dispatch.error);
+				}
+				if (dispatch.abnormal || reconcileError !== undefined || signal?.aborted) {
+					throw new TagPushProofError(msg, { ...detail, publicationIndeterminate: true }, dispatch.error);
+				}
+				throw dispatch.error;
+			}
+			if (reconcileError !== undefined) {
+				throw new TagPushProofError(
+					formatGitError(causeHeadline(reconcileError), [pinned.endpoint, pinned.dispatch]),
+					detail,
+					reconcileError,
+				);
+			}
+			if (!observedObjectSha || observedObjectSha !== objectFinal) {
+				throw new TagPushProofError("tag_push_object_mismatch", detail);
+			}
+			if (!observedSha || observedSha !== expectedSha) {
+				throw new TagPushProofError("tag_push_sha_mismatch", detail);
+			}
+			return { remote, endpoint: baseDetail.endpoint, tag: name, observedSha, observedObjectSha };
 		},
 		async proveDelivery(query, signal) {
 			assertVerifiedWorktree();
@@ -1099,19 +1163,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 					"push_upstream_unavailable",
 					"push_upstream_drift",
 				);
-				await assertDirectPushEndpointSafe(
-					deliveryRoot,
-					pinned.endpoint,
-					"push_upstream_drift",
-					signal,
-					pinned.dispatch,
-				);
-				assertPinnedLocalDestination(pinned.endpoint, pinned.local, "push_upstream_drift");
-				const listed = await gitOutput(
-					deliveryRoot,
-					["ls-remote", "--", pinned.dispatch, ref],
-					pinnedNetworkOptions(pinned.dispatch, pinned.endpoint, signal),
-				);
+				const listed = await listPinnedRemoteRefs(pinned, [ref], "push_upstream_drift", signal);
 				const observedSha = parseRemoteRefSha(listed, ref);
 				if (!observedSha) throw new Error(`Remote ${remote} has no observed SHA for ${ref}`);
 				push = { remote, ref, endpoint: formatDeliveryReceiptEndpoint(pinned.endpoint), observedSha };

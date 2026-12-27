@@ -1,6 +1,6 @@
 /** Owned lockfile custody, regular-file I/O, and safe worktree HEAD reflog append. */
 import { createHash } from "node:crypto";
-import {
+import fs, {
 	closeSync,
 	constants,
 	fstatSync,
@@ -108,7 +108,7 @@ export function sha256FdSync(fd: number): string {
 	const buf = Buffer.allocUnsafe(COPY_CHUNK_BYTES);
 	let offset = 0;
 	while (true) {
-		const n = readSync(fd, buf, 0, buf.length, offset);
+		const n = fs.readSync(fd, buf, 0, buf.length, offset);
 		if (n === 0) break;
 		hash.update(buf.subarray(0, n));
 		offset += n;
@@ -231,25 +231,24 @@ export function isOwnedLockPathSync(handle: OwnedLockHandle): boolean {
 	}
 }
 
+function verifyFdBytesSync(fd: number, id: OwnedLockIdentity): boolean {
+	try {
+		const before = fstatSync(fd, { bigint: true });
+		if (!matchesLockInode(before, id, false) || before.size !== id.expectedSize) return false;
+		if (sha256FdSync(fd) !== id.expectedDigest) return false;
+		const after = fstatSync(fd, { bigint: true });
+		return matchesLockInode(after, id, false) && after.size === id.expectedSize;
+	} catch {
+		return false;
+	}
+}
+
 export function hasExpectedLockBytesSync(handle: OwnedLockHandle): boolean {
 	if (!isOwnedLockPathSync(handle)) return false;
-	if (handle.fd !== undefined) {
-		try {
-			const fst = fstatSync(handle.fd, { bigint: true });
-			if (fst.size !== handle.id.expectedSize || sha256FdSync(handle.fd) !== handle.id.expectedDigest) return false;
-		} catch {
-			return false;
-		}
-	}
+	if (handle.fd !== undefined && !verifyFdBytesSync(handle.fd, handle.id)) return false;
 	try {
-		return withRegularReadFdSync(handle.path, (readFd) => {
-			const ost = fstatSync(readFd, { bigint: true });
-			return (
-				matchesLockInode(ost, handle.id, false) &&
-				ost.size === handle.id.expectedSize &&
-				sha256FdSync(readFd) === handle.id.expectedDigest
-			);
-		});
+		const ok = withRegularReadFdSync(handle.path, (readFd) => verifyFdBytesSync(readFd, handle.id));
+		return ok && isOwnedLockPathSync(handle);
 	} catch {
 		return false;
 	}
@@ -327,7 +326,10 @@ export function installOwnedLockSync(handle: OwnedLockHandle, targetPath: string
 		closeHandleFdSync(handle);
 		assertLockIntactSync(handle);
 	}
-	onBeforeRename?.();
+	if (onBeforeRename) {
+		onBeforeRename();
+		assertLockIntactSync(handle);
+	}
 	renameSync(handle.path, targetPath);
 	handle.owned = false;
 	if (process.platform !== "win32") {

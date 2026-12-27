@@ -1,5 +1,4 @@
 /** The decision ledger: one SQLite database per agent directory that retains, for every session, the Decision graph's stage transitions and the semantic (System One) evaluations the session ran. Owner decision (2026-09-20): this data is an analysis asset — accuracy, model usage, model fitness — so it is never erased and lives in one database file rather than many scattered files. Rows are keyed by session id (and carry the cwd), so sessions opened in the same project never clash and per-project queries stay one `WHERE`. Writers append; nothing here deletes. */
-
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { getSessionRole, type SessionRole } from "../../kernel/boundary-ports.ts";
@@ -47,17 +46,13 @@ import {
 	writeSemanticDoubtDecisions,
 } from "./semantic-doubt-store.ts";
 import { asInteger, asText, semanticEvaluationRows, storedReasons } from "./semantic-evaluation-row.ts";
-
 export const DECISION_LEDGER_SCHEMA_VERSION = 1;
-
 function ledgerRowLimit(limit: number): number {
 	return Math.max(1, Math.floor(limit));
 }
-
 function ledgerSince(sinceMs: number): number {
 	return Number.isFinite(sinceMs) ? sinceMs : Number.MIN_SAFE_INTEGER;
 }
-
 /** A finished or in-flight semantic evaluation as the ledger stores it. */
 export interface SemanticEvaluationLedgerRow {
 	readonly evaluationId: string;
@@ -80,7 +75,6 @@ export interface SemanticEvaluationLedgerRow {
 	readonly usageRefs?: readonly SemanticUsageReference[];
 	readonly certificateId?: string;
 }
-
 /** One recorded session of a working directory, as the read tool lists it. */
 export interface DecisionLedgerSessionRow {
 	readonly sessionId: string;
@@ -89,18 +83,13 @@ export interface DecisionLedgerSessionRow {
 	readonly stageEntries: number;
 	readonly evaluations: number;
 }
-
 /** One cache observation together with the session and history that produced it. */
 export type CacheObservationRow = CacheObservationRecord;
-
 /** One priced decision to break (or keep) a provider cache: what was proposed (`kind`, e.g. `gc_pack`), whether it was admitted, why, and the priced saving and cost. `detail` carries the kind's own facts. */
 export type CacheDecisionRow = CacheDecisionRecord;
-
 /** One applied compaction's measured effect on a lane: the context before and after, and the tokens the summarizer generated. What a compaction on that lane is expected to leave and to cost is learned here. */
 export type CompactionOutcomeRow = CompactionOutcomeRecord;
-
 export type { OperationGateDecisionRow };
-
 /** One worker-supervision verdict and what became of it: the action System One's answers (or the deterministic churn check) led to, whether the control surface accepted it, and the evidence size it rested on. The measurement for how often supervision intervenes and whether the interventions landed. */
 export interface SupervisionActionRow {
 	readonly sessionId: string;
@@ -116,7 +105,6 @@ export interface SupervisionActionRow {
 	readonly toolCalls: number;
 	readonly elapsedMs: number;
 }
-
 /** Who wrote a session's rows: the ledger is shared by every session, worker sessions included. */
 export interface DecisionLedgerAttribution {
 	readonly role: SessionRole;
@@ -125,14 +113,12 @@ export interface DecisionLedgerAttribution {
 	/** Parent process of a managed child session. */
 	readonly parentPid?: number;
 }
-
 export interface DecisionLedgerStoreOptions {
 	readonly databasePath: string;
 	readonly busyTimeoutMs?: number;
 	/** Defaults to the writing process's own role, lane and parent (`session-role.ts`). */
 	readonly attribution?: DecisionLedgerAttribution;
 }
-
 const STAGE_SET: ReadonlySet<string> = new Set([
 	"understand",
 	"plan",
@@ -145,7 +131,6 @@ const STAGE_SET: ReadonlySet<string> = new Set([
 	"deliver",
 	"done",
 ]);
-
 export class DecisionLedgerStore {
 	private readonly database: SqliteDatabase;
 	private readonly cancelMaintenance: () => void;
@@ -153,7 +138,6 @@ export class DecisionLedgerStore {
 	private ownerPreferenceStore?: OwnerPreferenceAttestationStore;
 	private readonly attribution: DecisionLedgerAttribution;
 	private readonly attributedSessions = new Set<string>();
-
 	constructor(options: DecisionLedgerStoreOptions) {
 		const laneKey = getBoundWorktreeLaneKey();
 		const parentPid = getParentPid();
@@ -399,12 +383,10 @@ export class DecisionLedgerStore {
 		);
 		this.cancelMaintenance = scheduleDecisionLedgerMaintenance(this.database);
 	}
-
 	get ownerPreferences(): OwnerPreferenceAttestationStore {
 		this.ownerPreferenceStore ??= new OwnerPreferenceAttestationStore(this.database);
 		return this.ownerPreferenceStore;
 	}
-
 	get ordinaryWork(): OrdinaryWorkStore {
 		this.ordinaryWorkStore ??= new OrdinaryWorkStore(this.database);
 		return this.ordinaryWorkStore;
@@ -427,7 +409,6 @@ export class DecisionLedgerStore {
 		}
 		return this.database.statement(sql);
 	}
-
 	/** Who wrote a session's rows, or undefined for a session recorded before attribution existed. */
 	sessionAttribution(sessionId: string): DecisionLedgerAttribution | undefined {
 		const row = this.database
@@ -440,7 +421,6 @@ export class DecisionLedgerStore {
 		const parentPid = asInteger(row.parent_pid);
 		return { role, ...(laneKey !== undefined ? { laneKey } : {}), ...(parentPid !== undefined ? { parentPid } : {}) };
 	}
-
 	/** A sink bound to one session, for the stage log. */
 	stageSink(sessionId: string, cwd: string): DecisionStageSink {
 		return {
@@ -450,7 +430,6 @@ export class DecisionLedgerStore {
 			reanchor: (rowId, enteredAt) => this.reanchorStage(rowId, enteredAt),
 		};
 	}
-
 	openStage(sessionId: string, cwd: string, entry: DecisionStageSinkEntry): number {
 		const result = this.prepareSessionWrite(
 			sessionId,
@@ -474,20 +453,17 @@ export class DecisionLedgerStore {
 			.get(sessionId);
 		return asInteger(row?.id) ?? 0;
 	}
-
 	closeStage(rowId: number, endedAt: number): void {
 		this.database
 			.statement("UPDATE stage_entries SET ended_at = ? WHERE id = ? AND ended_at IS NULL")
 			.run(endedAt, rowId);
 	}
-
 	/** Restarts an open stage at `enteredAt`. A closed row is left alone. */
 	reanchorStage(rowId: number, enteredAt: number): void {
 		this.database
 			.statement("UPDATE stage_entries SET entered_at = ? WHERE id = ? AND ended_at IS NULL")
 			.run(enteredAt, rowId);
 	}
-
 	/** Every stage entry of a session, oldest first. */
 	loadStages(sessionId: string): DecisionStageStoredEntry[] {
 		const rows = this.database
@@ -528,7 +504,6 @@ export class DecisionLedgerStore {
 		}
 		return entries;
 	}
-
 	/** Records the start of a semantic evaluation; settled later by `settleSemanticEvaluation`. */
 	startSemanticEvaluation(
 		row: Omit<
@@ -563,7 +538,6 @@ export class DecisionLedgerStore {
 			row.questionNamespace ?? null,
 		);
 	}
-
 	settleSemanticEvaluation(
 		evaluationId: string,
 		settlement: {
@@ -597,14 +571,12 @@ export class DecisionLedgerStore {
 				evaluationId,
 			);
 	}
-
 	/** The decision trace of an evaluation, open or settled (already bounded and redacted by the recorder). */
 	noteSemanticTrace(evaluationId: string, trace: SemanticDecisionTrace): void {
 		this.database
 			.statement("UPDATE semantic_evaluations SET trace = ? WHERE evaluation_id = ?")
 			.run(JSON.stringify(trace), evaluationId);
 	}
-
 	/** The verdict of an evaluation that settled before its policy result was known (System One stages). */
 	noteSemanticVerdict(
 		evaluationId: string,
@@ -623,7 +595,6 @@ export class DecisionLedgerStore {
 				evaluationId,
 			);
 	}
-
 	/** Sessions recorded for a working directory, newest activity first, bounded. */
 	listSessions(cwd: string, limit: number): DecisionLedgerSessionRow[] {
 		const rows = this.database
@@ -655,7 +626,6 @@ export class DecisionLedgerStore {
 		}
 		return out;
 	}
-
 	/** Records one provider response's cache outcome (see {@link CacheObservationRow}). */
 	recordCacheObservation(row: CacheObservationRow): void {
 		this.prepareSessionWrite(
@@ -680,7 +650,6 @@ export class DecisionLedgerStore {
 			row.measuredCachePolicy ? JSON.stringify(row.measuredCachePolicy) : null,
 		);
 	}
-
 	/** Every recorded idle gap that ended with `holder` waking the lane, since `sinceMs`. */
 	returnGaps(holder: "owner" | "tool" | "host", sinceMs: number): number[] {
 		const rows = this.database
@@ -690,7 +659,6 @@ export class DecisionLedgerStore {
 			.all(holder, ledgerSince(sinceMs));
 		return ledgerSamples(rows, "gap_ms");
 	}
-
 	/** Records one priced cache decision (see {@link CacheDecisionRow}). */
 	recordCacheDecision(row: CacheDecisionRow): void {
 		this.prepareSessionWrite(
@@ -709,7 +677,6 @@ export class DecisionLedgerStore {
 			row.detail ? JSON.stringify(row.detail) : null,
 		);
 	}
-
 	/** Workers record their break decisions under the parent session, unlike their response observations. */
 	cacheBreakCounts(sessionId: string) {
 		const row = this.database
@@ -722,7 +689,6 @@ export class DecisionLedgerStore {
 		const unexpected = asInteger(row?.unexpected);
 		return expected === undefined || unexpected === undefined ? undefined : { expected, unexpected };
 	}
-
 	/** A session's cache decisions, oldest first. */
 	cacheDecisions(sessionId: string): CacheDecisionRow[] {
 		const rows = this.database
@@ -750,7 +716,6 @@ export class DecisionLedgerStore {
 		}
 		return out;
 	}
-
 	/** An effect reading kept for `cacheKey`, or undefined when absent or older than `notBefore`. */
 	readOperationEffects(cacheKey: string, notBefore: number): Record<string, number | null> | undefined {
 		const row = this.database
@@ -765,7 +730,6 @@ export class DecisionLedgerStore {
 			return undefined;
 		}
 	}
-
 	/** Keeps a reading for `cacheKey`. The cache is shared across sessions, but the row names the session that last wrote it, so `sessionAttribution(sessionId)` separates a worker's readings from the main session's. */
 	writeOperationEffects(
 		cacheKey: string,
@@ -780,7 +744,6 @@ export class DecisionLedgerStore {
 				 ON CONFLICT(cache_key) DO UPDATE SET model = excluded.model, readings = excluded.readings, updated_at = excluded.updated_at, session_id = excluded.session_id`,
 		).run(cacheKey, model, JSON.stringify(readings), now, sessionId ?? null);
 	}
-
 	/** How many times each completion-account claim was left unsettled in a session, by claim fingerprint. */
 	readAccountClaimPasses(sessionId: string): Record<string, number> {
 		const rows = this.database
@@ -794,7 +757,6 @@ export class DecisionLedgerStore {
 		}
 		return passes;
 	}
-
 	writeAccountClaimPasses(sessionId: string, fingerprint: string, passes: number, now: number): void {
 		this.prepareSessionWrite(
 			sessionId,
@@ -802,7 +764,6 @@ export class DecisionLedgerStore {
 				 ON CONFLICT(session_id, fingerprint) DO UPDATE SET passes = excluded.passes, updated_at = excluded.updated_at`,
 		).run(sessionId, fingerprint, passes, now);
 	}
-
 	/** Records one shell-gate decision (see {@link OperationGateDecisionRow}). */
 	recordOperationGateDecision(row: OperationGateDecisionRow): void {
 		this.prepareSessionWrite(
@@ -823,7 +784,6 @@ export class DecisionLedgerStore {
 			Math.round(row.durationMs),
 		);
 	}
-
 	/** Records one worker-supervision verdict and its outcome (see {@link SupervisionActionRow}). */
 	recordSupervisionAction(row: SupervisionActionRow): void {
 		this.prepareSessionWrite(
@@ -845,7 +805,6 @@ export class DecisionLedgerStore {
 			Math.round(row.elapsedMs),
 		);
 	}
-
 	/** Reject incompatible envelope/message counts and legacy micro-compactions that generated more than their input. */
 	private isCorruptedCompactionOutcome(row: CompactionOutcomeRow): boolean {
 		if (row.tokensBefore <= 0 || row.tokensAfter < 0 || row.outputTokens < 0) return true;
@@ -855,7 +814,6 @@ export class DecisionLedgerStore {
 		if (row.tokensBefore < 1_000 && row.outputTokens > row.tokensBefore) return true;
 		return false;
 	}
-
 	/** Records one applied compaction's measured effect (see {@link CompactionOutcomeRow}). */
 	recordCompactionOutcome(row: CompactionOutcomeRow): void {
 		if (this.isCorruptedCompactionOutcome(row)) return;
@@ -866,7 +824,6 @@ export class DecisionLedgerStore {
 				 VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		).run(sessionId, lane, observedAt, tokensBefore, tokensAfter, outputTokens, basis);
 	}
-
 	/** The fixed prefix one worker request sent (its system prompt and tool schemas, in tokens): what a worker pays before its brief, learned from what workers actually sent. */
 	recordWorkerPrefix(row: { sessionId: string; lane: string; observedAt: number; prefixTokens: number }): void {
 		this.prepareSessionWrite(
@@ -874,7 +831,6 @@ export class DecisionLedgerStore {
 			"INSERT INTO worker_prefixes (session_id, lane, observed_at, prefix_tokens) VALUES (?, ?, ?, ?)",
 		).run(row.sessionId, row.lane, row.observedAt, row.prefixTokens);
 	}
-
 	/** The median fixed worker prefix recorded since `sinceMs`; undefined before any. */
 	medianWorkerPrefixTokens(sinceMs: number): number | undefined {
 		const rows = this.database
@@ -882,7 +838,6 @@ export class DecisionLedgerStore {
 			.all(ledgerSince(sinceMs));
 		return sortedMedian(ledgerSamples(rows, "prefix_tokens"), "rounded");
 	}
-
 	/** Valid compactable and ICM-note outcomes since `sinceMs`, oldest first. Legacy measurements are excluded. */
 	compactionOutcomesSince(sinceMs: number): CompactionOutcomeRow[] {
 		const rows = this.database
@@ -912,7 +867,6 @@ export class DecisionLedgerStore {
 		}
 		return out;
 	}
-
 	measuredCacheObservationsForProvider(provider: string, sinceMs: number): CacheObservationRow[] {
 		const providerField = Buffer.from(`\u0000${provider}\u0000`);
 		const rows = this.database
@@ -924,7 +878,6 @@ export class DecisionLedgerStore {
 			.all(ledgerSince(sinceMs), providerField.length, providerField);
 		return cacheObservationRows(rows).filter((row) => row.measuredCachePolicy !== undefined);
 	}
-
 	/** How many foreground requests the root has taken on each route of `route`'s kind, learned from the ledger: the provider responses recorded in the session between that route's decision and the next decision there. The median, or undefined before the root has run such a route to its next decision. */
 	learnedRootRouteRequests(route: string): number | undefined {
 		const rows = this.database
@@ -945,7 +898,6 @@ export class DecisionLedgerStore {
 			.sort((a, b) => a - b);
 		return sortedMedian(counts, "exact");
 	}
-
 	/** A session lane's most recent observation: where a resumed session's next gap is measured from. */
 	latestCacheObservation(
 		sessionId: string,
@@ -963,7 +915,6 @@ export class DecisionLedgerStore {
 			? { observedAt, promptTokens, ...(cachePolicy ? { cachePolicy } : {}) }
 			: undefined;
 	}
-
 	/** Every recorded history lineage across sessions: its request count and last request time, newest first. Rows recorded without a lineage are not counted. */
 	lineageEpisodes(): RecordedLineage[] {
 		const rows = this.database
@@ -985,7 +936,6 @@ export class DecisionLedgerStore {
 		}
 		return out;
 	}
-
 	/** A lane's most recent observations across sessions, newest first, bounded. */
 	recentCacheObservations(lane: string, limit: number): CacheObservationRow[] {
 		const rows = this.database
@@ -993,7 +943,6 @@ export class DecisionLedgerStore {
 			.all(lane, ledgerRowLimit(limit));
 		return cacheObservationRows(rows);
 	}
-
 	/** Records a route System One decided; the executor is noted once the route ran. */
 	recordRoute(row: Omit<RouteDecisionRow, "executor">): void {
 		this.prepareSessionWrite(
@@ -1012,7 +961,6 @@ export class DecisionLedgerStore {
 			row.workKey ?? null,
 		);
 	}
-
 	noteRouteExecutor(sessionId: string, cycleId: string, executor: string, objectiveId?: string): void {
 		this.database
 			.statement(`UPDATE route_decisions SET executor = ? WHERE session_id = ? AND cycle_id = ? AND (? IS NULL OR objective_id = ?)
@@ -1020,12 +968,10 @@ export class DecisionLedgerStore {
 				AND (executor IS NULL OR executor = 'retrieve')`)
 			.run(executor, sessionId, cycleId, objectiveId ?? null, objectiveId ?? null, sessionId, cycleId);
 	}
-
 	/** Recover the first start of each route from its immutable attempt origin and start witness. */
 	recoverWorkerRouteStarts(sessionId: string, starts: readonly ObjectiveRouteOrigin[]): void {
 		writeRecoveredWorkerRouteStarts(this.database, sessionId, starts);
 	}
-
 	/** The objective's recent routes, oldest first, bounded. */
 	recentRoutes(sessionId: string, objectiveId: string, limit: number, strategyOnly = false): RouteDecisionRow[] {
 		const rows = this.database
@@ -1064,7 +1010,6 @@ export class DecisionLedgerStore {
 		}
 		return out.reverse();
 	}
-
 	/** Recent evaluations of a session, newest first, bounded. */
 	recentSemanticEvaluations(
 		sessionId: string,
@@ -1078,7 +1023,6 @@ export class DecisionLedgerStore {
 			.all(sessionId, outcome ?? null, outcome ?? null, ledgerRowLimit(limit));
 		return semanticEvaluationRows(rows, sessionId);
 	}
-
 	/** Every evaluation of a session, in durable start order for live doubt restoration. */
 	semanticEvaluations(sessionId: string): SemanticEvaluationLedgerRow[] {
 		const rows = this.database
@@ -1086,21 +1030,17 @@ export class DecisionLedgerStore {
 			.all(sessionId);
 		return semanticEvaluationRows(rows, sessionId);
 	}
-
 	/** Appends one immutable advisory choice for a live doubt; exact retries are idempotent. */
 	recordSemanticDoubtDecision(sessionId: string, decision: SemanticDoubtDecision): void {
 		this.recordSemanticDoubtDecisions(sessionId, [decision]);
 	}
-
 	/** Appends a batch atomically; exact retries are idempotent and any conflict rolls the batch back. */
 	recordSemanticDoubtDecisions(sessionId: string, decisions: readonly SemanticDoubtDecision[]): void {
 		writeSemanticDoubtDecisions(this.database, sessionId, decisions, (id, sql) => this.prepareSessionWrite(id, sql));
 	}
-
 	settledDoubtKeys(sessionId: string, evaluationId?: string) {
 		return readSettledDoubtKeys(this.database, sessionId, evaluationId);
 	}
-
 	/** Every durable advisory choice for a session, in decision order. */
 	semanticDoubtDecisions(sessionId: string): SemanticDoubtDecision[] {
 		return readSemanticDoubtDecisions(this.database, sessionId);

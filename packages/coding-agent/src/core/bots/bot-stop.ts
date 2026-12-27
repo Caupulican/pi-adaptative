@@ -22,7 +22,6 @@
  * when it was made, the turn running since then, and the jobs placed by then or by those attempts; what started after it
  * goes on.
  */
-
 import { existsSync, statSync } from "node:fs";
 import type { OrchestrationHome } from "../../kernel/session/session-bundle-paths.ts";
 import { readSessionHeaderResult } from "../../kernel/session/session-header.ts";
@@ -79,7 +78,6 @@ import {
 import { BotOwnerError } from "./bot-owner-error.ts";
 import { botSessionOnDisk, type SavedBotSession } from "./bot-remote-view.ts";
 import { BotSessionLinkError } from "./bot-session-pointer.ts";
-
 /**
  * What applying a stop needs besides the bot's files: the owner's notices, the provider admission clock's time, what
  * the owner was told of the work a stop or a release left behind a symbolic link, kept for the process (`LinkedSessionNotices`),
@@ -97,28 +95,23 @@ export interface BotStopPorts {
 	readonly links: LinkedSessionNotices;
 	watches(): BotWatchStore;
 }
-
 /** The store's watches of a bot's session and the results they fired, as the owner's stop ends them. */
 export type BotWatchStore = Pick<
 	PersistentBotTeamStore,
 	"reload" | "listRoutines" | "deleteRoutine" | "listPendingRoutineDeliveries" | "acknowledgeRoutineDelivery"
 >;
-
 /**
  * The transcript note of the fired results the owner's stop settled without a turn (`endWatchesBeforeStop`): the store
  * marks each one acknowledged by this entry, as a delivery marks a result by the input that carried it.
  */
 export const BOT_STOP_WATCH_RESULTS_CUSTOM_TYPE = "bot_stop_watch_results";
-
 /** A bot session's transcript as the stop notes in it the results it settled. */
 type StopNoteTranscript = Pick<SessionManager, "appendCustomEntry" | "isEntryDurableForSession" | "getParentInput">;
-
 /**
  * The delivery marker of the fired results an owner's stop settled for a session with no transcript of its own to note
  * them in (its file not written yet, or holding another session): the store's acknowledgement is their only record.
  */
 export const BOT_STOP_UNNOTED_MARKER_PREFIX = "bot-stop-unnoted:";
-
 /**
  * When a routine watch of a bot's session was armed, read on the clock its stop is dated on (`OWNER_STOP_CLOCK`). Only an
  * earlier build armed one there: this build arms a session's own waits into its watch ledger, on that clock, and saves no
@@ -129,7 +122,6 @@ export const BOT_STOP_UNNOTED_MARKER_PREFIX = "bot-stop-unnoted:";
 function routineWatchArmedAt(routine: Pick<PersistentRoutineDefinition, "createdAt">): number {
 	return Date.parse(routine.createdAt);
 }
-
 /**
  * What bot `agentId`'s session `sessionId` armed or was fired for before the owner's stop made at `stop.at`, ended by it:
  * every watch the session holds that was armed at or before then is deleted (`deleteRoutine`, which also cancels its runs
@@ -215,27 +207,22 @@ function endWatchesBeforeStop(
 		if (ended + settled > 0) ports.warn(interfaceText().botTeam.botStopWatchesEnded(agentId, ended, settled));
 	}
 }
-
 /** A bot session's watch ledger as the owner's stop ends what it armed (`SessionWatchLedger.endArmedByStop`). */
 export interface StopWatchLedger {
 	endArmedByStop(stopAt: number, carried: (deliveryId: string) => boolean): { ended: number; settled: number };
 }
-
 /** The live session's own watches, as the stop ends them. */
 function loadedWatches(loaded: LoadedBotSession): StopWatchLedger {
 	return loaded.session.backgroundLanes.ownWatches();
 }
-
 /** What ending the jobs a bot's home placed tells the owner through: its notices, and what they were told of its links. */
 export type LinkNoticePorts = Pick<BotStopPorts, "warn" | "links">;
-
 /** The live session of a hosted bot, as its stop reaches it. */
 export interface HostedBotStopSession {
 	readonly goal: PersistedGoalStateHost;
 	readonly transcript: UsageWakeLog & UsageWakeWriter;
 	readonly fleet: { cancelOwnFleet(stop: FleetStop): WorkerStopOutcome };
 }
-
 /**
  * The stop applied at `now` to a hosted bot's live session (its foreground turn already stopped by the host): the fleet
  * work it covers cancelled (`cancelOwnFleet`), then its goal held and its usage wait declined as of when the stop was
@@ -250,13 +237,10 @@ export function applyOwnerStopToSession(
 	holdForOwnerStop(session, stop, now);
 	return outcome;
 }
-
 /** The take of an owner's stop, as a failure of it is told once per cause (`botFailureCause`). */
 export const STOP_TAKE = "stop take";
-
 /** What applying an owner's stop reads of it: when it was made, the reason its cancelled work ends with, and what it ends. */
 export type OwnerStop = Pick<BotInboxStop, "at" | "reasonCode" | "scope">;
-
 /**
  * The jobs placed on other machines that `stop` ends: every one for a whole stop, else those placed by the time it was made
  * (the placer's clock, the wall clock its `at` is on) or by an attempt it ends.
@@ -266,16 +250,13 @@ function placedJobsOf(stop: OwnerStop): PlacedJobCover {
 	if (scope.kind === "whole") return EVERY_PLACED_JOB;
 	return (job) => job.createdAt <= stop.at || (job.attemptId !== undefined && scope.attempts.includes(job.attemptId));
 }
-
 /** Every job placed: what a whole stop and a release end. */
 const EVERY_PLACED_JOB: PlacedJobCover = () => true;
-
 /** The bot's goal held and its usage wait declined at `now`, as of when the owner's stop was made. */
 function holdForOwnerStop(session: Omit<HostedBotStopSession, "fleet">, stop: OwnerStop, now: number): void {
 	holdPersistedGoalForOwnerStop(session.goal, stop.at, new Date(now).toISOString());
 	declineUsageWaitForOwner(session.transcript, stop.at, now);
 }
-
 /**
  * Takes the stops waiting for the bot this process hosts in session `sessionId`, as one ({@link takeStops}), applied through `stopHere`
  * (the host stops the foreground turn and calls {@link applyOwnerStopToSession}), the jobs the home's other sessions placed
@@ -293,7 +274,6 @@ export function takeHostedBotStops(
 ): OwnerStop | undefined {
 	return takeStops(agentDir, agentId, stopHere, (ids) => ids.filter((id) => id !== sessionId), ports, memory);
 }
-
 /**
  * Ends the jobs the sessions of bot `agentId`'s home placed on other machines that `covers` names, for `reasonCode` (no
  * client of theirs runs: the caller holds the bot): the home listed now ({@link homeSessionIds}), `placedBy` choosing which
@@ -317,7 +297,6 @@ function endHomePlacedJobs(
 		ports.warn(interfaceText().botTeam.botPlacedJobsNotEnded(agentId, botFailureText(agentId, error)));
 	}
 }
-
 /**
  * The sessions bot `agentId`'s home holds as files of its own, whose placed jobs are the bot's to end: a session file that
  * is a symbolic link is skipped (the jobs of whatever session it names are not the bot's), and the owner told which, once
@@ -336,7 +315,6 @@ function homeSessionIds(
 	}
 	return ids;
 }
-
 /**
  * The work of bot `agentId`'s session this process has loaded, ended for `reasonCode` as the owner's stop of a hosted bot
  * ends it, for a release of the bot (retired, or off the session path) and for a stop that could not be recorded or taken
@@ -359,7 +337,6 @@ export function endLoadedBotWork(
 	endHomePlacedJobs(agentDir, agentId, placedBy, reasonCode, EVERY_PLACED_JOB, operation, ports);
 	return outcome;
 }
-
 /**
  * The owner's stop of bot `agentId`, whose session this process hosts, when it was not taken from its record: its
  * foreground turn (`stopTurn`) and its own work ({@link endLoadedBotWork}) end all the same. A stop held in memory
@@ -413,7 +390,6 @@ export function endUnrecordedStopWork(
 	}
 	return outcome;
 }
-
 /**
  * Refuses the messages waiting for bot `agentId` that were sent at or before the owner's stop made at `at`: the stop
  * covers them, whether it is taken from its record or held in memory. A failure throws, with the rest left waiting.
@@ -432,7 +408,6 @@ function refuseMessagesBeforeStop(agentDir: string, agentId: string, at: number,
 			else refuseBotInboxMessage(agentDir, item, reason, ports.now());
 		}
 }
-
 /**
  * Applies the stops waiting for bot `agentId` while no process hosts it, under its host lock: its saved session's workers
  * ended (`cancelBundleWorkers`), its goal held and its usage wait declined in its transcript, the messages the stop
@@ -459,7 +434,6 @@ export function applyUnhostedBotStop(
 		taken.lock.release();
 	}
 }
-
 /**
  * The stop waiting for bot `agentId` applied to its closed session `saved` while the caller holds the bot's host lock and
  * no session of it is open: by {@link applyUnhostedBotStop}, and by a host that took the lock to open the bot's session,
@@ -490,13 +464,11 @@ function applyBotStopUnderLock(
 		memory,
 	);
 }
-
 /**
  * A closed bot's saved session as its stop reads it: the session (none when the bot has none), or the path of the symbolic
  * link its pointer or session file is, through which no work is ended.
  */
 export type ClosedBotSession = { readonly saved: SavedBotSession | undefined } | { readonly linked: string };
-
 /** A closed bot's saved session read through `read`, a writer's read that refuses a link ({@link ClosedBotSession}). */
 export function readClosedBotSession(read: () => SavedBotSession | undefined): ClosedBotSession {
 	try {
@@ -506,7 +478,6 @@ export function readClosedBotSession(read: () => SavedBotSession | undefined): C
 		throw error;
 	}
 }
-
 /** A bot's session loaded in this process, and the transcript it writes, as the owner's stop reaches them. */
 export interface LoadedBotSession {
 	readonly session: {
@@ -518,7 +489,6 @@ export interface LoadedBotSession {
 	} & PersistedGoalStateHost;
 	readonly sessionManager: UsageWakeLog & UsageWakeWriter & StopNoteTranscript;
 }
-
 /** A loaded bot session as the owner's stop reaches it: its goal, the transcript it writes and its fleet. */
 function hostedStopSession({ session, sessionManager }: LoadedBotSession): HostedBotStopSession {
 	return {
@@ -530,7 +500,6 @@ function hostedStopSession({ session, sessionManager }: LoadedBotSession): Hoste
 		fleet: session.backgroundLanes,
 	};
 }
-
 /** A take of the stops waiting for a hosted bot (`stopLoadedBot`). */
 export interface LoadedBotStop {
 	/** The stop applied; absent when none read or the take failed. */
@@ -540,7 +509,6 @@ export interface LoadedBotStop {
 	/** Why the take failed, the stops left waiting. */
 	readonly failure?: { readonly cause: unknown };
 }
-
 /**
  * Takes the stops waiting for the bot whose session this process hosts ({@link takeHostedBotStops}): the turn it runs
  * stopped for the owner by `stopTurn` (the host's, which the words it gives next wait on until the turn ended), then
@@ -584,14 +552,11 @@ export function stopLoadedBot(
 		return { outcome, failure: { cause } };
 	}
 }
-
 const NOTHING_LEFT: WorkerStopOutcome = { remote: [], managed: [], failed: [], stopped: 0 };
-
 /** Bot `agentId`'s closed session as its home on disk holds it now: never a view's cache, which may lag a change. */
 function closedSessionOnDisk(agentDir: string, agentId: string): ClosedBotSession {
 	return readClosedBotSession(() => botSessionOnDisk(agentDir, agentId));
 }
-
 /** The worker attempts unended and the plans open in a bundle, by id, read without writing it. */
 function bundleWork(store: OrchestrationEventStore): Extract<FleetStopScope, { kind: "scoped" }> {
 	const snapshot = readTaskRuntimeProjection(store);
@@ -603,7 +568,6 @@ function bundleWork(store: OrchestrationEventStore): Extract<FleetStopScope, { k
 			.map(([planId]) => planId),
 	};
 }
-
 /**
  * The work of bot `agentId` there is now, read from its home on disk without writing it, as the owner's stop is made (its
  * `at` stamped next): the worker attempts unended and the plans open in its saved session's bundle (none for a bot with no
@@ -622,10 +586,8 @@ export function readStopScope(
 		return { unread: error };
 	}
 }
-
 /** The owner's stop as `requestBotStop` writes it. */
 export type OwnerStopRequest = Parameters<typeof requestBotStop>[1];
-
 /**
  * Writes the owner's stop to the bot's home (`requestBotStop`): why it could not be written, undefined once it is. A stop
  * written is recorded even when the older stops it replaces were not removed, which is told through `warn`.
@@ -645,13 +607,11 @@ export function writeOwnerStop(
 		warn(interfaceText().botTeam.botStopOlderLeft(stop.agentId, botFailureText(stop.agentId, written.olderLeft)));
 	return undefined;
 }
-
 /** A take of the stops waiting for a closed bot under its host lock: the stop it applied, if any, and its session as it read it. */
 export interface LockedBotStop {
 	readonly stop?: OwnerStop;
 	readonly session: ClosedBotSession;
 }
-
 /**
  * The owner's stops this process could not record (`requestBotStop` failed) for bots it does not host, the newest per bot,
  * kept for the process and agent directory across its hosts in turn (`bot-session-registry.ts`: a root session replaced by
@@ -671,24 +631,20 @@ export class UnrecordedBotStops {
 	constructor(agentDir: string) {
 		this.agentDir = agentDir;
 	}
-
 	/** Holds the stop for its bot, unless a newer one is held. */
 	hold(stop: OwnerStopRequest): void {
 		const held = this.held.get(stop.agentId);
 		if (held && stop.at < held.at) return;
 		this.held.set(stop.agentId, stop);
 	}
-
 	/** The stop held for the bot. */
 	of(agentId: string): OwnerStop | undefined {
 		return this.held.get(agentId);
 	}
-
 	/** The bot was released (retired, or off the session path), or a later stop of it was recorded: none is held for it. */
 	drop(agentId: string): void {
 		this.held.delete(agentId);
 	}
-
 	/**
 	 * {@link applyBotStopUnderLock} under the lock the caller just took, on the bot's session as its home on disk holds it,
 	 * the stop held for the bot taken with the ones waiting. A failure throws with the stop still held.
@@ -700,7 +656,6 @@ export class UnrecordedBotStops {
 		this.taken(agentId, memory);
 		return { stop, session };
 	}
-
 	/**
 	 * {@link stopLoadedBot} of a session just built, no turn running yet, under the lock its open took: the stop held is
 	 * taken with the ones waiting, and kept when the take failed.
@@ -711,7 +666,6 @@ export class UnrecordedBotStops {
 		if (taken.failure === undefined) this.taken(agentId, memory);
 		return taken;
 	}
-
 	/**
 	 * Records the stop held for the bot (`requestBotStop`), dated, sent and scoped as it was made, for the process hosting
 	 * the bot to take: the hold ends and the owner is told it is recorded now. A write that fails again keeps it held and
@@ -723,7 +677,6 @@ export class UnrecordedBotStops {
 		this.taken(agentId, held);
 		warn(interfaceText().botTeam.botStopRecordedLate(agentId));
 	}
-
 	/**
 	 * This process quits: every stop held is recorded one last time ({@link recordLate}) and none is held after it. What the
 	 * owner is told of each: that it is recorded now, or that it is lost and why. Never throws.
@@ -742,19 +695,16 @@ export class UnrecordedBotStops {
 		this.held.clear();
 		return told;
 	}
-
 	/** Takes over every stop `ended` holds (a host that stopped, of this agent directory), the newest per bot kept. */
 	adopt(ended: UnrecordedBotStops): void {
 		for (const stop of ended.held.values()) this.hold(stop);
 		ended.held.clear();
 	}
-
 	/** A take or a write that read `held` (the one held when it began) applied or recorded it: it is held no longer. */
 	private taken(agentId: string, held: OwnerStopRequest | undefined): void {
 		if (held !== undefined && this.held.get(agentId) === held) this.held.delete(agentId);
 	}
 }
-
 /**
  * The stop applied to a closed bot's own work, its host lock held: its saved session's transcript read first, then its
  * bundle's workers ended, then the transcript written, then its watches and the results they fired ended
@@ -786,7 +736,6 @@ function stopClosedSession(
 	if (saved) endWatchesBeforeStop(agentId, saved.id, transcript, ledger, stop, { ...ports, warn: tell });
 	return outcome;
 }
-
 /**
  * Where a closed bot's own work is: its saved session's bundle, in the home its id resolves to now (the bot's, or the
  * owner's it was left in); none when the bot has no saved session.
@@ -804,7 +753,6 @@ function closedBundle(
 		}
 	);
 }
-
 /** The store of a closed bot's own bundle ({@link closedBundle}); none when the bot has no saved session or its bundle was never written. */
 function closedBundleStore(
 	agentDir: string,
@@ -816,12 +764,10 @@ function closedBundleStore(
 		? new OrchestrationEventStore({ orchestrationHome: bundle.home, sessionId: bundle.sessionId })
 		: undefined;
 }
-
 /** The sessions whose placed jobs are a closed bot's: its home's own session files (`ids`) and its saved session. */
 function closedPlacers(ids: readonly string[], saved: SavedBotSession | undefined): readonly string[] {
 	return saved ? [...ids, saved.id] : ids;
 }
-
 /**
  * Whether bot `agentId`'s closed session `session` left work a release of it ends ({@link endClosedBotWork}): an
  * unended attempt of its own or an open plan in its bundle, or a job its home's sessions placed that has not ended. What
@@ -839,7 +785,6 @@ export function closedBotWorkLeft(agentDir: string, agentId: string, session: Cl
 	const { ids } = botHomeOwnSessionIds(botHomeOf(agentDir, agentId).sessionsDir);
 	return placedJobsOfSessionsLeft(agentDir, new Set(closedPlacers(ids, saved)));
 }
-
 /**
  * The work bot `agentId`'s closed session left, ended for `reasonCode` as a stop of it while no process hosts it ends
  * it, under its host lock: its bundle's queued and recovered attempts ({@link cancelBundleWorkers}), then the jobs its
@@ -876,7 +821,6 @@ export function endClosedBotWork(
 		taken.lock.release();
 	}
 }
-
 /**
  * The closed session's transcript the stop writes: none when its file is not written yet (it holds no goal and no usage
  * wait), or when it holds another session, which the stop leaves as it is and the owner is told of.
@@ -898,7 +842,6 @@ function closedTranscript(
 	}
 	return SessionManager.open(saved.file, { agentDir, orchestrationHome });
 }
-
 /** The goal of a closed session's transcript, read and written as the session's own goal store does. */
 function closedGoalHost(transcript: SessionManager): PersistedGoalStateHost {
 	return {
@@ -907,7 +850,6 @@ function closedGoalHost(transcript: SessionManager): PersistedGoalStateHost {
 			appendGoalStateSnapshot(transcript, state, getLatestGoalStateSnapshot(transcript)),
 	};
 }
-
 /**
  * The owner's stop of the workers of a closed bot session, whose bundle `store` holds, while no process hosts the bot,
  * written to its bundle alone (`stopSessionWorkers`): every open plan closed and every unended worker
@@ -928,7 +870,6 @@ function cancelBundleWorkers(store: OrchestrationEventStore, stop: FleetStop): W
 		stop,
 	);
 }
-
 /**
  * The stop that covers every stop in `stops` taken together: made when the newest was, for its reason, ending everything
  * unended when one of them does (`whole`), else the work any of them was made over. None for none.
@@ -946,7 +887,6 @@ function coveringStop(stops: readonly OwnerStop[]): OwnerStop | undefined {
 		scope: { kind: "scoped", attempts: union((scope) => scope.attempts), plans: union((scope) => scope.plans) },
 	};
 }
-
 /**
  * Takes the stops waiting for bot `agentId`, applied together as the one that covers them all ({@link coveringStop}): it is
  * applied to the bot's own work by `ownWork`, which must end it (a failure throws with the stops left waiting, and what it

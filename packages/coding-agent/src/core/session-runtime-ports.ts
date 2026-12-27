@@ -98,6 +98,7 @@ export interface RuntimeBuilderPort {
 		activeToolNames?: string[];
 		includeAllExtensionTools?: boolean;
 		assertCurrent?: () => void;
+		assertCommitted?: () => void;
 	}): void;
 	buildRuntime(options: {
 		activeToolNames?: string[];

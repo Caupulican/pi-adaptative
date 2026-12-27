@@ -66,23 +66,28 @@ function ambiguousCompletionQuestion(reasonCodes: readonly string[]): string {
 	return `System One could not settle the objective's ${check} check${doubts.length > 0 ? ` (${doubts.join(", ")})` : ""}, so the goal is held open: say whether to accept it as complete, or what is still missing.`;
 }
 
+export interface ObjectiveTerminalSettlement {
+	readonly restartScheduled: boolean;
+	readonly completedState?: GoalState;
+}
+
 /**
  * The objective reached a terminal: the goal follows it, and says so when they disagree. A terminal belongs to the goal
  * whose objective ran the cycle; a goal that replaced it meanwhile is not moved. Resolves to whether a continuation
- * restart was scheduled.
+ * restart was scheduled, and the persisted completed state when this settlement completed the goal.
  */
 export async function settleObjectiveTerminal(
 	port: ObjectiveTerminalPort,
 	terminal: ObjectiveTerminalResult,
 	goalId: string,
 	signal?: AbortSignal,
-): Promise<boolean> {
+): Promise<ObjectiveTerminalSettlement> {
 	const state = port.getState();
-	if (!state || state.goalId !== goalId || !isGoalExecutionActive(state.status)) return false;
-	if (signal?.aborted) return false;
+	if (!state || state.goalId !== goalId || !isGoalExecutionActive(state.status)) return { restartScheduled: false };
+	if (signal?.aborted) return { restartScheduled: false };
 	if (terminal.goalCompletionKey && terminal.goalCompletionKey !== goalCompletionKey(state)) {
 		port.scheduleGoalAutoContinueFromIdle();
-		return true;
+		return { restartScheduled: true };
 	}
 	const now = new Date().toISOString();
 	const reasons = terminal.reasonCodes.join(", ");
@@ -92,24 +97,24 @@ export async function settleObjectiveTerminal(
 			if (!decision.ok) {
 				port.emitWarning(decision.error);
 				port.scheduleGoalAutoContinueFromIdle();
-				return true;
+				return { restartScheduled: true };
 			}
 			port.saveState(decision.state, getGoalStateRevision(state));
-			return false;
+			return { restartScheduled: false, completedState: decision.state };
 		}
 		case "cancelled":
 			port.saveState(applyGoalEvent(state, { type: "cancel_goal", now }), getGoalStateRevision(state));
-			return false;
+			return { restartScheduled: false };
 		case "budget_exhausted":
 			port.stopActiveGoal("budget_limited", reasons || "objective budget exhausted");
-			return false;
+			return { restartScheduled: false };
 		case "executor_unavailable":
-			if (parkExhaustedExecutor(port)) return false;
+			if (parkExhaustedExecutor(port)) return { restartScheduled: false };
 			port.scheduleGoalAutoContinueFromIdle();
-			return true;
+			return { restartScheduled: true };
 		case "incomplete":
 			port.scheduleGoalAutoContinueFromIdle();
-			return true;
+			return { restartScheduled: true };
 		default: {
 			if (terminal.status === "semantic_gate_unavailable" && terminal.reasonCodes.includes("system_one_ambiguous")) {
 				const decision = await port.resolveCompletionRejection({
@@ -133,7 +138,7 @@ export async function settleObjectiveTerminal(
 					port.emitWarning(
 						"The goal changed while its completion question was open. The answer remains attached to the original question.",
 					);
-					return false;
+					return { restartScheduled: false };
 				}
 				const clarificationLog = {
 					getGoalState: () => port.getState(),
@@ -146,28 +151,29 @@ export async function settleObjectiveTerminal(
 						port.emitWarning(
 							`The owner's completion decision for goal '${goalId}' was not recorded: that goal is no longer the active goal.`,
 						);
-						return false;
+						return { restartScheduled: false };
 					}
 				}
 				const settled = port.getState();
-				if (!settled || settled.goalId !== goalId || !isGoalExecutionActive(settled.status)) return false;
+				if (!settled || settled.goalId !== goalId || !isGoalExecutionActive(settled.status))
+					return { restartScheduled: false };
 				if (decision?.decision === "accept_complete") {
 					const completed = completeGoalManually(settled, new Date().toISOString());
 					if (!completed.ok) {
 						port.emitWarning(`The owner's completion override could not be applied: ${completed.error}`);
-						return false;
+						return { restartScheduled: false };
 					}
 					port.saveState(completed.state, getGoalStateRevision(settled));
-					return false;
+					return { restartScheduled: false, completedState: completed.state };
 				}
 				if (!decision) {
 					port.emitWarning("The completion decision router is unavailable; keeping the goal active.");
 				}
 				port.scheduleGoalAutoContinueFromIdle();
-				return true;
+				return { restartScheduled: true };
 			}
 			port.stopActiveGoal("blocked", `${terminal.status}: ${reasons}`);
-			return false;
+			return { restartScheduled: false };
 		}
 	}
 }

@@ -182,8 +182,32 @@ export function validateExactTagPushTarget(target: {
 
 const SCHEME_URL_PREFIX_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
 const SCHEME_URL_TOKEN_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s'"`<>]+/g;
+const SCHEME_REL_USERINFO_TOKEN_RE = /(^|[\s'"`<>(=])(\/\/[^\s/?#'"`<>@]+@[^\s'"`<>]+)/g;
 const SCHEME_USERINFO_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/?#]*@/;
 const SCP_USERINFO_RE = /(^|[\s'"`<>(=]|::)[^\s:@/\\'"`<>]+:[^\s@/\\'"`<>]+@([^\s:/\\'"`<>]+:[^\s'"`<>]+)/g;
+const REGISTRY_FORBIDDEN_CHAR_RE = /[\s\\\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
+
+export function sanitizeDeliveryRegistry(registry: string): string {
+	const trimmed = registry.trim();
+	if (!trimmed || REGISTRY_FORBIDDEN_CHAR_RE.test(trimmed)) return "";
+	const isHttp = /^https?:\/\/[^/?#\\]/i.test(trimmed);
+	const isSchemeRel = !isHttp && /^\/\/[^/?#\\]/.test(trimmed);
+	if (!isHttp && !isSchemeRel) return "";
+	const hadTrailingSlash = /\/$/.test(trimmed.replace(/[?#].*$/, ""));
+	try {
+		const url = new URL(isSchemeRel ? `https:${trimmed}` : trimmed);
+		if ((url.protocol !== "http:" && url.protocol !== "https:") || !url.hostname) return "";
+		url.username = "";
+		url.password = "";
+		url.search = "";
+		url.hash = "";
+		const rawClean = url.toString();
+		const cleaned = isSchemeRel ? rawClean.slice("https:".length) : rawClean;
+		return !hadTrailingSlash && cleaned.endsWith("/") ? cleaned.slice(0, -1) : cleaned;
+	} catch {
+		return "";
+	}
+}
 
 function remoteHelperSplit(endpoint: string): number {
 	if (
@@ -267,5 +291,14 @@ export function sanitizeDeliveryErrorText(text: string, rawEndpoints?: readonly 
 			}
 		}
 	}
-	return out.replace(SCHEME_URL_TOKEN_RE, sanitizeSchemeUrlToken).replace(SCP_USERINFO_RE, "$1$2");
+	return out
+		.replace(SCHEME_URL_TOKEN_RE, sanitizeSchemeUrlToken)
+		.replace(SCHEME_REL_USERINFO_TOKEN_RE, (_full, prefix: string, token: string) => {
+			const trailingMatch = /[.,;:)]+$/.exec(token);
+			const trailing = trailingMatch ? trailingMatch[0] : "";
+			const core = trailing ? token.slice(0, -trailing.length) : token;
+			const clean = sanitizeDeliveryRegistry(core);
+			return `${prefix}${clean || "[REDACTED]"}${trailing}`;
+		})
+		.replace(SCP_USERINFO_RE, "$1$2");
 }

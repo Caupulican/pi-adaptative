@@ -59,22 +59,25 @@ import {
 	type WordExpansionHooks,
 	walkShellLoop,
 } from "./repo-tier-shell-decl.ts";
-import { peelEnvPrefix, posixShellInlineScript } from "./repo-tier-shell-env.ts";
+import {
+	classifyUnresolvedSecurityArgs,
+	GIT_GLOBAL_SKIP_OPTS,
+	peelEnvPrefix,
+	peelInProcessBuiltinWrappers,
+	posixShellInlineScript,
+} from "./repo-tier-shell-env.ts";
 import {
 	applyDirectoryChange,
 	applySetOptions,
 	buildCommandEnvVars,
-	classifyUnresolvedSecurityArgs,
 	detectGitEnvHookBypass,
 	type ExpandedShellArg,
 	expandCallerPosixWords,
 	expandTildeRaw,
 	findDeleteRoots,
-	GIT_GLOBAL_SKIP_OPTS,
 	isDriveRelativePath,
 	isFullyAbsolutePath,
 	isTempOrScratchPath,
-	peelInProcessBuiltinWrappers,
 	quotePosixArg,
 	type ReadonlyShellVarMap,
 	resolveEnvDir,

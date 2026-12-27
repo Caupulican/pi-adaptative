@@ -70,6 +70,8 @@ import {
 	type DeliveryTerminalStatus,
 	enrichDeliveryBundle,
 	interruptedDeliveryResult,
+	projectPreparedPackageArtifact,
+	sanitizeDeliveryFailureText,
 } from "./delivery-bundle.ts";
 import {
 	type DeliveryReleaseExecutor,
@@ -1493,21 +1495,14 @@ export class ObjectiveExecutionController {
 								};
 							}
 						}
-						let packageArtifact:
-							| { packageName: string; version: string; registry?: string; integrity: string }
-							| undefined;
+						let packageArtifact: ReturnType<typeof projectPreparedPackageArtifact> | undefined;
 						if (activeCharter?.release.package_publish && this.deps.releaseExecutor?.preparePublish) {
 							try {
-								const prepared = await this.deps.releaseExecutor.preparePublish();
-								packageArtifact = {
-									packageName: prepared.packageName,
-									version: prepared.version,
-									...(prepared.registry !== undefined ? { registry: prepared.registry } : {}),
-									integrity: prepared.integrity,
-								};
+								packageArtifact = projectPreparedPackageArtifact(
+									await this.deps.releaseExecutor.preparePublish(),
+								);
 							} catch (error) {
-								const message = error instanceof Error ? error.message : String(error);
-								return this.refuseDelivery(objectiveId, runtime, message, "publish");
+								return this.refuseDelivery(objectiveId, runtime, sanitizeDeliveryFailureText(error), "publish");
 							}
 						}
 						if (activeCharter) {

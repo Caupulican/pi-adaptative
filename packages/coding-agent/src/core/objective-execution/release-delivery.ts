@@ -58,7 +58,7 @@ async function run(
 	args: readonly string[],
 	cwd: string,
 	signal?: AbortSignal,
-	redactEndpoints?: readonly string[],
+	redactRegistry?: { readonly raw: string; readonly clean: string },
 ): Promise<string> {
 	const child = spawnProcess(command, [...args], {
 		cwd,
@@ -77,7 +77,18 @@ async function run(
 		timeoutMs: RELEASE_TIMEOUT_MS,
 		killGraceMs: RELEASE_KILL_GRACE_MS,
 	});
-	const redact = (text: string) => redactKnownSecrets(sanitizeDeliveryErrorText(text, redactEndpoints));
+	const redact = (text: string) => {
+		let out = text;
+		if (redactRegistry?.raw) {
+			const raw = redactRegistry.raw;
+			const replacement = redactRegistry.clean || "[REDACTED]";
+			const variants = raw.endsWith("/") ? [raw, raw.slice(0, -1)] : [raw, `${raw}/`];
+			for (const variant of variants) {
+				if (variant) out = out.replaceAll(variant, replacement);
+			}
+		}
+		return redactKnownSecrets(sanitizeDeliveryErrorText(out));
+	};
 	const commandLine = redact(`${command} ${args.join(" ")}`);
 	if (terminal.reason === "timeout") throw new Error(`${commandLine} timed out after ${RELEASE_TIMEOUT_MS}ms`);
 	if (terminal.reason === "aborted") throw new Error(`${commandLine} was aborted`);
@@ -142,7 +153,7 @@ export function createRepoReleaseDelivery(
 			[...npm.args, ...args, "--workspaces=false", ...(registry ? ["--registry", registry] : [])],
 			repoRoot,
 			options?.signal,
-			registry ? [registry] : undefined,
+			registry ? { raw: registry, clean: publicRegistry ?? "" } : undefined,
 		);
 	}
 
@@ -184,7 +195,7 @@ export function createRepoReleaseDelivery(
 			id: `${publishIdentity.name}@${publishIdentity.version}`,
 			packageName: publishIdentity.name,
 			version: publishIdentity.version,
-			registry: publicRegistry ?? "",
+			...(publicRegistry ? { registry: publicRegistry } : {}),
 			integrity: identity.integrity,
 			shasum: identity.shasum,
 		};

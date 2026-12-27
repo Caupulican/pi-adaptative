@@ -3,6 +3,7 @@ import {
 	type LocalGitDestinationIdentity,
 	sanitizeDeliveryErrorText,
 } from "../../kernel/delivery-intent.ts";
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
 import {
@@ -67,12 +68,116 @@ export interface CommitReceipt {
 	readonly publicationIndeterminate?: true;
 }
 
+export class CommitIndexSyncError extends Error {
+	readonly sha: string;
+	readonly indexRepairPending = true as const;
+	constructor(sha: string, cause: unknown) {
+		super(`commit_index_sync_failed:${sha}`);
+		this.name = "CommitIndexSyncError";
+		this.sha = sha;
+		this.cause = cause;
+	}
+}
+
+export class CommitPublicationIndeterminateError extends Error {
+	readonly sha: string;
+	readonly publicationIndeterminate = true as const;
+	readonly reconciliationCause?: unknown;
+	constructor(sha: string, cause: unknown, reconciliationCause?: unknown) {
+		super(`commit_publication_indeterminate:${sha}`);
+		this.name = "CommitPublicationIndeterminateError";
+		this.sha = sha;
+		this.cause = cause;
+		this.reconciliationCause = reconciliationCause;
+	}
+}
+
+export class TagPublicationIndeterminateError extends Error {
+	readonly tag: string;
+	readonly targetSha: string;
+	readonly objectSha: string;
+	readonly publicationIndeterminate = true as const;
+	readonly reconciliationCause?: unknown;
+	constructor(tag: string, targetSha: string, objectSha: string, cause: unknown, reconciliationCause?: unknown) {
+		super(`tag_publication_indeterminate:${tag}`);
+		this.name = "TagPublicationIndeterminateError";
+		this.tag = tag;
+		this.targetSha = targetSha;
+		this.objectSha = objectSha;
+		this.cause = cause;
+		this.reconciliationCause = reconciliationCause;
+	}
+}
+
+export interface PushProofDetail {
+	readonly remote: string;
+	readonly ref: string;
+	readonly endpoint?: string;
+	readonly expectedSha: string;
+	readonly observedSha: string;
+	readonly publicationIndeterminate?: true;
+}
+
+export class PushProofError extends Error {
+	readonly remote: string;
+	readonly ref: string;
+	readonly endpoint?: string;
+	readonly expectedSha: string;
+	readonly observedSha: string;
+	readonly publicationIndeterminate?: true;
+	constructor(message: string, detail: PushProofDetail, cause?: unknown) {
+		super(message, cause !== undefined ? { cause } : undefined);
+		this.name = "PushProofError";
+		this.remote = detail.remote;
+		this.ref = detail.ref;
+		this.endpoint = detail.endpoint;
+		this.expectedSha = detail.expectedSha;
+		this.observedSha = detail.observedSha;
+		if (detail.publicationIndeterminate) this.publicationIndeterminate = true;
+	}
+}
+
+export interface TagPushProofDetail {
+	readonly remote: string;
+	readonly endpoint?: string;
+	readonly tag: string;
+	readonly expectedSha: string;
+	readonly expectedObjectSha: string;
+	readonly observedSha: string;
+	readonly observedObjectSha?: string;
+	readonly publicationIndeterminate?: true;
+}
+
+export class TagPushProofError extends Error {
+	readonly remote: string;
+	readonly endpoint?: string;
+	readonly tag: string;
+	readonly expectedSha: string;
+	readonly expectedObjectSha: string;
+	readonly observedSha: string;
+	readonly observedObjectSha?: string;
+	readonly publicationIndeterminate?: true;
+	constructor(message: string, detail: TagPushProofDetail, cause?: unknown) {
+		super(message, cause !== undefined ? { cause } : undefined);
+		this.name = "TagPushProofError";
+		this.remote = detail.remote;
+		this.endpoint = detail.endpoint;
+		this.tag = detail.tag;
+		this.expectedSha = detail.expectedSha;
+		this.expectedObjectSha = detail.expectedObjectSha;
+		this.observedSha = detail.observedSha;
+		this.observedObjectSha = detail.observedObjectSha;
+		if (detail.publicationIndeterminate) this.publicationIndeterminate = true;
+	}
+}
+
 export interface PushReceipt {
 	readonly remote: string;
 	readonly ref: string;
 	readonly endpoint?: string;
 	readonly expectedSha?: string;
 	readonly observedSha: string;
+	readonly publicationIndeterminate?: true;
 }
 
 export interface PublishReceipt {
@@ -111,6 +216,7 @@ export interface DeliverySideEffects {
 		expectedObjectSha?: string;
 		observedSha: string;
 		observedObjectSha?: string;
+		publicationIndeterminate?: true;
 	}>;
 	readonly publish?: SideEffectReceipt<PublishReceipt>;
 	readonly github_release?: SideEffectReceipt<GithubReleaseReceipt>;
@@ -327,10 +433,33 @@ const RECOVERY_DETAIL_FIELDS = [
 
 const RECOVERY_FIELD_MAX = 200;
 const RECOVERY_WARNING_MAX = 1200;
-const collapseCtrl = (s: string) => s.replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ").trim();
+const stripInvisible = (s: string) => s.replace(/[\p{Cf}\p{Cs}]+/gu, "");
+const collapseCtrl = (s: string) =>
+	stripInvisible(s)
+		.replace(/[\r\n\t\v\f\u0085\u2028\u2029\p{Cc}]+/gu, " ")
+		.trim();
 const capText = (s: string, max = RECOVERY_FIELD_MAX) => (s.length > max ? `${s.slice(0, max - 3)}...` : s);
 const cleanText = (s: string, max = RECOVERY_FIELD_MAX) =>
-	capText(collapseCtrl(redactKnownSecrets(sanitizeDeliveryErrorText(s))), max);
+	capText(collapseCtrl(redactKnownSecrets(sanitizeDeliveryErrorText(stripInvisible(s)))), max);
+
+export function sanitizeDeliveryFailureText(error: unknown): string {
+	return redactKnownSecrets(sanitizeDeliveryErrorText(stripInvisible(causeHeadline(error))));
+}
+
+export function projectPreparedPackageArtifact(prepared: {
+	readonly packageName: string;
+	readonly version: string;
+	readonly registry?: string;
+	readonly integrity: string;
+}): { packageName: string; version: string; registry?: string; integrity: string } {
+	const registry = prepared.registry !== undefined ? formatDeliveryReceiptRegistry(prepared.registry) : "";
+	return {
+		packageName: cleanText(prepared.packageName),
+		version: cleanText(prepared.version),
+		...(registry ? { registry: capText(collapseCtrl(registry)) } : {}),
+		integrity: cleanText(prepared.integrity),
+	};
+}
 
 export function formatDeliveryRecoveryWarning(goalId: string, sideEffects: DeliverySideEffects): string {
 	const fmt = (d: unknown) => {

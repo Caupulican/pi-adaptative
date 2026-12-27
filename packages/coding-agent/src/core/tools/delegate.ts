@@ -143,11 +143,9 @@ const DELEGATE_CONTROL_ACTIONS = [
 	"retire",
 	"cancel",
 ] as const;
-
 const DELEGATE_MESSAGE_ACTIONS = ["send", "broadcast", "follow_up"] as const;
 const DELEGATE_ROOT_CONTROL_ACTIONS = ["inbox", "inbox_wait", "inbox_ack"] as const;
 const DELEGATE_WORKER_CONTROL_ACTIONS = ["reply"] as const;
-
 export const DELEGATE_ACTIONS = [
 	"start",
 	"handoff",
@@ -159,10 +157,8 @@ export const DELEGATE_ACTIONS = [
 	...DELEGATE_PROFILE_ACTIONS,
 	...DELEGATE_EVENT_ACTIONS,
 ] as const;
-
 export type DelegateAction = (typeof DELEGATE_ACTIONS)[number];
 const ORCHESTRATION_TOOL_NAME_PATTERN = `^(?:${WORKER_ORCHESTRATION_TOOL_NAMES.join("|")})$`;
-
 function createDelegateSchema(actions: readonly DelegateAction[]) {
 	const actionDescription = [
 		delegateCallGuidance(actions) || undefined,
@@ -547,7 +543,6 @@ function createDelegateSchema(actions: readonly DelegateAction[]) {
 		}),
 	};
 }
-
 const delegateSchema = createDelegateSchema(DELEGATE_ACTIONS);
 const MAX_DELEGATE_CONTROL_RESULT_BYTES = 64 * 1024;
 const MAX_DELEGATE_TRANSCRIPT_MESSAGE_BYTES = 48 * 1024;
@@ -555,18 +550,14 @@ const MAX_DELEGATE_ERROR_CHARS = 1_900;
 const MAX_DELEGATE_ACK_TOKEN_CHARS = 128;
 const MAX_VISIBLE_ORCHESTRATION_PROFILES = 1;
 const MAX_PROFILE_GUIDELINE_FIELD_CHARS = 36;
-
 function isDelegateAction(value: string): value is DelegateAction {
 	return DELEGATE_ACTIONS.some((action) => action === value);
 }
-
 export type DelegateToolInput = Static<typeof delegateSchema>;
 type ResolvedDelegateToolInput = Omit<DelegateToolInput, "model"> & {
 	model?: Exclude<DelegateToolInput["model"], string>;
 };
-
 type DelegateInputField = keyof DelegateToolInput;
-
 const EXACT_ACTION_ALLOWED_FIELDS = {
 	start: [
 		"action",
@@ -621,7 +612,6 @@ const EXACT_ACTION_ALLOWED_FIELDS = {
 	events: ["action", "taskId", "eventId", "eventView", "cursor", "maxMessages"],
 	subscriptions: ["action", "taskId", "expectedRevision", "subscriptions", "cursor", "maxMessages"],
 } as const satisfies Record<DelegateAction, readonly DelegateInputField[]>;
-
 /** Bounded schema fragment for input refusals (required/optional fields and a minimal call). */
 function delegateSchemaFragment(action: DelegateAction): string {
 	const alternatives = delegateSchema.anyOf
@@ -647,7 +637,6 @@ function delegateSchemaFragment(action: DelegateAction): string {
 		? fragment
 		: `${fragment.slice(0, MAX_DELEGATE_SCHEMA_FRAGMENT_CHARS - 1)}…`;
 }
-
 /** Wrong-field payload corrections; plural lifecycle selectors reject, single-meaning spellings absorb, others refuse via `E_FIELD`. */
 const EXACT_ACTION_FIELD_CORRECTIONS: ReadonlyArray<{
 	readonly actions: readonly DelegateAction[];
@@ -677,14 +666,12 @@ const EXACT_ACTION_FIELD_CORRECTIONS: ReadonlyArray<{
 			`delegate ${action} does not accept ${field}: it carries a message on the worker's current task and cannot change what that task is correlated to. Nothing was queued. For new work on this worker with its own requirement ids or dependencies, call delegate start with its agentId and ${field}.`,
 	})),
 ];
-
 /** A refused action input: the reason, the dispatch-level skip code, and the record fields the refusal sets. */
 interface ActionViolation {
 	readonly message: string;
 	readonly skipReason: string;
 	readonly overrides?: RejectionOverrides;
 }
-
 /** Runs on raw input before sanitization so verdicts never depend on key order or partial mutation. */
 function correctExactActionInput(input: DelegateToolInput, action: DelegateAction): ActionViolation | undefined {
 	for (const entry of EXACT_ACTION_FIELD_CORRECTIONS) {
@@ -702,17 +689,14 @@ function correctExactActionInput(input: DelegateToolInput, action: DelegateActio
 	}
 	return undefined;
 }
-
 /** A brief field as one line: line breaks, tabs and control characters become single spaces, so the field is layout, not a refusal. */
 function briefLine(text: string): string {
 	return text.replace(/[\p{Cc}\s]+/gu, " ").trim();
 }
-
 /** An over-long brief line cut to its bound with an ellipsis, so the list keeps every item it had. */
 function capBriefLine(text: string, max: number): string {
 	return text.length <= max ? text : `${text.slice(0, max - 3).trimEnd()}...`;
 }
-
 /** Brief as plain instructions: goal, instructions, then detail fields in order. */
 function foldedBriefInput(input: DelegateToolInput): DelegateToolInput {
 	const { goal, note, refs, doneWhen, outOfScope, evid, out, instructions, ...rest } = input as DelegateToolInput & {
@@ -733,7 +717,6 @@ function foldedBriefInput(input: DelegateToolInput): DelegateToolInput {
 	].filter((part): part is string => part !== undefined && part.length > 0);
 	return { ...rest, instructions: parts.join("\n\n") } as DelegateToolInput;
 }
-
 /** Renders structured `start` brief fields into `instructions` and attaches `brief`. */
 function resolveTaskBrief(
 	input: DelegateToolInput,
@@ -792,7 +775,6 @@ function resolveTaskBrief(
 	}
 	return { input: { ...input, instructions: renderTaskBrief(brief) }, brief };
 }
-
 /** Accept input per action: refuse unknown fields or fold closed aliases into canonical fields with `normalized`. */
 function sanitizeExactActionInput(
 	input: DelegateToolInput,
@@ -952,7 +934,6 @@ function sanitizeExactActionInput(
 	}
 	return { input: exactInput, normalized };
 }
-
 /** A call whose input passed every check that reads only the input itself. */
 interface ScreenedDelegateCall {
 	readonly action: DelegateAction;
@@ -964,14 +945,12 @@ interface ScreenedDelegateCall {
 	/** Absorbed spellings as `from->to`, reported on the result. */
 	readonly normalized: readonly string[];
 }
-
 /** A call refused before anything ran: the reason, the detail fields and the record fields the refusal sets. */
 interface DelegateCallRefusal {
 	readonly message: string;
 	readonly details: DelegateToolDetails;
 	readonly overrides?: RejectionOverrides;
 }
-
 /** Pure input screening run before any host call. */
 function screenDelegateInput(
 	originalInput: DelegateToolInput,
@@ -1172,7 +1151,6 @@ function screenDelegateInput(
 		},
 	};
 }
-
 /** Refusal record for a screened call; input refusals include schema fragment `s` and remedies `r`. */
 function screenedRefusalRecord(
 	refusal: DelegateCallRefusal,
@@ -1205,7 +1183,6 @@ function screenedRefusalRecord(
 	const r = delegateInputRemedies(err, input as Record<string, unknown>);
 	return { ...record, ...(s ? { s } : {}), ...(r.length > 0 ? { r } : {}) };
 }
-
 export interface DelegateDispatchToolDetails {
 	modelTransfer?: ModelTransferRecord;
 	started: boolean;
@@ -1245,7 +1222,6 @@ export interface DelegateDispatchToolDetails {
 	/** Diagnostic-only: effective role that bypassed an active pin policy without a role-specific pin. */
 	modelPinBypass?: string;
 }
-
 type DelegateDispatchDetailProjection = Partial<
 	Pick<
 		DelegateDispatchToolDetails,
@@ -1258,7 +1234,6 @@ type DelegateDispatchDetailProjection = Partial<
 		| "broadcastResultsOmitted"
 	>
 >;
-
 export type DelegateToolDetails = (
 	| DelegateDispatchToolDetails
 	| DelegateStatusToolDetails
@@ -1270,28 +1245,24 @@ export type DelegateToolDetails = (
 		/** Spellings the host absorbed into their canonical fields before the call ran, as `from->to`. */
 		n?: readonly string[];
 	};
-
 interface DelegateToolResult {
 	content: Array<{ type: "text"; text: string }>;
 	details: DelegateToolDetails;
 	isError?: boolean;
 	errorKind?: "operation_outcome";
 }
-
 /** Every `delegate` result carries the machine-record version in `details`, whichever action produced it. */
 type DelegateExecute = (
 	toolCallId: string,
 	input: DelegateToolInput,
 	signal: AbortSignal | undefined,
 ) => Promise<DelegateToolResult>;
-
 function stampCommsVersion(run: DelegateExecute): DelegateExecute {
 	return async (toolCallId, input, signal) => {
 		const result = await run(toolCallId, input, signal);
 		return { ...result, details: { ...result.details, v: COMMS_RECORD_VERSION } };
 	};
 }
-
 /** The line a result carries when the host moved absorbed spellings to their canonical fields before running the call. */
 function withNormalizations(result: DelegateToolResult, normalized: readonly string[]): DelegateToolResult {
 	if (normalized.length === 0) return result;
@@ -1307,7 +1278,6 @@ function withNormalizations(result: DelegateToolResult, normalized: readonly str
 		details: { ...result.details, n: normalized },
 	};
 }
-
 /** Executor boundary: screens input first, tracks repeated refusals, and reports absorbed spellings. */
 function screenedExecution(
 	availableActions: readonly DelegateAction[],
@@ -1343,7 +1313,6 @@ function screenedExecution(
 		return remedy?.kind === "drop_field" ? { ...result, repairOmittingField: remedy.field } : result;
 	});
 }
-
 /** Refusal record plus tagged model view (with `s`/`r` lines on input refusals). */
 function refusalResult(err: DelegateErrRecord, details: DelegateToolDetails, errorKind?: "operation_outcome") {
 	return {
@@ -1355,17 +1324,13 @@ function refusalResult(err: DelegateErrRecord, details: DelegateToolDetails, err
 		...(errorKind ? { errorKind } : {}),
 	};
 }
-
 /** The content line of a result's host state codes, appended after the result's own text. */
 function withStateLine(text: string, codes: readonly CommsStateCode[]): string {
 	const line = renderCommsStateLine(codes);
 	return line ? `${text}\n${line}` : text;
 }
-
 export type DelegateCaller = { kind: "session_root" } | { kind: "worker"; agentId: string };
-
 type StartedWorker = Extract<QueuedWorkerAttemptOutcome, { started: true }>;
-
 export interface DelegateToolDependencies {
 	resolveWorkerModelReference?: DelegateModelResolver;
 	getDispatchCwd?(): string;
@@ -1396,7 +1361,6 @@ export interface DelegateToolDependencies {
 	/** Host-owned current goal snapshot read at dispatch so reused workers track the active goal. */
 	getGoalStateSnapshot?: () => GoalState | undefined;
 }
-
 /** A named retry can admit a fresh worker and receives the same binding and pin diagnostic as any start. */
 function workerStartDetails({ record, modelPinBypass }: StartedWorker, fallbackAgentId = record.laneId) {
 	return {
@@ -1410,12 +1374,10 @@ function workerStartDetails({ record, modelPinBypass }: StartedWorker, fallbackA
 		...(modelPinBypass ? { modelPinBypass } : {}),
 	};
 }
-
 /** Why a queued lane has not started, as every start receipt states it (the scheduler's wait state on the record). */
 function queuedWaitLine(record: LaneRecord | undefined): string | undefined {
 	return record?.status === "queued" && record.waitReason ? `waiting: ${record.waitReason}` : undefined;
 }
-
 /** First line of a start result: compiled tools/model/path, ceiling withholdings, and queue wait reason. */
 function describeStartedWorker(
 	{ record, similarLaneIds, modelMoves, parentCeilingHolds }: StartedWorker,
@@ -1448,9 +1410,7 @@ function describeStartedWorker(
 	}
 	return parts.join("; ");
 }
-
 const MAX_IDLE_SPECIALISTS_LISTED = 5;
-
 /** Note idle specialists passed over when minting a fresh worker so the model can route reuse. */
 function describeIdleSpecialists(agents: readonly WorkerAgentView[]): string | undefined {
 	if (agents.length === 0) return undefined;
@@ -1466,16 +1426,12 @@ function describeIdleSpecialists(agents: readonly WorkerAgentView[]): string | u
 	const more = agents.length > listed.length ? `, +${agents.length - listed.length} more` : "";
 	return `idle specialists not used: ${listed.join("; ")}${more} — delegate follow_up with an agentId wakes one with its history instead of a new context; retire the ones you are done with`;
 }
-
 const DELEGATE_DESCRIPTION_CORE =
 	"Coordinate persistent leaf workers. start reuses a compatible idle worker across project sessions; agentId selects one specialist, and busy or ambiguous matches refuse (parallelWork forces a separate context). You own routing: when idle specialists exist, name the recipient with agentId. Reuse keeps grants and history and never widens write or read scope (start a new worker with writePaths or readPaths instead). A fresh worker inherits the foreground model, reasoning, compatible tools and machine-wide read access, and writes only inside its cwd plus writePaths; model, thinkingLevel, path and toolNames narrow that base in guarded mode (YOLO ignores them), while readOnly holds in every mode. Completion and replies are event-driven: never poll. Assign work with start or follow_up; broadcast carries common coordination evidence only. The host owns queue, concurrency, budgets, leases and cancellation.";
-
 const DELEGATE_HANDOFF_GUIDANCE =
 	"start returns as soon as the lane starts and its terminal handoff wakes the parent: continue independent work or end the turn so you stay free to orchestrate and the terminal handoff wakes you; read the report after the handoff (delegate status; transcript pages on demand, or in full when the handoff says h READ_ALL), and use wait/wait_many only when an in-turn synchronous dependency truly cannot wait for a handoff wake.";
-
 // Fresh-start authority clause; an owner model pin policy replaces it (see createDelegateToolDefinition).
 const DELEGATE_AUTHORITY_CLAUSE = `Fresh start: omit overrides to inherit. Allowed overrides are model, thinkingLevel, path, writePaths, readPaths, and toolNames. On start, agentId reuses an existing worker. ${delegateCallGuidance(["start"])}`;
-
 function availableDelegateActions(caller: DelegateCaller, deps: DelegateToolDependencies): readonly DelegateAction[] {
 	const actions: DelegateAction[] = caller.kind === "session_root" ? ["start"] : [];
 	if (deps.workerAgentControl) {
@@ -1496,7 +1452,6 @@ function availableDelegateActions(caller: DelegateCaller, deps: DelegateToolDepe
 	}
 	return actions;
 }
-
 function orchestrationProfileDescription(
 	profiles: readonly { profileId: string; role: string; description: string }[] | undefined,
 ): string | undefined {
@@ -1511,7 +1466,6 @@ function orchestrationProfileDescription(
 	const omitted = profiles.length - visibleProfiles.length;
 	return `Worker profiles (${profiles.length}): ${entries.join("; ")}${omitted > 0 ? `; ${omitted} more in the owner profile catalog` : ""}.`;
 }
-
 function workerModelPinAuthorityClause(policy: WorkerModelPinPolicy | undefined): string | undefined {
 	if (!policy || policy.status === "absent" || (policy.status !== "invalid" && !hasRolePins(policy))) return undefined;
 	if (policy.status === "invalid") {
@@ -1519,7 +1473,6 @@ function workerModelPinAuthorityClause(policy: WorkerModelPinPolicy | undefined)
 	}
 	return "Owner model pins are hard ceilings: omit conflicting model/thinkingLevel, never evade or retry; start reports the binding.";
 }
-
 function normalizeDelegateCaller(value: unknown): DelegateCaller {
 	if (!isRecordObject(value)) {
 		throw new TypeError("A valid delegate caller is required.");
@@ -1540,7 +1493,6 @@ function normalizeDelegateCaller(value: unknown): DelegateCaller {
 	}
 	throw new TypeError("A valid delegate caller is required.");
 }
-
 /** Scopes replay idempotency: session-scoped for `start` so leaf movement doesn't duplicate dispatches. */
 function messageIdempotencyKey(
 	caller: DelegateCaller,
@@ -1563,7 +1515,6 @@ function messageIdempotencyKey(
 	const tuple = [callerIdentity, sessionId, branchId, toolCallId, action];
 	return `delegate-message-${domainSha256("pi-delegate-message-idempotency-v1", JSON.stringify(tuple))}`;
 }
-
 function boundedDelegateControlCollectionJson<Item>(
 	items: readonly Item[],
 	buildPayload: (selected: readonly Item[], omittedCount: number) => unknown,
@@ -1592,7 +1543,6 @@ function boundedDelegateControlCollectionJson<Item>(
 	onSelected?.([]);
 	return JSON.stringify({ error: "delegate_control_result_oversized", omittedCount: items.length });
 }
-
 function boundedBroadcastDetails(results: readonly WorkerAgentBroadcastTargetResult[]): DelegateToolDetails {
 	const acceptedCount = results.filter((result) => result.accepted).length;
 	const buildDetails = (selected: readonly WorkerAgentBroadcastTargetResult[]): DelegateToolDetails => ({
@@ -1614,7 +1564,6 @@ function boundedBroadcastDetails(results: readonly WorkerAgentBroadcastTargetRes
 	}
 	return buildDetails(selected);
 }
-
 function boundedWaitManyDetails(statuses: readonly { agentId: string }[], timedOut: boolean): DelegateToolDetails {
 	const agentIds = statuses.map(({ agentId }) => agentId);
 	const buildDetails = (selected: readonly string[]): DelegateToolDetails => ({
@@ -1634,7 +1583,6 @@ function boundedWaitManyDetails(statuses: readonly { agentId: string }[], timedO
 	}
 	return buildDetails(selected);
 }
-
 function sessionRootReplyJson(
 	replies: readonly SessionRootReply[],
 	timedOut?: boolean,
@@ -1654,7 +1602,6 @@ function sessionRootReplyJson(
 		omittedCount,
 	}));
 }
-
 function boundedWaitTimeoutProjection(observes: string, nextAction: string) {
 	return {
 		waitState: "nonterminal" as const,
@@ -1665,7 +1612,6 @@ function boundedWaitTimeoutProjection(observes: string, nextAction: string) {
 		h: ["WAIT_ELAPSED"] as readonly CommsStateCode[],
 	};
 }
-
 /** Wait interrupted by owner input (neither timeout nor stall; waited work continues). */
 function waitSteeredProjection(observes: string, awaited: string) {
 	return {
@@ -1677,7 +1623,6 @@ function waitSteeredProjection(observes: string, awaited: string) {
 		nextAction: `Wait steered: the owner sent input while this wait ran, so the wait returned early to let it through. The awaited ${awaited} still arrive; never interrupt because of this wait.`,
 	};
 }
-
 function workerWaitTimeoutProjection(statuses: readonly WorkerAgentActivity[]) {
 	if (statuses.length > 0 && statuses.every((status) => status === "idle")) {
 		return {
@@ -1693,7 +1638,6 @@ function workerWaitTimeoutProjection(statuses: readonly WorkerAgentActivity[]) {
 		"Review the returned worker statuses. Active, suspended, or unknown work remains nonterminal. Never interrupt solely because this bounded wait timed out. Continue independent work or end the turn so the terminal handoff wakes you. Wait again only when a specific worker result blocks the next action in this turn.",
 	);
 }
-
 function workerWaitProjection(
 	statuses: readonly WorkerAgentActivity[],
 	timedOut: boolean,
@@ -1740,7 +1684,6 @@ function workerWaitProjection(
 		h: ["SUSPENDED"] as readonly CommsStateCode[],
 	};
 }
-
 function workerTaskSessionJson(
 	view: ReturnType<WorkerAgentControlPort["getWorkerTaskSessionView"]>,
 	onSelectedTasks?: (tasks: readonly WorkerTaskSessionView["tasks"][number][]) => void,
@@ -1765,7 +1708,6 @@ function workerTaskSessionJson(
 		(selected) => onSelectedTasks?.(selected),
 	);
 }
-
 /** Shared normalization from `delegate start` (anonymous or named) to the host request. */
 function buildDelegateStartRequest(input: {
 	instructions: string;
@@ -1816,7 +1758,6 @@ function buildDelegateStartRequest(input: {
 			: {}),
 	};
 }
-
 export function createDelegateToolDefinition(deps: DelegateToolDependencies): ToolDefinition {
 	const caller = normalizeDelegateCaller(deps.caller);
 	const profileDescription = orchestrationProfileDescription(deps.orchestrationProfiles);

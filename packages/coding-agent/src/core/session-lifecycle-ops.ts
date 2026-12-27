@@ -114,7 +114,7 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 			getAllTools: () => this._runtimeBuilder.getAllTools(),
 			setActiveToolsByName: (toolNames, assertCurrent) =>
 				this._toolActivation.applyActiveTools(toolNames, assertCurrent),
-			refreshToolRegistry: () => this._runtimeBuilder.refreshToolRegistry(),
+			refreshToolRegistry: (options) => this._runtimeBuilder.refreshToolRegistry(options),
 			rebuildSystemPrompt: (toolNames) => this._systemPromptBuilder.rebuildSystemPrompt(toolNames),
 			setBaseSystemPrompt: this.setBaseSystemPrompt,
 			commandResources: this as never,

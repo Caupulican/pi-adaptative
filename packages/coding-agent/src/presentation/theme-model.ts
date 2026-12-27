@@ -24,24 +24,19 @@ export { type ColorMode, setGlobalTheme, THEME_KEY, THEME_KEY_OLD, type ThemeBg,
 // ============================================================================
 // Theme Class
 // ============================================================================
-
 interface ThemeInternalState {
 	fgColors: Map<ThemeColor, string>;
 	bgColors: Map<ThemeBg, string>;
 	mode: ColorMode;
 }
-
 const themeInternalState = new WeakMap<Theme, ThemeInternalState>();
-
 function themeState(instance: Theme): ThemeInternalState {
 	return themeInternalState.get(instance)!;
 }
-
 export class Theme implements ThemeContract {
 	readonly name?: string;
 	readonly sourcePath?: string;
 	sourceInfo?: SourceInfo;
-
 	constructor(
 		fgColors: Record<ThemeColor, string | number>,
 		bgColors: Record<ThemeBg, string | number>,
@@ -61,65 +56,52 @@ export class Theme implements ThemeContract {
 		}
 		themeInternalState.set(this, { fgColors: fgMap, bgColors: bgMap, mode });
 	}
-
 	fg(color: ThemeColor, text: string): string {
 		const ansi = this.getFgAnsi(color);
 		if (themeState(this).mode === "none") return text;
 		return `${ansi}${text}\x1b[39m`; // Reset only foreground color
 	}
-
 	bg(color: ThemeBg, text: string): string {
 		const ansi = this.getBgAnsi(color);
 		if (themeState(this).mode === "none") return text;
 		return `${ansi}${text}\x1b[49m`; // Reset only background color
 	}
-
 	/** Optional tones (`mdBold`, `mdItalic`, `mdReference`) exist only when the theme defines them. */
 	hasFg(color: ThemeColor): boolean {
 		return themeState(this).fgColors.has(color);
 	}
-
 	/** Optional surfaces (diff rows) exist only when the theme defines them. */
 	hasBg(color: ThemeBg): boolean {
 		return themeState(this).bgColors.has(color);
 	}
-
 	bold(text: string): string {
 		return chalk.bold(text);
 	}
-
 	italic(text: string): string {
 		return chalk.italic(text);
 	}
-
 	underline(text: string): string {
 		return chalk.underline(text);
 	}
-
 	inverse(text: string): string {
 		return chalk.inverse(text);
 	}
-
 	strikethrough(text: string): string {
 		return chalk.strikethrough(text);
 	}
-
 	getFgAnsi(color: ThemeColor): string {
 		const ansi = themeState(this).fgColors.get(color);
 		if (ansi === undefined) throw new Error(`Unknown theme color: ${color}`);
 		return ansi;
 	}
-
 	getBgAnsi(color: ThemeBg): string {
 		const ansi = themeState(this).bgColors.get(color);
 		if (ansi === undefined) throw new Error(`Unknown theme background color: ${color}`);
 		return ansi;
 	}
-
 	getColorMode(): ColorMode {
 		return themeState(this).mode;
 	}
-
 	getThinkingBorderColor(level: ThinkingLevel): (str: string) => string {
 		// Map thinking levels to dedicated theme colors
 		switch (level) {
@@ -142,18 +124,14 @@ export class Theme implements ThemeContract {
 				return (str: string) => this.fg("thinkingOff", str);
 		}
 	}
-
 	getBashModeBorderColor(): (str: string) => string {
 		return (str: string) => this.fg("bashMode", str);
 	}
 }
-
 // ============================================================================
 // Global Theme Instance
 // ============================================================================
-
 // Global theme proxy and keys live in `kernel/presentation-contracts.ts` (re-exported above).
-
 /**
  * Highlight code with syntax coloring based on file extension or language.
  * Returns array of highlighted lines.
@@ -161,14 +139,12 @@ export class Theme implements ThemeContract {
 export function highlightCode(code: string, lang?: string, options: { plainColor?: ThemeColor } = {}): string[] {
 	return highlightCodeLines(code, lang, "plain", options.plainColor);
 }
-
 /**
  * Get language identifier from file path extension.
  */
 export function getLanguageFromPath(filePath: string): string | undefined {
 	const ext = filePath.split(".").pop()?.toLowerCase();
 	if (!ext) return undefined;
-
 	const extToLang: Record<string, string> = {
 		ts: "typescript",
 		tsx: "typescript",
@@ -229,10 +205,8 @@ export function getLanguageFromPath(filePath: string): string | undefined {
 		tf: "hcl",
 		hcl: "hcl",
 	};
-
 	return extToLang[ext];
 }
-
 /** The tone of each `> [!KIND]` callout, from tokens every theme defines. */
 const ALERT_TONES: Record<MarkdownAlertKind, ThemeColor> = {
 	note: "mdLink",
@@ -241,7 +215,6 @@ const ALERT_TONES: Record<MarkdownAlertKind, ThemeColor> = {
 	warning: "warning",
 	caution: "error",
 };
-
 // Resolve tones at render time, even for components constructed before a theme change.
 const muted = (text: string) => theme.fg("muted", text);
 const dim = (text: string) => theme.fg("dim", text);
@@ -254,7 +227,6 @@ const codeTheme = {
 	label: muted,
 	surface: codeSurface,
 };
-
 export function getMarkdownTheme(): MarkdownTheme {
 	return {
 		// H1 takes the accent, H2 the heading tone, deeper levels the link tone: the outline reads at a glance.
@@ -301,7 +273,6 @@ export function getMarkdownTheme(): MarkdownTheme {
 		codeBlockLabel: codeTheme.label,
 	};
 }
-
 /**
  * SGR sequence the conversation window asserts over mouse-selected cells. A background wash keeps every
  * foreground token color readable; without a `selectionBg` tone, or on 16-color and NO_COLOR terminals where
@@ -314,7 +285,6 @@ export function getSelectionStyle(): string {
 	}
 	return "\x1b[7m";
 }
-
 export function getSelectListTheme(): SelectListTheme {
 	return {
 		selectedPrefix: accent,
@@ -324,7 +294,6 @@ export function getSelectListTheme(): SelectListTheme {
 		noMatch: muted,
 	};
 }
-
 export function getEditorTheme(): EditorTheme {
 	return {
 		borderColor: (text: string) => theme.fg("borderMuted", text),
@@ -333,7 +302,6 @@ export function getEditorTheme(): EditorTheme {
 		code: { ...codeTheme, activeSurface: activeCodeSurface },
 	};
 }
-
 export function getSettingsListTheme(): SettingsListTheme {
 	return {
 		label: (text: string, selected: boolean) => (selected ? accent(text) : text),
@@ -351,11 +319,9 @@ import {
 	ANSI_256_GRAY_LEVELS as GRAY_VALUES,
 } from "../utils/ansi-colors.ts";
 import { detectCodeLanguage, highlight, supportsLanguage } from "../utils/syntax-highlight.ts";
-
 // ============================================================================
 // Color Utilities
 // ============================================================================
-
 export function hexToRgb(hex: string): { r: number; g: number; b: number } {
 	const cleaned = hex.replace("#", "");
 	if (cleaned.length !== 6) {
@@ -369,7 +335,6 @@ export function hexToRgb(hex: string): { r: number; g: number; b: number } {
 	}
 	return { r, g, b };
 }
-
 function closestLevelIndex(value: number, levels: readonly number[]): number {
 	let minDist = Infinity;
 	let minIdx = 0;
@@ -382,7 +347,6 @@ function closestLevelIndex(value: number, levels: readonly number[]): number {
 	}
 	return minIdx;
 }
-
 export function colorDistance(r1: number, g1: number, b1: number, r2: number, g2: number, b2: number): number {
 	// Weighted Euclidean distance (human eye is more sensitive to green)
 	const dr = r1 - r2;
@@ -390,7 +354,6 @@ export function colorDistance(r1: number, g1: number, b1: number, r2: number, g2
 	const db = b1 - b2;
 	return dr * dr * 0.299 + dg * dg * 0.587 + db * db * 0.114;
 }
-
 export function rgbTo256(r: number, g: number, b: number): number {
 	// Find closest color in the 6x6x6 cube
 	const rIdx = closestLevelIndex(r, CUBE_VALUES);
@@ -401,34 +364,28 @@ export function rgbTo256(r: number, g: number, b: number): number {
 	const cubeB = CUBE_VALUES[bIdx];
 	const cubeIndex = 16 + 36 * rIdx + 6 * gIdx + bIdx;
 	const cubeDist = colorDistance(r, g, b, cubeR, cubeG, cubeB);
-
 	// Find closest grayscale
 	const gray = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
 	const grayIdx = closestLevelIndex(gray, GRAY_VALUES);
 	const grayValue = GRAY_VALUES[grayIdx];
 	const grayIndex = 232 + grayIdx;
 	const grayDist = colorDistance(r, g, b, grayValue, grayValue, grayValue);
-
 	// Check if color has noticeable saturation (hue matters)
 	// If max-min spread is significant, prefer cube to preserve tint
 	const maxC = Math.max(r, g, b);
 	const minC = Math.min(r, g, b);
 	const spread = maxC - minC;
-
 	// Only consider grayscale if color is nearly neutral (spread < 10)
 	// AND grayscale is actually closer
 	if (spread < 10 && grayDist < cubeDist) {
 		return grayIndex;
 	}
-
 	return cubeIndex;
 }
-
 export function hexTo256(hex: string): number {
 	const { r, g, b } = hexToRgb(hex);
 	return rgbTo256(r, g, b);
 }
-
 /** The 16 ANSI colors as most terminals ship them: indexes 0-7 normal, 8-15 bright. */
 export const ANSI_16_RGB: ReadonlyArray<readonly [number, number, number]> = [
 	[0, 0, 0],
@@ -448,7 +405,6 @@ export const ANSI_16_RGB: ReadonlyArray<readonly [number, number, number]> = [
 	[0, 255, 255],
 	[255, 255, 255],
 ];
-
 /** Nearest of the first `count` ANSI colors; backgrounds use only the 8 normal colors. */
 export function rgbTo16(r: number, g: number, b: number, count: 8 | 16): number {
 	let best = 0;
@@ -463,11 +419,9 @@ export function rgbTo16(r: number, g: number, b: number, count: 8 | 16): number 
 	}
 	return best;
 }
-
 export function colorToRgb(color: string | number): { r: number; g: number; b: number } {
 	return hexToRgb(typeof color === "number" ? ansi256ToHex(color) : color);
 }
-
 /** SGR sequence selecting `color` at the given depth. "none" selects nothing: the user opted out of color. */
 export function colorAnsi(color: string | number, mode: ColorMode, layer: "fg" | "bg"): string {
 	if (mode === "none") return "";
@@ -490,21 +444,16 @@ export function colorAnsi(color: string | number, mode: ColorMode, layer: "fg" |
 		}
 	}
 }
-
 export function fgAnsi(color: string | number, mode: ColorMode): string {
 	return colorAnsi(color, mode, "fg");
 }
-
 export function bgAnsi(color: string | number, mode: ColorMode): string {
 	return colorAnsi(color, mode, "bg");
 }
-
 // ============================================================================
 // TUI Helpers
 // ============================================================================
-
 export type CliHighlightTheme = Record<string, (s: string) => string>;
-
 export function buildCliHighlightTheme(t: Theme): CliHighlightTheme {
 	return {
 		keyword: (s: string) => t.fg("syntaxKeyword", s),
@@ -547,10 +496,8 @@ export function buildCliHighlightTheme(t: Theme): CliHighlightTheme {
 		deletion: (s: string) => t.fg("toolDiffRemoved", s),
 	};
 }
-
 let cachedHighlightThemeFor: Theme | undefined;
 let cachedCliHighlightTheme: CliHighlightTheme | undefined;
-
 export function getCliHighlightTheme(t: Theme): CliHighlightTheme {
 	if (cachedHighlightThemeFor !== t || !cachedCliHighlightTheme) {
 		cachedHighlightThemeFor = t;
@@ -558,9 +505,7 @@ export function getCliHighlightTheme(t: Theme): CliHighlightTheme {
 	}
 	return cachedCliHighlightTheme;
 }
-
 export type HighlightFailureFallback = "plain" | "themed";
-
 export function highlightCodeLines(
 	code: string,
 	lang: string | undefined,
@@ -590,12 +535,10 @@ export function highlightCodeLines(
 		return plainColor || failureFallback === "themed" ? plainLines() : code.split("\n");
 	}
 }
-
 /** Surface tone behind code; themes without `codeBlockBg` leave rows untinted. */
 export function codeSurface(text: string): string {
 	return theme.hasBg("codeBlockBg") ? theme.bg("codeBlockBg", text) : text;
 }
-
 export function activeCodeSurface(text: string): string {
 	if (theme.hasBg("codeBlockActiveBg")) return theme.bg("codeBlockActiveBg", text);
 	return codeSurface(text);

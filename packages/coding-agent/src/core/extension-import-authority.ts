@@ -1,7 +1,7 @@
 import { basename, dirname, extname, join, resolve } from "node:path";
 import type { PathMetadata } from "../kernel/source-info.ts";
 import { pathContains } from "../kernel/utils/paths.ts";
-import { canonicalizePath } from "../utils/paths.ts";
+import { canonicalizeParentPath, canonicalizePath } from "../utils/paths.ts";
 import type { ResourceProfileKind, ResourceProfileLookupOptions } from "./settings/settings-schema.ts";
 import { CONFIG_DIR_NAME, getBundledExtensionsDir } from "./storage/runtime-config.ts";
 
@@ -117,7 +117,9 @@ export function hasProfileExtensionImportAuthority(settingsManager: ExtensionImp
 function uniquePathCandidates(resourcePath: string): string[] {
 	if (resourcePath.startsWith("<")) return [resourcePath];
 	const resolvedPath = resolve(resourcePath);
-	return [...new Set([resourcePath, resolvedPath, canonicalizePath(resolvedPath)])];
+	return [
+		...new Set([resourcePath, resolvedPath, canonicalizeParentPath(resolvedPath), canonicalizePath(resolvedPath)]),
+	];
 }
 
 function mergeResourceBaseDirs(

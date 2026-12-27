@@ -82,7 +82,10 @@ export interface PackageManagerSettingsSource {
 		baseDir?: string | readonly string[],
 		options?: ResourceProfileLookupOptions,
 	): boolean;
-	replaceDiscoveredResourceProfileDefinitions(profiles: Record<string, ResourceProfileSettings>): void;
+	replaceDiscoveredResourceProfileDefinitions(
+		profiles: Record<string, ResourceProfileSettings>,
+		projectProfiles?: Record<string, ResourceProfileSettings>,
+	): void;
 	setPackages(packages: PackageSource[]): void;
 	setProjectPackages(packages: PackageSource[]): void;
 }
@@ -129,6 +132,7 @@ export interface PackageManager {
 		onMissing?: (source: string) => Promise<MissingSourceAction>,
 		options?: {
 			additionalDiscoveredProfiles?: Record<string, ResourceProfileSettings>;
+			additionalProjectDiscoveredProfiles?: Record<string, ResourceProfileSettings>;
 			getExtensionAdmissionDenial?: (path: string, scope?: PathMetadata["scope"]) => string | undefined;
 			skipEmbeddedProfileSync?: boolean;
 			enabledResourceTypes?: readonly ResourceType[];
@@ -434,6 +438,7 @@ export class DefaultPackageManager implements PackageManager {
 		onMissing?: (source: string) => Promise<MissingSourceAction>,
 		options?: {
 			additionalDiscoveredProfiles?: Record<string, ResourceProfileSettings>;
+			additionalProjectDiscoveredProfiles?: Record<string, ResourceProfileSettings>;
 			getExtensionAdmissionDenial?: (path: string, scope?: PathMetadata["scope"]) => string | undefined;
 			skipEmbeddedProfileSync?: boolean;
 			enabledResourceTypes?: readonly ResourceType[];
@@ -501,6 +506,7 @@ export class DefaultPackageManager implements PackageManager {
 			this.collectEmbeddedResourceProfiles(
 				accumulator,
 				options?.additionalDiscoveredProfiles,
+				options?.additionalProjectDiscoveredProfiles,
 				options?.getExtensionAdmissionDenial,
 				activeTypes,
 			);
@@ -1543,24 +1549,29 @@ export class DefaultPackageManager implements PackageManager {
 	private collectEmbeddedResourceProfiles(
 		accumulator: ResourceAccumulator,
 		additionalDiscoveredProfiles?: Record<string, ResourceProfileSettings>,
+		additionalProjectDiscoveredProfiles?: Record<string, ResourceProfileSettings>,
 		getExtensionAdmissionDenial?: (path: string, scope?: PathMetadata["scope"]) => string | undefined,
 		activeTypes: readonly ResourceType[] = RESOURCE_TYPES,
 	): void {
 		const activeProfileNames = this.settingsManager.getActiveResourceProfileNames();
 		const allowProjectContent =
 			this.settingsManager.isProjectTrusted() && this.settingsManager.areProjectInstructionsEnabled();
-		const instructionBoundary = allowProjectContent
-			? undefined
-			: {
-					cwd: this.cwd,
-					projectRoots: collectProjectInstructionRoots(this.cwd),
-					alwaysTrustedRoots: [this.agentDir],
-					agentDirs: [this.agentDir],
-				};
-		const discoveredProfiles: Record<string, ResourceProfileSettings> = {};
-		const scanOptions: ResourceProfileLookupOptions = {
-			discoveredDefinitions: additionalDiscoveredProfiles ?? {},
+		const projectBoundary = {
+			cwd: this.cwd,
+			projectRoots: collectProjectInstructionRoots(this.cwd),
+			alwaysTrustedRoots: [this.agentDir],
+			agentDirs: [this.agentDir],
 		};
+		const globalProfiles: Record<string, ResourceProfileSettings> = {};
+		const projectProfiles: Record<string, ResourceProfileSettings> = {};
+		const mergedAdditional =
+			additionalDiscoveredProfiles || (allowProjectContent && additionalProjectDiscoveredProfiles)
+				? mergeResourceProfileMap(
+						additionalDiscoveredProfiles ?? {},
+						allowProjectContent ? (additionalProjectDiscoveredProfiles ?? {}) : {},
+					)
+				: {};
+		const scanOptions: ResourceProfileLookupOptions = { discoveredDefinitions: mergedAdditional };
 		for (const resourceType of activeTypes) {
 			if (resourceType === "themes") continue;
 			const target = accumulator[resourceType];
@@ -1589,7 +1600,7 @@ export class DefaultPackageManager implements PackageManager {
 				) {
 					continue;
 				}
-				if (instructionBoundary && isProjectInstructionDenied(path, instructionBoundary)) continue;
+				if (!allowProjectContent && isProjectInstructionDenied(path, projectBoundary)) continue;
 				const scanPath = this.getResourceProfileScanPath(resourceType, path);
 				if (!scanPath) continue;
 				if (scanPath !== path && !this.isResourceAllowedByProfile(resourceType, scanPath, entry, scanOptions))
@@ -1603,19 +1614,27 @@ export class DefaultPackageManager implements PackageManager {
 				) {
 					continue;
 				}
-				if (instructionBoundary && isProjectInstructionDenied(scanPath, instructionBoundary)) continue;
+				if (!allowProjectContent && isProjectInstructionDenied(scanPath, projectBoundary)) continue;
+				const isProj =
+					entry.metadata.scope === "project" ||
+					isProjectInstructionDenied(path, projectBoundary) ||
+					isProjectInstructionDenied(scanPath, projectBoundary);
 				try {
-					const { size } = statSync(scanPath);
-					if (size > MAX_RESOURCE_PROFILE_SCAN_BYTES) continue;
-					const content = readFileSync(scanPath, "utf-8");
-					collectResourceProfileBlocks(content, activeProfileNames, discoveredProfiles);
+					if (statSync(scanPath).size > MAX_RESOURCE_PROFILE_SCAN_BYTES) continue;
+					collectResourceProfileBlocks(
+						readFileSync(scanPath, "utf-8"),
+						activeProfileNames,
+						isProj ? projectProfiles : globalProfiles,
+					);
 				} catch {}
 			}
 		}
-		const merged = additionalDiscoveredProfiles
-			? mergeResourceProfileMap(discoveredProfiles, additionalDiscoveredProfiles)
-			: discoveredProfiles;
-		this.settingsManager.replaceDiscoveredResourceProfileDefinitions(merged);
+		const merge = (a: Record<string, ResourceProfileSettings>, b?: Record<string, ResourceProfileSettings>) =>
+			b ? mergeResourceProfileMap(a, b) : a;
+		this.settingsManager.replaceDiscoveredResourceProfileDefinitions(
+			merge(globalProfiles, additionalDiscoveredProfiles),
+			allowProjectContent ? merge(projectProfiles, additionalProjectDiscoveredProfiles) : {},
+		);
 	}
 	private applyResourceProfileFilters(accumulator: ResourceAccumulator): void {
 		for (const resourceType of RESOURCE_TYPES) {

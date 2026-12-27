@@ -1,6 +1,5 @@
 import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
-import chalk from "chalk";
 import { admitNamedResource, type ResourceDiagnostic } from "../kernel/diagnostics.ts";
 import { loadThemeFromPath, type Theme } from "../kernel/presentation-contracts.ts";
 import { pathContains } from "../kernel/utils/paths.ts";
@@ -34,6 +33,14 @@ import {
 	type Skill,
 	SkillFrontmatterCache,
 } from "./context/skills.ts";
+import {
+	isGlobalAgentsFile,
+	loadProjectContextFiles,
+	loadRawProjectContextFiles,
+	type RawContextFile,
+	resolvePromptInput,
+	sanitizeContextFileContent,
+} from "./context-file-discovery.ts";
 import { readWorkerExtensionToolGrants } from "./execution/worker-extension-grants.ts";
 import {
 	assertExtensionAdmitted,
@@ -64,15 +71,10 @@ import {
 } from "./extensions/loader.ts";
 import type { Extension, ExtensionFactory, ExtensionRuntime, LoadExtensionsResult } from "./extensions/types.ts";
 import { DefaultPackageManager } from "./package-manager.ts";
-import {
-	collectProjectInstructionRoots,
-	isProjectInstructionDenied,
-	normalizeBoundaryPath,
-} from "./project-instruction-boundary.ts";
+import { collectProjectInstructionRoots, isProjectInstructionDenied } from "./project-instruction-boundary.ts";
 import type { PromptTemplate } from "./prompt-templates.ts";
 import { loadPromptTemplates } from "./prompt-templates.ts";
-import { scanContextFileThreats, stripInvisibleUnicode } from "./security/context-threat-scanner.ts";
-import { collectResourceProfileBlocks, stripResourceProfileBlocks } from "./settings/resource-profile-blocks.ts";
+import { collectResourceProfileBlocks } from "./settings/resource-profile-blocks.ts";
 import type {
 	PackageSource,
 	ResourceProfileFilterSettings,
@@ -95,7 +97,10 @@ type SingleExtensionLoadOptions = {
 type AdmissionOpt = Pick<ResourceReloadOptions, "getExtensionAdmissionDenial">;
 /** Settings read by this module; the composition root passes SettingsManager. */
 export interface ResourceLoaderSettingsSource {
-	addDiscoveredResourceProfileDefinitions(profiles: Record<string, ResourceProfileSettings>): void;
+	addDiscoveredResourceProfileDefinitions(
+		profiles: Record<string, ResourceProfileSettings>,
+		projectProfiles?: Record<string, ResourceProfileSettings>,
+	): void;
 	areProjectInstructionsEnabled(): boolean;
 	getActiveResourceProfileNames(): string[];
 	getEffectiveExternalResourceRoots(): string[];
@@ -113,7 +118,10 @@ export interface ResourceLoaderSettingsSource {
 		opts?: ProfileOpts,
 	): boolean;
 	reload(): Promise<void>;
-	replaceDiscoveredResourceProfileDefinitions(profiles: Record<string, ResourceProfileSettings>): void;
+	replaceDiscoveredResourceProfileDefinitions(
+		profiles: Record<string, ResourceProfileSettings>,
+		projectProfiles?: Record<string, ResourceProfileSettings>,
+	): void;
 	setPackages(packages: PackageSource[]): void;
 	setProjectPackages(packages: PackageSource[]): void;
 }
@@ -123,6 +131,7 @@ export {
 	stripInvisibleUnicode,
 	type ThreatScope,
 } from "./security/context-threat-scanner.ts";
+export { isGlobalAgentsFile, loadProjectContextFiles, loadRawProjectContextFiles };
 
 export interface ResourceExtensionPaths {
 	skillPaths?: Array<{ path: string; metadata: PathMetadata }>;
@@ -228,142 +237,9 @@ interface ResourceLoaderSnapshot {
 
 const WORKER_EXTENSION_CEILING_MESSAGE =
 	"Worker sessions load only passive bundled extensions and extensions their launch profile granted a tool from; this extension was not loaded.";
-interface ResolvedPromptInput {
-	content: string | undefined;
-	blockedProjectPath: boolean;
-}
 
 function refusedProjectInstructionMessage(path: string): string {
 	return `Project context files are disabled; refused project instruction path: ${path}`;
-}
-function resolvePromptInput(
-	input: string | undefined,
-	description: string,
-	isPathAdmitted: (path: string) => boolean,
-): ResolvedPromptInput {
-	if (!input) return { content: undefined, blockedProjectPath: false };
-	const resolvedInput = resolvePath(input);
-	if (!existsSync(resolvedInput)) return { content: input, blockedProjectPath: false };
-	if (!isPathAdmitted(resolvedInput)) return { content: undefined, blockedProjectPath: true };
-	try {
-		return { content: readFileSync(resolvedInput, "utf-8"), blockedProjectPath: false };
-	} catch (error) {
-		console.error(chalk.yellow(`Warning: Could not read ${description} file ${input}: ${error}`));
-		return { content: input, blockedProjectPath: false };
-	}
-}
-
-/** Strip Trojan-Source invisible/bidi controls (keep ZWNJ/ZWJ/LRM/RLM) and block threat findings. */
-function sanitizeContextFileContent(filePath: string, content: string): string {
-	const profileFreeContent = stripResourceProfileBlocks(content);
-	// Strip-and-continue avoids rejecting benign zero-width chars while neutralizing hidden payloads (agy #31).
-	const { cleaned, removed } = stripInvisibleUnicode(profileFreeContent);
-	if (removed > 0) console.error(chalk.yellow(`Warning: stripped ${removed} invisible/bidi char(s) from ${filePath}`));
-	const findings = scanContextFileThreats(cleaned);
-	if (findings.length === 0) return cleaned;
-	console.error(chalk.yellow(`Warning: Blocked context file ${filePath}: ${findings.join(", ")}`));
-	return `[BLOCKED: ${filePath} contained potential prompt injection (${findings.join(", ")}). Content not loaded.]`;
-}
-/** Returns whether `filePath` resides directly inside `agentDir` (lexical and canonical target). */
-export function isGlobalAgentsFile(
-	filePath: string,
-	agentDir: string,
-	platform: NodeJS.Platform = process.platform,
-): boolean {
-	const resolvedAgentDir = normalizeBoundaryPath(canonicalizePath(agentDir), platform);
-	const resolvedFilePath = resolvePath(filePath);
-	const lexicalDir = normalizeBoundaryPath(canonicalizePath(dirname(resolvedFilePath)), platform);
-	const targetDir = normalizeBoundaryPath(dirname(canonicalizePath(resolvedFilePath)), platform);
-	return lexicalDir === resolvedAgentDir && targetDir === resolvedAgentDir;
-}
-function loadRawContextFilesFromDir(
-	dir: string,
-	shouldRead?: (filePath: string) => boolean,
-): Array<{ path: string; rawContent: string }> {
-	const candidates = ["AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD", "GEMINI.md", "GEMINI.MD"];
-	const files: Array<{ path: string; rawContent: string }> = [];
-	for (const filename of candidates) {
-		const filePath = join(dir, filename);
-		if (!existsSync(filePath)) continue;
-		if (shouldRead && !shouldRead(filePath)) continue;
-		try {
-			if (!statSync(filePath).isFile()) continue;
-			files.push({ path: filePath, rawContent: readFileSync(filePath, "utf-8") });
-		} catch (error) {
-			console.error(chalk.yellow(`Warning: Could not read ${filePath}: ${error}`));
-		}
-	}
-	return files;
-}
-/** Discover project/agent context files with raw content (profile blocks intact, unsanitized). */
-export function loadRawProjectContextFiles(options: {
-	cwd: string;
-	agentDir: string;
-	projectTrusted?: boolean;
-	/** When true, walk cwd/ancestor context files. Default is global `agentDir` files only. */
-	includeProject?: boolean;
-	/** Optional pre-read gate evaluated before canonicalization, deduping, or reading from disk. */
-	shouldRead?: (filePath: string) => boolean;
-	/** Testable filesystem case semantics; production defaults to the current platform. */
-	platform?: NodeJS.Platform;
-}): Array<{ path: string; rawContent: string }> {
-	const resolvedCwd = resolvePath(options.cwd);
-	const resolvedAgentDir = resolvePath(options.agentDir);
-	const platform = options.platform ?? process.platform;
-	const normalizeKey = (value: string) => normalizeBoundaryPath(value, platform);
-	const allowProject = options.includeProject === true && options.projectTrusted !== false;
-	const projectRoots = allowProject ? [] : collectProjectInstructionRoots(resolvedCwd);
-	const seen = new Set<string>();
-	const readNew = (dir: string, blockProjectTargets = false) =>
-		loadRawContextFilesFromDir(dir, (filePath) => {
-			if (options.shouldRead && !options.shouldRead(filePath)) return false;
-			if (
-				blockProjectTargets &&
-				isProjectInstructionDenied(filePath, {
-					cwd: resolvedCwd,
-					projectRoots,
-					alwaysTrustedRoots: [resolvedAgentDir],
-					agentDirs: [resolvedAgentDir],
-					platform,
-				})
-			) {
-				return false;
-			}
-			const key = normalizeKey(canonicalizePath(filePath));
-			if (seen.has(key)) return false;
-			seen.add(key);
-			return true;
-		});
-	const contextFiles = readNew(resolvedAgentDir, !allowProject);
-	if (allowProject) {
-		const ancestorContextFiles: Array<{ path: string; rawContent: string }> = [];
-		let currentDir = resolvedCwd;
-		const root = resolve("/");
-		while (true) {
-			ancestorContextFiles.unshift(...readNew(currentDir));
-			if (currentDir === root) break;
-			const parentDir = resolve(currentDir, "..");
-			if (parentDir === currentDir) break;
-			currentDir = parentDir;
-		}
-		contextFiles.push(...ancestorContextFiles);
-	}
-	return contextFiles;
-}
-/** Discover project/agent context files with sanitized content (profile blocks stripped, threat-scanned). */
-export function loadProjectContextFiles(options: {
-	cwd: string;
-	agentDir: string;
-	projectTrusted?: boolean;
-	/** When true, list cwd/ancestor files as paths. Default is global `agentDir` files only. */
-	includeProject?: boolean;
-	platform?: NodeJS.Platform;
-}): Array<{ path: string; content?: string }> {
-	return loadRawProjectContextFiles(options).map((file) =>
-		isGlobalAgentsFile(file.path, options.agentDir, options.platform)
-			? { path: file.path, content: sanitizeContextFileContent(file.path, file.rawContent) }
-			: { path: file.path },
-	);
 }
 
 export interface DefaultResourceLoaderOptions {
@@ -666,8 +542,9 @@ export class DefaultResourceLoader implements ResourceLoader {
 			.map((path) => (exact ? resolvePath(path, this.cwd) : this.resolveExactOrTrimmedPath(path)));
 	}
 	private collectAdmittedAgentsProfiles(projectRoots?: readonly string[]): {
-		rawAgentsFiles: Array<{ path: string; rawContent: string }>;
+		rawAgentsFiles: RawContextFile[];
 		agentEmbeddedProfiles: Record<string, ResourceProfileSettings>;
+		projectAgentEmbeddedProfiles: Record<string, ResourceProfileSettings>;
 	} {
 		// Global files always load; project/ancestor files require `projectContextFiles: "on-demand"` and no `-nc`.
 		// Metadata-only discovery of `<resource-profile>` blocks; denied/disabled files never read from disk.
@@ -683,13 +560,18 @@ export class DefaultResourceLoader implements ResourceLoader {
 				}),
 		});
 		const agentEmbeddedProfiles: Record<string, ResourceProfileSettings> = {};
+		const projectAgentEmbeddedProfiles: Record<string, ResourceProfileSettings> = {};
 		const activeProfileNames = this.settingsManager.getActiveResourceProfileNames();
 		for (const file of rawAgentsFiles) {
 			try {
-				collectResourceProfileBlocks(file.rawContent, activeProfileNames, agentEmbeddedProfiles);
+				collectResourceProfileBlocks(
+					file.rawContent,
+					activeProfileNames,
+					file.isGlobal ? agentEmbeddedProfiles : projectAgentEmbeddedProfiles,
+				);
 			} catch {}
 		}
-		return { rawAgentsFiles, agentEmbeddedProfiles };
+		return { rawAgentsFiles, agentEmbeddedProfiles, projectAgentEmbeddedProfiles };
 	}
 	private profileBases(p: string, m?: Pick<PathMetadata, "scope" | "baseDir">, fallback?: string): string[] {
 		return resolveResourceProfileBaseDirs(p, {
@@ -725,8 +607,8 @@ export class DefaultResourceLoader implements ResourceLoader {
 		readOnlyDiscovery = false,
 	) {
 		if (!skipSettings) await this.settingsManager.reload();
-		const { rawAgentsFiles, agentEmbeddedProfiles } = readOnlyDiscovery
-			? { rawAgentsFiles: [], agentEmbeddedProfiles: {} }
+		const { rawAgentsFiles, agentEmbeddedProfiles, projectAgentEmbeddedProfiles } = readOnlyDiscovery
+			? { rawAgentsFiles: [], agentEmbeddedProfiles: {}, projectAgentEmbeddedProfiles: {} }
 			: this.collectAdmittedAgentsProfiles(roots);
 		const onMissing = this.installMissingPackages ? undefined : async () => "skip" as const;
 		const flags = [this.noExtensions, this.noSkills, this.noPromptTemplates, this.noThemes];
@@ -735,6 +617,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 			: (["extensions", "skills", "prompts", "themes"] as const).filter((_, i) => !flags[i]);
 		const resolvedPaths = await this.packageManager.resolve(onMissing, {
 			additionalDiscoveredProfiles: agentEmbeddedProfiles,
+			additionalProjectDiscoveredProfiles: projectAgentEmbeddedProfiles,
 			getExtensionAdmissionDenial: this.composeDenial(outerDenial),
 			skipEmbeddedProfileSync: readOnlyDiscovery,
 			...(enabledResourceTypes ? { enabledResourceTypes } : {}),
@@ -1334,18 +1217,22 @@ export class DefaultResourceLoader implements ResourceLoader {
 			this.lastThemePaths = themePaths;
 			this.updateThemesFromPaths(themePaths, metadataByPath);
 			this.reportAdditionalPaths("Theme", this.themeDiagnostics, this.additionalThemePaths);
+			// Drop any context file whose canonical target changed while extensions loaded.
+			const stableRawAgentsFiles = rawAgentsFiles.filter(
+				(file) => canonicalizePath(resolvePath(file.path, this.cwd)) === file.canonicalPath,
+			);
 			// Full pre-filter path set for profile editor (discovery is metadata, not loading).
-			this.lastAgentsFilePaths = rawAgentsFiles.map((file) => file.path);
+			this.lastAgentsFilePaths = stableRawAgentsFiles.map((file) => file.path);
 			const agentsFiles = {
-				agentsFiles: this.filterByProfile(rawAgentsFiles, "agents", (file) => file.path).map((file) =>
+				agentsFiles: this.filterByProfile(stableRawAgentsFiles, "agents", (file) => file.path).map((file) =>
 					// Global files are sanitized and injected; project files stay path-only for on-demand reads.
-					isGlobalAgentsFile(file.path, this.agentDir)
+					file.isGlobal && isGlobalAgentsFile(file.path, this.agentDir)
 						? { path: file.path, content: sanitizeContextFileContent(file.path, file.rawContent) }
 						: { path: file.path },
 				),
 			};
 			// Surface strict-profile suppression loudly rather than silently dropping AGENTS.md/CLAUDE.md.
-			const withheldAgentsCount = rawAgentsFiles.length - agentsFiles.agentsFiles.length;
+			const withheldAgentsCount = stableRawAgentsFiles.length - agentsFiles.agentsFiles.length;
 			const diagMsg = `${withheldAgentsCount} context file(s) (AGENTS.md/CLAUDE.md) withheld by the active resource profile — grant the "agents" kind to restore them`;
 			this.agentsDiagnostics = withheldAgentsCount > 0 ? [{ type: "warning", message: diagMsg }] : [];
 			const resolvedAgentsFiles = this.agentsFilesOverride ? this.agentsFilesOverride(agentsFiles) : agentsFiles;
@@ -1353,9 +1240,10 @@ export class DefaultResourceLoader implements ResourceLoader {
 				(f) => f.content !== undefined || this.isInstructionPathAdmitted(f.path),
 			);
 			this.agentsFiles = agents;
+			const rawCanonicalByPath = new Map(stableRawAgentsFiles.map((file) => [file.path, file.canonicalPath]));
 			const toPair = (f: { path: string }): [string, string] => [
 				f.path,
-				canonicalizePath(resolvePath(f.path, this.cwd)),
+				rawCanonicalByPath.get(f.path) ?? canonicalizePath(resolvePath(f.path, this.cwd)),
 			];
 			this.admittedAgentsCanonical = new Map(agents.map(toPair));
 			const [baseSystemPrompt] = this.resolvePromptSources(

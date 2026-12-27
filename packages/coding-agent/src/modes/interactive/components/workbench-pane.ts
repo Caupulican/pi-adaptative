@@ -10,9 +10,7 @@ import {
 } from "@caupulican/pi-tui";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { theme } from "../../../presentation/theme-model.ts";
-
 import type { ViewportSelectionBounds } from "./viewport-selection.ts";
-
 /** Pointer targets in a rendered workbench frame. */
 export type WorkbenchHit =
 	| "conversation"
@@ -27,7 +25,6 @@ export type WorkbenchHit =
 	| "executionTitle"
 	| "upper"
 	| "other";
-
 /** One-cell left gutter; rows that already fit skip the grapheme scan (the width lookup is cached per string). */
 export function gutter(line: string, inner: number, preserveCursorMarker = false): string {
 	const safe = line
@@ -37,13 +34,11 @@ export function gutter(line: string, inner: number, preserveCursorMarker = false
 		? ` ${visibleWidth(safe) <= inner ? safe : truncateToWidth(safe, inner, "", false, preserveCursorMarker)}`
 		: "";
 }
-
 /** Where a vertical rule meets the divider: the glyph is composed into the rule run, never typed. */
 export interface WorkbenchDividerJunction {
 	readonly column: number;
 	readonly glyph: "┴" | "┬" | "┼";
 }
-
 /** Where the pane rule above ends (┴) and the graph rule below starts (┬); both at one column is ┼. */
 export function dividerJunctions(above: number, below: number): WorkbenchDividerJunction[] {
 	if (above >= 0 && above === below) return [{ column: above, glyph: "┼" }];
@@ -52,10 +47,8 @@ export function dividerJunctions(above: number, below: number): WorkbenchDivider
 		...(below >= 0 ? [{ column: below, glyph: "┬" as const }] : []),
 	];
 }
-
 const FULL_RESET = "\x1b[0m";
 const BG_RESET = "\x1b[49m";
-
 /**
  * Pad or clip one row to exactly `width` cells. Rows that already fit skip the grapheme scan, which
  * is the per-frame hot path: the width lookup is cached per string, the scan is not.
@@ -63,7 +56,6 @@ const BG_RESET = "\x1b[49m";
 export function fitRow(content: string, width: number, preserveCursorMarker = false): string {
 	return fitToWidth(content, width, true, preserveCursorMarker);
 }
-
 function toneFittedRow(background: Parameters<typeof theme.getBgAnsi>[0], fitted: string, width: number): string {
 	if (width <= 0) return "";
 	const tone = theme.getBgAnsi(background);
@@ -72,13 +64,11 @@ function toneFittedRow(background: Parameters<typeof theme.getBgAnsi>[0], fitted
 	if (result.includes(BG_RESET)) result = result.split(BG_RESET).join(BG_RESET + tone);
 	return `${tone}${result}${BG_RESET}`;
 }
-
 /** Paint a themed background under one row. Inner resets re-open it; rows never exceed `width`. */
 export function toneRow(background: Parameters<typeof theme.getBgAnsi>[0], content: string, width: number): string {
 	if (width <= 0) return "";
 	return toneFittedRow(background, fitRow(content, width), width);
 }
-
 /** One-cell left gutter fitted to `width` cells in a single width lookup. */
 export function gutterFitRow(line: string, inner: number, width: number, preserveCursorMarker = false): string {
 	if (!line) return width > 0 ? " ".repeat(width) : "";
@@ -96,12 +86,10 @@ export function gutterFitRow(line: string, inner: number, width: number, preserv
 	const clipped = truncateToWidth(safe, inner, "", true, preserveCursorMarker);
 	return ` ${clipped}${" ".repeat(width - 1 - inner)}`;
 }
-
 /** Paint the pane surface under a gutter-fitted row. */
 export function surfaceGutteredRow(line: string, inner: number, width: number, preserveCursorMarker = false): string {
 	return toneFittedRow("workbenchSurface", gutterFitRow(line, inner, width, preserveCursorMarker), width);
 }
-
 /** Render the dock bands with trusted cursor-marker preservation reserved strictly for the focused editor rows. */
 export function renderDockSurfaceRows(
 	before: readonly string[],
@@ -116,7 +104,6 @@ export function renderDockSurfaceRows(
 		...after.map((line) => surfaceGutteredRow(line, inner, width)),
 	];
 }
-
 /** Only the mounted picker knows which choice will receive Enter or Delete. Other dialogs follow the cursor. */
 export function compactEditorRows(editor: Container, width: number, height: number): string[] {
 	const mounted = editor.children.length === 1 ? editor.children[0] : undefined;
@@ -127,17 +114,14 @@ export function compactEditorRows(editor: Container, width: number, height: numb
 	const start = cursor < 0 ? bottom : Math.min(bottom, Math.max(0, cursor - Math.floor(height / 2)));
 	return lines.slice(start, start + height);
 }
-
 /** Paint the pane surface under one row. */
 export function surfaceRow(content: string, width: number): string {
 	return toneRow("workbenchSurface", content, width);
 }
-
 /** Paint the subtle tonal header band under one pane title row. */
 export function paneHeaderRow(content: string, width: number): string {
 	return toneRow(theme.hasBg("codeBlockBg") ? "codeBlockBg" : "workbenchSurface", content, width);
 }
-
 /**
  * Pre-toned left content, pre-toned right content, exactly `width` cells; the right yields first.
  * `leftWidth` may be supplied by callers that already know it, since measuring is the per-frame cost.
@@ -153,12 +137,10 @@ export function metaRow(left: string, right: string, width: number, leftWidth?: 
 	}
 	return truncateToWidth(safeLeft, width, "…", true);
 }
-
 /** Bold title on the left, muted meta right-aligned, exactly `width` cells. Meta yields before the title. */
 export function labelRow(title: string, meta: string, width: number): string {
 	return metaRow(theme.bold(theme.fg("text", title)), theme.fg("muted", meta), width, visibleWidth(title));
 }
-
 export type WorkbenchPaneTitleAction =
 	| "showInspector"
 	| "hideInspector"
@@ -169,7 +151,6 @@ export type WorkbenchPaneTitleAction =
 	| "followCurrent"
 	| "toggleLeftPaneMode"
 	| "switchChat";
-
 export interface WorkbenchPaneTitleButton<Action extends string = WorkbenchPaneTitleAction> {
 	action: Action;
 	label: string;
@@ -178,14 +159,12 @@ export interface WorkbenchPaneTitleButton<Action extends string = WorkbenchPaneT
 	/** A chevron at the start of the title that folds the pane; drawn bare, the title follows it. */
 	leading?: boolean;
 }
-
 /**
  * `true` follows the newest rows until the operator scrolls away. `{ row, key }` centres that row
  * when the row or key changes and otherwise leaves the operator's scroll alone. Wheel and page pin
  * a `{ row, key }` viewport even on the last page, so a later focusKey change cannot yank it.
  */
 export type WorkbenchPaneFollow = boolean | { row: number; key?: string; newerProgress?: boolean };
-
 /** An entry's half-open range in the most recent layout, with its stable identity across updates. */
 export interface WorkbenchPaneEntry {
 	readonly key: object;
@@ -194,7 +173,6 @@ export interface WorkbenchPaneEntry {
 	/** The first row is the call bar and the last row is a decorative box edge. */
 	readonly boxed: boolean;
 }
-
 export interface WorkbenchPaneSource extends Component {
 	readonly cycle?: object;
 	readonly meta?: string;
@@ -202,15 +180,12 @@ export interface WorkbenchPaneSource extends Component {
 	readonly hasContent?: () => boolean;
 	readonly renderRevision?: number;
 }
-
 /** 1-entry cache for gutter-fitted conversation body rows keyed by width, height, and frame revision. */
 export class ConversationRowsCache {
 	private cached?: { inner: number; width: number; height: number; revision: number; body: string[] };
-
 	invalidate(): void {
 		this.cached = undefined;
 	}
-
 	fit(lines: readonly string[], inner: number, width: number, height: number, revision: number): string[] {
 		const cached = this.cached;
 		if (
@@ -228,7 +203,6 @@ export class ConversationRowsCache {
 		return body;
 	}
 }
-
 /** Expanded: a drag handle and nothing else. Collapsed: the summary, or a bare rule when empty. */
 export function renderWorkbenchDivider(
 	columns: number,
@@ -258,7 +232,6 @@ export function renderWorkbenchDivider(
 	const labelTone = expanded && !mouseMode ? "dim" : "muted";
 	return truncateToWidth(paint(0, left) + theme.fg(labelTone, label) + paint(left + labelWidth, right), columns, "");
 }
-
 /** Computes a sound render revision for WorkbenchComponent, or undefined when any input is unversioned/animating. */
 export function readWorkbenchRenderRevision(
 	tracker: RenderRevision,
@@ -344,15 +317,12 @@ export function readWorkbenchRenderRevision(
 	}
 	return tracker.read(keys);
 }
-
 /** Cells between a pane's meta text and its first title chip. */
 const CHIP_GAP = 2;
-
 function titleChip(label: string, selected = false, interactive = true): string {
 	if (selected) return theme.bold(theme.fg("accent", ` ${label} `));
 	return theme.fg(interactive ? "accent" : "muted", ` ${label} `);
 }
-
 /** Admit whole actions in priority order. Paint and pointer targets share the same measured cells. */
 export function composePaneTitle<Action extends string>(
 	width: number,
@@ -396,7 +366,6 @@ export function composePaneTitle<Action extends string>(
 	}
 	return `${heading} `;
 }
-
 /** Two cells at a pane boundary. Each cell continues the background of its adjoining pane. */
 export function paneJoinRule(surfaceRight: boolean, surfaceLeft = true, header = false): string {
 	const paint = header ? paneHeaderRow : surfaceRow;
@@ -404,7 +373,6 @@ export function paneJoinRule(surfaceRight: boolean, surfaceLeft = true, header =
 	if (surfaceLeft && surfaceRight) return paint(`${rule} `, 2);
 	return (surfaceLeft ? paint(rule, 1) : rule) + (surfaceRight ? paint(" ", 1) : " ");
 }
-
 /** Join two rectangular panes, continuing the header band through both cells of their seam. */
 export function joinPaneRows(
 	left: string[],
@@ -418,7 +386,6 @@ export function joinPaneRows(
 	const secondary = rightHeader > 0 ? paneJoinRule(true, surfaceLeft, true) : body;
 	return left.map((line, row) => line + (row === 0 ? header : row === rightHeader ? secondary : body) + right[row]);
 }
-
 /** Dock rule with a junction for every visible vertical divider that reaches it. */
 export function dockSeparator(columns: number, sidebarRuleColumn: number | readonly number[] = -1): string {
 	if (columns <= 0) return "";
@@ -428,7 +395,6 @@ export function dockSeparator(columns: number, sidebarRuleColumn: number | reado
 	}
 	return theme.fg("borderMuted", cells.join(""));
 }
-
 interface PaneFrameCache {
 	title: string;
 	meta: string;
@@ -453,7 +419,6 @@ interface PaneFrameCache {
 	titleActions: readonly { action: WorkbenchPaneTitleAction; start: number; end: number }[];
 	rows: string[];
 }
-
 function samePaneActions(a: readonly WorkbenchPaneTitleButton[], b: readonly WorkbenchPaneTitleButton[]): boolean {
 	if (a.length !== b.length) return false;
 	for (let i = 0; i < a.length; i++) {
@@ -470,7 +435,6 @@ function samePaneActions(a: readonly WorkbenchPaneTitleButton[], b: readonly Wor
 	}
 	return true;
 }
-
 /** Small current-evidence viewport on a surface tone. It owns scroll position, not task/history state. */
 export class WorkbenchPane {
 	private offset = 0;
@@ -500,11 +464,9 @@ export class WorkbenchPane {
 	private stickyBar?: number;
 	private titleActions: { action: WorkbenchPaneTitleAction; start: number; end: number }[] = [];
 	private frameCache?: PaneFrameCache;
-
 	constructor(entries?: WorkbenchPaneSource["entries"]) {
 		this.entries = entries;
 	}
-
 	/**
 	 * Resume following. The followed row and key are forgotten so the next `{ row, key }` render sees
 	 * a change and re-centres on the current row instead of leaving the operator's scroll in place.
@@ -516,15 +478,12 @@ export class WorkbenchPane {
 		this.followedRow = undefined;
 		this.followedKey = undefined;
 	}
-
 	isPinned(): boolean {
 		return this.pinned;
 	}
-
 	hasNewerProgress(): boolean {
 		return this.newerProgress;
 	}
-
 	reset(): void {
 		this.offset = 0;
 		this.unpin();
@@ -534,12 +493,10 @@ export class WorkbenchPane {
 		this.invalidate();
 		this.hide();
 	}
-
 	/** Clear the cached frame so the next render rebuilds all rows. */
 	invalidate(): void {
 		this.frameCache = undefined;
 	}
-
 	hide(): void {
 		this.width = 0;
 		this.height = 0;
@@ -547,29 +504,23 @@ export class WorkbenchPane {
 		this.viewport = 0;
 		this.titleActions = [];
 	}
-
 	selectionBoundsAt(column: number, row: number): ViewportSelectionBounds | undefined {
 		if (this.rowAt(column, row) === undefined) return undefined;
 		return { pane: this, left: this.x, right: this.x + this.width, top: this.y, bottom: this.y + this.height - 1 };
 	}
-
 	containsTitle(column: number, row: number): boolean {
 		return this.height > 0 && row === this.y - 1 && column >= this.x - 1 && column < this.x + this.width + 1;
 	}
-
 	titleAction(column: number): WorkbenchPaneTitleAction | undefined {
 		return this.titleActions.find((button) => column >= button.start && column < button.end)?.action;
 	}
-
 	hasTitleActions(): boolean {
 		return this.titleActions.length > 0;
 	}
-
 	/** A pointer column relative to the content's left edge (the pane's gutter is not content). */
 	contentColumn(column: number): number {
 		return column - this.x;
 	}
-
 	/** Index into the whole content array under a pointer (pinned rows included), or undefined outside the content rectangle. */
 	rowAt(column: number, row: number): number | undefined {
 		if (column < this.x || column >= this.x + this.width || row < this.y || row >= this.y + this.height) {
@@ -577,12 +528,10 @@ export class WorkbenchPane {
 		}
 		return this.sourceRow(row - this.y);
 	}
-
 	private sourceRow(relative: number): number {
 		if (relative === 0 && this.stickyBar !== undefined) return this.stickyBar;
 		return relative < this.pinnedCount ? relative : this.offset + relative;
 	}
-
 	private sameVisibleLines(cached: readonly string[], lines: readonly string[]): boolean {
 		if (cached.length !== this.height) return false;
 		for (let row = 0; row < this.height; row++) {
@@ -590,7 +539,6 @@ export class WorkbenchPane {
 		}
 		return true;
 	}
-
 	/** Anchor the top row inside its receipt even when older previews grow, fold or expire. */
 	private readingOffset(entries: readonly WorkbenchPaneEntry[]): number {
 		const previous = this.previousEntries;
@@ -602,11 +550,9 @@ export class WorkbenchPane {
 		if (this.offset >= anchor.end) return current.end + (this.offset - anchor.end);
 		return Math.min(current.start + this.offset - anchor.start, current.end - 1);
 	}
-
 	scrollAt(column: number, row: number, delta: number): boolean {
 		return this.rowAt(column, row) === undefined ? false : this.scrollBy(delta);
 	}
-
 	/** Scroll without a pointer: the keyboard path for a terminal that keeps its mouse. */
 	scrollBy(delta: number): boolean {
 		if (this.viewport <= 0 || delta === 0) return false;
@@ -631,12 +577,10 @@ export class WorkbenchPane {
 		this.pinned = this.followByKey ? true : this.offset < end;
 		return true;
 	}
-
 	/** One page is the content rows the pane shows; the direction is the sign. */
 	pageBy(direction: number): boolean {
 		return this.scrollBy(Math.sign(direction) * Math.max(1, this.viewport - 1));
 	}
-
 	/**
 	 * One title row followed by `height - 1` content rows, all `width` cells wide with one-cell gutters.
 	 * The visible row range joins the meta when content overflows; only content rows accept wheel input.
@@ -708,7 +652,6 @@ export class WorkbenchPane {
 		if (!end || (this.boundary === "top" && this.offset > 0) || (this.boundary === "end" && this.offset < end))
 			this.boundary = undefined;
 		if (!this.pinned || (entries && this.offset === end)) this.newerProgress = false;
-
 		const surfaceBg = theme.getBgAnsi("workbenchSurface");
 		const headerBg = theme.hasBg("codeBlockBg") ? theme.getBgAnsi("codeBlockBg") : surfaceBg;
 		const fgSignature = `${theme.fg("text", "t")}${theme.fg("accent", "a")}${theme.fg("muted", "m")}${theme.bold("b")}`;
@@ -743,7 +686,6 @@ export class WorkbenchPane {
 			this.titleActions = cached.titleActions.map((button) => ({ ...button }));
 			return cached.rows;
 		}
-
 		const firstRow = this.pinnedCount + this.offset + (this.stickyBar === undefined ? 1 : 2);
 		const lastRow = this.pinnedCount + Math.min(this.count, this.offset + this.viewport);
 		const range =

@@ -509,7 +509,7 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 			const lower = trimmed.toLowerCase();
 			if (SUPPRESSION_VERBS.has(lower) && prevKnownEnd !== undefined) {
 				if (
-					(!requireClausePredicate || CLAUSE_PREDICATE_VERBS.has(lower)) &&
+					(!requireClausePredicate || prevKnownExact || CLAUSE_PREDICATE_VERBS.has(lower)) &&
 					(!provisionalExact || prevKnownExact || CLAUSE_PREDICATE_VERBS.has(lower))
 				) {
 					provisionalEnd = prevKnownEnd;
@@ -577,15 +577,19 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 							if (CLAUSE_PREDICATE_VERBS.has(nextLower)) {
 								const prefixMention = target.slice(start, end);
 								const lastTok = (prefixMention.split(/[^\S\r\n\u2028\u2029]+/).at(-1) ?? "")
-									.replace(/^(?:\.\/)+/, "")
+									.replace(/^(?:\.\.?\/)+/, "")
 									.replace(/\/+$/, "");
-								const knownPrefix =
-									normalizeRelativeMention(prefixMention, byNormalized) !== null ||
-									(lastTok.length > 0 && suffixOwners.has(lastTok));
-								const extPrefix = lastTok.length > 0 && HAS_FILE_EXTENSION.test(lastTok);
+								const knownPrefix = normalizeRelativeMention(prefixMention, byNormalized) !== null;
+								const requireClausePredicate =
+									lastTok.length > 0 && (HAS_FILE_EXTENSION.test(lastTok) || suffixOwners.has(lastTok));
 								const lookaheadEnd = knownPrefix
 									? undefined
-									: findExtEndBeforeSuppressionVerb(start, nextStart + nextRaw.length, 6 - count, extPrefix);
+									: findExtEndBeforeSuppressionVerb(
+											start,
+											nextStart + nextRaw.length,
+											6 - count,
+											requireClausePredicate,
+										);
 								if (lookaheadEnd !== undefined) end = lookaheadEnd;
 								break;
 							}

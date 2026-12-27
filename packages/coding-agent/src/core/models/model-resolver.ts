@@ -1,5 +1,4 @@
 /** Model resolution, scoping, and initial selection */
-
 import {
 	findCatalogAlias,
 	getModels,
@@ -20,7 +19,6 @@ import {
 } from "./catalog-reference.ts";
 import { selectLatestProviderModel } from "./latest-model-selector.ts";
 import { formatModelRef, modelIdentityKey } from "./model-identity.ts";
-
 /** The model registry members this module uses, declared by the module itself; the composition root passes the ModelRegistry. */
 export interface ModelResolverModelSource {
 	find(provider: string, modelId: string): Model<Api> | undefined;
@@ -29,7 +27,6 @@ export interface ModelResolverModelSource {
 	hasConfiguredAuth(model: Model<Api>): boolean;
 	isModelInProviderScope?(model: Model<Api>): boolean;
 }
-
 /** Provider priority when selecting an initial or fallback model across multiple authenticated providers. */
 const DEFAULT_PROVIDER_PRIORITY: readonly string[] = [
 	"amazon-bedrock",
@@ -72,9 +69,7 @@ const DEFAULT_PROVIDER_PRIORITY: readonly string[] = [
 	"xiaomi-token-plan-sgp",
 	"typesafe",
 ];
-
 const KNOWN_DEFAULT_PROVIDERS: ReadonlySet<string> = new Set([...DEFAULT_PROVIDER_PRIORITY, ...getProviders()]);
-
 /** Resolve the latest default (flagship/general) model for a built-in provider on the fly from `availableModels`. Works for both static catalog providers and runtime-discovered providers (such as `google-antigravity`). Returns `undefined` for custom/unknown providers so callers preserve the provider's declared first model instead of re-ranking user-defined models or cloning another model's capabilities onto custom ids. */
 export function resolveDefaultModelForProvider(
 	provider: string,
@@ -83,7 +78,6 @@ export function resolveDefaultModelForProvider(
 	if (!KNOWN_DEFAULT_PROVIDERS.has(provider)) return undefined;
 	return selectLatestProviderModel(provider, availableModels, { tier: "default" });
 }
-
 function buildDefaultModelPerProvider(): Record<KnownProvider, string> {
 	const defaults = {} as Record<KnownProvider, string>;
 	for (const provider of getProviders()) {
@@ -92,10 +86,8 @@ function buildDefaultModelPerProvider(): Record<KnownProvider, string> {
 	}
 	return defaults;
 }
-
 /** Dynamically derived default model IDs for each known catalog provider (never pinned to stale versions). */
 export const defaultModelPerProvider: Record<KnownProvider, string> = buildDefaultModelPerProvider();
-
 function pickDefaultAvailableModel(availableModels: readonly Model<Api>[]): Model<Api> | undefined {
 	if (availableModels.length === 0) return undefined;
 	for (const provider of KNOWN_DEFAULT_PROVIDERS) {
@@ -104,13 +96,11 @@ function pickDefaultAvailableModel(availableModels: readonly Model<Api>[]): Mode
 	}
 	return availableModels[0];
 }
-
 export interface ScopedModel {
 	model: Model<Api>;
 	/** Thinking level if explicitly specified in pattern (e.g., "model:high"), undefined otherwise */
 	thinkingLevel?: ThinkingLevel;
 }
-
 /** User-friendly aliases for CLI provider names. Keep canonical provider IDs authoritative. */
 export const cliProviderAliases: Record<string, string> = {
 	chatgpt: "openai-codex",
@@ -123,7 +113,6 @@ export const cliProviderAliases: Record<string, string> = {
 	grok: "xai",
 	supergrok: "xai",
 };
-
 function buildProviderLookup(availableModels: Model<Api>[]): Map<string, string> {
 	const providerMap = new Map<string, string>();
 	for (const model of availableModels) {
@@ -139,7 +128,6 @@ function buildProviderLookup(availableModels: Model<Api>[]): Map<string, string>
 	}
 	return providerMap;
 }
-
 /** A qualified reference takes precedence over a literal ID that itself contains a slash. */
 export function exactModelReferenceMatches(reference: string, models: readonly Model<Api>[]): Model<Api>[] {
 	const lower = reference.trim().toLowerCase();
@@ -170,13 +158,11 @@ export function exactModelReferenceMatches(reference: string, models: readonly M
 	}
 	return models.filter((model) => model.id.toLowerCase() === lower);
 }
-
 /** Strict selectors must reject ambiguous IDs even when only one provider is available. */
 export function findExactModelReferenceMatch(reference: string, models: readonly Model<Api>[]): Model<Api> | undefined {
 	const matches = exactModelReferenceMatches(reference, models);
 	return matches.length === 1 ? matches[0] : undefined;
 }
-
 /** True when `token` names a model: the id of one of `models`, or `<provider>/<anything>` with the provider of one of them. A provider-qualified token is always a model reference, so the resolver either finds it or reports the failure instead of the token turning into instruction text. A bare token must be an exact id: a fuzzy match would read an instruction word as a model. */
 export function isModelReference(token: string, models: readonly Model<Api>[]): boolean {
 	const lower = token.trim().toLowerCase();
@@ -189,14 +175,12 @@ export function isModelReference(token: string, models: readonly Model<Api>[]): 
 			(provider !== undefined && model.provider.toLowerCase() === provider && lower.length > slash + 1),
 	);
 }
-
 /** Try to match a pattern to a model from the available models list. Returns the matched model or undefined if no match found. */
 function tryMatchModel(modelPattern: string, availableModels: Model<Api>[], provider?: string): Model<Api> | undefined {
 	const exactMatch = findExactModelReferenceMatch(modelPattern, availableModels);
 	if (exactMatch) {
 		return exactMatch;
 	}
-
 	// A provider's published aliases apply only within that provider. Never use one to break a bare-ID tie.
 	if (provider) {
 		const alias = findCatalogAlias(availableModels, provider, modelPattern);
@@ -204,13 +188,11 @@ function tryMatchModel(modelPattern: string, availableModels: Model<Api>[], prov
 	}
 	// A removed Flash ID is not a request for its Fast or Ultrafast sibling.
 	if (provider === "command-code" || (!provider && isCommandCodeReference(modelPattern))) return undefined;
-
 	// No exact match - fall back to partial matching
 	const query = modelPattern.toLowerCase();
 	const matches = availableModels.filter(
 		(m) => m.id.toLowerCase().includes(query) || m.name?.toLowerCase().includes(query),
 	);
-
 	if (matches.length === 0) {
 		const trimmed = modelPattern.trim();
 		const slashIndex = trimmed.indexOf("/");
@@ -227,12 +209,10 @@ function tryMatchModel(modelPattern: string, availableModels: Model<Api>[], prov
 		}
 		return findRenamedFreeTierModel(availableModels, undefined, trimmed);
 	}
-
 	// A rolling alias leads dated snapshots. Within either group the highest ID wins.
 	const aliases = matches.filter((m) => !/-\d{8}$/.test(m.id));
 	return (aliases.length ? aliases : matches).sort((a, b) => b.id.localeCompare(a.id))[0];
 }
-
 export interface ParsedModelResult {
 	error?: string;
 	model: Model<Api> | undefined;
@@ -240,13 +220,10 @@ export interface ParsedModelResult {
 	thinkingLevel?: ThinkingLevel;
 	warning: string | undefined;
 }
-
 function buildFallbackModel(provider: string, modelId: string, availableModels: Model<Api>[]): Model<Api> | undefined {
 	const providerModels = availableModels.filter((m) => m.provider === provider);
 	if (providerModels.length === 0) return undefined;
-
 	const baseModel = resolveDefaultModelForProvider(provider, providerModels) ?? providerModels[0];
-
 	return {
 		...baseModel,
 		catalogAliases: undefined,
@@ -255,7 +232,6 @@ function buildFallbackModel(provider: string, modelId: string, availableModels: 
 		name: modelId,
 	};
 }
-
 /** A colon may belong to a model ID. Try the full name before splitting off a thinking level. */
 export function parseModelPattern(
 	pattern: string,
@@ -281,7 +257,6 @@ export function parseModelPattern(
 		warning: `Invalid thinking level "${suffix}" in pattern "${pattern}". Using default instead.`,
 	};
 }
-
 /** Per-pattern diagnostics keep withdrawn exact choices distinct from empty matches. */
 export interface ModelScopeDiagnostic {
 	type: "warning" | "error";
@@ -289,21 +264,17 @@ export interface ModelScopeDiagnostic {
 	message: string;
 	pattern: string;
 }
-
 export interface ResolveModelScopeResult extends ModelScope {
 	diagnostics: ModelScopeDiagnostic[];
 }
-
 export interface ModelScope {
 	scopedModels: ScopedModel[];
 	/** Exact IDs inherit effort when undefined. Null marks a raw pattern to retry after a registry refresh. */
 	selection: ReadonlyMap<string, ThinkingLevel | undefined | null>;
 }
-
 interface ModelAvailabilitySource {
 	getAvailable(options?: ModelCatalogOptions): Model<Api>[] | Promise<Model<Api>[]>;
 }
-
 export async function resolveModelScopeWithDiagnostics(
 	patterns: string[] | ModelScope["selection"],
 	modelSource: ModelAvailabilitySource,
@@ -329,7 +300,6 @@ export async function resolveModelScopeWithDiagnostics(
 		diagnostics.push({ type: "warning", code: "no-match", message: `No models match pattern "${pattern}"`, pattern });
 		selection.set(pattern, null);
 	};
-
 	for (const entry of patterns) {
 		// A resolved identity stays exact, even when a similarly named model appears while it is offline.
 		if (typeof entry !== "string" && entry[1] !== null) {
@@ -350,7 +320,6 @@ export async function resolveModelScopeWithDiagnostics(
 			const colonIdx = pattern.lastIndexOf(":");
 			let globPattern = pattern;
 			let thinkingLevel: ThinkingLevel | undefined;
-
 			if (colonIdx !== -1) {
 				const suffix = pattern.substring(colonIdx + 1);
 				if (isValidThinkingLevel(suffix)) {
@@ -358,13 +327,11 @@ export async function resolveModelScopeWithDiagnostics(
 					globPattern = pattern.substring(0, colonIdx);
 				}
 			}
-
 			const exactMatch = findExactModelReferenceMatch(globPattern, automatic);
 			if (exactMatch) {
 				include(exactMatch, thinkingLevel);
 				continue;
 			}
-
 			// A glob matching an already included model is still a match.
 			const glob = new Minimatch(globPattern, { nocase: true });
 			const commandCode = isCommandCodeReference(globPattern);
@@ -378,12 +345,10 @@ export async function resolveModelScopeWithDiagnostics(
 			if (!matched) unmatched(pattern);
 			continue;
 		}
-
 		const { model, thinkingLevel, warning, error } = parseModelPattern(
 			pattern,
 			isCommandCodeReference(pattern) ? availableModels : automatic,
 		);
-
 		if (error) {
 			diagnostics.push({ type: "error", code: "retired", message: error, pattern });
 			selection.set(pattern, null);
@@ -392,14 +357,11 @@ export async function resolveModelScopeWithDiagnostics(
 		if (warning) {
 			diagnostics.push({ type: "warning", code: "invalid-thinking-level", message: warning, pattern });
 		}
-
 		if (model) include(model, thinkingLevel);
 		else unmatched(pattern);
 	}
-
 	return { scopedModels, diagnostics, selection };
 }
-
 export interface ResolveCliModelResult {
 	retired?: true;
 	model: Model<Api> | undefined;
@@ -408,7 +370,6 @@ export interface ResolveCliModelResult {
 	/** Error message suitable for CLI display. When set, model will be undefined. */
 	error: string | undefined;
 }
-
 /** Resolve a configured pattern once. A known but unavailable model may still guide lane recovery. */
 export function resolveConfiguredModel(
 	pattern: string,
@@ -421,16 +382,13 @@ export function resolveConfiguredModel(
 	if (!model) return { cause: "unresolved" };
 	return modelRegistry.hasConfiguredAuth(model) ? { model } : { cause: "unauthed", candidate: model };
 }
-
 function formatAmbiguousModelReferenceError(modelReference: string, matches: Model<Api>[]): string {
 	const candidates = matches.map(formatModelRef).sort();
 	return `Model "${modelReference}" is ambiguous. Use one of: ${candidates.join(", ")}.`;
 }
-
 function unresolvedCliModel(error?: string): ResolveCliModelResult {
 	return { model: undefined, warning: undefined, error };
 }
-
 /** Resolve --provider and/or --model using scope matching. The caller applies any parsed thinking level. */
 export function resolveCliModel(options: {
 	cliProvider?: string;
@@ -439,11 +397,9 @@ export function resolveCliModel(options: {
 }): ResolveCliModelResult {
 	const { cliProvider, modelRegistry } = options;
 	const cliModel = options.cliModel?.trim() ?? "";
-
 	if (!cliModel && (!cliProvider || (options.cliModel !== undefined && options.cliModel.length > 0))) {
 		return unresolvedCliModel();
 	}
-
 	// Important: use *all* models here, not just models with pre-configured auth.
 	// This allows "--api-key" to be used for first-time setup.
 	const includeHidden = cliProvider
@@ -455,10 +411,8 @@ export function resolveCliModel(options: {
 	if (availableModels.length === 0) {
 		return unresolvedCliModel("No models available. Check your installation or add models to models.json.");
 	}
-
 	// Build canonical provider lookup (case-insensitive), including friendly aliases.
 	const providerMap = buildProviderLookup(availableModels);
-
 	const slash = cliModel.indexOf("/");
 	const prefix = slash > 0 ? cliModel.slice(0, slash).toLowerCase() : undefined;
 	const provider = providerMap.get(cliProvider?.toLowerCase() ?? prefix ?? "");
@@ -467,17 +421,14 @@ export function resolveCliModel(options: {
 			`Unknown provider "${cliProvider}". Use --list-models to see available providers/models.`,
 		);
 	}
-
 	// A known provider prefix takes priority over a literal ID containing slashes.
 	const inferredProvider = !cliProvider && !!provider;
 	const qualified =
 		inferredProvider || (prefix && (prefix === provider?.toLowerCase() || prefix === cliProvider?.toLowerCase()));
 	const pattern = qualified ? cliModel.slice(slash + 1) : cliModel;
-
 	// A removed OpenAI id must not be reconstructed by the custom-model fallback below or matched to another provider.
 	const retired = retiredDaybreakModelError(provider, pattern.split(":", 1)[0]);
 	if (retired) return { model: undefined, warning: undefined, error: retired, retired: true };
-
 	// If no provider was inferred from the slash, try exact matches without provider inference.
 	// This handles models whose IDs naturally contain slashes (e.g. OpenRouter-style IDs).
 	if (!provider) {
@@ -496,7 +447,6 @@ export function resolveCliModel(options: {
 			return unresolvedCliModel(formatAmbiguousModelReferenceError(cliModel, matches));
 		}
 	}
-
 	const candidates = provider ? availableModels.filter((m) => m.provider === provider) : availableModels;
 	if (!cliModel && provider)
 		return {
@@ -510,7 +460,6 @@ export function resolveCliModel(options: {
 	});
 	const { model, thinkingLevel, warning } = parsed;
 	if (parsed.error) return { model: undefined, warning: undefined, error: parsed.error, retired: true };
-
 	if (model) {
 		const alias =
 			provider &&
@@ -520,7 +469,6 @@ export function resolveCliModel(options: {
 		const detail = alias ? `Model alias "${alias}" resolves to "${formatModelRef(model)}".` : warning;
 		return { model, thinkingLevel, warning: detail, error: undefined };
 	}
-
 	// If we inferred a provider from the slash but found no match within that provider,
 	// fall back to matching the full input as a raw model id across all models.
 	// This handles OpenRouter-style IDs like "openai/gpt-4o:extended" where "openai"
@@ -539,7 +487,6 @@ export function resolveCliModel(options: {
 		});
 		if (fallback.model) return { ...fallback, error: undefined };
 	}
-
 	// Never invent prices and capabilities for an unlisted Command Code or Antigravity ID.
 	if (provider && provider !== "google-antigravity" && provider !== "command-code") {
 		const fallbackModel = buildFallbackModel(provider, pattern, availableModels);
@@ -548,11 +495,9 @@ export function resolveCliModel(options: {
 			return { model: fallbackModel, thinkingLevel: undefined, warning: fallbackWarning, error: undefined };
 		}
 	}
-
 	const display = provider ? `${provider}/${pattern}` : cliModel;
 	return unresolvedCliModel(`Model "${display}" not found. Use --list-models to see available models.`);
 }
-
 /** Saved defaults and session history must agree about unavailable explicit routes. */
 export function resolveSavedModel(
 	provider: string | undefined,
@@ -570,7 +515,6 @@ export function resolveSavedModel(
 			: withdrawnModelError(provider, id);
 	return { model: undefined, error };
 }
-
 /** A launch scope admits only its own models. Session restoration and profile pins precede the unscoped fallback. */
 export function findInitialModel(
 	settings: Pick<SettingsManager, "getDefaultProvider" | "getDefaultModel">,
@@ -586,7 +530,6 @@ export function findInitialModel(
 	if (scope?.length) return (saved && scope.find((item) => modelsAreEqual(item.model, saved))) ?? scope[0];
 	return { model: saved ?? pickDefaultAvailableModel(modelRegistry.getAvailable()) };
 }
-
 /** The model a freshly launched child `pi` process resolves for itself, evaluated by its parent before launch. An explicit `--provider`/`--model` selection wins; otherwise the child uses the same enabled-model scope, saved default and first-available fallback its own startup uses. `undefined` means the child would resolve no model. Resource-profile model pins are not visible here; the child re-checks its own resolved model authoritatively at startup. */
 export async function resolveLaunchedChildModel(options: {
 	cliProvider?: string;
@@ -604,7 +547,6 @@ export async function resolveLaunchedChildModel(options: {
 	if (scope?.diagnostics.some((item) => item.type === "error")) return undefined;
 	return findInitialModel(settings, modelRegistry, scope?.scopedModels).model;
 }
-
 export interface ResolvedProfileModelSettings {
 	retired?: true;
 	model?: Model<Api>;
@@ -612,7 +554,6 @@ export interface ResolvedProfileModelSettings {
 	warning?: string;
 	error?: string;
 }
-
 export function resolveProfileModelSettings(
 	settings: Pick<SettingsManager, "resolveActiveResourceProfiles">,
 	modelRegistry: ModelResolverModelSource,
@@ -622,13 +563,11 @@ export function resolveProfileModelSettings(
 	const result: ResolvedProfileModelSettings = { model: initial?.model, thinkingLevel: initial?.thinkingLevel };
 	let modelString: string | undefined;
 	let thinking: ThinkingLevel | undefined;
-
 	for (const profile of settings.resolveActiveResourceProfiles(cwd)) {
 		if (!modelString) modelString = profile?.model;
 		if (!thinking) thinking = profile?.thinking;
 		if (modelString && thinking) break;
 	}
-
 	if (modelString) {
 		const resolved = resolveCliModel({ cliModel: modelString, modelRegistry });
 		result.error = resolved.error;

@@ -16,18 +16,16 @@ function sanitizeReceiptForReview<T extends { readonly endpoint?: string; readon
 	receipt: SideEffectReceipt<T> | undefined,
 ): SideEffectReceipt<T> | undefined {
 	if (!receipt) return receipt;
-	const detail =
-		receipt.detail?.endpoint !== undefined || receipt.detail?.registry !== undefined
-			? {
-					...receipt.detail,
-					...(receipt.detail.endpoint !== undefined
-						? { endpoint: formatDeliveryReceiptEndpoint(receipt.detail.endpoint) }
-						: {}),
-					...(receipt.detail.registry !== undefined
-						? { registry: formatDeliveryReceiptRegistry(receipt.detail.registry) }
-						: {}),
-				}
-			: receipt.detail;
+	let detail = receipt.detail;
+	if (detail && (detail.endpoint !== undefined || detail.registry !== undefined)) {
+		const { registry, ...rest } = detail;
+		const cleanReg = registry !== undefined ? formatDeliveryReceiptRegistry(registry) : undefined;
+		detail = {
+			...rest,
+			...(rest.endpoint !== undefined ? { endpoint: formatDeliveryReceiptEndpoint(rest.endpoint) } : {}),
+			...(cleanReg ? { registry: cleanReg } : {}),
+		} as T;
+	}
 	if (receipt.state === "failed") {
 		return {
 			...receipt,

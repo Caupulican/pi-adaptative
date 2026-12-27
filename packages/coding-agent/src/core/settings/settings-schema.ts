@@ -769,6 +769,7 @@ export interface SettingsReloadSnapshot {
 	inlineResourceProfileDefinitions: Record<string, ProfileDefinitionInput>;
 	inlineResourceProfileDefinitionsVersion?: number;
 	discoveredResourceProfileDefinitions: Record<string, ResourceProfileSettings>;
+	projectDiscoveredResourceProfileDefinitions?: Record<string, ResourceProfileSettings>;
 	effectiveSettings: Settings;
 	orchestratorSelection?: OrchestratorSelection;
 	projectTrusted: boolean;
