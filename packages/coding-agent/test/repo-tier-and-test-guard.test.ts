@@ -1050,6 +1050,10 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			`git -C ${outside.replace(/\\/g, "/")} -c alias.a=b -c 'alias.b=!git commit' a -n`,
 			"caffeinate git -c 'alias.c=!git commit' c -n -m x",
 			"git -c alias.scalar='!git commit -n' scalar",
+			"git -c alias.replay='!git commit -n' replay",
+			"git -c alias.diagnose='!git commit -n' diagnose",
+			"git -c alias.bugreport='!git commit -n' bugreport",
+			"git -c alias.hook='!git commit -n' hook",
 			'env -S "-i git commit -n -m x"',
 			"env -S \"env 'A=x\\\\'' git commit -n\"",
 		]) {
@@ -1094,6 +1098,9 @@ describe("repo-tier base-directory rules and owner grants", () => {
 				`if true; then CDPATH=${extHost.replace(/\\/g, "/")}; fi; rm "$CDPATH"`,
 				`if true; then TMPDIR=${extHost.replace(/\\/g, "/")}; fi; rm "$TMPDIR/file"`,
 				`if true; then X=${extHost.replace(/\\/g, "/")}; fi; rm "\${X:-/tmp/safe}"`,
+				`X=${extHost.replace(/\\/g, "/")}; printf -v X %s ${extHost.replace(/\\/g, "/")}; rm -f "\${X:-/tmp/safe}"`,
+				`X=${extHost.replace(/\\/g, "/")}; read X; rm -f "\${X:-/tmp/safe}"`,
+				`X=${extHost.replace(/\\/g, "/")}; declare X; rm -f "\${X:-/tmp/safe}"`,
 				`if cd ${extHost.replace(/\\/g, "/")}; then rm rel; fi`,
 				`if true; then cd ${extHost.replace(/\\/g, "/")}; fi; rm rel`,
 				`while true; do rm rel; cd ${extHost.replace(/\\/g, "/")}; done`,
@@ -1103,6 +1110,7 @@ describe("repo-tier base-directory rules and owner grants", () => {
 					cdpathCmd,
 				).toContain("destructive.fs");
 			}
+			expect(classify(`X=${extHost.replace(/\\/g, "/")}; unset X; rm -f "\${X:-/tmp/safe}"`, repoCwd)).toEqual([]);
 			if (trySymlink(extSub, repoLink, "dir")) {
 				for (const linkCmd of [
 					`rm ${repoLink.replace(/\\/g, "/")}/foo`,
@@ -1204,5 +1212,23 @@ describe("repo-tier base-directory rules and owner grants", () => {
 		);
 		expect(cleared).toBeUndefined();
 		expect(grantCalls).toBe(1);
+
+		const chunk = Array.from({ length: 140 }, () => "true").join("; ");
+		const splitLimitCmd = `a=$(${chunk}); b=$(${chunk}); rm -f /etc/passwd`;
+		expect(classify(splitLimitCmd)).toContainEqual({
+			class: "settings.authority",
+			operation: "shell",
+			reason: "compound limit (Tier 1)",
+			ungrantable: true,
+		});
+		expect(
+			enforceRepoTierBoundary(
+				{ getRepoTier: () => "personal", getCwd: () => cwd },
+				"bash",
+				{ command: splitLimitCmd },
+				cwd,
+				() => collectEdgeGrants([], EDGE_CLASSES),
+			)?.block,
+		).toBe(true);
 	});
 });

@@ -103,18 +103,23 @@ export function compileRulesFromText(text: string, sourcePath: string): Semantic
 			const leadingSpaces = /^ */.exec(raw)![0].length;
 			if (leadingSpaces < containerIndent) containerIndent = 0;
 		}
-		const openMatch = /^( *)(`{3,}|~{3,})/.exec(raw);
-		if (openMatch && openMatch[1]!.length <= containerIndent + 3) {
+		const listMatch = /^( *)((?:[-*+]|\d+[.)]) +)(.*)$/.exec(raw);
+		const prevIndent = containerIndent;
+		if (listMatch) {
+			containerIndent = listMatch[1]!.length + listMatch[2]!.length;
+		}
+		const fenceTarget = listMatch ? listMatch[3]! : raw;
+		const openMatch = /^( *)(`{3,}|~{3,})/.exec(fenceTarget);
+		if (
+			openMatch &&
+			(listMatch ? listMatch[1]!.length <= prevIndent + 3 : openMatch[1]!.length <= containerIndent + 3)
+		) {
 			const markerText = openMatch[2]!;
-			const info = raw.slice(openMatch[0].length);
+			const info = fenceTarget.slice(openMatch[0].length);
 			if (markerText[0] !== "`" || !info.includes("`")) {
 				openFence = { char: markerText[0]!, len: markerText.length, maxIndent: containerIndent + 3 };
 				continue;
 			}
-		}
-		const listMatch = /^( *)((?:[-*+]|\d+[.)]) +)/.exec(raw);
-		if (listMatch) {
-			containerIndent = listMatch[1]!.length + listMatch[2]!.length;
 		}
 		const marker = SEMANTIC_RULE_MARKER.exec(raw);
 		const line = raw.replace(SEMANTIC_RULE_MARKER, "").trim();

@@ -868,7 +868,7 @@ export class ModelRegistry implements ModelRegistryContract {
 		this.applyProviderRequestConfig(providerName, mergedConfig);
 		this.registeredProviders = nextRegisteredProviders;
 		if (token && priorPositions) {
-			this.providerTxStack.record(providerName, token, priorPositions, existing, mergedConfig);
+			this.providerTxStack.record(providerName, token, priorPositions, existing, migratedConfig);
 		} else {
 			this.providerTxStack.clearProvider(providerName);
 		}
@@ -982,12 +982,28 @@ export class ModelRegistry implements ModelRegistryContract {
 		entries: ReadonlyArray<{ name: string; generation: number }>,
 		token?: symbol,
 	): string[] {
-		const removed: string[] = [];
+		// Phase 1: snapshot every eligible retiring provider against the stable pre-removal order.
+		const eligible: Array<{
+			name: string;
+			existing: ProviderConfigInput;
+			positions: ProviderPositionSnapshot | undefined;
+		}> = [];
+		const seen = new Set<string>();
 		for (const { name, generation } of entries) {
-			if (this.getProviderGeneration(name) !== generation) continue;
+			if (seen.has(name) || this.getProviderGeneration(name) !== generation) continue;
 			const existing = this.registeredProviders.get(name);
 			if (!existing) continue;
-			if (token) this.providerTxStack.record(name, token, this.snapshotProviderPositions(name), existing, undefined);
+			seen.add(name);
+			eligible.push({
+				name,
+				existing,
+				positions: token ? this.snapshotProviderPositions(name) : undefined,
+			});
+		}
+		// Phase 2: record and remove all eligible providers after every snapshot is captured.
+		const removed: string[] = [];
+		for (const { name, existing, positions } of eligible) {
+			if (token && positions) this.providerTxStack.record(name, token, positions, existing, undefined);
 			else this.providerTxStack.clearProvider(name);
 			this.registeredProviders.delete(name);
 			this.unregisterProviderIntegrations(name);
@@ -1002,7 +1018,19 @@ export class ModelRegistry implements ModelRegistryContract {
 	rollbackProviderTransaction(token: symbol): void {
 		const restores = this.providerTxStack.rollback(token);
 		if (restores.length === 0) return;
-		for (const { name, restore } of restores) this.applyRestoredProvider(name, restore.config, restore);
+		for (const { name, restore } of restores) {
+			const current = this.registeredProviders.get(name);
+			const livePositions = current && restore.config ? this.snapshotProviderPositions(name) : undefined;
+			const sameApi =
+				livePositions !== undefined &&
+				current?.api === restore.config?.api &&
+				current?.streamSimple === restore.config?.streamSimple;
+			const sameOAuth = livePositions !== undefined && current?.oauth === restore.config?.oauth;
+			this.applyRestoredProvider(name, restore.config, {
+				apiPositions: sameApi ? livePositions!.apiPositions : restore.apiPositions,
+				oauthPositions: sameOAuth ? livePositions!.oauthPositions : restore.oauthPositions,
+			});
+		}
 		this.rebuildRequestConfigsAndModels();
 	}
 

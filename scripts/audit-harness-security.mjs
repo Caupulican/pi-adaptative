@@ -475,22 +475,41 @@ function checkFileDependency(spec, cwdReal) {
 		: { flagged: true, reason: "uses a file: dependency resolving outside the repository root" };
 }
 
-function readShellToken(command, start, { allowLeadingNewline = false } = {}) {
+function skipLineContinuation(command, i, limit) {
+	if (command[i] !== "\\" || i + 1 >= limit) return i;
+	if (command[i + 1] === "\n") return i + 2;
+	if (command[i + 1] === "\r" && i + 2 < limit && command[i + 2] === "\n") return i + 3;
+	return i;
+}
+
+function skipHorizontalSpace(command, start, limit, allowNewlines = false) {
 	let i = start;
-	while (
-		i < command.length &&
-		(command[i] === " " || command[i] === "\t" || (allowLeadingNewline && (command[i] === "\n" || command[i] === "\r")))
-	) {
-		i++;
+	while (i < limit) {
+		const next = skipLineContinuation(command, i, limit);
+		if (next !== i) {
+			i = next;
+			continue;
+		}
+		const ch = command[i];
+		if (ch === " " || ch === "\t" || (allowNewlines && (ch === "\n" || ch === "\r"))) {
+			i++;
+			continue;
+		}
+		break;
 	}
-	if (i >= command.length || /[;|\n\r)#]/.test(command[i]) || (command[i] === "&" && command[i + 1] !== ">")) {
+	return i;
+}
+
+function readShellToken(command, start, { allowLeadingNewline = false, limit = command.length } = {}) {
+	let i = skipHorizontalSpace(command, start, limit, allowLeadingNewline);
+	if (i >= limit || /[;|\n\r)#]/.test(command[i]) || (command[i] === "&" && command[i + 1] !== ">")) {
 		return null;
 	}
 	let raw = "";
 	let unquoted = "";
 	let quote = null;
 	let isRedir = false;
-	while (i < command.length) {
+	while (i < limit) {
 		const ch = command[i];
 		if (quote === "'") {
 			if (ch === "'") quote = null;
@@ -499,7 +518,7 @@ function readShellToken(command, start, { allowLeadingNewline = false } = {}) {
 			i++;
 			continue;
 		}
-		if (ch === "\\" && i + 1 < command.length) {
+		if (ch === "\\" && i + 1 < limit) {
 			raw += ch + command[i + 1];
 			unquoted += command[i + 1];
 			i += 2;
@@ -523,7 +542,7 @@ function readShellToken(command, start, { allowLeadingNewline = false } = {}) {
 			if (raw === "" || raw === "&" || /^\d+$/.test(raw)) isRedir = true;
 			else if (!isRedir) break;
 		} else if (
-			/[\s;|\n)]/.test(ch) ||
+			/[ \t\r\n;|)]/.test(ch) ||
 			(ch === "&" && prev !== ">" && prev !== "<" && !(raw === "" && command[i + 1] === ">"))
 		) {
 			break;
@@ -600,22 +619,21 @@ function splitAttachedRedir(raw) {
 	return m ? { op: m[1], target: m[2] } : null;
 }
 
-function skipCommentAndNewline(command, start) {
+function skipCommentAndNewline(command, start, limit = command.length) {
 	let i = start;
-	while (i < command.length) {
-		while (i < command.length && /[ \t\r\n]/.test(command[i])) i++;
-		if (command[i] !== "#") break;
+	while (i < limit) {
+		i = skipHorizontalSpace(command, i, limit, true);
+		if (i >= limit || command[i] !== "#") break;
 		const nl = command.indexOf("\n", i + 1);
-		i = nl === -1 ? command.length : nl + 1;
+		i = nl === -1 || nl >= limit ? limit : nl + 1;
 	}
 	return i;
 }
 
-function readReceiverToken(command, start) {
-	let i = start;
-	while (i < command.length && (command[i] === " " || command[i] === "\t")) i++;
+function readReceiverToken(command, start, limit = command.length) {
+	let i = skipHorizontalSpace(command, start, limit, false);
 	if (
-		i >= command.length ||
+		i >= limit ||
 		/[;|\n\r)#<>]/.test(command[i]) ||
 		(command[i] === "&" && command[i + 1] !== ">")
 	) {
@@ -625,9 +643,9 @@ function readReceiverToken(command, start) {
 	if (first === '"' || first === "'") {
 		let unquoted = "";
 		let j = i + 1;
-		while (j < command.length) {
+		while (j < limit) {
 			const ch = command[j];
-			if (first === '"' && ch === "\\" && j + 1 < command.length) {
+			if (first === '"' && ch === "\\" && j + 1 < limit) {
 				unquoted += command[j + 1];
 				j += 2;
 				continue;
@@ -640,16 +658,16 @@ function readReceiverToken(command, start) {
 		return null;
 	}
 	let j = i;
-	while (j < command.length && !/[\s;|&)<>"']/.test(command[j])) j++;
+	while (j < limit && !/[ \t\r\n;|&)<>"']/.test(command[j])) j++;
 	return j === i ? null : { unquoted: command.slice(i, j), end: j };
 }
 
-function skipLeadingRedir(command, pos) {
-	const tok = readShellToken(command, pos);
-	if (!tok) return null;
+function skipLeadingRedir(command, pos, limit = command.length) {
+	const tok = readShellToken(command, pos, { limit });
+	if (!tok || tok.end <= pos) return null;
 	if (STANDALONE_REDIR_RE.test(tok.raw)) {
-		const target = readShellToken(command, tok.end);
-		return target ? target.end : tok.end;
+		const target = readShellToken(command, tok.end, { limit });
+		return target && target.end > tok.end ? target.end : tok.end;
 	}
 	if (ATTACHED_REDIR_RE.test(tok.raw)) return tok.end;
 	return null;
@@ -702,69 +720,119 @@ function applyWrapperStateStep(state, tok, readNext) {
 	return step.action;
 }
 
-function matchShellReceiverAt(command, start) {
-	const state = { pos: skipCommentAndNewline(command, start), activeWrapper: null, wrapperOptionsDone: false };
+function matchShellReceiverAt(command, start, limit = command.length) {
+	const state = { pos: skipCommentAndNewline(command, start, limit), activeWrapper: null, wrapperOptionsDone: false };
 	for (let steps = 0; steps < 32; steps++) {
-		const redirEnd = skipLeadingRedir(command, state.pos);
+		const redirEnd = skipLeadingRedir(command, state.pos, limit);
 		if (redirEnd !== null) {
 			state.pos = redirEnd;
 			continue;
 		}
-		const tok = readReceiverToken(command, state.pos);
-		if (!tok) return -1;
+		const tok = readReceiverToken(command, state.pos, limit);
+		if (!tok || tok.end <= state.pos) return -1;
 		state.pos = tok.end;
-		const action = applyWrapperStateStep(state, tok, () => readReceiverToken(command, state.pos));
+		const action = applyWrapperStateStep(state, tok, () => readReceiverToken(command, state.pos, limit));
 		if (action === "shell") return tok.end;
 		if (action === "reject") return -1;
 	}
 	return -1;
 }
 
+function scanPipeProducer(command, segStart, pipeIdx, isPipeStderr, limit, matches) {
+	const seg = command.slice(segStart, pipeIdx);
+	const curlMatch = PRODUCER_CURL_RE.exec(seg);
+	let label = null;
+	let matchIndex = -1;
+	if (curlMatch) {
+		label = "pipe-to-shell";
+		matchIndex = curlMatch.index;
+	} else {
+		const b64Match = PRODUCER_BASE64_RE.exec(seg);
+		if (b64Match && BASE64_DECODE_FLAG_RE.test(seg.slice(b64Match.index + b64Match[0].length))) {
+			label = "encoded-exec";
+			matchIndex = b64Match.index;
+		}
+	}
+	if (!label) return;
+	const receiverEnd = matchShellReceiverAt(command, pipeIdx + (isPipeStderr ? 2 : 1), limit);
+	if (receiverEnd !== -1) {
+		matches.push({ label, start: segStart + matchIndex, end: receiverEnd });
+	}
+}
+
 function findSuspiciousScriptMatches(command) {
 	const matches = [];
-	let segStart = 0;
-	for (let i = 0; i <= command.length; i++) {
-		const ch = i < command.length ? command[i] : ";";
-		const isPipe = ch === "|" && command[i + 1] !== "|";
-		const isPipeStderr = isPipe && command[i + 1] === "&";
-		const isLogicalOr = ch === "|" && command[i + 1] === "|";
-		const isLogicalAnd = ch === "&" && command[i + 1] === "&";
-		const isBackground =
-			ch === "&" &&
-			command[i + 1] !== "&" &&
-			command[i + 1] !== ">" &&
-			command[i - 1] !== ">" &&
-			command[i - 1] !== "<";
-		const isSep =
-			i === command.length ||
-			ch === ";" ||
-			ch === "\n" ||
-			ch === "\r" ||
-			isPipe ||
-			isLogicalOr ||
-			isLogicalAnd ||
-			isBackground;
-		if (!isSep) continue;
-
-		if (isPipe) {
-			const seg = command.slice(segStart, i);
-			const receiverEnd = matchShellReceiverAt(command, i + (isPipeStderr ? 2 : 1));
-			if (receiverEnd !== -1) {
-				const curlMatch = PRODUCER_CURL_RE.exec(seg);
-				if (curlMatch) {
-					matches.push({ label: "pipe-to-shell", start: segStart + curlMatch.index, end: receiverEnd });
-				} else {
-					const b64Match = PRODUCER_BASE64_RE.exec(seg);
-					if (b64Match && BASE64_DECODE_FLAG_RE.test(seg.slice(b64Match.index + b64Match[0].length))) {
-						matches.push({ label: "encoded-exec", start: segStart + b64Match.index, end: receiverEnd });
-					}
-				}
+	const scanRange = (start, end, depth, insideDouble) => {
+		let segStart = start;
+		let quote = null;
+		let quoteStart = -1;
+		for (let i = start; i <= end; i++) {
+			if (i === end) {
+				if (quote !== null) scanRange(quoteStart + 1, end, depth + 1, false);
+				break;
 			}
-		}
+			const ch = command[i];
+			const isEscapedQuote = insideDouble && ch === "\\" && i + 1 < end && command[i + 1] === '"';
+			if (quote === "'") {
+				if (ch === "'") {
+					if (depth < 2) scanRange(quoteStart + 1, i, depth + 1, false);
+					quote = null;
+				}
+				continue;
+			}
+			if (isEscapedQuote && depth < 2) {
+				if (quote === '"') {
+					scanRange(quoteStart + 2, i, depth + 1, false);
+					quote = null;
+				} else {
+					quote = '"';
+					quoteStart = i;
+				}
+				i++;
+				continue;
+			}
+			if (ch === "\\" && i + 1 < end) {
+				i = Math.max(i + 1, skipLineContinuation(command, i, end) - 1);
+				continue;
+			}
+			if (quote === '"') {
+				if (!insideDouble && ch === '"') {
+					if (depth < 2) scanRange(quoteStart + 1, i, depth + 1, true);
+					quote = null;
+				}
+				continue;
+			}
+			if (ch === "#" && (i === start || /[ \t\r\n;|&()]/.test(command[i - 1]))) {
+				const nl = command.indexOf("\n", i + 1);
+				const stop = nl === -1 || nl > end ? end : nl;
+				i = stop;
+				segStart = stop + 1;
+				continue;
+			}
+			if (depth < 2 && (ch === "'" || (!insideDouble && ch === '"'))) {
+				quote = ch;
+				quoteStart = i;
+				continue;
+			}
+			const nextCh = i + 1 < end ? command[i + 1] : "";
+			const isPipe = ch === "|" && nextCh !== "|";
+			const isPipeStderr = isPipe && nextCh === "&";
+			const isLogicalOr = ch === "|" && nextCh === "|";
+			const isLogicalAnd = ch === "&" && nextCh === "&";
+			const isBackground =
+				ch === "&" && nextCh !== "&" && nextCh !== ">" && command[i - 1] !== ">" && command[i - 1] !== "<";
+			const isSep =
+				ch === ";" || ch === "\n" || ch === "\r" || isPipe || isLogicalOr || isLogicalAnd || isBackground;
+			if (!isSep) continue;
 
-		if (isPipeStderr || isLogicalOr || isLogicalAnd) i++;
-		segStart = i + 1;
-	}
+			if (isPipe) {
+				scanPipeProducer(command, segStart, i, isPipeStderr, end, matches);
+			}
+			if (isPipeStderr || isLogicalOr || isLogicalAnd) i++;
+			segStart = i + 1;
+		}
+	};
+	scanRange(0, command.length, 0, false);
 
 	EVAL_FETCH_RE.lastIndex = 0;
 	for (let m = EVAL_FETCH_RE.exec(command); m !== null; m = EVAL_FETCH_RE.exec(command)) {
@@ -785,11 +853,11 @@ function isPipedToShellAt(command, pipeIdx, isPipeStderr, unquotedSeg) {
 	const recvFds = new Map([["0", "pipe"]]);
 	for (let steps = 0; matchedShell || steps < 32; steps++) {
 		const tok = readShellToken(command, state.pos);
-		if (!tok) break;
+		if (!tok || tok.end <= state.pos) break;
 		state.pos = tok.end;
 		if (STANDALONE_REDIR_RE.test(tok.raw)) {
 			const target = readShellToken(command, state.pos);
-			if (!target) {
+			if (!target || target.end <= state.pos) {
 				if (matchedShell) recvFds.set("0", "unknown");
 				else return false;
 				break;

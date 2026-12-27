@@ -43,7 +43,6 @@ import {
 import type { AgentMessage, AgentToolCall, AgentToolResult } from "./types.ts";
 import { sanitizeBinaryOutput } from "./utils/shell-output.ts";
 import { isExternalEvidenceMessage } from "./worker-control-stamp.ts";
-
 /** Stable kind identity for the durable, append-on-change ledger record (see transient-records.ts).
  * Never changes across the life of a conversation - it is the join key `reconcileTransientRecords`
  * uses to find the last recorded instance in durable history. */
@@ -92,9 +91,7 @@ const REPAIRABLE_REJECTION_CODES = new Set(["invalid_arguments", "malformed_call
 const LEGACY_GENERIC_EXECUTION_CORRECTION =
 	"Change the arguments or approach before retrying; do not resend the unchanged operation.";
 const BLOCKED_REPLAY_CORRECTION = `Not executed: its last result is already above. Do corrective work or use a different operation. ${TOOL_FAILURE_READMISSION_RULE}`;
-
 export type ToolFailureState = "failed" | "rejected";
-
 export interface ToolFailureMemoryRecord {
 	version: typeof TOOL_FAILURE_MEMORY_VERSION;
 	failureKey: string;
@@ -123,27 +120,23 @@ export interface ToolFailureMemoryRecord {
 	correction: string;
 	attemptMemory?: "discard";
 }
-
 export interface ToolFailureOutputIdentity {
 	/** Complete tool output when available, otherwise the complete bounded result returned to the agent. */
 	output: string;
 	/** Optional tool-owned digest of output that was not retained in the bounded result. */
 	outputSignature?: string;
 }
-
 export interface ToolFailureMemoryDetails {
 	piToolFailureMemory: ToolFailureMemoryRecord;
 	/** Present on a call the recovery gate refused as a replay of `piToolFailureMemory`; nothing ran. */
 	piToolFailureReplay?: ToolFailureReplayDetails;
 }
-
 /** The typed marker of a refused replay: what its visible result was rendered from beside the retained record. */
 export interface ToolFailureReplayDetails {
 	version: typeof TOOL_FAILURE_REPLAY_VERSION;
 	/** Only resource-envelope fields (timeout/wait bounds) differed from the retained operation. */
 	envelopeOnlyChange: boolean;
 }
-
 export interface ToolFailureDirectiveDetails {
 	piToolFailureDirective: {
 		version: typeof TOOL_FAILURE_DIRECTIVE_VERSION;
@@ -156,11 +149,8 @@ export interface ToolFailureDirectiveDetails {
 		nextAction: string;
 	};
 }
-
 export type ToolFailureResultDetails = ToolFailureMemoryDetails | ToolFailureDirectiveDetails;
-
 export type ToolFailureMemoryTracker = Map<string, ToolFailureMemoryRecord>;
-
 /**
  * Failure keys already counted in the tool batch a tracker is currently recording. An occurrence
  * is an attempt the model made after seeing the previous failure; identical calls emitted side by
@@ -169,17 +159,14 @@ export type ToolFailureMemoryTracker = Map<string, ToolFailureMemoryRecord>;
  * reached the repeated-failure limit and ended the run before the model saw a single result).
  */
 const batchCountedKeys = new WeakMap<ToolFailureMemoryTracker, Set<string>>();
-
 /** Marks the start of one tool batch (one assistant message) for the tracker's occurrence counting. */
 export function beginToolFailureBatch(tracker: ToolFailureMemoryTracker): void {
 	batchCountedKeys.set(tracker, new Set());
 }
-
 /** The next occurrence for `failureKey`: unchanged within a batch, one higher across batches. */
 function nextOccurrence(previous: number | undefined, countedInBatch: boolean): number {
 	return countedInBatch ? Math.max(previous ?? 0, 1) : (previous ?? 0) + 1;
 }
-
 /**
  * Records that `failureKey` failed in the tracker's current batch; returns whether it already had.
  * Every path that stamps an occurrence for a call the model just made (an executed failure or a
@@ -193,7 +180,6 @@ export function noteToolFailureInBatch(tracker: ToolFailureMemoryTracker, failur
 	batchKeys.add(failureKey);
 	return false;
 }
-
 interface ToolOperationIdentity {
 	executionScope?: string;
 	failureKey: string;
@@ -202,7 +188,6 @@ interface ToolOperationIdentity {
 	tool: string;
 	operation: string;
 }
-
 interface ActiveFailure {
 	record: ToolFailureMemoryRecord;
 	sequence: number;
@@ -210,14 +195,12 @@ interface ActiveFailure {
 	laterCalls: number;
 	laterSuccess?: boolean;
 }
-
 interface FailureContextAnalysis {
 	messages: AgentMessage[];
 	activeRecords: ToolFailureMemoryRecord[];
 	activeDirectives: ToolFailureDirectiveDetails["piToolFailureDirective"][];
 	kindMistakesSummary: Record<string, number>;
 }
-
 function truncate(value: string, maxChars: number): string {
 	if (value.length <= maxChars) return value;
 	let end = maxChars - 1;
@@ -225,14 +208,12 @@ function truncate(value: string, maxChars: number): string {
 	if (code >= 0xd800 && code <= 0xdbff) end--;
 	return `${value.slice(0, end)}…`;
 }
-
 /** Normalize and bound tool-owned evidence at every live and persisted ingress. */
 export function sanitizeToolFailureEvidence(value: unknown): string | undefined {
 	if (typeof value !== "string") return undefined;
 	const sanitized = sanitizeBinaryOutput(value).trim();
 	return sanitized ? truncate(sanitized, MAX_TOOL_FAILURE_EVIDENCE_CHARS) : undefined;
 }
-
 function truncateMiddle(value: string, maxChars: number): string {
 	if (value.length <= maxChars) return value;
 	const available = maxChars - 1;
@@ -244,7 +225,6 @@ function truncateMiddle(value: string, maxChars: number): string {
 	if (tailCode >= 0xdc00 && tailCode <= 0xdfff) tailStart++;
 	return `${value.slice(0, headEnd)}…${value.slice(tailStart)}`;
 }
-
 function safeJson(value: unknown): string {
 	try {
 		return JSON.stringify(value) ?? "null";
@@ -252,32 +232,27 @@ function safeJson(value: unknown): string {
 		return "[unserializable]";
 	}
 }
-
 interface SignatureHash {
 	first: number;
 	second: number;
 	third: number;
 	fourth: number;
 }
-
 const VOLATILE_SIGNATURE_PATTERN =
 	/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})|(\d{4}-\d{2}-\d{2}[tT][0-9:.]+(?:z|[+-]\d{2}:?\d{2})?)|(\b[0-9a-f]{16,}\b)|(\d{10,})/gi;
 const MAX_SIGNATURE_DEPTH = 128;
 const MAX_PREVIEW_DEPTH = 6;
 const MAX_PREVIEW_ITEMS = 8;
 const MAX_PREVIEW_STRING_CHARS = 96;
-
 function updateHashCode(hash: SignatureHash, code: number): void {
 	hash.first = Math.imul(hash.first ^ code, 0x01000193);
 	hash.second = Math.imul(hash.second ^ code, 0x85ebca6b);
 	hash.third = Math.imul(hash.third ^ code, 0x27d4eb2d);
 	hash.fourth = Math.imul(hash.fourth ^ code, 0x165667b1);
 }
-
 function updateHashRange(hash: SignatureHash, value: string, start = 0, end = value.length): void {
 	for (let index = start; index < end; index++) updateHashCode(hash, value.charCodeAt(index));
 }
-
 function updateNormalizedHashString(hash: SignatureHash, value: string): void {
 	if (value.length < 10) {
 		updateExactHashString(hash, value);
@@ -297,12 +272,10 @@ function updateNormalizedHashString(hash: SignatureHash, value: string): void {
 	updateHashRange(hash, value, offset);
 	updateHashRange(hash, `:${normalizedLength};`);
 }
-
 function updateExactHashString(hash: SignatureHash, value: string): void {
 	updateHashRange(hash, value);
 	updateHashRange(hash, `:${value.length};`);
 }
-
 function updateStructuredHash(
 	hash: SignatureHash,
 	value: unknown,
@@ -345,7 +318,6 @@ function updateStructuredHash(
 		case "object":
 			break;
 	}
-
 	if (active.has(value)) {
 		updateHashRange(hash, "circular;");
 		return;
@@ -366,7 +338,6 @@ function updateStructuredHash(
 	}
 	active.delete(value);
 }
-
 function createSignatureHash(): SignatureHash {
 	return {
 		first: 0x811c9dc5,
@@ -375,15 +346,12 @@ function createSignatureHash(): SignatureHash {
 		fourth: 0xc2b2ae35,
 	};
 }
-
 function renderSignatureHash(hash: SignatureHash): string {
 	return [hash.first, hash.second, hash.third, hash.fourth]
 		.map((part) => (part >>> 0).toString(16).padStart(8, "0"))
 		.join("");
 }
-
 const COMPACT_SIGNATURE_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-
 function renderCompactSignatureHash(hash: SignatureHash): string {
 	let remaining =
 		(BigInt(hash.first >>> 0) << 96n) |
@@ -397,7 +365,6 @@ function renderCompactSignatureHash(hash: SignatureHash): string {
 	}
 	return output;
 }
-
 function calculateStructuredHash(value: unknown, normalizeVolatile: boolean): SignatureHash {
 	const hash = createSignatureHash();
 	updateStructuredHash(
@@ -409,15 +376,12 @@ function calculateStructuredHash(value: unknown, normalizeVolatile: boolean): Si
 	);
 	return hash;
 }
-
 function structuredHash(value: unknown, normalizeVolatile: boolean): string {
 	return renderSignatureHash(calculateStructuredHash(value, normalizeVolatile));
 }
-
 function structuredOutputSignature(output: string): string {
 	return renderCompactSignatureHash(calculateStructuredHash(output, false));
 }
-
 function boundedJsonPreview(value: unknown, maxChars: number): string {
 	let output = "";
 	let exhausted = false;
@@ -488,7 +452,6 @@ function boundedJsonPreview(value: unknown, maxChars: number): string {
 	visit(value, 0);
 	return truncateMiddle(output || "null", maxChars);
 }
-
 const OPERATION_ENVELOPE_KEYS = new Set([
 	"timeout",
 	"timeoutms",
@@ -500,12 +463,10 @@ const OPERATION_ENVELOPE_KEYS = new Set([
 	"waitsec",
 	"waitseconds",
 ]);
-
 /** A wait bound cannot mint a fresh operation. Retry comparisons still use the exact original field and units. */
 export function isOperationEnvelopeField(key: string): boolean {
 	return OPERATION_ENVELOPE_KEYS.has(key.toLowerCase().replaceAll(/[_-]/g, ""));
 }
-
 function omitOperationEnvelopeFields(value: unknown): unknown {
 	if (!isRecord(value)) return value;
 	let changed = false;
@@ -519,7 +480,6 @@ function omitOperationEnvelopeFields(value: unknown): unknown {
 	}
 	return changed ? next : value;
 }
-
 /** Fingerprint an operation without retaining its payload. Volatile identifiers normalize before hashing. */
 export function normalizeToolSignature(pairs: Array<[string, unknown]>): string {
 	return structuredHash(
@@ -527,7 +487,6 @@ export function normalizeToolSignature(pairs: Array<[string, unknown]>): string 
 		true,
 	);
 }
-
 function toolOperationKey(
 	tool: string,
 	args: unknown,
@@ -550,7 +509,6 @@ function toolOperationKey(
 	const signature = renderSignatureHash(hash);
 	return `${boundedTool}:${signature}`;
 }
-
 function operationIdentity(
 	tool: string,
 	args: unknown,
@@ -567,7 +525,6 @@ function operationIdentity(
 		operation: discardCode === undefined ? boundedJsonPreview(args, MAX_OPERATION_CHARS) : "[discarded]",
 	};
 }
-
 /**
  * Memoizes `operationIdentity` by CALL OBJECT identity, not by a string built from its arguments -
  * building that string is exactly the structured-hash cost this exists to avoid. `analyzeToolFailureContext`
@@ -585,7 +542,6 @@ function operationIdentity(
  * references it (a message dropped by compaction leaks nothing).
  */
 const callIdentityMemo = new WeakMap<AgentToolCall, ToolOperationIdentity>();
-
 function memoizedOperationIdentity(call: AgentToolCall, executionScope?: string): ToolOperationIdentity {
 	const cached = callIdentityMemo.get(call);
 	if (cached && cached.executionScope === executionScope) return cached;
@@ -593,15 +549,12 @@ function memoizedOperationIdentity(call: AgentToolCall, executionScope?: string)
 	callIdentityMemo.set(call, identity);
 	return identity;
 }
-
 function getToolFailureKey(tool: string, args: unknown, executionScope?: string): string {
 	return toolOperationKey(tool, args, true, false, executionScope);
 }
-
 export function getToolExecutionKey(tool: string, args: unknown, executionScope?: string): string {
 	return toolOperationKey(tool, args, false, false, executionScope);
 }
-
 /**
  * Identity that keeps resource-envelope fields. Volatile ids normalize exactly as they do for the
  * failure key, so this differs from it in one respect only: an envelope field is part of the
@@ -611,7 +564,6 @@ export function getToolExecutionKey(tool: string, args: unknown, executionScope?
 export function getToolRawOperationKey(tool: string, args: unknown, executionScope?: string): string {
 	return toolOperationKey(tool, args, true, true, executionScope);
 }
-
 /** Read the four hash words already encoded by this module's exact execution-key owner. */
 export function getToolExecutionKeyHashParts(executionKey: string): readonly [number, number, number, number] {
 	const separator = executionKey.lastIndexOf(":");
@@ -626,19 +578,15 @@ export function getToolExecutionKeyHashParts(executionKey: string): readonly [nu
 		Number.parseInt(signature.slice(24, 32), 16),
 	];
 }
-
 export function getToolFailureRecordExecutionKey(record: ToolFailureMemoryRecord): string | undefined {
 	return record[TOOL_FAILURE_EXECUTION_KEY];
 }
-
 export function getToolFailureRecordRawKey(record: ToolFailureMemoryRecord): string | undefined {
 	return record[TOOL_FAILURE_RAW_KEY];
 }
-
 export function getToolFailureRecordExecutionScope(record: ToolFailureMemoryRecord): string | undefined {
 	return record[TOOL_FAILURE_EXECUTION_SCOPE];
 }
-
 export function getUnresolvedToolFailure(
 	tracker: ToolFailureMemoryTracker,
 	tool: string,
@@ -647,12 +595,10 @@ export function getUnresolvedToolFailure(
 ): ToolFailureMemoryRecord | undefined {
 	return tracker.get(getToolFailureKey(tool, args, executionScope));
 }
-
 /** Failures that only a new owner prompt can clear. Do not restore their circuit across user turns. */
 export function isPromptScopedFailureCode(code: string | undefined): boolean {
 	return code === "owner_authorization_required";
 }
-
 function recordIdentity(identity: ToolOperationIdentity) {
 	return {
 		version: TOOL_FAILURE_MEMORY_VERSION,
@@ -663,7 +609,6 @@ function recordIdentity(identity: ToolOperationIdentity) {
 		operation: identity.operation,
 	} as const;
 }
-
 export function restoreToolFailureRecord(
 	result: ToolResultMessage,
 	tool: string,
@@ -710,14 +655,12 @@ export function restoreToolFailureRecord(
 		correction: fallbackFailureGuidance("failed", false, "execution"),
 	};
 }
-
 export interface PairedToolResult {
 	tool: string;
 	args: unknown;
 	executionKey: string;
 	result: ToolResultMessage;
 }
-
 export function forEachPairedToolResult(
 	messages: readonly AgentMessage[],
 	visit: (pair: PairedToolResult) => boolean | undefined,
@@ -751,14 +694,12 @@ export function forEachPairedToolResult(
 		}
 	}
 }
-
 /**
  * bash.ts appends `cwd: <dir>` after its exit trailer on failures. The line is harness status, not
  * a cause: it must never displace a real diagnostic (a path may contain words like "error"), and it
  * reaches the model through the process-exit evidence tail instead.
  */
 const CWD_STATUS_LINE_PATTERN = /^cwd:\s/i;
-
 /**
  * Boundary tags of the untrusted-content envelope, which always sit on their own lines (mirrors
  * `UNTRUSTED_BOUNDARY_TAG` used by `wrapUntrustedText` in
@@ -768,7 +709,6 @@ const CWD_STATUS_LINE_PATTERN = /^cwd:\s/i;
  * diagnostic hands the model a closing tag to repair from instead of the real cause.
  */
 const UNTRUSTED_ENVELOPE_LINE_PATTERN = /^<\/?untrusted_content\b[^>]*>$/i;
-
 /** Tool-owned status/marker lines that carry no cause and never belong in diagnostic or evidence. */
 function isFailureStatusLine(line: string): boolean {
 	return (
@@ -782,7 +722,6 @@ function isFailureStatusLine(line: string): boolean {
 		/^Note:\s+An uncaught rejection aborted the script\b/i.test(line)
 	);
 }
-
 /**
  * Whether this failure result records a CANCELLATION rather than a mistake.
  *
@@ -803,7 +742,6 @@ function isCancelledToolFailure(
 	}
 	return getToolExecutionErrorPolicy(text)?.phase === "cancelled";
 }
-
 function fallbackFailureGuidance(state: ToolFailureState, hasDiagnostic: boolean, phase: ToolFailurePhase): string {
 	if (phase === "preflight") {
 		return hasDiagnostic
@@ -824,7 +762,6 @@ function fallbackFailureGuidance(state: ToolFailureState, hasDiagnostic: boolean
 			? "Read diagnostic; identify cause; repair parameters or corrective state before retry."
 			: "No diagnostic output. Inspect tool contract or request bounded diagnostic before retry.";
 }
-
 export function toolFailureCorrection(
 	message: string,
 	state: ToolFailureState,
@@ -835,7 +772,6 @@ export function toolFailureCorrection(
 		? truncate(policy.guidance, MAX_CORRECTION_CHARS)
 		: fallbackFailureGuidance(state, message.trim().length > 0, phase);
 }
-
 function extractFailureDiagnostic(
 	message: string,
 	allowUnclassifiedFallback: boolean,
@@ -883,7 +819,6 @@ function extractFailureDiagnostic(
 	const diagnostic = errnoLine ?? classified ?? (allowUnclassifiedFallback ? lines.at(-1) : undefined);
 	return diagnostic ? truncateMiddle(diagnostic, MAX_TOOL_FAILURE_DIAGNOSTIC_CHARS) : undefined;
 }
-
 /**
  * Bounded raw-output tail of an executed process-exit failure. Evidence is the raw-data channel:
  * it keeps the trailing lines that strong-signal diagnostic classification refuses to promote, so
@@ -911,7 +846,6 @@ function extractProcessExitEvidence(message: string): string | undefined {
 	}
 	return sanitizeToolFailureEvidence(tail);
 }
-
 export interface ToolFailureAssessment {
 	failureCode: string;
 	phase: ToolFailurePhase;
@@ -923,7 +857,6 @@ export interface ToolFailureAssessment {
 	policyGuidance?: string;
 	attemptMemory?: "discard";
 }
-
 export function assessToolFailure(
 	message: string,
 	state: ToolFailureState,
@@ -960,7 +893,6 @@ export function assessToolFailure(
 		...(policy?.attemptMemory === "discard" ? { attemptMemory: "discard" as const } : {}),
 	};
 }
-
 function isOutputSignature(value: unknown): value is string {
 	if (typeof value !== "string") return false;
 	if (value.length === TOOL_FALLBACK_OUTPUT_SIGNATURE_BASE62_CHARS) return /^[0-9A-Za-z]+$/.test(value);
@@ -970,7 +902,6 @@ function isOutputSignature(value: unknown): value is string {
 		/^[0-9a-f]+$/.test(value)
 	);
 }
-
 function readFailureRecord(details: unknown): ToolFailureMemoryRecord | undefined {
 	if (!isRecord(details) || !isRecord(details.piToolFailureMemory)) return undefined;
 	const candidate = details.piToolFailureMemory;
@@ -1038,12 +969,10 @@ function readFailureRecord(details: unknown): ToolFailureMemoryRecord | undefine
 		correction,
 	};
 }
-
 /** Strictly decode the canonical failure-memory receipt retained in tool-result details. */
 export function retainedToolFailureMemory(details: unknown): ToolFailureMemoryRecord | undefined {
 	return readFailureRecord(details);
 }
-
 function readFailureDirective(details: unknown): ToolFailureDirectiveDetails["piToolFailureDirective"] | undefined {
 	if (!isRecord(details) || !isRecord(details.piToolFailureDirective)) return undefined;
 	const candidate = details.piToolFailureDirective;
@@ -1069,7 +998,6 @@ function readFailureDirective(details: unknown): ToolFailureDirectiveDetails["pi
 		nextAction: truncate(candidate.nextAction, MAX_CORRECTION_CHARS),
 	};
 }
-
 export interface ToolFailureTelemetry {
 	state: ToolFailureState;
 	phase: ToolFailurePhase;
@@ -1077,7 +1005,6 @@ export interface ToolFailureTelemetry {
 	diagnostic?: string;
 	nextAction: string;
 }
-
 /** The ledger's own count for the call behind a failed result: the signal the repeated-failure guard reads. */
 export function readToolFailureOccurrence(
 	details: unknown,
@@ -1090,7 +1017,6 @@ export function readToolFailureOccurrence(
 		...(record.diagnostic ? { diagnostic: record.diagnostic } : {}),
 	};
 }
-
 /** The typed replay marker of a result the recovery gate refused as an unchanged replay, if it is one. */
 export function readToolFailureReplay(details: unknown): ToolFailureReplayDetails | undefined {
 	if (!isRecord(details) || !isRecord(details.piToolFailureReplay)) return undefined;
@@ -1100,7 +1026,6 @@ export function readToolFailureReplay(details: unknown): ToolFailureReplayDetail
 	}
 	return { version: TOOL_FAILURE_REPLAY_VERSION, envelopeOnlyChange: candidate.envelopeOnlyChange };
 }
-
 /**
  * The failure a `[harness]` result shows, read from its typed `details`, with the per-occurrence fields
  * (`occurrence`, `kindMistakes`, `state`) removed, so two identical failures compare equal although the
@@ -1134,7 +1059,6 @@ export function stableToolFailureIdentity(details: unknown): string | undefined 
 		nextAction: directive.nextAction,
 	});
 }
-
 /** Read only bounded failure identity and guidance; operation arguments never cross this telemetry boundary. */
 export function readToolFailureTelemetry(details: unknown): ToolFailureTelemetry | undefined {
 	const record = readFailureRecord(details);
@@ -1157,7 +1081,6 @@ export function readToolFailureTelemetry(details: unknown): ToolFailureTelemetry
 		nextAction: directive.nextAction,
 	};
 }
-
 /**
  * Everything the failure-context fold knows after processing a prefix of the history. Kept as one
  * object so the fold can be RESUMED from where it stopped instead of re-walking the history on
@@ -1200,7 +1123,6 @@ interface FailureFoldState {
 	/** How many leading messages this state reflects. */
 	processedCount: number;
 }
-
 function createFailureFoldState(): FailureFoldState {
 	return {
 		callById: new Map(),
@@ -1221,7 +1143,6 @@ function createFailureFoldState(): FailureFoldState {
 		processedCount: 0,
 	};
 }
-
 /**
  * Session memory for the failure-context fold. Two things live here, and both are why the fold is
  * no longer a pure function of (messages, sentPrefixCount):
@@ -1250,11 +1171,9 @@ export class ToolFailureContextMemory {
 			foldToolFailureContext(state, this.omittedCallIds, messages, index, index + 1, this.sentPrefixCount),
 	);
 }
-
 export function createToolFailureContextMemory(): ToolFailureContextMemory {
 	return new ToolFailureContextMemory();
 }
-
 /** Advance the fold over `messages[from..to)`. Erasures land in `omittedCallIds`, which persists. */
 function foldToolFailureContext(
 	fold: FailureFoldState,
@@ -1288,7 +1207,6 @@ function foldToolFailureContext(
 		latestSuccessfulByOpKey,
 		latestSuccessfulByPayloadKey,
 	} = fold;
-
 	for (let index = from; index < to; index++) {
 		const message = messages[index];
 		if (
@@ -1324,7 +1242,6 @@ function foldToolFailureContext(
 			continue;
 		}
 		if (message.role !== "toolResult") continue;
-
 		const call = callById.get(message.toolCallId);
 		const textPayload = firstText(message);
 		const invocation = retainedToolInvocation(message.details);
@@ -1433,7 +1350,6 @@ function foldToolFailureContext(
 			if (!retained) boundedReplacements.set(message, record);
 			continue;
 		}
-
 		if (call) {
 			const callIndex = callMessageIndexById.get(call.id) ?? index;
 			// Reuse the operation identity if a changed prefix has to replay this result.
@@ -1449,7 +1365,6 @@ function foldToolFailureContext(
 				omittedCallIds.add(previousOperation.callId);
 			}
 			latestSuccessfulByOpKey.set(opKey, { callId: call.id, index: callIndex });
-
 			if (textPayload.length >= 64) {
 				// The whole result, exactly: a head/tail sample or the first text block alone would erase a
 				// result whose remaining content differs. The fold is incremental, so each result hashes once.
@@ -1464,9 +1379,7 @@ function foldToolFailureContext(
 	}
 	fold.processedCount = to;
 }
-
 const MAX_RESOLVED_OCCURRENCES = 64;
-
 /**
  * How many later calls of the failed tool, none of them the failed operation, show that the model
  * has moved on from it. One is not enough: a record can ask for exactly one corrective call of the
@@ -1474,12 +1387,10 @@ const MAX_RESOLVED_OCCURRENCES = 64;
  * name the retry after it.
  */
 const LATER_CALLS_THAT_RESOLVE = 2;
-
 /** An inapplicable policy restriction can be left behind by work through a different tool. */
 function isUncorrectablePolicyBlock(record: ToolFailureMemoryRecord): boolean {
 	return record.phase === "policy" && record.failureCode !== "owner_authorization_required";
 }
-
 function resolveToolFailures(fold: FailureFoldState, identity?: ToolOperationIdentity, succeeded = false): void {
 	for (const [failureKey, failure] of fold.active) {
 		if (identity) {
@@ -1507,7 +1418,6 @@ function resolveToolFailures(fold: FailureFoldState, identity?: ToolOperationIde
 		retainToolFailure(fold.resolvedOccurrences, failureKey, failure.record.occurrence, MAX_RESOLVED_OCCURRENCES);
 	}
 }
-
 function buildFailureContextAnalysis(
 	messages: AgentMessage[],
 	state: FailureFoldState,
@@ -1530,7 +1440,6 @@ function buildFailureContextAnalysis(
 	if (omittedCallIds.size === 0 && omittedResults.size === 0 && boundedReplacements.size === 0) {
 		return { messages, activeRecords, activeDirectives: [...activeDirectives.values()], kindMistakesSummary };
 	}
-
 	historyWorkFallback(messages, "filtered-tool-failure-history");
 	countHistoryWork(messages, "oldRowsRead", Math.min(priorLength, messages.length));
 	const filteredMessages: AgentMessage[] = [];
@@ -1601,11 +1510,9 @@ function buildFailureContextAnalysis(
 		kindMistakesSummary,
 	};
 }
-
 function activeFailureRecords(active: FailureFoldState["active"]): ToolFailureMemoryRecord[] {
 	return [...active.values()].sort((left, right) => left.sequence - right.sequence).map(({ record }) => record);
 }
-
 /**
  * The fold over `messages`, resumed from `memory` when its processed prefix is still the same
  * objects (append-only history) and folded from the start otherwise. Without a memory, one fold.
@@ -1624,7 +1531,6 @@ function resumeFailureFold(
 	memory.sentPrefixCount = sentPrefixCount;
 	return { state: memory.fold.fold(messages), omittedCallIds: memory.omittedCallIds };
 }
-
 function analyzeToolFailureContext(
 	messages: AgentMessage[],
 	sentPrefixCount = 0,
@@ -1633,7 +1539,6 @@ function analyzeToolFailureContext(
 	const { state, omittedCallIds } = resumeFailureFold(messages, sentPrefixCount, memory);
 	return buildFailureContextAnalysis(messages, state, omittedCallIds, memory);
 }
-
 /** Refresh recency before evicting. A repeated failure must not age out under its original insertion time. */
 export function retainToolFailure<T>(
 	tracker: Map<string, T>,
@@ -1649,12 +1554,10 @@ export function retainToolFailure<T>(
 		tracker.delete(oldest.value);
 	}
 }
-
 /** Build a tracker directly from the accepted request’s analysis without folding its transcript again. */
 export function trackerFromFailureRecords(records: readonly ToolFailureMemoryRecord[]): ToolFailureMemoryTracker {
 	return new Map(records.map((record) => [record.failureKey, record]));
 }
-
 export function createToolFailureMemoryTracker(
 	messages: AgentMessage[],
 	memory?: ToolFailureContextMemory,
@@ -1663,10 +1566,8 @@ export function createToolFailureMemoryTracker(
 	const { state } = resumeFailureFold(messages, sentPrefixCount, memory);
 	return trackerFromFailureRecords(activeFailureRecords(state.active));
 }
-
 const UNKNOWN_TOOL_KIND = "unknown_tool";
 const MAX_ATTEMPTED_NAME_CHARS = 96;
-
 /**
  * An invented tool name is one protocol mistake kind, whatever the model typed. Keying the ledger
  * by the invented text would give every retry its own tool, its own count, and a header that
@@ -1675,7 +1576,6 @@ const MAX_ATTEMPTED_NAME_CHARS = 96;
 function unknownToolDiagnostic(attemptedName: string): string {
 	return `Unknown tool name ${JSON.stringify(truncate(attemptedName, MAX_ATTEMPTED_NAME_CHARS))}.`;
 }
-
 export function rememberToolFailure(
 	tracker: ToolFailureMemoryTracker,
 	attemptedTool: string,
@@ -1724,7 +1624,6 @@ export function rememberToolFailure(
 	if (!isDiscard) retainToolFailure(tracker, identity.failureKey, record);
 	return record;
 }
-
 /**
  * Describe a completed operation that reported a negative status, without recording it as a mistake.
  *
@@ -1750,7 +1649,6 @@ export function describeOperationOutcome(
 		correction: BLOCKED_REPLAY_CORRECTION,
 	};
 }
-
 export function clearToolFailure(
 	tracker: ToolFailureMemoryTracker,
 	tool: string,
@@ -1770,13 +1668,11 @@ export function clearToolFailure(
 		}
 	}
 }
-
 function failureGuidance(record: ToolFailureMemoryRecord): { repair: string } | { next_action: string } {
 	return record.state === "rejected" && REPAIRABLE_REJECTION_CODES.has(record.failureCode)
 		? { repair: record.correction }
 		: { next_action: record.correction };
 }
-
 function formatRecordJson(
 	record: ToolFailureMemoryRecord,
 	includeOperation = false,
@@ -1801,7 +1697,6 @@ function formatRecordJson(
 		...(record.attemptMemory === "discard" ? { attempt_memory: "discarded" } : {}),
 	});
 }
-
 export function createToolFailureResult(
 	record: ToolFailureMemoryRecord,
 	terminate?: boolean,
@@ -1838,7 +1733,6 @@ export function createToolFailureResult(
 		...(terminate === undefined ? {} : { terminate }),
 	};
 }
-
 export function createRepeatedToolFailureResult(
 	record: ToolFailureMemoryRecord,
 	envelopeOnlyChange = false,
@@ -1857,7 +1751,6 @@ export function createRepeatedToolFailureResult(
 		},
 	};
 }
-
 /** The record a refused replay shows: the retained root cause, rejected as a repeat, with the replay notice. */
 function blockedReplayVisibleRecord(
 	retainedRecord: ToolFailureMemoryRecord,
@@ -1884,7 +1777,6 @@ function blockedReplayVisibleRecord(
 		...(retainedRecord.diagnostic ? { note: replayNotice } : { diagnostic: replayNotice }),
 	};
 }
-
 function retainBlockedToolFailure(record: ToolFailureMemoryRecord, countedInBatch: boolean): ToolFailureMemoryRecord {
 	return {
 		...record,
@@ -1892,7 +1784,6 @@ function retainBlockedToolFailure(record: ToolFailureMemoryRecord, countedInBatc
 		kindMistakes: (record.kindMistakes ?? record.occurrence) + 1,
 	};
 }
-
 /** The mutable failure ledger travels in the transient tail to preserve the cached system prompt. */
 export function sanitizeToolFailureContext(
 	messages: AgentMessage[],

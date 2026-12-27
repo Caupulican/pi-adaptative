@@ -29,12 +29,12 @@ export function registerApiProvider<TApi extends Api, TOptions extends StreamOpt
 	apiProviderRegistry.set(provider.api, wrapProvider(provider), sourceId);
 }
 
-/** Snapshot the current layer indices for `sourceId` so rollback preserves global precedence. */
+/** Snapshot the monotonic layer orders for `sourceId` so rollback preserves global precedence. */
 export function snapshotApiProviderPositions(sourceId: string): Map<string, number> {
 	return apiProviderRegistry.snapshotSourcePositions(sourceId);
 }
 
-/** Restore or register an API provider at its previously captured layer index. */
+/** Restore or register an API provider at its previously captured monotonic layer order. */
 export function registerApiProviderAt<TApi extends Api, TOptions extends StreamOptions>(
 	provider: ApiProvider<TApi, TOptions>,
 	sourceId: string,

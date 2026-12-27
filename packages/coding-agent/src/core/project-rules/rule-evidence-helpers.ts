@@ -675,7 +675,7 @@ export const filterDiffForScope = (
 };
 
 const YAML_HEADER_LINE_RE = /^(?:[ \t]*(?:#|-|\?|[\]{},:]|"|')|[ \t]+|["']?[A-Za-z0-9_.-]+["']?[ \t]*:)/;
-const YAML_BLOCK_SCALAR_KEY_RE = /:\s*[|>][+-]?\d*(?:\s+#.*)?$/;
+const YAML_BLOCK_SCALAR_KEY_RE = /:\s*[|>](?:[+-]?\d*|\d+[+-]?)(?:\s+#.*|\s*)$/;
 const UNTERMINATED_FENCE_RE = /^ {0,3}(?:```|~~~)/;
 const UNTERMINATED_SCOPE_KEY_RE = /(?:^|[{,\s])["']?(?:paths|globs)["']?[ \t]*:/im;
 

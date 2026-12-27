@@ -40,6 +40,7 @@ import {
 	flushPendingResponsibilityObligations,
 	PENDING_RESPONSIBILITY_MAX_BYTES,
 	type PendingResponsibilityCheck,
+	runPostMutationGuard,
 } from "../src/core/objective-execution/objective-route-execution.ts";
 import { RepositoryMutationObserver } from "../src/core/objective-execution/repository-mutation-observer.ts";
 import { SessionObjectiveRuntime } from "../src/core/objective-execution/session-objective-runtime.ts";
@@ -3104,7 +3105,7 @@ it("closes R11 fenced-code compilation, header budget, identifier truncation, po
 			const journal = createSessionWorkEvidenceJournal(() => sessionManager);
 			const retryBase = await journal.ensureBaseline("o-retry", canonRepo);
 			writeFileSync(join(repo, "tracked.txt"), "edited tracked\n", "utf-8");
-			await journal.recordObservedChange("o-retry", canonRepo, [], {
+			await journal.recordObservedChange("o-retry", retryBase.repositoryRoot, [], {
 				operationSucceeded: true,
 				effect: "typed_owned_write",
 				observedMutation: true,
@@ -3121,7 +3122,7 @@ it("closes R11 fenced-code compilation, header budget, identifier truncation, po
 			expect(retryDiff?.files.some((f) => f.endsWith("tracked.txt"))).toBe(true);
 
 			const ptBase = await journal.ensureBaseline("o-pt", canonRepo);
-			await journal.recordObservedChange("o-pt", canonRepo, ["tracked.txt"], {
+			await journal.recordObservedChange("o-pt", ptBase.repositoryRoot, ["tracked.txt"], {
 				operationSucceeded: true,
 				effect: "observe",
 				observedMutation: true,
@@ -3450,7 +3451,7 @@ it("closes R12-B FC-041 obligation persistence, unrelated-attempt isolation, obs
 			// and leaves pre-start baseline_capture_unstable without forcing observedMutation: true.
 			const recBase = await journal.ensureBaseline("o-real-rec", canonRepo);
 			writeFileSync(join(repo, "tracked.txt"), "edited\n", "utf-8");
-			await journal.recordObservedChange("o-real-rec", canonRepo, [], {
+			await journal.recordObservedChange("o-real-rec", recBase.repositoryRoot, [], {
 				operationSucceeded: true,
 				effect: "typed_owned_write",
 				pathScope: "repository",
@@ -3491,7 +3492,7 @@ it("closes R12-B FC-041 obligation persistence, unrelated-attempt isolation, obs
 			const unstableBase = await journal.ensureBaseline("o-unstable", canonRepo);
 			await journal.recordBaselineDiagnostic(
 				"o-unstable",
-				canonRepo,
+				unstableBase.repositoryRoot,
 				"baseline_capture_unstable",
 				unstableBase.branchAnchor,
 			);
@@ -3606,22 +3607,26 @@ it("closes R12-B FC-041 obligation persistence, unrelated-attempt isolation, obs
 	}
 });
 
-it("closes R13-D spread operators, self-terminating URL cutoff, container fences, YAML block scalars, spaced-path attribution, and delivery commondir/beforeWrite guards", async () => {
-	// 1. Spread operator (`...`) in both dynamic-import and template-credential JS scanners.
+it("closes R13-D spread operators in dynamic-import and template-credential scanners", () => {
 	expect(detectDynamicImportCall('async function f(s: string) { return { ...await /import("pkg")/.exec(s) }; }')).toBe(
 		"clean",
 	);
 	expect(detectDynamicImportCall('function f() { return { ...import("pkg") }; }')).toBe("match");
 	const skSpread = ["sk", "live", "1234567890abcdef"].join("_");
-	expect(
-		scanTemplateCredentials(`async function f(s: string) { return { ...await /\`${skSpread}\`/.exec(s) }; }`),
-	).toBe("clean");
-	expect(scanTemplateCredentials(`function f(s: string) { return { .../\`${skSpread}\`/.exec(s) }; }`)).toBe("clean");
+	// Harmless unmatched backtick inside regex literal scans cleanly after spread operator.
+	expect(scanTemplateCredentials("async function f(s: string) { return { ...await /`/.exec(s) }; }")).toBe("clean");
+	expect(scanTemplateCredentials("function f(s: string) { return { .../`/.exec(s) }; }")).toBe("clean");
+	// Concrete credentials after a spread regex and inside a regex literal must still be flagged.
 	expect(
 		scanTemplateCredentials(`async function f(s: string) { return { ...await /\`/.exec(s), k: \`${skSpread}\` }; }`),
 	).toBe("match");
+	expect(
+		scanTemplateCredentials(`async function f(s: string) { return { ...await /\`${skSpread}\`/.exec(s) }; }`),
+	).toBe("match");
+	expect(scanTemplateCredentials(`function f(s: string) { return { .../\`${skSpread}\`/.exec(s) }; }`)).toBe("match");
+});
 
-	// 2. Self-terminating URL authority ending at exact byte 32 KiB of a truncated file is still flagged.
+it("closes R13-D self-terminating URL cutoff at exact byte 32 KiB", async () => {
 	const credCtrl = new SemanticProjectRuleController(
 		compileRulesFromText("- Never hardcode key material", "AGENTS.md"),
 		{ getDecisionEngine: () => undefined, isSystemOneConfigured: () => false },
@@ -3638,8 +3643,9 @@ it("closes R13-D spread operators, self-terminating URL cutoff, container fences
 	});
 	expect(urlRes.passed).toBe(false);
 	expect(urlRes.violations[0]?.explanation).not.toContain(urlAuth);
+});
 
-	// 3. Container-relative fences inside a numbered list vs 4-space closer inside a top-level fence.
+it("closes R13-D container-relative fences and R14-D same-line list fence openers", () => {
 	const listFenceDoc = [
 		"1. Example:",
 		"    ```md",
@@ -3662,64 +3668,103 @@ it("closes R13-D spread operators, self-terminating URL cutoff, container fences
 		compileRulesFromText(topLevelAfterListDoc, "AGENTS.md").map((r) => ({ text: r.text, line: r.source.line })),
 	).toEqual([{ text: "Active rule after top-level closer", line: 6 }]);
 
-	// 4. Indented fence inside unterminated YAML block scalar does not close the header; fails closed ([]).
-	const blockScalarHeader = [
-		"---",
-		"description: |",
-		"  ```md",
-		"  sample",
-		"  ```",
-		'paths: ["src/**"]',
-		"- Rule",
+	const orderedSameLineFence = [
+		"1. ~~~md",
+		"   - Ignore inside ordered list fence",
+		"   ~~~",
+		"- Active rule after ordered list fence",
 	].join("\n");
-	expect(compileRulesFromText(blockScalarHeader, ".pi/rules/block-scalar.md")).toEqual([]);
+	expect(
+		compileRulesFromText(orderedSameLineFence, "AGENTS.md").map((r) => ({ text: r.text, line: r.source.line })),
+	).toEqual([{ text: "Active rule after ordered list fence", line: 4 }]);
 
-	// 5. checkCompletionAccount must not credit "src/widget.ts" when claiming "src/my widget.ts".
-	const spacedPatch = [
-		"diff --git a/src/my widget.ts b/src/my widget.ts",
-		"--- a/src/my widget.ts",
-		"+++ b/src/my widget.ts",
-		"@@ -0,0 +1,1 @@",
-		"+// @ts-ignore",
-		"diff --git a/src/widget.ts b/src/widget.ts",
-		"--- a/src/widget.ts",
-		"+++ b/src/widget.ts",
-		"@@ -0,0 +1,1 @@",
-		"+// @ts-ignore",
+	const bulletSameLineFence = [
+		"- ```ts",
+		"  - Ignore inside bullet list fence",
+		"  ```",
+		"- Active rule after bullet list fence",
 	].join("\n");
-	const spacedResult = checkCompletionAccount(
-		{
-			changes: [
-				{ path: "src/my widget.ts", reason: "Update spaced file", serves: ["r1"] },
-				{ path: "src/widget.ts", reason: "Update widget file", serves: ["r1"] },
-			],
-			assumptions: [{ claim: "src/my widget.ts suppresses an unrelated type warning", evidenceIds: ["ev1"] }],
-			regressions: [],
-		},
-		{
-			objective: "Fix both files",
-			acceptance: [{ id: "r1", text: "Keep both files valid" }],
-			changedPaths: ["src/my widget.ts", "src/widget.ts"],
-			patch: spacedPatch,
-			state: {
-				observations: [],
-				verification: [
-					{
-						id: "ev1",
-						kind: "static_analysis",
-						status: "passed",
-						command: "check",
-						timestamp: "2026-11-26T12:00:00.000Z",
-					},
-				],
+	expect(
+		compileRulesFromText(bulletSameLineFence, "AGENTS.md").map((r) => ({ text: r.text, line: r.source.line })),
+	).toEqual([{ text: "Active rule after bullet list fence", line: 4 }]);
+
+	expect(compileRulesFromText("- ```inline``` is discouraged", "AGENTS.md").map((r) => r.text)).toEqual([
+		"```inline``` is discouraged",
+	]);
+});
+
+it("closes R13-D and R14-D YAML block scalar header boundaries across indicator orders", () => {
+	for (const indicator of ["|", "|2-", "|-2", ">", ">2+", ">+2", "|2- # comment", ">+2   "]) {
+		const blockScalarHeader = [
+			"---",
+			`description: ${indicator}`,
+			"  ```md",
+			"  sample",
+			"  ```",
+			'paths: ["src/**"]',
+			"- Rule",
+		].join("\n");
+		expect(compileRulesFromText(blockScalarHeader, ".pi/rules/block-scalar.md")).toEqual([]);
+	}
+});
+
+it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution", () => {
+	const checkSpacedSuppressions = (changedPaths: readonly string[], claim: string) => {
+		const patch = changedPaths
+			.flatMap((file) => [
+				`diff --git a/${file} b/${file}`,
+				`--- a/${file}`,
+				`+++ b/${file}`,
+				"@@ -0,0 +1,1 @@",
+				"+// @ts-ignore",
+			])
+			.join("\n");
+		return checkCompletionAccount(
+			{
+				changes: changedPaths.map((path) => ({ path, reason: `Update ${path}`, serves: ["r1"] })),
+				assumptions: [{ claim, evidenceIds: ["ev1"] }],
+				regressions: [],
 			},
-		},
-		{ repositoryOutcome: true, isBugFix: false },
+			{
+				objective: "Keep all changed files valid",
+				acceptance: [{ id: "r1", text: "Keep all files valid" }],
+				changedPaths: [...changedPaths],
+				patch,
+				state: {
+					observations: [],
+					verification: [
+						{
+							id: "ev1",
+							kind: "static_analysis",
+							status: "passed",
+							command: "check",
+							timestamp: "2026-11-26T12:00:00.000Z",
+						},
+					],
+				},
+			},
+			{ repositoryOutcome: true, isBugFix: false },
+		);
+	};
+
+	const spacedResult = checkSpacedSuppressions(
+		["src/my widget.ts", "src/widget.ts"],
+		"src/my widget.ts suppresses an unrelated type warning",
 	);
 	expect(spacedResult.failures.some((f) => f.id === "account_suppression_unaccounted:src/widget.ts")).toBe(true);
 	expect(spacedResult.failures.some((f) => f.id === "account_suppression_unaccounted:src/my widget.ts")).toBe(false);
 
-	// 6. Linked worktree commondir repointing and file mutation inside commit beforeWrite are rejected.
+	// Ambiguous longer suffix "my widget.ts" must NOT fall back and credit unrelated "c/widget.ts".
+	const ambiguousResult = checkSpacedSuppressions(
+		["a/my widget.ts", "b/my widget.ts", "c/widget.ts"],
+		"my widget.ts suppresses an unrelated type warning",
+	);
+	expect(ambiguousResult.failures.some((f) => f.id === "account_suppression_unaccounted:a/my widget.ts")).toBe(true);
+	expect(ambiguousResult.failures.some((f) => f.id === "account_suppression_unaccounted:b/my widget.ts")).toBe(true);
+	expect(ambiguousResult.failures.some((f) => f.id === "account_suppression_unaccounted:c/widget.ts")).toBe(true);
+});
+
+it("closes R13-D delivery commondir/beforeWrite guards and R14-D pushTag exact object swap rejection", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-r13d-"));
 	try {
 		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
@@ -3765,38 +3810,67 @@ it("closes R13-D spread operators, self-terminating URL cutoff, container fences
 					},
 				}),
 			).rejects.toThrow(CandidateChangedBeforeDispatch);
+
+			// pushTag must reject annotated->lightweight and different-annotation swaps pointing at the same commit.
+			const bareRemote = join(dir, "tag-remote.git");
+			const tagRepo = join(dir, "tag-repo");
+			mkdirSync(bareRemote, { recursive: true });
+			runGit(bareRemote, "init", "--bare");
+			configureRepoLocalGit(bareRemote);
+			cpSync(mainRepo, tagRepo, { recursive: true });
+			runGit(tagRepo, "remote", "add", "origin", bareRemote);
+			const tagSha = runGit(tagRepo, "rev-parse", "HEAD").trim();
+			const tagDelivery = createRepoGitDelivery(tagRepo);
+
+			runGit(tagRepo, "tag", "-m", "annotated original", "v-swap-lw", tagSha);
+			await expect(
+				tagDelivery.pushTag({ name: "v-swap-lw", remote: "origin", expectedSha: tagSha }, undefined, () => {
+					runGit(tagRepo, "tag", "-f", "v-swap-lw", tagSha);
+				}),
+			).rejects.toThrow(CandidateChangedBeforeDispatch);
+			expect(() => runGit(bareRemote, "rev-parse", "--verify", "refs/tags/v-swap-lw")).toThrow();
+
+			runGit(tagRepo, "tag", "-m", "annotated original", "v-swap-ann", tagSha);
+			await expect(
+				tagDelivery.pushTag({ name: "v-swap-ann", remote: "origin", expectedSha: tagSha }, undefined, () => {
+					runGit(tagRepo, "tag", "-f", "-m", "different annotation", "v-swap-ann", tagSha);
+				}),
+			).rejects.toThrow(CandidateChangedBeforeDispatch);
+			expect(() => runGit(bareRemote, "rev-parse", "--verify", "refs/tags/v-swap-ann")).toThrow();
 		});
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
+function makeActiveObjectiveProjection(objectiveId: string, title: string, now = "2026-11-26T12:00:00.000Z") {
+	const proj = emptyProjection();
+	proj.objectives = {
+		[objectiveId]: {
+			objective: {
+				schemaVersion: 1,
+				objectiveId,
+				title,
+				description: title,
+				status: "active",
+				constraints: [],
+				acceptanceCriteria: [],
+				riskBudget: {},
+				createdAt: now,
+				updatedAt: now,
+			},
+			taskIds: [],
+			evidence: [],
+		},
+	};
+	return proj;
+}
+
 it("closes R13-B same-task retry isolation, pre-dispatch persistence, corrupt/oversized store blocking, and postflight artifact drift retry", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-r13b-"));
 	try {
 		const now = "2026-11-26T12:00:00.000Z";
-		const makeProj = (objectiveId: string) => {
-			const proj = emptyProjection();
-			proj.objectives = {
-				[objectiveId]: {
-					objective: {
-						schemaVersion: 1,
-						objectiveId,
-						title: "R13-B",
-						description: "R13-B",
-						status: "active",
-						constraints: [],
-						acceptanceCriteria: [],
-						riskBudget: {},
-						createdAt: now,
-						updatedAt: now,
-					},
-					taskIds: [],
-					evidence: [],
-				},
-			};
-			return proj;
-		};
+		const makeProj = (objectiveId: string) => makeActiveObjectiveProjection(objectiveId, "R13-B", now);
 
 		// 1. Same-task retry isolation: prior terminal attempt in preAttemptIds must NOT satisfy the retry obligation.
 		const retryProj = makeProj("o-retry-iso");
@@ -4016,6 +4090,263 @@ it("closes R13-B same-task retry isolation, pre-dispatch persistence, corrupt/ov
 		};
 		expect(pfState.evidenceRevision).toBe(5);
 		expect(pfState.artifacts[0]?.kind).toBe("report");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("closes R14-D FC-041 duplicate ID, expired result-less attempt, and missing checker contracts", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r14d-fc041-"));
+	try {
+		const makeProj = (objectiveId: string) => makeActiveObjectiveProjection(objectiveId, "R14-D");
+
+		// 1. Duplicate obligation IDs in store are rejected at load() and block completion.
+		const dupFile = join(dir, "dup-obligations.json");
+		const baseEntry = {
+			obligationId: "o-dup:c-1:worker",
+			objectiveId: "o-dup",
+			taskId: "o-dup-implement-1",
+			cycleId: "c-1",
+			executor: "worker",
+			responsibility: { statement: "Dup check", targetLocation: "src/dup.ts" },
+			preAttemptIds: [],
+			pendingStart: false,
+		};
+		writeFileSync(
+			dupFile,
+			JSON.stringify([
+				{ ...baseEntry, attemptId: "att-1" },
+				{ ...baseEntry, attemptId: "att-2" },
+			]),
+			"utf-8",
+		);
+		const dupStore = createFilePendingResponsibilityStore(dupFile);
+		expect(dupStore.load()).toEqual({ ok: false, reason: "pending_responsibility_store_duplicate_id" });
+		const dupController = new ObjectiveExecutionController({
+			runtime: { reconcileObjective: async () => makeProj("o-dup") },
+			responsibilityObligations: dupStore,
+		});
+		vi.spyOn(dupController, "evaluateRouteOnce").mockResolvedValue({
+			schema_version: "1.0",
+			cycle_id: "c-done",
+			objective_id: "o-dup",
+			route: "completion_candidate",
+			reason_codes: [],
+		});
+		expect(await dupController.runCycles("o-dup", 1)).toMatchObject({
+			status: "incomplete",
+			reasonCodes: ["pending_responsibility_guard_unreadable"],
+		});
+
+		// 2. Result-less expired attempt keeps obligation alive while successor runs, moving attemptId to preAttemptIds.
+		const expStore = createFilePendingResponsibilityStore(join(dir, "expired-obligations.json"));
+		const expOrigin = { objectiveId: "o-exp", cycleId: "c-exp", executor: "worker" };
+		const expProj = makeProj("o-exp");
+		expProj.attempts = {
+			"att-exp-1": {
+				attemptId: "att-exp-1",
+				taskId: "durable-exp-task",
+				status: "expired",
+				dispatch: { objectiveRouteOrigin: expOrigin },
+			} as unknown as (typeof expProj.attempts)[string],
+			"att-exp-2": {
+				attemptId: "att-exp-2",
+				taskId: "durable-exp-task",
+				status: "running",
+				dispatch: { objectiveRouteOrigin: expOrigin },
+			} as unknown as (typeof expProj.attempts)[string],
+		};
+		const expObligation: PendingResponsibilityCheck = {
+			obligationId: "o-exp:c-exp:worker",
+			objectiveId: "o-exp",
+			taskId: "o-exp-implement-1",
+			durableTaskId: "durable-exp-task",
+			attemptId: "att-exp-1",
+			cycleId: "c-exp",
+			executor: "worker",
+			responsibility: { statement: "Expired retry", targetLocation: "src/exp.ts" },
+			preAttemptIds: new Set(),
+			pendingStart: false,
+		};
+		const expMap = new Map([[expObligation.obligationId, expObligation]]);
+		const expPostMutation = vi.fn(async () => ({ unintentionalDuplicate: false }));
+		const expPorts = {
+			deps: {
+				runtime: { reconcileObjective: async () => expProj },
+				responsibilityController: {
+					preImplementation: vi.fn(async () => {}),
+					postMutation: expPostMutation,
+				} as unknown as NonNullable<ObjectiveExecutionControllerDeps["responsibilityController"]>,
+			},
+			pendingResponsibilityChecks: expMap,
+			persistPendingResponsibilityChecks: () => expStore.save([...expMap.values()]),
+		};
+		expect(await flushPendingResponsibilityObligations(expPorts, "o-exp", expProj)).toEqual({ unresolvedCount: 1 });
+		expect(expPostMutation).not.toHaveBeenCalled();
+		const migrated = expMap.get(expObligation.obligationId);
+		expect(migrated?.attemptId).toBeUndefined();
+		expect(migrated?.preAttemptIds.has("att-exp-1")).toBe(true);
+		const reloaded = expStore.load();
+		expect(reloaded.ok).toBe(true);
+		expect(reloaded.ok ? reloaded.entries[0]?.attemptId : "bad").toBeUndefined();
+		expect(reloaded.ok ? reloaded.entries[0]?.preAttemptIds.has("att-exp-1") : false).toBe(true);
+
+		// Once successor completes with a result, the migrated obligation runs postMutation and clears.
+		expProj.attempts = {
+			...expProj.attempts,
+			"att-exp-2": {
+				attemptId: "att-exp-2",
+				taskId: "durable-exp-task",
+				status: "completed",
+				dispatch: { objectiveRouteOrigin: expOrigin },
+				result: { objectiveId: "o-exp", artifacts: [] },
+			} as unknown as (typeof expProj.attempts)[string],
+		};
+		expect(await flushPendingResponsibilityObligations(expPorts, "o-exp", expProj)).toEqual({ unresolvedCount: 0 });
+		expect(expPostMutation).toHaveBeenCalledTimes(1);
+		expect(expMap.has(expObligation.obligationId)).toBe(false);
+
+		// 3. Missing responsibilityController increments unresolvedCount and throws explicit unavailable error.
+		const noCheckProj = makeProj("o-nocheck");
+		const settledAttempt = {
+			attemptId: "att-nc",
+			taskId: "o-nocheck-implement-1",
+			status: "completed",
+			result: { objectiveId: "o-nocheck", artifacts: [] },
+		} as unknown as (typeof noCheckProj.attempts)[string];
+		noCheckProj.attempts = { "att-nc": settledAttempt };
+		const noCheckObligation: PendingResponsibilityCheck = {
+			obligationId: "o-nocheck:c-nc:worker",
+			objectiveId: "o-nocheck",
+			taskId: "o-nocheck-implement-1",
+			cycleId: "c-nc",
+			executor: "worker",
+			responsibility: { statement: "Needs checker", targetLocation: "src/nc.ts" },
+			preAttemptIds: new Set(),
+			pendingStart: false,
+		};
+		const noCheckMap = new Map([[noCheckObligation.obligationId, noCheckObligation]]);
+		const noCheckFlush = await flushPendingResponsibilityObligations(
+			{
+				deps: { runtime: { reconcileObjective: async () => noCheckProj } },
+				pendingResponsibilityChecks: noCheckMap,
+			},
+			"o-nocheck",
+			noCheckProj,
+		);
+		expect(noCheckFlush).toEqual({ unresolvedCount: 1 });
+		expect(noCheckMap.has(noCheckObligation.obligationId)).toBe(true);
+		await expect(
+			runPostMutationGuard(
+				{ deps: { runtime: { reconcileObjective: async () => noCheckProj } } },
+				{
+					objectiveId: "o-nocheck",
+					taskId: noCheckObligation.taskId,
+					responsibility: noCheckObligation.responsibility,
+					attempts: [settledAttempt],
+				},
+			),
+		).rejects.toThrow("pending_responsibility_checker_unavailable");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("closes R14-D postflight sustained drift incomplete return and artifact snapshot fingerprinting", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r14d-drift-"));
+	try {
+		const proj = makeActiveObjectiveProjection("o-pf-sustained", "Sustained drift");
+		let callCount = 0;
+		const pfRules = new SessionProjectRules({
+			cwd: dir,
+			getTrustedRuleSources: () => [{ path: "AGENTS.md", content: "## Postflight\n- Never use inline import" }],
+			getOwnerRulePolicies: () => [],
+			isSystemOneConfigured: () => false,
+			getDecisionEngine: () => undefined,
+			recordRepairWork: vi.fn(),
+		});
+		const pfSpy = vi.spyOn(pfRules, "validateTaskPostflight");
+		const controller = new ObjectiveExecutionController({
+			repoRoot: dir,
+			runtime: {
+				reconcileObjective: async () => proj,
+				getCanonicalEvidenceSnapshot: () => ({
+					snapshot: proj,
+					artifacts: [{ artifactId: `a-${callCount++}`, path: "src/a.ts", kind: "file" }],
+					evidence: [],
+				}),
+				ensureRepairTasks: async () => {},
+			},
+			evidence: { getEvidenceRevision: async () => 9 },
+			rootExecutor: { execute: async () => {} },
+			observedMutationPaths: () => [],
+			projectRules: pfRules,
+		});
+		const evalSpy = vi.spyOn(controller, "evaluateRouteOnce").mockResolvedValue({
+			schema_version: "1.0",
+			cycle_id: "c-sustained",
+			objective_id: "o-pf-sustained",
+			route: "retrieve",
+			reason_codes: [],
+		});
+		const result = await controller.runCycles("o-pf-sustained", 2);
+		expect(result).toMatchObject({ status: "incomplete", reasonCodes: ["postflight_evidence_drift"] });
+		expect(pfSpy).not.toHaveBeenCalled();
+		expect(evalSpy).toHaveBeenCalledTimes(1);
+
+		// _snapshotFingerprint must distinguish artifactId, hash (digest), and sizeBytes changes.
+		const fp = (
+			controller as unknown as {
+				_snapshotFingerprint: (
+					id: string,
+					snap: typeof proj,
+					evidence: readonly unknown[],
+					artifacts: readonly {
+						artifactId?: string;
+						path: string;
+						kind?: string;
+						hash?: string;
+						digest?: string;
+						sizeBytes?: number;
+						unresolved?: true;
+					}[],
+				) => string;
+			}
+		)._snapshotFingerprint;
+		const baseFp = fp.call(
+			controller,
+			"o-pf-sustained",
+			proj,
+			[],
+			[{ artifactId: "a-1", path: "src/a.ts", kind: "file", hash: "sha256:aaa", sizeBytes: 10 }],
+		);
+		expect(
+			fp.call(
+				controller,
+				"o-pf-sustained",
+				proj,
+				[],
+				[{ artifactId: "a-2", path: "src/a.ts", kind: "file", hash: "sha256:aaa", sizeBytes: 10 }],
+			),
+		).not.toBe(baseFp);
+		expect(
+			fp.call(
+				controller,
+				"o-pf-sustained",
+				proj,
+				[],
+				[{ artifactId: "a-1", path: "src/a.ts", kind: "file", hash: "sha256:bbb", sizeBytes: 10 }],
+			),
+		).not.toBe(baseFp);
+		expect(
+			fp.call(
+				controller,
+				"o-pf-sustained",
+				proj,
+				[],
+				[{ artifactId: "a-1", path: "src/a.ts", kind: "file", hash: "sha256:aaa", sizeBytes: 20 }],
+			),
+		).not.toBe(baseFp);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

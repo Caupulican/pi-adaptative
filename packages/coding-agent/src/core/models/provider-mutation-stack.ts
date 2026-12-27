@@ -1,4 +1,5 @@
 /** Tracks overlapping transactional provider writes and restores shadowed SourceRegistry layer positions. */
+import { isDeepStrictEqual } from "node:util";
 import type { Api, Model, OpenAICompletionsCompat } from "@caupulican/pi-ai/types";
 import { warnDeprecation } from "../../utils/deprecation.ts";
 import { isLegacyEnvVarNameConfigValue } from "../util/resolve-config-value.ts";
@@ -19,12 +20,37 @@ export interface ProviderLayerSnapshot extends ProviderPositionSnapshot {
 
 interface ProviderStackEntry extends ProviderLayerSnapshot {
 	token: symbol;
+	committed?: boolean;
+}
+
+function replayProviderConfigs(
+	baseConfig: ProviderConfigInput | undefined,
+	entries: readonly ProviderStackEntry[],
+): ProviderConfigInput | undefined {
+	let current = baseConfig ? cloneProviderConfigInput(baseConfig) : undefined;
+	for (const entry of entries) {
+		current = entry.config === undefined ? undefined : mergeRegisteredProviderConfig(current, entry.config);
+	}
+	return current;
+}
+
+function fieldPositions(
+	entries: readonly ProviderStackEntry[],
+	base: ProviderLayerSnapshot | undefined,
+	field: "apiPositions" | "oauthPositions",
+	setsField: (entry: ProviderStackEntry) => boolean,
+): Map<string, number> {
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i]!;
+		if (entry.config === undefined || setsField(entry)) return new Map(entry[field]);
+	}
+	return new Map(base?.[field]);
 }
 
 /**
  * Tracks overlapping transactional provider writes above each provider's committed base.
- * Rolling back a superseded transaction removes only its entry so an abandoned write is never resurrected,
- * while restoring a shadowed owner replays its saved SourceRegistry layer indices.
+ * Stores raw per-transaction deltas and replays surviving entries over the base on rollback
+ * so failed earlier handlers/fields never leak into surviving later transactions.
  */
 export class ProviderMutationStack {
 	private readonly bases = new Map<string, ProviderLayerSnapshot>();
@@ -42,7 +68,7 @@ export class ProviderMutationStack {
 		token: symbol,
 		priorPositions: ProviderPositionSnapshot,
 		priorConfig: ProviderConfigInput | undefined,
-		nextConfig: ProviderConfigInput | undefined,
+		rawConfig: ProviderConfigInput | undefined,
 	): void {
 		let keys = this.txKeys.get(token);
 		if (!keys) {
@@ -51,6 +77,7 @@ export class ProviderMutationStack {
 		}
 		keys.add(name);
 		let stack = this.stacks.get(name);
+		let entryConfig = rawConfig ? cloneProviderConfigInput(rawConfig) : undefined;
 		if (!stack) {
 			this.bases.set(name, {
 				config: priorConfig ? cloneProviderConfigInput(priorConfig) : undefined,
@@ -66,11 +93,16 @@ export class ProviderMutationStack {
 				previousTop.oauthPositions = new Map(priorPositions.oauthPositions);
 			}
 			const existingIndex = stack.findIndex((entry) => entry.token === token);
-			if (existingIndex !== -1) stack.splice(existingIndex, 1);
+			if (existingIndex !== -1) {
+				const existingEntry = stack.splice(existingIndex, 1)[0]!;
+				if (entryConfig !== undefined && existingEntry.config !== undefined) {
+					entryConfig = mergeRegisteredProviderConfig(existingEntry.config, entryConfig);
+				}
+			}
 		}
 		stack.push({
 			token,
-			config: nextConfig ? cloneProviderConfigInput(nextConfig) : undefined,
+			config: entryConfig,
 			apiPositions: new Map(),
 			oauthPositions: new Map(),
 		});
@@ -91,37 +123,72 @@ export class ProviderMutationStack {
 		this.txKeys.delete(token);
 	}
 
+	private drainCommittedPrefix(name: string, stack: ProviderStackEntry[]): void {
+		let count = 0;
+		while (count < stack.length && stack[count]?.committed === true) count++;
+		if (count === 0) return;
+		const committedSlice = stack.slice(0, count);
+		const prevBase = this.bases.get(name);
+		const baseConfig = replayProviderConfigs(prevBase?.config, committedSlice);
+		this.bases.set(name, {
+			config: baseConfig ? cloneProviderConfigInput(baseConfig) : undefined,
+			apiPositions: fieldPositions(
+				committedSlice,
+				prevBase,
+				"apiPositions",
+				(e) => e.config?.streamSimple !== undefined,
+			),
+			oauthPositions: fieldPositions(
+				committedSlice,
+				prevBase,
+				"oauthPositions",
+				(e) => e.config?.oauth !== undefined,
+			),
+		});
+		stack.splice(0, count);
+		if (stack.length === 0) {
+			this.stacks.delete(name);
+			this.bases.delete(name);
+		}
+	}
+
 	commit(token: symbol): void {
 		this.forEachTxEntry(token, (name, stack, index) => {
-			if (index === stack.length - 1) {
-				this.stacks.delete(name);
-				this.bases.delete(name);
-				return;
-			}
-			const committed = stack[index]!;
-			this.bases.set(name, {
-				config: committed.config ? cloneProviderConfigInput(committed.config) : undefined,
-				apiPositions: new Map(committed.apiPositions),
-				oauthPositions: new Map(committed.oauthPositions),
-			});
-			stack.splice(0, index + 1);
+			stack[index]!.committed = true;
+			this.drainCommittedPrefix(name, stack);
 		});
 	}
 
 	rollback(token: symbol): Array<{ name: string; restore: ProviderLayerSnapshot }> {
 		const restores: Array<{ name: string; restore: ProviderLayerSnapshot }> = [];
 		this.forEachTxEntry(token, (name, stack, index) => {
+			const base = this.bases.get(name);
 			const wasTop = index === stack.length - 1;
+			const beforeConfig = replayProviderConfigs(base?.config, stack);
 			stack.splice(index, 1);
-			if (!wasTop) return;
-			if (stack.length > 0) {
-				restores.push({ name, restore: stack[stack.length - 1]! });
-			} else {
-				const base = this.bases.get(name);
+			const afterConfig = replayProviderConfigs(base?.config, stack);
+			if (stack.length === 0) {
 				this.stacks.delete(name);
 				this.bases.delete(name);
-				if (base) restores.push({ name, restore: base });
+				if (base) restores.push({ name, restore: { ...base, config: afterConfig } });
+				return;
 			}
+			if (wasTop || !isDeepStrictEqual(beforeConfig, afterConfig)) {
+				restores.push({
+					name,
+					restore: {
+						config: afterConfig,
+						apiPositions: fieldPositions(
+							stack,
+							base,
+							"apiPositions",
+							(e) => e.config?.streamSimple !== undefined,
+						),
+						oauthPositions: fieldPositions(stack, base, "oauthPositions", (e) => e.config?.oauth !== undefined),
+					},
+				});
+			}
+			this.drainCommittedPrefix(name, stack);
 		});
 		return restores;
 	}
@@ -144,7 +211,7 @@ export function mergeRegisteredProviderConfig(
 	existing: ProviderConfigInput | undefined,
 	config: ProviderConfigInput,
 ): ProviderConfigInput {
-	if (!existing) return config;
+	if (!existing) return cloneProviderConfigInput(config);
 	const merged = cloneProviderConfigInput(existing);
 	for (const k of Object.keys(config) as (keyof ProviderConfigInput)[]) {
 		if (config[k] !== undefined) (merged as Record<string, unknown>)[k] = config[k];

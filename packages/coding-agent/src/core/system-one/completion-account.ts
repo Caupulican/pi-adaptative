@@ -401,19 +401,22 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 		else byNormalized.set(norm, [original]);
 	}
 	const normalizedAll = [...byNormalized.keys()];
-	const candidates: Array<{ start: number; end: number; normalized: string }> = [];
+	const suffixOwners = new Map<string, string | null>();
 	for (const normalized of normalizedAll) {
-		for (const span of boundedOccurrences(target, normalized)) {
-			candidates.push({ ...span, normalized });
-		}
 		const segments = normalized.split("/");
-		for (let i = 1; i < segments.length; i++) {
+		for (let i = 0; i < segments.length; i++) {
 			const suffix = segments.slice(i).join("/");
-			const matching = normalizedAll.filter((candidate) => candidate === suffix || candidate.endsWith(`/${suffix}`));
-			if (matching.length !== 1 || matching[0] !== normalized) continue;
-			for (const span of boundedOccurrences(target, suffix)) {
-				candidates.push({ ...span, normalized });
-			}
+			if (!suffix) continue;
+			const existing = suffixOwners.get(suffix);
+			if (existing === undefined) suffixOwners.set(suffix, normalized);
+			else if (existing !== normalized) suffixOwners.set(suffix, null);
+		}
+	}
+	const candidates: Array<{ start: number; end: number; normalized: string | null }> = [];
+	for (const [suffix, owner] of suffixOwners) {
+		const resolvedOwner = byNormalized.has(suffix) ? suffix : owner;
+		for (const span of boundedOccurrences(target, suffix)) {
+			candidates.push({ ...span, normalized: resolvedOwner });
 		}
 	}
 	candidates.sort((a, b) => b.end - b.start - (a.end - a.start) || a.start - b.start);
@@ -422,6 +425,7 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 	for (const candidate of candidates) {
 		if (covered.some((span) => candidate.start < span.end && span.start < candidate.end)) continue;
 		covered.push({ start: candidate.start, end: candidate.end });
+		if (candidate.normalized === null) continue;
 		for (const original of byNormalized.get(candidate.normalized) ?? []) {
 			claimed.add(original);
 		}

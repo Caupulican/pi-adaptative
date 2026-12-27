@@ -94,8 +94,16 @@ export class SdkActivationTransaction {
 		this.savedOwned = new Map(runtime.providerRegistrations);
 	}
 
-	captureRetiringProviders(providerNames: readonly string[]): RetiringProviderEntry[] {
-		return providerNames.map((name) => ({ name, generation: this.getGeneration(name) }));
+	captureRetiringProviders(
+		providerEntries: readonly string[] | ReadonlyMap<string, { generation?: number }>,
+	): RetiringProviderEntry[] {
+		if (providerEntries instanceof Map) {
+			return Array.from(providerEntries.entries(), ([name, registration]) => ({
+				name,
+				generation: registration.generation ?? this.getGeneration(name),
+			}));
+		}
+		return (providerEntries as readonly string[]).map((name) => ({ name, generation: this.getGeneration(name) }));
 	}
 
 	unregisterRetiringProviders(entries: readonly RetiringProviderEntry[]): void {
@@ -122,17 +130,18 @@ export class SdkActivationTransaction {
 		}
 	}
 
-	registerProvider(providerName: string, config: ProviderConfigInput): void {
+	registerProvider(providerName: string, config: ProviderConfigInput): number | undefined {
 		if (this.providerTxToken && typeof this.modelRegistry.registerProviderInTransaction === "function") {
 			this.modelRegistry.registerProviderInTransaction(providerName, config, this.providerTxToken);
-			return;
+			return this.hasGenerationTracking() ? this.getGeneration(providerName) : undefined;
 		}
 		const prior = this.getPriorConfig(providerName);
 		const beforeGen = this.getGeneration(providerName);
 		this.modelRegistry.registerProvider(providerName, config);
 		const afterGen = this.getGeneration(providerName);
-		if (afterGen === beforeGen && this.hasGenerationTracking()) return;
+		if (afterGen === beforeGen && this.hasGenerationTracking()) return afterGen;
 		this.recordMutation(providerName, prior, afterGen);
+		return this.hasGenerationTracking() ? afterGen : undefined;
 	}
 
 	commit(): void {

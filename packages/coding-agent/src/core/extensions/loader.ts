@@ -187,6 +187,7 @@ export async function loadExtension(
 	runtime: ExtensionRuntime,
 	opts?: {
 		fresh?: boolean;
+		alreadyResolved?: boolean;
 		factoryTimeoutMs?: number;
 		moduleTimeoutMs?: number;
 		agentDir?: string;
@@ -194,7 +195,9 @@ export async function loadExtension(
 		toolOnly?: readonly string[];
 	},
 ): Promise<{ extension: Extension | null; error: string | null }> {
-	const resolvedPath = resolvePath(extensionPath, cwd, { normalizeUnicodeSpaces: true });
+	const resolvedPath = opts?.alreadyResolved
+		? extensionPath
+		: resolvePath(extensionPath, cwd, { normalizeUnicodeSpaces: true });
 	const resolvedAgentDir = resolvePath(opts?.agentDir ?? getAgentDir());
 	const transformCacheAgentDir = opts?.agentDir ? resolvedAgentDir : undefined;
 
@@ -303,7 +306,7 @@ export async function loadExtensions(
 	paths: Array<string | ExtensionLoadSpec>,
 	cwd: string,
 	eventBus?: EventBus,
-	options: { agentDir?: string } = {},
+	options: { agentDir?: string; alreadyResolved?: boolean } = {},
 ): Promise<LoadExtensionsResult> {
 	const extensions: Extension[] = [];
 	const errors: Array<{ path: string; error: string }> = [];
@@ -316,7 +319,9 @@ export async function loadExtensions(
 	for (const spec of paths) {
 		const normalized = typeof spec === "string" ? { path: spec } : spec;
 		const extPath = normalized.path;
-		const resolvedPath = resolvePath(extPath, resolvedCwd, { normalizeUnicodeSpaces: true });
+		const resolvedPath = options.alreadyResolved
+			? extPath
+			: resolvePath(extPath, resolvedCwd, { normalizeUnicodeSpaces: true });
 		const toolOnly = normalized.toolOnly;
 		const lazyTools = (normalized.lazyTools ?? inferLazyToolsForExtensionPath(resolvedPath))
 			?.filter((tool) => typeof tool.name === "string" && tool.name.trim())
@@ -353,6 +358,7 @@ export async function loadExtensions(
 		}
 
 		const { extension, error } = await loadExtension(extPath, resolvedCwd, resolvedEventBus, runtime, {
+			...(options.alreadyResolved ? { alreadyResolved: true } : {}),
 			...(options.agentDir ? { agentDir: resolvedAgentDir } : {}),
 			...(toolOnly ? { toolOnly } : {}),
 		});

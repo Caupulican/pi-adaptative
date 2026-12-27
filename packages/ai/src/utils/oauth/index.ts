@@ -80,12 +80,12 @@ export function registerOAuthProvider(provider: OAuthProviderInterface, sourceId
 	oauthProviderRegistry.set(provider.id, provider, sourceId);
 }
 
-/** Snapshot the current layer indices for `sourceId` so rollback preserves global precedence. */
+/** Snapshot the monotonic layer orders for `sourceId` so rollback preserves global precedence. */
 export function snapshotOAuthProviderPositions(sourceId: string): Map<string, number> {
 	return oauthProviderRegistry.snapshotSourcePositions(sourceId);
 }
 
-/** Restore or register an OAuth provider at its previously captured layer index. */
+/** Restore or register an OAuth provider at its previously captured monotonic layer order. */
 export function registerOAuthProviderAt(
 	provider: OAuthProviderInterface,
 	sourceId: string,

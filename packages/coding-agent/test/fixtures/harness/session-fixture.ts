@@ -4060,7 +4060,9 @@ export class HarnessWorld {
 			if (rawDisposeLoader) {
 				try {
 					await rawDisposeLoader();
-				} catch {}
+				} catch (cleanupError) {
+					throw new AggregateError([error, cleanupError], "Session creation and fixture loader cleanup failed.");
+				}
 			}
 			throw error;
 		}

@@ -420,9 +420,9 @@ export async function openAgentSession(
 		const loadResources = !resourceLoader || needsProfileReload;
 		const retiringProviders =
 			options.resourceLoader && needsProfileReload
-				? activationTx.captureRetiringProviders([
-						...(resourceLoader?.getExtensions()?.runtime?.providerRegistrations?.keys() ?? []),
-					])
+				? activationTx.captureRetiringProviders(
+						resourceLoader?.getExtensions()?.runtime?.providerRegistrations ?? [],
+					)
 				: [];
 		if (!resourceLoader) {
 			ownedResourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager });
@@ -1064,9 +1064,9 @@ export async function openAgentSession(
 			if (session.isDisposed) throw new Error("Session activation was cancelled before handoff.");
 			// Single synchronous handoff point: keep the previous generation recoverable until here.
 			activationWatcher?.disarm();
-			activationTx.commit();
 			if (options.backgroundInputStartup !== "host") session.startBackgroundInputs();
 			observeSessionCleanupRelease(session, sessionManager);
+			activationTx.commit();
 			session.setPreserveResourceLoaderOnDispose(false);
 			activationCommitted = true;
 			if (didDeferredReload) {

@@ -215,7 +215,10 @@ export async function createAgentSessionServices(
 		applyPendingProviders(
 			extensionsResult.runtime,
 			extensionsResult.extensions.filter((extension) => isExtensionAllowedAtRuntime(settingsManager, extension)),
-			(name, config) => modelRegistry.registerProvider(name, config),
+			(name, config) => {
+				modelRegistry.registerProvider(name, config);
+				return modelRegistry.getProviderGeneration(name);
+			},
 			(extensionPath, error) => {
 				const message = error instanceof Error ? error.message : String(error);
 				diagnostics.push({ type: "error", message: `Extension "${extensionPath}" error: ${message}` });

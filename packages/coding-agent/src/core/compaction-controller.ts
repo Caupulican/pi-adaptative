@@ -104,30 +104,24 @@ import { wrapUntrustedText } from "./security/untrusted-boundary.ts";
 import type { RuntimeGenerationAdmission } from "./util/runtime-generation-admission.ts";
 import type { TimerPort } from "./util/timer-port.ts";
 import { type WaitStatusEvent, waitFor } from "./util/wait.ts";
-
 /** The settings this module reads, passed by the composition root. */
 export interface CompactionControllerSettingsSource {
 	getRetrySettings(): { enabled: boolean; maxRetries: number; baseDelayMs: number };
 	getSystemOneFlags?(): { enableRetentionEvalV2?: boolean; enablePriorJudges?: boolean } | undefined;
 }
-
 export type { AutoCompactionReason };
-
 export interface ProviderRequestCompactionInput {
 	model?: Model<Api>;
 	requestTokens: number;
 	nonCompactableTokens: number;
 	attempt: number;
 }
-
 export type ProviderRequestCompactionDecision = { action: "send" } | { action: "replan" };
-
 /** The entries host compaction may read and replace (see `CompactionController.compactionScope`). */
 type CompactionScope =
 	| { kind: "session" }
 	| { kind: "none"; reason: string }
 	| { kind: "turn"; turn: IcmTurnHandle; startEntryId: string; entries: readonly SessionEntry[] };
-
 interface AutoCompactionRunOptions {
 	model?: Model<Api>;
 	initialTokens?: number;
@@ -136,20 +130,17 @@ interface AutoCompactionRunOptions {
 	forceDeterministic?: boolean;
 	recordThresholdFrontier?: boolean;
 }
-
 export class ProviderRequestEnvelopeOverflowError extends Error {
 	constructor(message: string) {
 		super(message);
 		this.name = "ProviderRequestEnvelopeOverflowError";
 	}
 }
-
 const COMPACTION_RETRY_PREPARATION_OPTIONS = { allowTrailingCompactionAsPrevious: true } as const;
 const INEFFECTIVE_THRESHOLD_SKIP_REASON =
 	"previous auto-compaction did not restore headroom; waiting for materially new compactable history";
 const PROVIDER_RECOVERY_CONTINUATION_CUSTOM_TYPE = "provider_recovery_continuation";
 const PROVIDER_RECOVERY_CONTINUATION = "Continue the latest owner request from the compacted checkpoint.";
-
 interface IneffectiveThresholdFrontier {
 	compactionEntryId: string | undefined;
 	provider: string;
@@ -162,7 +153,6 @@ interface IneffectiveThresholdFrontier {
 	tokensAfter: number;
 	retryAtTokens: number;
 }
-
 type ThresholdFrontierSettings = Pick<
 	IneffectiveThresholdFrontier,
 	| "provider"
@@ -173,11 +163,9 @@ type ThresholdFrontierSettings = Pick<
 	| "keepRecentTokens"
 	| "triggerPercent"
 >;
-
 interface PendingRequestFrontier extends ThresholdFrontierSettings {
 	compactionEntryId: string;
 }
-
 export interface EarlyCompactionFeedback {
 	readonly predictedSavingsUsd: number;
 	readonly tokensBefore: number;
@@ -189,14 +177,12 @@ export interface EarlyCompactionFeedback {
 	actualSavedUsd?: number;
 	predictionErrorUsd?: number;
 }
-
 function formatRequestTokenBreakdown(input: ProviderRequestCompactionInput): string {
 	const total = Math.max(0, Math.ceil(input.requestTokens));
 	const nonCompactable = Math.max(0, Math.min(total, Math.ceil(input.nonCompactableTokens)));
 	const compactable = total - nonCompactable;
 	return `${total.toLocaleString("en-US")} total tokens (${nonCompactable.toLocaleString("en-US")} non-compactable; ${compactable.toLocaleString("en-US")} compactable history remains)`;
 }
-
 type CompactionControllerEvent =
 	| WaitStatusEvent
 	| { type: "compaction_start"; reason: "manual" | AutoCompactionReason }
@@ -218,7 +204,6 @@ type CompactionControllerEvent =
 			fromExtension: boolean;
 	  }
 	| { type: "warning"; message: string };
-
 export interface CompactionControllerDeps {
 	captureUsageOrigin?(): AccountingOrigin;
 	recordMaintenanceUsage?(component: UsageComponent, route: "compaction", origin?: AccountingOrigin): void;
@@ -291,7 +276,6 @@ export interface CompactionControllerDeps {
 		outputTokens: number;
 	}): void;
 }
-
 export type { IdlePreparationView };
 
 /** What a `compaction_prepared` entry records: the result to apply, and the lane it was read on. */
@@ -302,7 +286,6 @@ interface PreparedCompactionRecord {
 	readonly prefixEpoch: PrefixEpoch;
 	readonly preparedAt: number;
 }
-
 /** What the applied retention plan did to the branch this compaction actually compacted. */
 export interface AppliedRetentionAudit {
 	readonly stats: CompactionAuditStats;
@@ -311,7 +294,6 @@ export interface AppliedRetentionAudit {
 	readonly truncatedCallIds: readonly string[];
 	readonly appliedAt: string;
 }
-
 export async function runCompactionWithRetry<T>(options: {
 	run(): Promise<T>;
 	signal: AbortSignal;
@@ -347,7 +329,6 @@ export async function runCompactionWithRetry<T>(options: {
 		}
 	}
 }
-
 /** Owns compaction detection, execution, retry, persistence, notification, and cancellation. */
 export class CompactionController {
 	private readonly streamWithFrozenAuth = compactionAuthStream(
@@ -383,7 +364,6 @@ export class CompactionController {
 	private retentionPlanner?: EvidenceRetentionPlanner;
 	private lastAppliedRetentionAudit?: AppliedRetentionAudit;
 	private readonly deps: CompactionControllerDeps;
-
 	/** Set by {@link close}: the session is closing and no new provider call starts from this owner. */
 	private closed = false;
 	private readonly compactionRoutes = new CompactionRouteMemory(() =>
@@ -393,21 +373,17 @@ export class CompactionController {
 		this.deps = deps;
 		if (deps?.retentionPlanner) this.retentionPlanner = deps.retentionPlanner;
 	}
-
 	getRetentionPlanner(): EvidenceRetentionPlanner {
 		this.retentionPlanner ??= this.deps?.retentionPlanner ?? new EvidenceRetentionPlanner();
 		return this.retentionPlanner;
 	}
-
 	getRetentionAuditStats(): CompactionAuditStats | undefined {
 		return this.retentionPlanner?.getLastAuditStats();
 	}
-
 	/** The retention plan the last real compaction applied, not merely planned. */
 	getAppliedRetentionAudit(): AppliedRetentionAudit | undefined {
 		return this.lastAppliedRetentionAudit;
 	}
-
 	/** Plans evidence retention over uncompacted pairs; failures keep everything untouched. */
 	private async planEvidenceRetention(operation: CompactionOperation): Promise<void> {
 		operation.assertCurrent();
@@ -418,7 +394,6 @@ export class CompactionController {
 		const boundaryStart = findLastCompactionBoundary(rawBranch);
 		const toolPairs = collectToolCallResultPairs(rawBranch, pins, { startIndex: boundaryStart });
 		if (toolPairs.length === 0) return;
-
 		try {
 			const enableRetentionEvalV2 = this.deps.settingsManager?.getSystemOneFlags?.()?.enableRetentionEvalV2;
 			const plan = await this.getRetentionPlanner().plan({
@@ -459,7 +434,6 @@ export class CompactionController {
 			});
 		}
 	}
-
 	private async buildCompactionInstructions(customInstructions?: string): Promise<string | undefined> {
 		const memoryInsight = (await this.deps.getMemoryPreCompressInsight()).trim();
 		if (!memoryInsight) return customInstructions;
@@ -469,12 +443,10 @@ export class CompactionController {
 		].join("\n");
 		return [customInstructions?.trim(), memoryHandoff].filter(Boolean).join("\n\n");
 	}
-
 	/** Whether an ICM projection (the chat or its fail-closed block) owns the provider wire instead of the session history. */
 	private isContinuousChatActive(): boolean {
 		return this.deps.getContinuousChatWire?.() !== undefined;
 	}
-
 	/** What host compaction may read and replace. Outside ICM that is the whole active branch. Under ICM the provider wire never carries history from before the running chat turn (the `<chat>` view replaced it), so compaction is scoped to that turn's own entries, from its persisted start entry to the leaf. While the chat is blocked, with no running turn, or with a turn whose start cannot be located on the branch, nothing is compactable and the reason says why. */
 	private compactionScope(): CompactionScope {
 		if (this.deps.sessionManager.getActiveParentInputWake()?.window?.hasExcludedHistory)
@@ -514,7 +486,6 @@ export class CompactionController {
 		}
 		return { kind: "turn", turn, startEntryId, entries };
 	}
-
 	/** Why `prepareCompaction` found nothing to replace on `branch`, the scope's own branch: the scope's reason when nothing is in scope, the running ICM turn when its entries hold nothing compactable yet, otherwise a branch that already ends in a checkpoint of all of it, or one too small to compact. */
 	private nothingToCompactReason(branch: ReturnType<SessionManager["getBranch"]>): string {
 		const scope = this.compactionScope();
@@ -525,7 +496,6 @@ export class CompactionController {
 			? "already compacted"
 			: "nothing to compact (session too small)";
 	}
-
 	/** The entry a running turn's compaction scope starts at: the entry of its start message. A continuation that resumed at a compaction summary did not apply that summary (it is pre-turn history), so its scope starts at the turn's first message of its own. Resolved once per turn: the start entry never changes, while a rebuild after the turn's own compaction re-materializes the messages it was found by. */
 	private turnScopeStartEntryId(turn: IcmTurnHandle): { entryId: string } | { reason: string } {
 		if (this.turnScopeStart?.turn === turn) return { entryId: this.turnScopeStart.entryId };
@@ -551,7 +521,6 @@ export class CompactionController {
 		this.turnScopeStart = { turn, entryId };
 		return { entryId };
 	}
-
 	/** The active branch from `startEntryId` to the leaf, or undefined when the start is not on it. Parent pointers are walked from the leaf only until they meet the start entry, or the leaf of the previous walk for the same turn and start, whose entries then stand as they were (entries are immutable and that leaf is an ancestor). A request pays for the entries appended since the previous one, never for the whole session. */
 	private turnBranchFrom(turn: IcmTurnHandle, startEntryId: string): readonly SessionEntry[] | undefined {
 		const manager = this.deps.sessionManager;
@@ -582,7 +551,6 @@ export class CompactionController {
 		this.turnBranchWalk = { turn, startEntryId, leafId, entries };
 		return entries;
 	}
-
 	/** The lane and non-compactable prefix of the current ICM turn's latest admitted request. */
 	turnRequestReleaseContext(): { readonly floorTokens: number; readonly laneKey: string } | undefined {
 		const floor = this.turnRequestFloor;
@@ -590,36 +558,30 @@ export class CompactionController {
 			? floor.context
 			: undefined;
 	}
-
 	turnRequestFloorTokens(): number | undefined {
 		return this.turnRequestReleaseContext()?.floorTokens;
 	}
-
 	/** Whether a summarizer on the session's own lane reads the lane's last sent request as its cached prefix. Never under ICM: every sent request opens with the chat view and turn state, which a checkpoint of the turn must not restate, so the summarizer reads the turn's messages alone after the lane's system prompt and tools. */
 	private summarizerReadsSentPrefix(): boolean {
 		return !this.isContinuousChatActive() && !this.deps.sessionManager.getParentCompactionInputs().hasHiddenInputs;
 	}
-
 	/** What a summarizer reads, for capacity checks: the running turn's own messages under ICM, else the live context. */
 	estimateSummarizationInputTokens(): number {
 		if (!this.isContinuousChatActive()) return this.deps.estimateCurrentContextTokens(this.deps.agent.state.messages);
 		return this.compactableTokens();
 	}
-
 	/** The fixed part of every request, for overflow messages: under ICM the chat view and turn state ride in it. */
 	private envelopeDescription(): string {
 		return this.isContinuousChatActive()
 			? "system/tool/active-skill envelope and the ICM chat view"
 			: "system/tool/active-skill envelope";
 	}
-
 	/** What host compaction shrinks, for overflow messages. */
 	private historyDescription(): string {
 		return this.isContinuousChatActive()
 			? "the running chat turn (the chat view and turn state are fixed envelope)"
 			: "history";
 	}
-
 	/** Only the running turn can shrink under ICM. Outside it the whole active history can shrink. */
 	private compactableTokens(): number {
 		const scope = this.compactionScope();
@@ -629,7 +591,6 @@ export class CompactionController {
 		const start = resolveContinuousChatTurnStart(scope.turn, messages);
 		return "error" in start ? 0 : this.messageTokens.measure(messages.slice(start.index)).tokens;
 	}
-
 	hasCompactableHistory(): boolean {
 		const settings = this.deps.getAdaptedSettings();
 		const scope = this.compactionScope();
@@ -644,7 +605,6 @@ export class CompactionController {
 	isRunning(): boolean {
 		return this.active !== undefined;
 	}
-
 	/** Open durable compaction only after preparation; summarizer reads packed projection, never full stale host records. */
 	private prepareCompactionWithPackedHostRecords(
 		...[branch, settings, options]: Parameters<typeof prepareCompaction>
@@ -694,7 +654,6 @@ export class CompactionController {
 		}
 		return coveredThroughEntryId ? { ...preparation, coveredThroughEntryId } : preparation;
 	}
-
 	private captureCompactionScope(): () => void {
 		const wire = this.deps.getContinuousChatWire?.()?.kind;
 		const turn = wire ? this.deps.getContinuousChatTurn?.() : undefined;
@@ -706,14 +665,12 @@ export class CompactionController {
 				throw new Error("Compaction cannot be applied: the active chat turn changed.");
 		};
 	}
-
 	private admitOperation(trigger: CompactionTrigger, abort?: AbortController): CompactionOperation {
 		const assertScope = this.captureCompactionScope();
 		if (this.closed) throw new Error("Compaction cancelled");
 		if (this.active) throw new Error("Compaction already in progress");
 		return new CompactionOperation(trigger, this.deps.sessionManager, assertScope, abort);
 	}
-
 	/** Lifecycle records are durable bookkeeping and must not become compaction input or alter the loop's trailing-compaction guard. They remain in the real branch so recovery can inspect them. A plain filter breaks ancestry because retained children still point at removed lifecycle parents. Reconnect the already-linear active branch while preserving every real entry id. The branch is the compaction scope's: the running ICM turn's entries under ICM, empty when nothing is compactable. */
 	private getRawCompactionBranch(): ReturnType<SessionManager["getBranch"]> {
 		const scope = this.compactionScope();
@@ -732,7 +689,6 @@ export class CompactionController {
 		}
 		return compactableBranch;
 	}
-
 	/** The compaction branch with planned retention decisions applied, when present. */
 	private getCompactionBranch(): ReturnType<SessionManager["getBranch"]> {
 		const branch = this.getRawCompactionBranch();
@@ -740,12 +696,10 @@ export class CompactionController {
 		if (!decisions) return branch;
 		return applyRetentionDecisionsToBranch(branch, decisions).branch as ReturnType<SessionManager["getBranch"]>;
 	}
-
 	resetOverflowRecovery(): void {
 		this.overflowRecoveryAttempted = false;
 		this.providerRecoveryAttempted = false;
 	}
-
 	async admitProviderRequest(input: ProviderRequestCompactionInput): Promise<ProviderRequestCompactionDecision> {
 		this.idle.disarm();
 		// What this request's send would commit (a cheap routed turn's prompt) is committed first, whatever the compaction
@@ -777,7 +731,6 @@ export class CompactionController {
 		) {
 			return { action: "replan" };
 		}
-
 		if (input.nonCompactableTokens >= contextWindow) {
 			throw new ProviderRequestEnvelopeOverflowError(
 				`The non-compactable request envelope needs about ${input.nonCompactableTokens} tokens, exceeding the ${contextWindow}-token model context. Mandatory context was not dropped. Reduce the ${this.envelopeDescription()} or select a larger-context model.`,
@@ -850,7 +803,6 @@ export class CompactionController {
 				`Provider request still needs about ${formatRequestTokenBreakdown(input)} after bounded compaction of ${this.historyDescription()}. Reduce retained history or select a larger-context model.`,
 			);
 		}
-
 		const { checkpointId, skipReason } = await this.runAutomatic("threshold", false, {
 			model,
 			initialTokens: input.requestTokens,
@@ -868,11 +820,9 @@ export class CompactionController {
 			`Provider request needs about ${formatRequestTokenBreakdown(input)}, but bounded compaction of ${this.historyDescription()} made no progress${skipReason === undefined ? "" : ` (${skipReason})`}. Reduce retained history or select a larger-context model.`,
 		);
 	}
-
 	abort(): void {
 		this.active?.operation.abort();
 	}
-
 	/** The session is closing: nothing here starts a NEW provider call again (manual or automatic compaction, threshold checks, idle preparation), and what is running is aborted. A call already submitted to a provider is a limit of its transport, not of this owner. */
 	close(): void {
 		this.closed = true;
@@ -885,20 +835,17 @@ export class CompactionController {
 		// the preserved evidence of an interrupted compaction; the refusal is thrown to the closing sequence, which discloses it.
 		this.active?.operation.finish("cancelled");
 	}
-
 	checkContextWindowUsageWarning(): void {
 		const model = this.deps.getModel();
 		if (!model) return;
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return;
-
 		const baseTokens = estimateRequestEnvelopeTokens({
 			model,
 			systemPrompt: this.deps.agent.state.systemPrompt,
 			tools: this.deps.agent.state.tools,
 			textToolCallProtocol: this.deps.agent.textToolCallProtocol,
 		});
-
 		if (baseTokens >= contextWindow) {
 			this.deps.emit({
 				type: "warning",
@@ -911,12 +858,10 @@ export class CompactionController {
 			});
 		}
 	}
-
 	/** Resolves when the admitted operation has cleaned up, whatever its terminal outcome. */
 	async settled(): Promise<void> {
 		if (this.active) await Promise.allSettled([this.active.done]);
 	}
-
 	async compact(customInstructions?: string): Promise<CompactionResult> {
 		if (this.closed) throw new Error("Compaction cancelled");
 		const wire = this.deps.getContinuousChatWire?.();
@@ -948,7 +893,6 @@ export class CompactionController {
 		let result: CompactionResult | undefined;
 		let primaryError: unknown;
 		let cleanupError: unknown;
-
 		try {
 			this.cancelIdlePreparation();
 			this.deps.disconnectAgent();
@@ -1001,7 +945,6 @@ export class CompactionController {
 		if (!result) throw new Error("Compaction failed");
 		return result;
 	}
-
 	private prepareRetry(
 		branch: SessionEntry[],
 		settings: CompactionSettings,
@@ -1022,7 +965,6 @@ export class CompactionController {
 		operation.generate(preparation);
 		return preparation;
 	}
-
 	private retrySummary(
 		preparation: CompactionPreparation,
 		model: Model<Api>,
@@ -1086,7 +1028,6 @@ export class CompactionController {
 			...(this.deps.retryTimers ? { timers: this.deps.retryTimers } : {}),
 		});
 	}
-
 	private async runManualCompaction(
 		customInstructions: string | undefined,
 		operation: CompactionOperation,
@@ -1115,7 +1056,6 @@ export class CompactionController {
 		const initialBranch = retainedPrep ? retainedBranch : rawBranch;
 		const initialPreparation = retainedPrep ?? rawPrep;
 		operation.generate(initialPreparation);
-
 		// Resolve once for the complete retry ladder. Provider hooks can perform durable flushes and
 		// must not be repeated for every summarizer/gate retry.
 		const instructions = await this.buildCompactionInstructions(customInstructions);
@@ -1127,7 +1067,6 @@ export class CompactionController {
 			await this.applyResult(operation, extension.result, true);
 			return this.finishAppliedCompaction(operation, false);
 		}
-
 		const outcome = await this.compactionRoutes.run(
 			selectedCompactionModel,
 			sessionModel,
@@ -1169,7 +1108,6 @@ export class CompactionController {
 			},
 		);
 		operation.loopLoggedEnd();
-
 		if (outcome.kind === "failed") {
 			if (outcome.reason === "aborted") throw new Error("Compaction cancelled");
 			harnessLog.debug("ui", "a manual compaction ended after its retry ladder", () => ({
@@ -1183,7 +1121,6 @@ export class CompactionController {
 		if (outcome.kind === "skip") throw new Error(outcome.reason);
 		return this.finishAppliedCompaction(operation, false);
 	}
-
 	private finishAppliedCompaction(operation: CompactionOperation, willRetry: boolean): CompactionResult {
 		operation.finish("success");
 		const result = operation.checkpoint?.result;
@@ -1192,7 +1129,6 @@ export class CompactionController {
 		this.deps.emit({ type: "compaction_end", reason: operation.trigger, result, aborted: false, willRetry });
 		return result;
 	}
-
 	/** A facts-only checkpoint silently replaced the narrative the model was working from. The session record already says `fallback`; the owner and the log must hear it too, because the next turns will re-read and re-derive everything the lost summary carried. */
 	private emitDeterministicFallbackWarning(cause: string): void {
 		harnessLog.debug("ui", "a compaction fell back to a facts-only summary", { cause });
@@ -1205,21 +1141,18 @@ export class CompactionController {
 		() => this.deps.describeSummarizer(),
 		(message) => this.deps.emit({ type: "warning", message }),
 	);
-
 	async check(assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
 		const settings = this.deps.getAdaptedSettings();
 		if (this.closed || !settings.enabled || this.isRunning()) return false;
 		// Between ICM turns there is nothing to recover: the next turn's request is rebuilt from the chat view.
 		if (this.isContinuousChatActive() && this.deps.getContinuousChatTurn?.() === undefined) return false;
 		if (skipAbortedCheck && assistantMessage.stopReason === "aborted") return false;
-
 		const model = this.deps.getModel();
 		const contextWindow = model?.contextWindow ?? 0;
 		const sameModel = model && assistantMessage.provider === model.provider && assistantMessage.model === model.id;
 		const compactionEntry = this.latestCompactionScan.find(this.deps.sessionManager).checkpoint;
 		const assistantIsFromBeforeCompaction = this.isAssistantFromBeforeCompaction(assistantMessage, compactionEntry);
 		if (assistantIsFromBeforeCompaction) return false;
-
 		if (sameModel && isContextOverflow(assistantMessage, contextWindow)) {
 			if (this.overflowRecoveryAttempted) {
 				this.deps.emit({
@@ -1249,14 +1182,12 @@ export class CompactionController {
 			this.dropTrailingAssistantErrors();
 			return this.runAuto("provider_recovery", true);
 		}
-
 		if (assistantMessage.stopReason !== "error") {
 			this.recordFeedbackTurn(assistantMessage);
 		}
 		// Under ICM the next turn is rebuilt from the chat view, so a threshold compaction after the run would pay for a
 		// summary no request sends. Within the turn, request admission compacts the turn when a request needs room.
 		if (this.isContinuousChatActive()) return false;
-
 		const messages = this.deps.agent.state.messages;
 		const estimate = this.messageTokens.estimateContext(messages);
 		const anchor = estimate.lastUsageIndex === null ? undefined : messages[estimate.lastUsageIndex];
@@ -1293,7 +1224,6 @@ export class CompactionController {
 		}
 		return false;
 	}
-
 	/** Recovery drops the failed replies, then compacts and retries. When nothing is in compaction scope it cannot run, so it is declined before anything changes: the failed reply stays exactly where the session (or a cheap routed turn's buffer, which persists it later) has it. Returns whether it declined. */
 	private declineUnscopedRecovery(reason: "overflow" | "provider_recovery"): boolean {
 		const scope = this.compactionScope();
@@ -1302,7 +1232,6 @@ export class CompactionController {
 		this.emitUnscopedEnd(reason, scope.reason);
 		return true;
 	}
-
 	/** The end of an automatic compaction that had nothing in scope: an error for a recovery, a skip otherwise. */
 	private emitUnscopedEnd(reason: AutoCompactionReason, scopeReason: string): void {
 		const unavailable =
@@ -1320,7 +1249,6 @@ export class CompactionController {
 			...(unavailable ? { errorMessage: `${unavailable}: ${scopeReason}.` } : { skipReason: scopeReason }),
 		});
 	}
-
 	measureLiveContextTokens(): number {
 		const estimatedTokens = this.deps.estimateCurrentContextTokens(this.deps.agent.state.messages);
 		const assistantMessage = latestAssistantMessage(this.deps.agent.state.messages);
@@ -1333,7 +1261,6 @@ export class CompactionController {
 		}
 		return Math.max(calculateContextTokens(assistantMessage.usage), estimatedTokens);
 	}
-
 	/** Prefer authoritative branch order; timestamps are only a fallback for reconstructed messages. Same answer as scanning the whole branch for the message, at the cost of the recent tail: the walk from the leaf stops at the compaction (which {@link LatestCompactionEntryScan.find} found on this branch), and meeting the assistant's own entry on the way means it came after. A message object that is not persisted at all -- a reconstructed one -- is known in O(1) and takes the timestamp fallback at once; only a persisted message not seen above the compaction is looked for below it. */
 	private isAssistantFromBeforeCompaction(
 		assistantMessage: AssistantMessage,
@@ -1356,11 +1283,9 @@ export class CompactionController {
 		}
 		return assistantMessage.timestamp <= new Date(compactionEntry.timestamp).getTime();
 	}
-
 	get isCompacting(): boolean {
 		return this.isRunning();
 	}
-
 	async runAuto(
 		reason: AutoCompactionReason,
 		willRetry: boolean,
@@ -1368,7 +1293,6 @@ export class CompactionController {
 	): Promise<boolean> {
 		return (await this.runAutomatic(reason, willRetry, options)).continueTurn;
 	}
-
 	private async runAutomatic(
 		reason: AutoCompactionReason,
 		willRetry: boolean,
@@ -1388,7 +1312,6 @@ export class CompactionController {
 			this.runAutoOnce(reason, willRetry, operation, options),
 		);
 	}
-
 	private trackAutomaticCompaction(
 		kind: "automatic" | "prepared",
 		reason: AutoCompactionReason,
@@ -1406,7 +1329,6 @@ export class CompactionController {
 		if (kind === "automatic") this.cancelIdlePreparation();
 		return done;
 	}
-
 	private async runAutoOnce(
 		reason: AutoCompactionReason,
 		willRetry: boolean,
@@ -1446,7 +1368,6 @@ export class CompactionController {
 				return decision(false, scope.reason);
 			}
 			if (!model) return skip("no model selected");
-
 			const contextWindow = model.contextWindow;
 			const margin = Math.max(0, Math.floor(0.01 * contextWindow));
 			const canPreflight = reason !== "threshold" || options.initialTokens !== undefined;
@@ -1533,7 +1454,6 @@ export class CompactionController {
 				() => !fromExtension,
 			);
 			operation.loopLoggedEnd();
-
 			if (outcome.kind === "skip") return skip(outcome.reason);
 			if (outcome.kind === "failed" && outcome.reason !== "aborted") {
 				harnessLog.debug("ui", "an automatic compaction ended after its retry ladder", {
@@ -1547,7 +1467,6 @@ export class CompactionController {
 				this.deps.emit({ type: "compaction_end", reason, result, aborted: !result, willRetry: false });
 				return decision();
 			}
-
 			if (reason === "threshold" && options.recordThresholdFrontier !== false) {
 				this.recordThresholdFrontier(model, settings, margin);
 			} else {
@@ -1568,7 +1487,6 @@ export class CompactionController {
 			return decision();
 		}
 	}
-
 	private failAutomaticCompaction(
 		operation: CompactionOperation,
 		error: unknown,
@@ -1606,7 +1524,6 @@ export class CompactionController {
 			errorMessage: aborted ? undefined : `${label} failed: ${errorMessage}`,
 		});
 	}
-
 	/** `liveTokens` must be on the same live, per-moment basis as `recordThresholdFrontier`'s `tokensAfter` — see the call site in `check()`. */
 	private shouldDeferThresholdRetry(liveTokens: number, model: Model<Api>, settings: CompactionSettings): boolean {
 		const frontier = this.ineffectiveThresholdFrontier;
@@ -1621,7 +1538,6 @@ export class CompactionController {
 		}
 		return true;
 	}
-
 	private frontierSettingsMatch(
 		frontier: ThresholdFrontierSettings,
 		model: Model<Api>,
@@ -1637,7 +1553,6 @@ export class CompactionController {
 			frontier.triggerPercent === settings.triggerPercent
 		);
 	}
-
 	private frontierSettings(model: Model<Api>, settings: CompactionSettings): ThresholdFrontierSettings {
 		return {
 			provider: model.provider,
@@ -1649,7 +1564,6 @@ export class CompactionController {
 			triggerPercent: settings.triggerPercent,
 		};
 	}
-
 	private pendingFrontier(
 		compactionEntryId: string | undefined,
 		model: Model<Api>,
@@ -1661,7 +1575,6 @@ export class CompactionController {
 			...this.frontierSettings(model, settings),
 		};
 	}
-
 	private recordThresholdFrontier(model: Model<Api>, settings: CompactionSettings, margin: number): void {
 		let tokensAfter: number;
 		try {
@@ -1672,7 +1585,6 @@ export class CompactionController {
 		}
 		this.recordThresholdFrontierAt(tokensAfter, model, settings, margin);
 	}
-
 	private recordThresholdFrontierAt(
 		frontierTokens: number,
 		model: Model<Api>,
@@ -1694,14 +1606,11 @@ export class CompactionController {
 			retryAtTokens: Math.min(Number.MAX_SAFE_INTEGER, frontierTokens + minimumGrowth),
 		};
 	}
-
 	private recordFeedbackTurn(assistantMessage: AssistantMessage): void {
 		if (!this.earlyCompactionFeedback) return;
 		if (this.earlyCompactionFeedback.observedTurns >= this.earlyCompactionFeedback.horizonTurns) return;
-
 		const usage = assistantMessage.usage;
 		if (!usage) return;
-
 		this.earlyCompactionFeedback.observedTurns++;
 		const model = this.deps.getModel();
 		const pricing = model ? resolveEffectiveModelPricing(model, usage.input ?? 0) : undefined;
@@ -1727,16 +1636,13 @@ export class CompactionController {
 				actualSaved - this.earlyCompactionFeedback.predictedSavingsUsd;
 		}
 	}
-
 	getEarlyCompactionFeedback(): EarlyCompactionFeedback | undefined {
 		return this.earlyCompactionFeedback;
 	}
-
 	private idleCompactableTokens(settings: CompactionSettings): number | undefined {
 		const tokens = this.compactableTokens();
 		return tokens > settings.keepRecentTokens ? tokens : undefined;
 	}
-
 	private compactionPricing(
 		model: Model<Api>,
 		prefixTokens: number,
@@ -1756,11 +1662,9 @@ export class CompactionController {
 			facts,
 		});
 	}
-
 	getIdlePreparationView(): IdlePreparationView | undefined {
 		return this.idle.view;
 	}
-
 	/** Price an idle preparation only when the lane has usage, a learned outcome and return times. */
 	onLaneIdle(reply: AssistantMessage): void {
 		if (this.closed || this.idle.job) return;
@@ -1820,7 +1724,6 @@ export class CompactionController {
 			prefixEpoch,
 		);
 	}
-
 	/** Invalidate optional idle work admitted under a compaction policy that is no longer current. */
 	reconcileIdlePreparationSettings(): void {
 		const admitted = this.idle.settingsKey;
@@ -1828,12 +1731,10 @@ export class CompactionController {
 			this.cancelIdlePreparation();
 		}
 	}
-
 	/** Drop the idle timer and abort a preparation in flight (an owner message, a model change, shutdown). */
 	cancelIdlePreparation(): void {
 		this.idle.cancel();
 	}
-
 	/** Cancellation joins the tracked speculative work before a runtime writer may replace what it reads. */
 	async cancelIdlePreparationAndWait(): Promise<void> {
 		this.cancelIdlePreparation();
@@ -1872,7 +1773,6 @@ export class CompactionController {
 		});
 		await preparation.done;
 	}
-
 	/** Summarize idle history into `compaction_prepared` without running retention planning. */
 	private async runIdlePreparation(
 		signal: AbortSignal,
@@ -1955,7 +1855,6 @@ export class CompactionController {
 		this.deps.sessionManager.appendCustomEntry(COMPACTION_PREPARED_CUSTOM_TYPE, record);
 		return true;
 	}
-
 	/** Whether the live branch still leads from `entryId` with no new conversational entry, request, or compaction after it. */
 	private leadsFrom(entryId: string): boolean {
 		const manager = this.deps.sessionManager;
@@ -1969,7 +1868,6 @@ export class CompactionController {
 		}
 		return false;
 	}
-
 	/** Whether the prepared compaction on this branch still applies to the next request. */
 	private findPreparedCompaction(
 		model: Model<Api>,
@@ -2007,7 +1905,6 @@ export class CompactionController {
 		}
 		return undefined;
 	}
-
 	/** At the admission gate, continue from a prepared (or in-flight) compaction when cheaper than resuming on full history; otherwise cancel it and resume. */
 	private async admitPreparedCompaction(
 		model: Model<Api>,
@@ -2086,7 +1983,6 @@ export class CompactionController {
 		});
 		return decision.checkpointId !== undefined;
 	}
-
 	private idlePreparationKey(settings: CompactionSettings): string {
 		// Speculative summaries prepared before held-note filtering must be rebuilt from the canonical inputs.
 		return JSON.stringify({
@@ -2095,7 +1991,6 @@ export class CompactionController {
 			parentInputProjection: 1,
 		});
 	}
-
 	/** Price an early compaction (see `priceCompaction`) with what this lane has learned: the cache share after its real idle gap, the lineage's expected remaining requests, and what past compactions left and generated. Without a recorded compaction there is nothing to price it with, and early compaction stays passive (the hard boundary still compacts). A deferral is emitted and recorded when the verdict changes, not on every request that is still above the early trigger. */
 	private shouldProceedEarlyEconomics(contextTokens: number, model: Model<Api>): boolean {
 		const now = Date.now();
@@ -2132,7 +2027,6 @@ export class CompactionController {
 		this.emitThresholdSkip(EARLY_COMPACTION_DEFERRAL_WORDS[verdict.reason]);
 		return false;
 	}
-
 	private emitThresholdSkip(skipReason: string): void {
 		this.deps.emit({ type: "compaction_start", reason: "threshold" });
 		this.deps.emit({
@@ -2144,7 +2038,6 @@ export class CompactionController {
 			skipReason,
 		});
 	}
-
 	private dropTrailingAssistantErrors(): void {
 		const messages = this.deps.agent.state.messages;
 		let keepLength = messages.length;
@@ -2155,7 +2048,6 @@ export class CompactionController {
 		}
 		if (keepLength < messages.length) this.deps.agent.state.messages = messages.slice(0, keepLength);
 	}
-
 	private appendProviderRecoveryContinuation(): void {
 		const message = createCustomMessage(
 			PROVIDER_RECOVERY_CONTINUATION_CUSTOM_TYPE,
@@ -2167,7 +2059,6 @@ export class CompactionController {
 		this.deps.sessionManager.appendMessage(message);
 		this.deps.agent.state.messages = [...this.deps.agent.state.messages, message];
 	}
-
 	private async getExtensionCompaction(
 		preparation: CompactionPreparation,
 		branchEntries: ReturnType<SessionManager["getBranch"]>,

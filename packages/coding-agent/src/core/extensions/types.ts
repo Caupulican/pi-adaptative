@@ -1337,7 +1337,7 @@ export interface ExtensionRuntimeState {
 	registerProvider: (name: string, config: ProviderConfig, extensionPath?: string) => void;
 	unregisterProvider: (name: string, extensionPath?: string) => void;
 	/** Bound provider registrations, retained so failed factory transactions can restore removals/overrides. */
-	providerRegistrations: Map<string, { config: ProviderConfig; extensionPath?: string }>;
+	providerRegistrations: Map<string, { config: ProviderConfig; extensionPath?: string; generation?: number }>;
 	/** Get the list of provider names owned by an extension. */
 	getProvidersForExtension: (extensionPath: string) => string[];
 	/** Memory-provider objects owned by each extension generation, for exact live unload. */

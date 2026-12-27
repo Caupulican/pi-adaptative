@@ -306,6 +306,7 @@ export class ExtensionRunner {
 			(name, config) => {
 				if (providerActions?.registerProvider) providerActions.registerProvider(name, config);
 				else this.modelRegistry.registerProvider(name, config);
+				return this.modelRegistry.getProviderGeneration(name);
 			},
 			(path, error) => this.reportHandlerError(path, "register_provider", error),
 		);

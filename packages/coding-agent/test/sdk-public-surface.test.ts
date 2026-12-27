@@ -6,6 +6,7 @@ import { getApiProvider } from "@caupulican/pi-ai/api-registry";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import { DefaultPackageManager } from "../src/core/package-manager.ts";
 import { isGlobalAgentsFile } from "../src/core/resource-loader.ts";
+import { SessionLifecycleOps } from "../src/core/session-lifecycle-ops.ts";
 import type { CreateAgentSessionResultPort } from "../src/core/session-runtime-ports.ts";
 import * as publicSurface from "../src/index.ts";
 import {
@@ -91,11 +92,21 @@ function makeTempDir(prefix: string): string {
 	return dir;
 }
 
+const testModelDef = (id: string) => ({
+	id,
+	name: id,
+	reasoning: false,
+	input: ["text"] as ("text" | "image")[],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 16_384,
+	maxTokens: 4_096,
+});
+
 afterEach(() => {
 	vi.restoreAllMocks();
 	while (tempDirs.length > 0) {
 		const dir = tempDirs.pop();
-		if (dir) rmSync(dir, { recursive: true, force: true });
+		if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 	}
 });
 
@@ -858,11 +869,13 @@ describe("SDK public surface", () => {
 		});
 		await loader.reload();
 
-		const originalRegister = modelRegistry.registerProvider.bind(modelRegistry);
-		vi.spyOn(modelRegistry, "registerProvider").mockImplementation((name, config) => {
-			originalRegister(name, config);
+		let interleaved = false;
+		const originalRegisterTx = modelRegistry.registerProviderInTransaction.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "registerProviderInTransaction").mockImplementation((name, config, token) => {
+			originalRegisterTx(name, config, token);
 			if (name === "sdk-concurrent-failed") {
-				originalRegister("sdk-concurrent-survivor", {
+				interleaved = true;
+				modelRegistry.registerProvider("sdk-concurrent-survivor", {
 					baseUrl: "http://127.0.0.1:9/v1",
 					apiKey: dummyEnvRef,
 					api: "openai-completions",
@@ -907,6 +920,7 @@ describe("SDK public surface", () => {
 					systemOneEnabled: false,
 				}),
 			).rejects.toThrow(/sdk-concurrent-missing-model/);
+			expect(interleaved).toBe(true);
 			expect(modelRegistry.find("sdk-concurrent-failed", "failed-model")).toBeUndefined();
 			expect(modelRegistry.find("sdk-concurrent-survivor", "survivor-model")?.id).toBe("survivor-model");
 		} finally {
@@ -1376,13 +1390,12 @@ describe("SDK public surface", () => {
 			commitCalled = true;
 			await origCommit();
 		});
-		const origGetExtensions = loader.getExtensions.bind(loader);
-		let getCount = 0;
-		vi.spyOn(loader, "getExtensions").mockImplementation(() => {
-			getCount++;
-			// Trigger cancellation right before the synchronous handoff read.
-			if (getCount === 3) abortController.abort(new Error("cancelled before handoff"));
-			return origGetExtensions();
+		const origInitializeMemory = SessionLifecycleOps.prototype.initializeMemory;
+		vi.spyOn(SessionLifecycleOps.prototype, "initializeMemory").mockImplementation(async function (
+			this: SessionLifecycleOps,
+		) {
+			await origInitializeMemory.call(this);
+			abortController.abort(new Error("cancelled before handoff"));
 		});
 
 		try {
@@ -1718,6 +1731,311 @@ describe("SDK public surface", () => {
 		try {
 			await loader.reload();
 			expect(loader.getSystemPrompt() ?? "").not.toContain("AGENT_SHARED_TARGET");
+		} finally {
+			await loader.dispose();
+		}
+	});
+
+	it("preserves relative handler precedence when multiple retiring providers roll back together", () => {
+		const apiName = "sdk-multi-retire-api" as Api;
+		const envRef = ["$SDK", "MULTI", "RETIRE", "KEY"].join("_");
+		const probeModel = { api: apiName } as unknown as Model<Api>;
+		const probeCtx = { messages: [] } as unknown as Parameters<
+			NonNullable<ReturnType<typeof getApiProvider>>["streamSimple"]
+		>[1];
+		const hits: string[] = [];
+		const makeStream = (label: string) =>
+			(() => {
+				hits.push(label);
+				return {};
+			}) as unknown as NonNullable<Parameters<ModelRegistry["registerProvider"]>[1]["streamSimple"]>;
+		const registry = ModelRegistry.inMemory(AuthStorage.inMemory());
+		try {
+			registry.registerProvider("retire-a", {
+				api: apiName,
+				baseUrl: "http://127.0.0.1:9/a",
+				apiKey: envRef,
+				streamSimple: makeStream("A"),
+			});
+			registry.registerProvider("retire-b", {
+				api: apiName,
+				baseUrl: "http://127.0.0.1:9/b",
+				apiKey: envRef,
+				streamSimple: makeStream("B"),
+			});
+			const retiring = [
+				{ name: "retire-a", generation: registry.getProviderGeneration("retire-a") },
+				{ name: "retire-b", generation: registry.getProviderGeneration("retire-b") },
+			];
+			const tx = registry.beginProviderTransaction();
+			expect(registry.unregisterProvidersIfGenerationMatches(retiring, tx)).toEqual(["retire-a", "retire-b"]);
+			expect(getApiProvider(apiName)).toBeUndefined();
+			registry.rollbackProviderTransaction(tx);
+			getApiProvider(apiName)!.streamSimple(probeModel, probeCtx);
+			expect(hits).toEqual(["B"]);
+			registry.unregisterProviders(["retire-b"]);
+			getApiProvider(apiName)!.streamSimple(probeModel, probeCtx);
+			expect(hits).toEqual(["B", "A"]);
+		} finally {
+			registry.unregisterProviders(["retire-a", "retire-b"]);
+		}
+	});
+
+	it("preserves a pre-capture replacement using the loader registration receipt generation", async () => {
+		const root = makeTempDir("pi-sdk-receipt-gen-");
+		const cwd = join(root, "proj");
+		const agentDir = join(root, "agent");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		const envRef = ["$SDK", "RECEIPT", "DUMMY", "KEY"].join("_");
+		const authStorage = AuthStorage.inMemory();
+		const services = await createAgentSessionServices({
+			cwd,
+			agentDir,
+			authStorage,
+			settingsManager: SettingsManager.inMemory(),
+			modelRegistry: ModelRegistry.inMemory(authStorage),
+			resourceLoaderOptions: {
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noContextFiles: true,
+				extensionFactories: [
+					(pi) => {
+						pi.registerProvider("receipt-p", {
+							baseUrl: "http://127.0.0.1:9/old",
+							apiKey: envRef,
+							api: "openai-completions",
+							models: [testModelDef("initial-model")],
+						});
+					},
+				],
+			},
+		});
+		const initialGen = services.modelRegistry.getProviderGeneration("receipt-p");
+		expect(services.resourceLoader.getExtensions().runtime.providerRegistrations.get("receipt-p")?.generation).toBe(
+			initialGen,
+		);
+		services.modelRegistry.registerProvider("receipt-p", {
+			baseUrl: "http://127.0.0.1:9/new",
+			apiKey: envRef,
+			api: "openai-completions",
+			models: [testModelDef("replacement-model")],
+		});
+		let opened: CreateAgentSessionResult["session"] | undefined;
+		try {
+			const res = await createAgentSessionFromServices({
+				services,
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+				resourceProfileDefinitions: { locked: { extensions: { allow: [] } } },
+				resourceProfiles: ["locked"],
+			});
+			opened = res.session;
+			expect(services.modelRegistry.find("receipt-p", "replacement-model")?.id).toBe("replacement-model");
+			expect(services.modelRegistry.find("receipt-p", "initial-model")).toBeUndefined();
+		} finally {
+			if (opened) await opened.disposeAndWait();
+			else await services.resourceLoader.dispose?.();
+		}
+	});
+
+	it("does not leak a failed earlier transaction's streamSimple handler into a surviving later transaction", () => {
+		const apiName = "sdk-mixed-outcome-api" as Api;
+		const envRef = ["$SDK", "MIXED", "DUMMY", "KEY"].join("_");
+		const streamA = (() => ({})) as unknown as NonNullable<
+			Parameters<ModelRegistry["registerProvider"]>[1]["streamSimple"]
+		>;
+		const registry = ModelRegistry.inMemory(AuthStorage.inMemory());
+		try {
+			const txA = registry.beginProviderTransaction();
+			registry.registerProviderInTransaction(
+				"mixed-p",
+				{
+					api: apiName,
+					streamSimple: streamA,
+					baseUrl: "http://127.0.0.1:9/a",
+					apiKey: envRef,
+					models: [testModelDef("model-a")],
+				},
+				txA,
+			);
+			const txB = registry.beginProviderTransaction();
+			registry.registerProviderInTransaction(
+				"mixed-p",
+				{
+					api: "openai-completions",
+					baseUrl: "http://127.0.0.1:9/b",
+					apiKey: envRef,
+					models: [testModelDef("model-b")],
+				},
+				txB,
+			);
+			registry.rollbackProviderTransaction(txA);
+			registry.commitProviderTransaction(txB);
+			expect(getApiProvider(apiName)).toBeUndefined();
+			expect(registry.find("mixed-p", "model-a")).toBeUndefined();
+			expect(registry.find("mixed-p", "model-b")?.id).toBe("model-b");
+			// Reverse order: surviving txB commits BEFORE earlier txA rolls back.
+			const txC = registry.beginProviderTransaction();
+			registry.registerProviderInTransaction(
+				"mixed-p",
+				{
+					api: apiName,
+					streamSimple: streamA,
+					baseUrl: "http://127.0.0.1:9/c",
+					apiKey: envRef,
+					models: [testModelDef("model-c")],
+				},
+				txC,
+			);
+			const txD = registry.beginProviderTransaction();
+			registry.registerProviderInTransaction(
+				"mixed-p",
+				{
+					api: "openai-completions",
+					baseUrl: "http://127.0.0.1:9/d",
+					apiKey: envRef,
+					models: [testModelDef("model-d")],
+				},
+				txD,
+			);
+			registry.commitProviderTransaction(txD);
+			registry.rollbackProviderTransaction(txC);
+			expect(getApiProvider(apiName)).toBeUndefined();
+			expect(registry.find("mixed-p", "model-c")).toBeUndefined();
+			expect(registry.find("mixed-p", "model-d")?.id).toBe("model-d");
+		} finally {
+			registry.unregisterProviders(["mixed-p"]);
+		}
+	});
+
+	it("rolls back providers on synchronous handoff failure and surfaces post-handoff commitReload warnings", async () => {
+		const root = makeTempDir("pi-sdk-handoff-boundary-");
+		const cwd = join(root, "proj");
+		const agentDir = join(root, "agent");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		const envRef = ["$SDK", "HANDOFF", "DUMMY", "KEY"].join("_");
+		const authStorage = AuthStorage.inMemory();
+		const modelRegistry = ModelRegistry.create(authStorage);
+		const settingsManager = SettingsManager.inMemory();
+		let includeProvider = false;
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+			extensionFactories: [
+				(pi) => {
+					if (!includeProvider) return;
+					pi.registerProvider("handoff-tx-p", {
+						baseUrl: "http://127.0.0.1:9/v1",
+						apiKey: envRef,
+						api: "openai-completions",
+						models: [testModelDef("handoff-m")],
+					});
+				},
+			],
+		});
+		await loader.reload();
+		const prevRuntime = loader.getExtensions().runtime;
+		includeProvider = true;
+		let commitCalls = 0;
+		const origCommit = loader.commitReload.bind(loader);
+		vi.spyOn(loader, "commitReload").mockImplementation(async () => {
+			commitCalls++;
+			await origCommit();
+		});
+		vi.spyOn(SessionLifecycleOps.prototype, "startBackgroundInputs").mockImplementationOnce(() => {
+			throw new Error("background startup boom");
+		});
+		let session: CreateAgentSessionResult["session"] | undefined;
+		try {
+			await expect(
+				createAgentSession({
+					cwd,
+					agentDir,
+					settingsManager,
+					resourceLoader: loader,
+					authStorage,
+					modelRegistry,
+					sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+					resourceProfileDefinitions: { p1: { extensions: { allow: ["*"] } } },
+					resourceProfiles: ["p1"],
+					systemOneEnabled: false,
+				}),
+			).rejects.toThrow(/background startup boom/);
+			expect(commitCalls).toBe(0);
+			expect(modelRegistry.find("handoff-tx-p", "handoff-m")).toBeUndefined();
+			expect(loader.getExtensions().runtime).toBe(prevRuntime);
+			expect(settingsManager.getActiveResourceProfileNames()).toEqual([]);
+
+			vi.spyOn(loader, "commitReload").mockRejectedValueOnce(new Error("cleanup boom"));
+			const res = await createAgentSession({
+				cwd,
+				agentDir,
+				settingsManager,
+				resourceLoader: loader,
+				authStorage,
+				modelRegistry,
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+				resourceProfileDefinitions: { p1: { extensions: { allow: ["*"] } } },
+				resourceProfiles: ["p1"],
+				systemOneEnabled: false,
+			});
+			session = res.session;
+			expect(res.diagnostics?.some((d) => d.type === "warning" && d.message.includes("cleanup boom"))).toBe(true);
+		} finally {
+			vi.restoreAllMocks();
+			if (session) await session.disposeAndWait();
+			else await loader.dispose();
+		}
+	});
+
+	it("blocks NBSP, package-prefix, and dynamically marked checkout paths during extension admission", async () => {
+		const root = makeTempDir("pi-sdk-ext-admission-parity-");
+		const parent = join(root, "workspace");
+		const child = join(parent, "child");
+		const agentDir = join(root, "agent");
+		mkdirSync(child, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		const spacedExt = join(child, "nbsp file.ts");
+		writeFileSync(spacedExt, "export default function () {}\n");
+		const siblingExt = join(parent, "sibling.ts");
+		writeFileSync(siblingExt, "export default function () {}\n");
+		const settingsManager = SettingsManager.create(child, agentDir, { projectTrusted: false });
+		const loader = new DefaultResourceLoader({
+			cwd: child,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		try {
+			const nbspRes = await loader.loadIsolatedExtension("nbsp\u00A0file.ts", child);
+			expect(nbspRes.extension).toBeNull();
+			expect(nbspRes.error).toBeTruthy();
+
+			if (process.platform !== "win32") {
+				writeFileSync(join(child, "npm:evil.ts"), "export default function () {}\n");
+				const prefixRes = await loader.loadIsolatedExtension("npm:evil.ts", child);
+				expect(prefixRes.extension).toBeNull();
+				expect(prefixRes.error).toBeTruthy();
+			}
+
+			// Dynamically turn parent into a checkout after loader construction.
+			mkdirSync(join(parent, ".git"), { recursive: true });
+			const dynRes = await loader.loadIsolatedExtension(siblingExt, child);
+			expect(dynRes.extension).toBeNull();
+			expect(dynRes.error).toBeTruthy();
 		} finally {
 			await loader.dispose();
 		}

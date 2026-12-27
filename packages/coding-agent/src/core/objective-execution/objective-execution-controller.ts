@@ -166,7 +166,7 @@ export interface ObjectiveExecutionControllerDeps {
 		getAcceptanceEvidence?(objectiveId: string): Promise<readonly EvidenceContract[]> | readonly EvidenceContract[];
 		getCanonicalEvidenceSnapshot?(objectiveId: string): {
 			readonly snapshot?: TaskRuntimeProjection;
-			readonly artifacts: readonly { artifactId?: string; path: string; kind?: string; unresolved?: true }[];
+			readonly artifacts: readonly DeliveryArtifact[];
 			readonly evidence: readonly EvidenceContract[];
 		};
 		getLimitations?(objectiveId: string): Promise<readonly string[]> | readonly string[];
@@ -1690,7 +1690,12 @@ export class ObjectiveExecutionController {
 						break;
 					}
 				}
-				if (!postflightResolved) continue;
+				if (!postflightResolved)
+					return {
+						status: "incomplete",
+						reasonCodes: ["postflight_evidence_drift"],
+						cycleCount: this.cycleCounter,
+					};
 				const { evidenceRevision, artifacts, verificationMatrix, acceptanceEvidence } = postflightResolved;
 				const postflightState = { evidenceRevision, artifacts, verificationMatrix, acceptanceEvidence };
 				const { deletedFiles, ...ruleInput } = await this.observedRuleInput(postflightState.artifacts, signal);
@@ -1830,7 +1835,7 @@ export class ObjectiveExecutionController {
 		objectiveId: string,
 		snap: TaskRuntimeProjection,
 		evidence: readonly EvidenceContract[],
-		artifacts: readonly { artifactId?: string; path: string; kind?: string; unresolved?: true }[] = [],
+		artifacts: readonly DeliveryArtifact[] = [],
 	): string {
 		const rec = snap.objectives[objectiveId];
 		const trusted = evidence
@@ -1838,8 +1843,15 @@ export class ObjectiveExecutionController {
 			.map((e) => [e.evidenceId, e.kind, e.summary, e.artifactIds])
 			.sort((a, b) => String(a[0]).localeCompare(String(b[0])));
 		const artifactParts = artifacts
-			.map((a) => [a.path, a.kind ?? "", a.unresolved === true])
-			.sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+			.map((a) => [
+				a.artifactId ?? "",
+				a.path,
+				a.kind ?? "",
+				a.hash ?? "",
+				a.sizeBytes ?? null,
+				a.unresolved === true,
+			])
+			.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
 		return JSON.stringify([
 			evidenceMarkerOf(snap, objectiveId, this.deps.getGoalProgress?.()),
 			rec?.objective.updatedAt ?? "",

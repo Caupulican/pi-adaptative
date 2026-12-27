@@ -111,15 +111,8 @@ export class ObjectiveMutationLedger {
 	}
 
 	recordOwnedWrite(objectiveId: string, repoRoot: string, filePath: string): void {
-		const resolvedRoot = resolve(repoRoot);
-		const canonRoot = canonicalizeDir(resolvedRoot);
-		const lexicalAbs = isAbsolute(filePath) ? resolve(filePath) : undefined;
-		const abs =
-			lexicalAbs === undefined
-				? resolve(canonRoot, filePath)
-				: pathContains(resolvedRoot, lexicalAbs)
-					? resolve(canonRoot, relative(resolvedRoot, lexicalAbs))
-					: canonicalizeExistingParent(lexicalAbs);
+		const canonRoot = canonicalizeDir(repoRoot);
+		const abs = canonicalizeExistingParent(isAbsolute(filePath) ? filePath : resolve(canonRoot, filePath));
 		if (!pathContains(canonRoot, abs)) return;
 		const rel = formatNativeOrWin(relative(canonRoot, abs));
 		if (!rel || rel === ".") return;

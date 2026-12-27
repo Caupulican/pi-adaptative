@@ -104,12 +104,16 @@ export function createExtensionRuntime(): ExtensionRuntime {
 export function applyPendingProviders(
 	runtime: ExtensionRuntime,
 	extensions: readonly Extension[],
-	register: (name: string, config: ProviderConfig) => void,
+	register: (name: string, config: ProviderConfig) => number | undefined,
 	report: (path: string, error: unknown) => void,
 ): ExtensionRuntime["registerProvider"] {
 	const apply: ExtensionRuntime["registerProvider"] = (name, config, extensionPath) => {
-		register(name, config);
-		runtime.providerRegistrations.set(name, { config, extensionPath });
+		const generation = register(name, config);
+		runtime.providerRegistrations.set(name, {
+			config,
+			extensionPath,
+			...(generation !== undefined ? { generation } : {}),
+		});
 	};
 	if (runtime.pendingProviderRegistrations.length) {
 		const allowed = new Set(extensions.map((extension) => extension.path));

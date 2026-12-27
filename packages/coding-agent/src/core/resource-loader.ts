@@ -403,7 +403,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 	private extensionThemeSourceInfos: Map<string, SourceInfo> = new Map();
 	private lastPromptPaths: string[] = [];
 	private lastThemePaths: string[] = [];
-	private readonly projectInstructionRoots: string[];
+	private projectInstructionRoots: string[];
 	private readonly alwaysTrustedInstructionRoots: string[];
 	private pendingReloadSnapshot: ResourceLoaderSnapshot | undefined;
 	private reloadCanonicalPaths: Map<string, string> | undefined;
@@ -546,18 +546,28 @@ export class DefaultResourceLoader implements ResourceLoader {
 		}
 		return canonical;
 	}
-	private isProjectInstructionPath(resourcePath: string): boolean {
+	private isProjectInstructionPath(resourcePath: string, projectRoots?: readonly string[]): boolean {
 		return isProjectInstructionDenied(resourcePath, {
 			cwd: this.cwd,
-			projectRoots: this.projectInstructionRoots,
+			projectRoots: projectRoots ?? this.projectInstructionRoots,
 			alwaysTrustedRoots: this.alwaysTrustedInstructionRoots,
 			agentDirs: [this.agentDir],
 			canonicalize: (path) => this.canonicalInstructionPath(path),
 		});
 	}
-	private isInstructionPathAdmitted(resourcePath: string, scope?: PathMetadata["scope"]): boolean {
+	private isInstructionPathAdmitted(
+		resourcePath: string,
+		scope?: PathMetadata["scope"],
+		projectRoots?: readonly string[],
+	): boolean {
 		if (this.settingsManager.isProjectTrusted() && this.settingsManager.areProjectInstructionsEnabled()) return true;
-		return scope !== "project" && !this.isProjectInstructionPath(resourcePath);
+		return scope !== "project" && !this.isProjectInstructionPath(resourcePath, projectRoots);
+	}
+	private normalizeExtensionPath(rawPath: string, metadataByPath?: Map<string, PathMetadata>): string {
+		const normalized = resolvePath(rawPath, this.cwd, { normalizeUnicodeSpaces: true });
+		const meta = metadataByPath?.get(rawPath);
+		if (meta && !metadataByPath!.has(normalized)) metadataByPath!.set(normalized, meta);
+		return normalized;
 	}
 	private filterInstructionPaths(paths: string[], metadataByPath?: Map<string, PathMetadata>): string[] {
 		return paths.filter((path) => this.isInstructionPathAdmitted(path, metadataByPath?.get(path)?.scope));
@@ -676,8 +686,14 @@ export class DefaultResourceLoader implements ResourceLoader {
 		eventBus: EventBus,
 		runtime: ExtensionRuntime,
 	): Promise<{ extension: Extension | null; error: string | null }> {
-		const resolvedExtensionPath = isLocalPath(extensionPath) ? resolvePath(extensionPath, cwd) : extensionPath;
-		if (!this.isInstructionPathAdmitted(resolvedExtensionPath))
+		const resolvedExtensionPath = resolvePath(extensionPath, cwd, { normalizeUnicodeSpaces: true });
+		const projectRoots = Array.from(
+			new Set([
+				...collectProjectInstructionRoots(this.cwd),
+				...(cwd === this.cwd ? [] : collectProjectInstructionRoots(cwd)),
+			]),
+		);
+		if (!this.isInstructionPathAdmitted(resolvedExtensionPath, undefined, projectRoots))
 			return this.blockedExtensionLoadResult(resolvedExtensionPath);
 		if (
 			isWorkerSession() &&
@@ -687,6 +703,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		const toolOnly = this.workerToolOnlyGrant(resolvedExtensionPath);
 		return loadExtension(resolvedExtensionPath, cwd, eventBus, runtime, {
 			fresh: true,
+			alreadyResolved: true,
 			agentDir: this.agentDir,
 			...(toolOnly ? { toolOnly } : {}),
 		});
@@ -787,6 +804,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 	async reload(options: ResourceReloadOptions = {}): Promise<void> {
 		const snapshot = this.createSnapshot();
 		this.pendingReloadSnapshot = undefined;
+		this.projectInstructionRoots = collectProjectInstructionRoots(this.cwd);
 		const reloadCanonicalPaths = new Map<string, string>();
 		this.reloadCanonicalPaths = reloadCanonicalPaths;
 		let loaded: readonly Extension[] = [];
@@ -809,6 +827,10 @@ export class DefaultResourceLoader implements ResourceLoader {
 				resources: Array<{ path: string; enabled: boolean; metadata: PathMetadata }>,
 			): string[] => getEnabledResources(resources).map((r) => r.path);
 			const enabledExtensions = getEnabledResources(resolvedPaths.extensions)
+				.map((resource) => ({
+					...resource,
+					path: this.normalizeExtensionPath(resource.path, metadataByPath),
+				}))
 				.filter((resource) => this.isInstructionPathAdmitted(resource.path, resource.metadata.scope))
 				.map((resource) => resource.path);
 			const enabledSkillResources = getEnabledResources(resolvedPaths.skills).filter((resource) =>
@@ -827,13 +849,20 @@ export class DefaultResourceLoader implements ResourceLoader {
 			for (const r of cliExtensionPaths.skills)
 				if (!metadataByPath.has(r.path))
 					metadataByPath.set(r.path, { source: "cli", scope: "temporary", origin: "top-level" });
-			const cliEnabledExtensions = this.filterInstructionPaths(getEnabledPaths(cliExtensionPaths.extensions));
+			const cliEnabledExtensions = this.filterInstructionPaths(
+				getEnabledPaths(cliExtensionPaths.extensions).map((entry) =>
+					this.normalizeExtensionPath(entry, metadataByPath),
+				),
+				metadataByPath,
+			);
 			const cliEnabledSkills = this.filterInstructionPaths(getEnabledPaths(cliExtensionPaths.skills));
 			const cliEnabledPrompts = this.filterInstructionPaths(getEnabledPaths(cliExtensionPaths.prompts));
 			const cliEnabledThemes = getEnabledPaths(cliExtensionPaths.themes);
 			const effectiveRoots = this.settingsManager.getEffectiveExternalResourceRoots();
 			// Authority-bearing bundled extensions stay profile-gated; passive default-on ones still honor blocks.
-			const bundledExtensions = this.discoverBundledExtensionPaths();
+			const bundledExtensions = this.discoverBundledExtensionPaths().map((entry) =>
+				this.normalizeExtensionPath(entry),
+			);
 			for (const entryPath of bundledExtensions)
 				metadataByPath.set(entryPath, {
 					source: "bundled",
@@ -841,11 +870,17 @@ export class DefaultResourceLoader implements ResourceLoader {
 					origin: "top-level",
 					baseDir: getBundledExtensionsDir(),
 				});
-			const externalExtensions = this.discoverExternalExtensionPaths();
+			const externalExtensions = this.discoverExternalExtensionPaths().map((entry) =>
+				this.normalizeExtensionPath(entry),
+			);
 			for (const entryPath of externalExtensions)
 				metadataByPath.set(entryPath, { source: "external", scope: "user", origin: "top-level" });
 			for (const resource of cliExtensionPaths.extensions)
-				metadataByPath.set(resource.path, { ...resource.metadata, source: "cli", origin: "top-level" });
+				metadataByPath.set(this.normalizeExtensionPath(resource.path), {
+					...resource.metadata,
+					source: "cli",
+					origin: "top-level",
+				});
 			const hasProfileExtensionAuthority = hasProfileExtensionImportAuthority(this.settingsManager);
 			const extensionProfileFilter = this.settingsManager.getResourceProfileFilter("extensions");
 			const allowExtension = (path: string) => resourceProfileAllowsPath(extensionProfileFilter, path, this.cwd);
@@ -870,7 +905,9 @@ export class DefaultResourceLoader implements ResourceLoader {
 				? externalExtensions.filter(allowExtension)
 				: [];
 			// Worker launch-profile grants are explicit, still bounded by active profile and project-instruction boundary.
-			const workerGrantedExtensionPaths = this.workerGrantedExtensionPaths();
+			const workerGrantedExtensionPaths = this.workerGrantedExtensionPaths().map((entry) =>
+				this.normalizeExtensionPath(entry),
+			);
 			for (const grantedPath of workerGrantedExtensionPaths)
 				if (!metadataByPath.has(grantedPath))
 					metadataByPath.set(grantedPath, { source: "cli", scope: "temporary", origin: "top-level" });
@@ -899,6 +936,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 				: extensionPaths;
 			const extensionsResult = await loadExtensions(admittedExtensionPaths, this.cwd, this.eventBus, {
 				agentDir: this.agentDir,
+				alreadyResolved: true,
 			});
 			loaded = extensionsResult.extensions;
 			if (workerCeiling) {

@@ -568,6 +568,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			const rechecked = await certifyOwnedCandidate(paths, signal);
 			if (rechecked.parent !== approvedParent) throw new CandidateChangedBeforeDispatch("commit_parent_mismatch");
 			if (rechecked.tree !== approvedTreeOid) throw new CandidateChangedBeforeDispatch("candidate_tree_mismatch");
+			assertVerifiedWorktree();
 			// Path-based `git commit` still re-reads the working tree after this JS check returns (not kernel-atomic).
 			await gitText(deliveryRoot, ["--literal-pathspecs", "commit", "-m", message, "--", ...paths], {
 				signal,
@@ -588,6 +589,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			beforeWrite?.();
 			assertVerifiedWorktree();
 			await requireCleanHead(expectedSha, signal);
+			assertVerifiedWorktree();
 			await gitText(deliveryRoot, ["push", remote, `${expectedSha}:${ref}`], {
 				signal,
 				network: true,
@@ -603,6 +605,7 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			beforeWrite?.();
 			assertVerifiedWorktree();
 			await requireCleanHead(sha, signal);
+			assertVerifiedWorktree();
 			await gitText(deliveryRoot, ["tag", "-m", tagName, tagName, sha], { signal });
 			const commitSha = await gitText(deliveryRoot, ["rev-parse", `${tagName}^{}`], { signal });
 			if (commitSha !== sha) throw new Error("tag_commit_mismatch");
@@ -623,7 +626,9 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			assertVerifiedWorktree();
 			const objectNow = await gitText(deliveryRoot, ["rev-parse", ref], { signal });
 			const commitNow = await gitText(deliveryRoot, ["rev-parse", `${objectNow}^{}`], { signal });
+			if (objectNow !== object) throw new CandidateChangedBeforeDispatch("tag_object_mismatch");
 			if (commitNow !== expectedSha) throw new CandidateChangedBeforeDispatch("tag_commit_mismatch");
+			assertVerifiedWorktree();
 			await gitText(deliveryRoot, ["push", remote, `${objectNow}:${ref}`], { signal, network: true });
 			const listed = await gitText(deliveryRoot, ["ls-remote", remote, ref, `${ref}^{}`], {
 				signal,

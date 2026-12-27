@@ -89,6 +89,7 @@ export function createFilePendingResponsibilityStore(filePath: string): PendingR
 			if (!Array.isArray(parsed)) {
 				return { ok: false, reason: "pending_responsibility_store_not_array" };
 			}
+			const seenIds = new Set<string>();
 			const entries: PendingResponsibilityCheck[] = [];
 			for (const item of parsed) {
 				if (!item || typeof item !== "object" || Array.isArray(item)) {
@@ -130,6 +131,10 @@ export function createFilePendingResponsibilityStore(filePath: string): PendingR
 				) {
 					return { ok: false, reason: "pending_responsibility_store_malformed_entry" };
 				}
+				if (seenIds.has(entry.obligationId)) {
+					return { ok: false, reason: "pending_responsibility_store_duplicate_id" };
+				}
+				seenIds.add(entry.obligationId);
 				const resp = entry.responsibility as Record<string, unknown>;
 				if (typeof resp.statement !== "string" || typeof resp.targetLocation !== "string") {
 					return { ok: false, reason: "pending_responsibility_store_malformed_entry" };
@@ -215,8 +220,61 @@ export function collectMatchingSettledAttempts(
 	obligation: ObligationIdentity,
 ): AttemptRuntimeState[] {
 	return Object.values(snapshot.attempts).filter(
-		(attempt) => terminalAttemptStatus(attempt.status) && attemptMatchesObligation(attempt, obligation),
+		(attempt) =>
+			terminalAttemptStatus(attempt.status) &&
+			attempt.result !== undefined &&
+			attemptMatchesObligation(attempt, obligation),
 	);
+}
+
+function hasNonTerminalWork(snapshot: TaskRuntimeProjection, obligation: ObligationIdentity): boolean {
+	const durableTaskId = obligation.durableTaskId;
+	for (const attempt of Object.values(snapshot.attempts)) {
+		if (terminalAttemptStatus(attempt.status)) continue;
+		if (attemptMatchesObligation(attempt, obligation)) return true;
+		if (durableTaskId && !obligation.preAttemptIds.has(attempt.attemptId) && attempt.taskId === durableTaskId) {
+			return true;
+		}
+	}
+	const taskId = durableTaskId ?? obligation.taskId;
+	const taskStatus = snapshot.tasks[taskId]?.task.status;
+	return taskStatus === "pending" || taskStatus === "ready" || taskStatus === "running";
+}
+
+function rebindExpiredAttempt(
+	snapshot: TaskRuntimeProjection,
+	obligation: PendingResponsibilityCheck,
+): PendingResponsibilityCheck | undefined {
+	let expiredIds: string[] | undefined;
+	let sharedTaskId: string | null | undefined;
+	for (const attempt of Object.values(snapshot.attempts)) {
+		if (
+			attempt.status === "expired" &&
+			attempt.result === undefined &&
+			attemptMatchesObligation(attempt, obligation)
+		) {
+			if (!expiredIds) expiredIds = [];
+			expiredIds.push(attempt.attemptId);
+			if (sharedTaskId === undefined) sharedTaskId = attempt.taskId || null;
+			else if (sharedTaskId !== attempt.taskId) sharedTaskId = null;
+		}
+	}
+	if (!expiredIds) return undefined;
+	const nextPreAttemptIds = new Set(obligation.preAttemptIds);
+	let clearAttemptId = false;
+	for (const id of expiredIds) {
+		nextPreAttemptIds.add(id);
+		if (obligation.attemptId === id) clearAttemptId = true;
+	}
+	const { attemptId: _dropped, ...rest } = obligation;
+	return {
+		...rest,
+		...(!clearAttemptId && obligation.attemptId !== undefined ? { attemptId: obligation.attemptId } : {}),
+		...(obligation.durableTaskId === undefined && typeof sharedTaskId === "string"
+			? { durableTaskId: sharedTaskId }
+			: {}),
+		preAttemptIds: nextPreAttemptIds,
+	};
 }
 
 export function hasMatchingAttemptForObligation(
@@ -258,22 +316,31 @@ export async function flushPendingResponsibilityObligations(
 	let unresolvedCount = 0;
 	for (const pending of [...checks.values()]) {
 		if (pending.objectiveId !== objectiveId) continue;
-		const settled = collectMatchingSettledAttempts(runtime, pending);
-		if (settled.length > 0) {
+		const current = rebindExpiredAttempt(runtime, pending) ?? pending;
+		if (current !== pending) {
+			checks.set(current.obligationId, current);
+			ports.persistPendingResponsibilityChecks?.();
+		}
+		if (!ports.deps.responsibilityController) {
+			unresolvedCount++;
+			continue;
+		}
+		const settled = collectMatchingSettledAttempts(runtime, current);
+		if (settled.length > 0 && !hasNonTerminalWork(runtime, current)) {
 			await runPostMutationGuard(
 				{ deps: ports.deps },
 				{
 					objectiveId,
-					taskId: pending.taskId,
-					responsibility: pending.responsibility,
+					taskId: current.taskId,
+					responsibility: current.responsibility,
 					attempts: settled,
 					signal,
 				},
 			);
-			checks.delete(pending.obligationId);
+			checks.delete(current.obligationId);
 			ports.persistPendingResponsibilityChecks?.();
-		} else if (isDurablyCancelledBeforeStart(runtime, pending)) {
-			checks.delete(pending.obligationId);
+		} else if (isDurablyCancelledBeforeStart(runtime, current)) {
+			checks.delete(current.obligationId);
 			ports.persistPendingResponsibilityChecks?.();
 		} else {
 			unresolvedCount++;
@@ -309,7 +376,7 @@ export async function runPostMutationGuard(
 	},
 ): Promise<void> {
 	const controller = ports.deps.responsibilityController;
-	if (!controller) return;
+	if (!controller) throw new Error("pending_responsibility_checker_unavailable");
 	const rootReal = ports.deps.repoRoot ? canonicalizePath(resolvePath(ports.deps.repoRoot)) : undefined;
 	const filePaths = new Set<string>();
 	for (const attempt of input.attempts) {
@@ -800,16 +867,21 @@ export async function dispatchObjectiveRoute(
 		ports.persistPendingResponsibilityChecks?.();
 		const afterDispatch = await ports.deps.runtime.reconcileObjective(objectiveId);
 		ports.assertCurrent();
-		const settled = collectMatchingSettledAttempts(afterDispatch, obligation);
-		if (settled.length > 0) {
+		const current = rebindExpiredAttempt(afterDispatch, obligation) ?? obligation;
+		if (current !== obligation) {
+			ports.pendingResponsibilityChecks?.set(current.obligationId, current);
+			ports.persistPendingResponsibilityChecks?.();
+		}
+		const settled = collectMatchingSettledAttempts(afterDispatch, current);
+		if (settled.length > 0 && !hasNonTerminalWork(afterDispatch, current)) {
 			await runPostMutationGuard(ports, {
 				objectiveId,
-				taskId: obligation.taskId,
-				responsibility: obligation.responsibility,
+				taskId: current.taskId,
+				responsibility: current.responsibility,
 				attempts: settled,
 				signal,
 			});
-			ports.pendingResponsibilityChecks?.delete(obligation.obligationId);
+			ports.pendingResponsibilityChecks?.delete(current.obligationId);
 			ports.persistPendingResponsibilityChecks?.();
 		}
 	}
