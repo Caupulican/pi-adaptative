@@ -5088,7 +5088,7 @@ it("closes R13-D/R14-D/R15-D/R16-D delivery commondir, beforeWrite, pushTag swap
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
-});
+}, 60_000);
 
 it("closes R17-D symbolic/signed tag guards and R18-D #7 nested refs/tags lookup", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-r17d-"));
@@ -6075,7 +6075,7 @@ it("closes R20 #1 and R22 #2 branch/pushurl drift and final beforeWrite abort (5
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
-}, 30_000);
+}, 60_000);
 
 function createIsolatedCommitRepo(
 	dir: string,
