@@ -125,7 +125,7 @@ export interface CompileExecutionCharterInput {
 }
 
 const TAG_DIRECTIVE_RE =
-	/\b(?:(create[ \t\r\n]+and[ \t\r\n]+push|push|create)[ \t\r\n]+)?tag[ \t\r\n]+((?:"[^"\r\n]*"|'[^'\r\n]*'|`[^`\r\n]*`)(?=[.,;)]?(?:[ \t\r\n]|$))|[^ \t\r\n]+)/gi;
+	/\b(?:(create\s+and\s+push|push|create)\s+)?tag(?:[ \t\r\n]+|[^\S \t\r\n]+[ \t\r\n]*)((?:"[^"\r\n]*"|'[^'\r\n]*'|`[^`\r\n]*`)(?=[.,;)]?(?:\s|$))|[^ \t\r\n]+)/gi;
 const TAG_STOPWORDS = new Set(["and", "to", "when", "the", "a"]);
 
 function hasUnclosedParen(text: string): boolean {
@@ -178,11 +178,11 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 	const denyPublish = /\b(do\s+not\s+publish|don't\s+publish|no\s+publish|without\s+publish)\b/i.test(prompt);
 
 	// Check authorizations. Work verbs do not grant commit: fix, implement, repair, refactor, build.
-	// `push tag <name>` is a tag push, not a branch push. Strip those spans before looking for branch push.
-	const pushSpans: [number, number][] = [];
+	// Mask all non-stopword tag directive spans before scanning unrelated grants or branch push.
+	const tagSpans: [number, number][] = [];
 	const distinctTagTokens = new Set<string>();
+	const promptPushTagTokens = new Set<string>();
 	let hasPromptTagDirective = false;
-	let hasPromptTagPush = false;
 	let anyTagInvalid = false;
 	TAG_DIRECTIVE_RE.lastIndex = 0;
 	for (let match = TAG_DIRECTIVE_RE.exec(rawPrompt); match !== null; match = TAG_DIRECTIVE_RE.exec(rawPrompt)) {
@@ -191,43 +191,64 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 		const parsed = normalizePromptTagToken(match[2]!, rawPrompt.slice(0, match.index));
 		if (!parsed.quoted && TAG_STOPWORDS.has(parsed.token.toLowerCase())) continue;
 		hasPromptTagDirective = true;
-		if (isPush) {
-			hasPromptTagPush = true;
-			pushSpans.push([match.index, match.index + match[0].length]);
-		}
+		tagSpans.push([match.index, match.index + match[0].length]);
+		if (isPush) promptPushTagTokens.add(parsed.token);
 		if (parsed.invalid) anyTagInvalid = true;
 		distinctTagTokens.add(parsed.token);
 	}
-	let branchPushPrompt = rawPrompt;
-	for (let i = pushSpans.length - 1; i >= 0; i--) {
-		const [start, end] = pushSpans[i]!;
-		branchPushPrompt = `${branchPushPrompt.slice(0, start)} ${branchPushPrompt.slice(end)}`;
+	let maskedPrompt = rawPrompt;
+	for (let i = tagSpans.length - 1; i >= 0; i--) {
+		const [start, end] = tagSpans[i]!;
+		maskedPrompt = `${maskedPrompt.slice(0, start)} ${maskedPrompt.slice(end)}`;
 	}
-	branchPushPrompt = branchPushPrompt.replace(/\b(?:create[ \t\r\n]+and[ \t\r\n]+)?push[ \t\r\n]+tag\b/gi, " ");
+	const maskedLower = maskedPrompt.toLowerCase();
+	const branchPushPrompt = maskedPrompt.replace(/\b(?:create\s+and\s+)?push\s+tag\b/gi, " ");
 	const grantPush = !denyPush && (/\bpush\b/i.test(branchPushPrompt) || Boolean(input.initialGrants?.git?.push));
-	const grantTagPush = !denyPush && (hasPromptTagPush || Boolean(input.initialGrants?.git?.tag_push));
-	const grantCommit = !denyCommit && (/\bcommit\b/i.test(prompt) || Boolean(input.initialGrants?.git?.commit));
+	const grantCommit = !denyCommit && (/\bcommit\b/i.test(maskedLower) || Boolean(input.initialGrants?.git?.commit));
 	const grantPublish =
 		!denyPublish &&
-		(/\b(publish|npm\s+publish|package\s+publish)\b/i.test(prompt) ||
+		(/\b(publish|npm\s+publish|package\s+publish)\b/i.test(maskedLower) ||
 			Boolean(input.initialGrants?.release?.package_publish));
 	const grantGithubRelease =
-		/\b(github\s+release|create\s+release|tag\s+and\s+release)\b/i.test(prompt) ||
+		/\b(github\s+release|create\s+release|tag\s+and\s+release)\b/i.test(maskedLower) ||
 		Boolean(input.initialGrants?.release?.github_release);
-	const grantTagName = input.initialGrants?.git?.tag_name;
+	const structuredTagName = input.initialGrants?.git?.tag_name;
+	const structuredTagPush = input.initialGrants?.git?.tag_push;
+	let tagConflict = false;
 	let explicitTagName: string | undefined;
-	if (grantTagName !== undefined) {
-		explicitTagName = grantTagName.length > 0 ? grantTagName : undefined;
+	if (structuredTagName !== undefined) {
+		if (structuredTagName.length === 0) {
+			explicitTagName = undefined;
+		} else if (
+			hasPromptTagDirective &&
+			(anyTagInvalid || distinctTagTokens.size !== 1 || !distinctTagTokens.has(structuredTagName))
+		) {
+			tagConflict = true;
+			explicitTagName = anyTagInvalid ? "~invalid" : undefined;
+		} else {
+			explicitTagName = structuredTagName;
+		}
 	} else if (hasPromptTagDirective) {
 		if (anyTagInvalid) explicitTagName = "~invalid";
 		else if (distinctTagTokens.size === 1) explicitTagName = distinctTagTokens.values().next().value;
 	}
+	const promptPushesResolvedTag =
+		!anyTagInvalid &&
+		explicitTagName !== undefined &&
+		distinctTagTokens.size === 1 &&
+		promptPushTagTokens.size === 1 &&
+		promptPushTagTokens.has(explicitTagName);
+	const grantTagPush =
+		!denyPush &&
+		!tagConflict &&
+		(structuredTagPush === false ? false : structuredTagPush === true || promptPushesResolvedTag);
 	const grantCreateTag =
 		Boolean(explicitTagName) ||
-		(grantTagName === undefined && hasPromptTagDirective) ||
+		tagConflict ||
+		(structuredTagName === undefined && hasPromptTagDirective) ||
 		Boolean(input.initialGrants?.git?.create_tag);
 	const grantCreateBranch =
-		/\b(branch|create\s+branch)\b/i.test(prompt) || Boolean(input.initialGrants?.git?.create_branch);
+		/\b(branch|create\s+branch)\b/i.test(maskedLower) || Boolean(input.initialGrants?.git?.create_branch);
 	const grantForcePush = Boolean(input.initialGrants?.git?.force_push); // force push is never granted from bare prompt text
 
 	// External acquisition: granted only by trusted start text or an explicit initial grant.
@@ -236,28 +257,28 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 	);
 	const grantFullAuthorization =
 		!/\b(?:do\s+not|don'?t|never|no|not|without)\s+full\s*authorization\b/i.test(prompt) &&
-		/\bfull\s*authorization\b/i.test(prompt);
+		/\bfull\s*authorization\b/i.test(maskedLower);
 	const grantPackageInstalls =
 		!denyAcquisition &&
 		(grantFullAuthorization ||
 			/\b(?:install|npm\s+i(?:nstall)?|pip\s+install|add\s+(?:a\s+)?dependenc|set\s*up\s+dependenc)\b/i.test(
-				prompt,
+				maskedLower,
 			) ||
 			Boolean(input.initialGrants?.acquisition?.package_installs));
 	const grantNetworkDownloads =
 		!denyAcquisition &&
 		(grantFullAuthorization ||
-			/\b(?:download|fetch|curl|wget|pull\s+(?:the\s+)?(?:image|binary|archive))\b/i.test(prompt) ||
+			/\b(?:download|fetch|curl|wget|pull\s+(?:the\s+)?(?:image|binary|archive))\b/i.test(maskedLower) ||
 			grantPackageInstalls ||
 			Boolean(input.initialGrants?.acquisition?.network_downloads));
 	const grantShellExecution =
 		grantFullAuthorization ||
-		/\b(?:run|execute|build|test|compile|script)\b/i.test(prompt) ||
+		/\b(?:run|execute|build|test|compile|script)\b/i.test(maskedLower) ||
 		Boolean(input.initialGrants?.acquisition?.shell_execution);
 
 	// Detect deploy targets
 	const deployTargets = new Set<string>(input.initialGrants?.release?.deploy_targets ?? []);
-	const deployMatch = prompt.match(/\bdeploy\s+(?:to\s+)?([a-z0-9_-]+)\b/i);
+	const deployMatch = maskedLower.match(/\bdeploy\s+(?:to\s+)?([a-z0-9_-]+)\b/i);
 	if (deployMatch?.[1] && !["when", "after", "if", "only"].includes(deployMatch[1])) {
 		deployTargets.add(deployMatch[1]);
 	}
@@ -270,7 +291,7 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 		deployTargets: Array.from(deployTargets),
 		git: {
 			...input.initialGrants?.git,
-			...(explicitTagName ? { tag_name: explicitTagName } : {}),
+			tag_name: explicitTagName,
 			tag_push: grantTagPush,
 		},
 		release: input.initialGrants?.release,

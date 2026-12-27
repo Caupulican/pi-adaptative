@@ -2373,4 +2373,80 @@ describe("repo-tier base-directory rules and owner grants", () => {
 		}
 		expect(classify(`export GIT_CONFIG_COUNT=0; echo $(( 1 + '2' )); ${gitHookTail}`)).toEqual([]);
 	});
+
+	it("Round 29: enforces 64-bit printf ints, exact for-loop exit bindings, and unknown non-numeric arithmetic", () => {
+		const repoCwd = process.cwd();
+		const classify = (command: string, effectiveCwd = repoCwd) =>
+			classifyTier1BoundaryOperations({
+				toolName: "bash",
+				args: { command },
+				cwd: effectiveCwd,
+				scopeCwd: repoCwd,
+				repoTier: "personal",
+			});
+		const classes = (command: string, effectiveCwd = repoCwd) =>
+			classify(command, effectiveCwd).map((op) => op.class);
+		const forcePush = "x[$(git push --force origin main)]";
+
+		// Part 1: printf -v numeric base/sign/range formatting
+		for (const [target, arg] of [
+			["a1", "01"],
+			["a8", "010"],
+			["a16", "0x10"],
+			["a1", "+1"],
+			["a0", "-0"],
+			["a0", "''"],
+		] as const) {
+			const cmd = `${target}='${forcePush}'; declare -i i; printf -v i 'a%d' ${arg}`;
+			expect(classes(cmd), cmd).toContain("git.publish");
+		}
+		for (const command of [
+			"declare -i i; printf -v i 'a%d' 08",
+			"declare -i i; printf -v i 'a%d' 999999999999999999999",
+			"declare -i i; printf -v i 'a%u' -1",
+			"declare -i i; printf -v i 'a%u' 18446744073709551616",
+			"declare -i i; printf -v i 'a%d' \"'A\"",
+			"declare -i i; printf -v i 'a%d' '1 '",
+		]) {
+			expect(classes(command), command).toContain("settings.authority");
+		}
+
+		// Part 2: exact for-loop exit bindings, nameref, chaining, early exit, and unknown non-numeric arith
+		for (const command of [
+			`for a in '${forcePush}'; do :; done; declare -i i; i=$a`,
+			`for a in 0 '${forcePush}'; do :; done; declare -i i; i=$a`,
+			`for a in '${forcePush}'; do :; done; b=$a; declare -i i; i=$b`,
+			`declare -n r=a; for r in '${forcePush}'; do :; done; declare -i i; i=$a`,
+		]) {
+			expect(classes(command), command).toContain("git.publish");
+		}
+		for (const command of [
+			`for a in 0 '${forcePush}'; do if true; then break; fi; done; declare -i i; i=$a`,
+			"for a in 0 1; do if true; then break; fi; a=x; done; declare -i i=$a",
+			'for a in 0 1; do if true; then break; fi; done; let "$a"',
+			"if true; then a=1; else a=foo; fi; declare -i i; i=$a",
+			"declare -i a; echo $(( a ))",
+			"for a in $U; do :; done; declare -i i; i=$a",
+		]) {
+			expect(classes(command), command).toContain("settings.authority");
+		}
+		for (const command of [
+			'for a in /tmp/safe1 /tmp/safe2; do if true; then break; fi; done; rm -f "$a"',
+			'for a in /tmp/safe1 /tmp/safe2; do if true; then continue; fi; done; rm -f "$a"',
+			'for a in /tmp/safe1 /tmp/safe2; do :; done </missing; rm -f "$a"',
+		]) {
+			expect(classes(command), command).toContain("destructive.fs");
+		}
+		for (const command of [
+			"declare -i i; printf -v i '%d' 01",
+			"declare -i i; printf -v i '%d' '+42'",
+			"declare -i i; printf -v i '%d' 1; echo $(( i + 1 ))",
+			`for a in '${forcePush}'; do :; done`,
+			"for a in 0 1; do if true; then break; fi; echo $(( a + 1 )); done; echo $(( a + 1 ))",
+			"declare -i x=0; echo $(( x + 1 ))",
+			`for a in '${forcePush}' 0; do :; done; declare -i i; i=$a`,
+		]) {
+			expect(classify(command), command).toEqual([]);
+		}
+	});
 });

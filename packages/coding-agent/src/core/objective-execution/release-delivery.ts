@@ -2,11 +2,13 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { sanitizeDeliveryErrorText } from "../../kernel/delivery-intent.ts";
 import { spawnProcess, waitForChildProcessWithTermination } from "../../utils/child-process.ts";
+import { redactKnownSecrets } from "../security/secret-text.ts";
 import { createRollingOutputBuffer } from "../util/exec.ts";
+import type { DeployProofObservation, PublishProofObservation } from "./delivery-bundle.ts";
 import type { PreparedPackageArtifact } from "./delivery-coordinator.ts";
-import { type PackagePublishIntent, readPackageIdentity } from "./delivery-intent.ts";
-import type { DeployProofObservation, PublishProofObservation } from "./delivery-proof.ts";
+import { formatDeliveryReceiptRegistry, type PackagePublishIntent, readPackageIdentity } from "./delivery-intent.ts";
 import { npmExec } from "./npm-exec.ts";
 
 export interface TrustedDeployAdapter {
@@ -51,7 +53,13 @@ const RELEASE_OUTPUT_MAX_BYTES = 1_048_576;
 const RELEASE_KILL_GRACE_MS = 5_000;
 
 /** Runs through `spawnProcess` so a Windows `npm.cmd` shim is launched (cross-spawn), never via `process.execPath`. */
-async function run(command: string, args: readonly string[], cwd: string, signal?: AbortSignal): Promise<string> {
+async function run(
+	command: string,
+	args: readonly string[],
+	cwd: string,
+	signal?: AbortSignal,
+	redactEndpoints?: readonly string[],
+): Promise<string> {
 	const child = spawnProcess(command, [...args], {
 		cwd,
 		detached: process.platform !== "win32",
@@ -69,12 +77,13 @@ async function run(command: string, args: readonly string[], cwd: string, signal
 		timeoutMs: RELEASE_TIMEOUT_MS,
 		killGraceMs: RELEASE_KILL_GRACE_MS,
 	});
-	const commandLine = `${command} ${args.join(" ")}`;
+	const redact = (text: string) => redactKnownSecrets(sanitizeDeliveryErrorText(text, redactEndpoints));
+	const commandLine = redact(`${command} ${args.join(" ")}`);
 	if (terminal.reason === "timeout") throw new Error(`${commandLine} timed out after ${RELEASE_TIMEOUT_MS}ms`);
 	if (terminal.reason === "aborted") throw new Error(`${commandLine} was aborted`);
 	if (terminal.code !== 0) {
 		const exitStatus = terminal.code === null ? `signal ${child.signalCode ?? "unknown"}` : `code ${terminal.code}`;
-		const detail = stderr.text().trim().slice(0, 500);
+		const detail = redact(stderr.text().trim()).slice(0, 500);
 		throw new Error(detail || `${commandLine} failed with ${exitStatus}`);
 	}
 	// Callers parse stdout (`pack --json`, `view --json`): a truncated tail would corrupt the result.
@@ -111,6 +120,7 @@ export function createRepoReleaseDelivery(
 		grantedIntent?.packageName && grantedIntent.version && grantedIntent.registry
 			? { name: grantedIntent.packageName, version: grantedIntent.version, registry: grantedIntent.registry }
 			: undefined;
+	const publicRegistry = publishIdentity ? formatDeliveryReceiptRegistry(publishIdentity.registry) : undefined;
 	const adapters = options?.adapters;
 	const liveRegistry = adapters && !Array.isArray(adapters) ? adapters : undefined;
 	const staticAdapters = Array.isArray(adapters) ? adapters : [];
@@ -132,6 +142,7 @@ export function createRepoReleaseDelivery(
 			[...npm.args, ...args, "--workspaces=false", ...(registry ? ["--registry", registry] : [])],
 			repoRoot,
 			options?.signal,
+			registry ? [registry] : undefined,
 		);
 	}
 
@@ -173,7 +184,7 @@ export function createRepoReleaseDelivery(
 			id: `${publishIdentity.name}@${publishIdentity.version}`,
 			packageName: publishIdentity.name,
 			version: publishIdentity.version,
-			registry: publishIdentity.registry,
+			registry: publicRegistry ?? "",
 			integrity: identity.integrity,
 			shasum: identity.shasum,
 		};
@@ -195,20 +206,23 @@ export function createRepoReleaseDelivery(
 						if (identity.integrity !== artifact.integrity || identity.shasum !== artifact.shasum) {
 							throw new Error("package_artifact_mismatch");
 						}
-						await runRegistry(["publish", join(preparedDir, packedName), "--ignore-scripts"], artifact.registry);
+						await runRegistry(
+							["publish", join(preparedDir, packedName), "--ignore-scripts"],
+							publishIdentity.registry,
+						);
 						return {
 							id: artifact.id,
 							integrity: artifact.integrity,
 							packageName: artifact.packageName,
 							version: artifact.version,
-							registry: artifact.registry ?? "",
+							registry: publicRegistry ?? "",
 						};
 					},
 					async provePublish(publicationId: string) {
 						if (!prepared) throw new Error("publish_proof_unavailable");
 						if (publicationId !== prepared.id) throw new Error("publish_id_mismatch");
 						const parsed = JSON.parse(
-							await runRegistry(["view", prepared.id, "dist", "--json"], prepared.registry),
+							await runRegistry(["view", prepared.id, "dist", "--json"], publishIdentity.registry),
 						) as { integrity?: unknown; shasum?: unknown };
 						if (parsed.integrity !== prepared.integrity || parsed.shasum !== prepared.shasum) {
 							throw new Error("publish_integrity_mismatch");
@@ -217,7 +231,7 @@ export function createRepoReleaseDelivery(
 							publicationId: prepared.id,
 							packageName: prepared.packageName,
 							version: prepared.version,
-							registry: prepared.registry,
+							registry: publicRegistry ?? "",
 							integrity: prepared.integrity,
 							shasum: prepared.shasum,
 						};

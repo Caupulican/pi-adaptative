@@ -79,7 +79,6 @@ interface AcceptedInput {
 	/** Set at delivery when the owner-channel authority its words were accepted under had ended: they decide nothing. */
 	lapsed?: true;
 }
-
 /** One submission's input and the points of its preparation the caller acts on. */
 interface SubmissionLifecycle {
 	/** The input this submission carries; a hidden internal turn carries none. */
@@ -163,10 +162,8 @@ export interface PromptSubmissionControllerDeps extends OwnerGoalIntentPorts {
 	readonly pendingNextTurnMessages: CustomMessage[];
 	readonly systemPromptBuilder: Pick<SystemPromptBuilder, "getBaseSystemPromptOptions">;
 	readonly runtimeBuilder: Pick<RuntimeBuilderPort, "withTaskDirectoryContext">;
-
 	getExtensionRunner(): Pick<ExtensionRunner, "hasHandlers" | "emitInput" | "emitBeforeAgentStart">;
 	getBaseSystemPrompt(): string;
-
 	getSessionWorkState(): SessionWorkState;
 	emitQueueUpdate(): void;
 	/**
@@ -217,22 +214,18 @@ export class PromptSubmissionController {
 	private lastUserRequestValue = "";
 	private ownerSubmissionOrder = 0;
 	readonly ownerGoalIntent: OwnerGoalIntent;
-
 	constructor(deps: PromptSubmissionControllerDeps) {
 		this.deps = deps;
 		this.ownerGoalIntent = new OwnerGoalIntent(deps, {
 			enablePriorJudges: deps.settingsManager?.getSystemOneFlags?.()?.enablePriorJudges,
 		});
 	}
-
 	get isPreparingSubmission(): boolean {
 		return Boolean(this.submissionAbort && !this.deps.isStreaming());
 	}
-
 	get foregroundPromptLease(): ForegroundSubmissionLease | undefined {
 		return this.foregroundPromptLeaseValue;
 	}
-
 	/**
 	 * The request the latest turn ran on, as models and System One read it: the expanded words with every span the owner
 	 * pasted inside the untrusted boundary (`fenceOwnerPaste`), so no reader takes pasted text for the owner's instruction.
@@ -240,7 +233,6 @@ export class PromptSubmissionController {
 	get lastUserRequest(): string {
 		return this.lastUserRequestValue;
 	}
-
 	private isAlwaysCommand(resolved: {
 		command: { concurrency?: "always" | "idle_only" | ((args: string) => "always" | "idle_only") };
 		args: string;
@@ -248,7 +240,6 @@ export class PromptSubmissionController {
 		const policy = resolved.command.concurrency;
 		return (typeof policy === "function" ? policy(resolved.args) : policy) === "always";
 	}
-
 	/** Owner-facing words for `steer()`/`followUp()`, accepted under the next owner submission order. */
 	acceptQueuedOwnerWords(
 		kind: "steer" | "followUp",
@@ -257,7 +248,6 @@ export class PromptSubmissionController {
 		const acceptedOrder = ++this.ownerSubmissionOrder;
 		return { inputId: this.acceptInput(kind, { text }, acceptedOrder).inputId, acceptedOrder };
 	}
-
 	/** Mint input identity, register ledger effects, and apply owner words only on delivery (never pasted/lapsed). */
 	private acceptInput(
 		source: OwnerInputSource,
@@ -288,7 +278,6 @@ export class PromptSubmissionController {
 		});
 		return input;
 	}
-
 	/** The owner's delivered words, persisted as `entryId`: recorded as a rule and judged for a goal they set. */
 	private noteOwnerSpoke(words: OwnerWords, entryId: string, typed: string): void {
 		// An owner development directive is policy, not prompt text: it is captured durably here, with the entry that carried
@@ -298,7 +287,6 @@ export class PromptSubmissionController {
 		if (this.deps.getOperatorBlocker() !== undefined) this.deps.setOperatorBlocker(undefined);
 		this.ownerGoalIntent.noteDelivered(words, entryId, this.deps.findLastAssistantMessage());
 	}
-
 	/** A submission's input that ends there without being delivered, and why. */
 	private submissionEnd(
 		aborted: boolean,
@@ -317,7 +305,6 @@ export class PromptSubmissionController {
 			reason: aborted ? "interrupted" : "its submission ended before the input was delivered",
 		};
 	}
-
 	/**
 	 * The submission ended: an input it still holds ends as `end`. Its queued entry is withdrawn while still pending, or held
 	 * when its own turn took it and never delivered it; an input it never queued ends unless it was delivered, held when the
@@ -337,27 +324,22 @@ export class PromptSubmissionController {
 		)
 			this.deps.ownerInputs.end(input.inputId, end);
 	}
-
 	/** Its words received their judgment: an input nothing else moved on (taken back or held meanwhile) is judged. */
 	private noteJudged(lifecycle: SubmissionLifecycle): void {
 		const input = lifecycle.input;
 		if (input && this.deps.ownerInputs.stateOf(input.inputId) === "accepted")
 			this.deps.ownerInputs.move(input.inputId, "judged");
 	}
-
 	abortSubmission(reason?: unknown): void {
 		this.deps.workState.cancelSettlement();
 		this.submissionAbort?.abort(reason);
 	}
-
 	consumeEarlyDisplayedUserMessage(message: AgentMessage): boolean {
 		return this.deps.earlyDisplayedUserMessages.delete(message);
 	}
-
 	get earlyDisplayedUserMessages(): Set<AgentMessage> {
 		return this.deps.earlyDisplayedUserMessages;
 	}
-
 	/** Send a prompt: extension commands run immediately, templates expand, streaming queues, idle validates model/key. */
 	async prompt(text: string, options?: PromptOptions, runtimeLease?: RuntimeWorkLease): Promise<void> {
 		// A third party's message names its origin; one that cannot is refused here, before it is accepted or queued.
@@ -537,7 +519,6 @@ export class PromptSubmissionController {
 			runtimeLease,
 		);
 	}
-
 	/**
 	 * Release the early-painted echo of a turn that never reached its run. An echo of a queued owner input is withdrawn
 	 * from the transcript, because that input is held in the pending queue instead and must not read as sent.
@@ -550,7 +531,6 @@ export class PromptSubmissionController {
 		if (message === undefined || !this.deps.earlyDisplayedUserMessages.delete(message)) return;
 		if (queuedOwnerInput !== undefined || withdrawEcho) this.deps.emit({ type: "user_message_withdrawn", message });
 	}
-
 	/**
 	 * A queued owner input's own turn ended. Its persisted message already delivered the input (the ledger's Delivered
 	 * point); a message that never reached the transcript (a buffered cheap-route turn that failed, say) is retracted from
@@ -563,7 +543,6 @@ export class PromptSubmissionController {
 			this.deps.emit({ type: "user_message_withdrawn", message });
 		}
 	}
-
 	private async runPromptSubmission(
 		text: string,
 		options?: PromptOptions,
@@ -665,13 +644,11 @@ export class PromptSubmissionController {
 		// Reflection takes its own lease after release and must not delay the caller.
 		this.deps.reflectionTurnLifecycle.startDueTurn(options);
 	}
-
 	// A bound execution must still detect replacement even after the branch loses its goal.
 	private needsTurnValidation(): boolean {
 		const controller = this.deps.getSystemOneController();
 		return !!controller && (controller.needsTurnValidation() || this.deps.goals.getExecutionGoalId() !== undefined);
 	}
-
 	private async promptUnserialized(
 		text: string,
 		options: PromptOptions | undefined,
@@ -720,7 +697,6 @@ export class PromptSubmissionController {
 		let userRequest = submittedWords;
 		// The judgment this queued owner input's words already received, if they did: they are never judged again.
 		let ownerJudgment: OwnerRequestClassificationOutcome | undefined;
-
 		try {
 			if (queuedOwnerClassification) {
 				const classified = await queuedOwnerClassification;
@@ -744,7 +720,6 @@ export class PromptSubmissionController {
 				preflightResult?.(true);
 				return;
 			}
-
 			// Emit input event for extension interception (before skill/template expansion)
 			let currentText = text;
 			let currentImages = options?.images;
@@ -768,17 +743,14 @@ export class PromptSubmissionController {
 					currentImages = inputResult.images ?? currentImages;
 				}
 			}
-
 			// Expand skill commands (/skill:name args) and prompt templates (/template args)
 			const expandedText = expandPromptTemplates ? this.deps.pendingQueue.expandPrompt(currentText) : currentText;
-
 			userRequest = channelWords ? submittedWords : carryOwnerWords(submittedWords, expandedText);
 			// The owner's own text, as a goal reads its objective from it: the whole expanded text, or the owner-channel words.
 			const ownerGoalText = channelWords ? submittedWords.text : expandedText;
 			// Starting a goal is the owner's call: pasted words, a third party's words and an approval turn never state it.
 			if (!options?.internalContextType && !options?.origin && !approvalTurn)
 				goalToolStartAuthority = parseExplicitGoalStartAuthority(ownerTypedText(userRequest));
-
 			// If streaming or retrying, queue via steer() or followUp() rather than racing the active run.
 			if (!submission.lease) {
 				submission.lease = this.deps.foregroundRecovery.tryAcquireSubmission(runtimeLease);
@@ -917,7 +889,6 @@ export class PromptSubmissionController {
 			// The input was accepted in this history: no navigation rewrites it while its turn is prepared.
 			if (lifecycle.input && submission.lease) this.deps.foregroundRecovery.beginTurnPreparation(submission.lease);
 			this.foregroundPromptLeaseValue = submission.lease;
-
 			if (lifecycle.input) {
 				// The owner's own prompt resumes a system-stopped goal or starts an explicit chat goal once delivered (its user entry
 				// persisted): an undelivered prompt changes no goal; its run works on that goal from delivery. The goal it would own
@@ -942,14 +913,11 @@ export class PromptSubmissionController {
 					);
 				if (ownerGoalId ?? admittedGoalId) this.deps.getAdaptiveReadiness()?.assertReady({ adaptiveEnabled: true });
 			}
-
 			// Queued steer/follow-up messages remain in the active turn; only a new submission resets the
 			// cost controller's spawned-usage baseline shared by every round trip in this turn.
 			this.deps.costGuard.beginForegroundTurn();
-
 			// Flush any pending bash messages before the new prompt
 			this.deps.flushPendingBashMessages();
-
 			// Build the user message now — before the router judge — and paint it to the UI immediately via a synthetic
 			// message_start. The judge is a real bounded LLM completion (seconds), not a regex; awaiting it first made the
 			// prompt appear to hang. The authoritative message_start emitted later for this SAME object is suppressed in
@@ -984,10 +952,8 @@ export class PromptSubmissionController {
 				this.deps.earlyDisplayedUserMessages.add(userMessage);
 				this.deps.emit({ type: "message_start", message: userMessage });
 			}
-
 			routingStarted = true;
 			this.deps.emit({ type: "routing_start" });
-
 			// Words left from earlier turns that used no tool are read before this turn is routed, so a model
 			// pool change they make holds for this turn's allocation as it did when every turn classified.
 			// A submission cancelled while it waits here (an owner interrupt, or the session closing) ends as a cancelled preflight,
@@ -1006,7 +972,6 @@ export class PromptSubmissionController {
 			// Root prompts stay on the selected session model. Objective routing dispatches
 			// work for a different model to its own worker.
 			const requestModel = this.deps.getModel();
-
 			// Validate model
 			if (!requestModel) {
 				throw new Error(formatNoModelSelectedMessage());
@@ -1017,7 +982,6 @@ export class PromptSubmissionController {
 				);
 			}
 			await this.deps.localRuntimeController.ensureForegroundModelReady(requestModel);
-
 			if (!this.deps.modelRegistry.hasConfiguredAuth(requestModel)) {
 				const isOAuth = this.deps.modelRegistry.isUsingOAuth(requestModel);
 				if (isOAuth) {
@@ -1029,21 +993,16 @@ export class PromptSubmissionController {
 				}
 				throw new Error(formatNoApiKeyFoundMessage(requestModel.provider));
 			}
-
 			this.deps.checkContextWindowUsageWarning();
-
 			// Check if we need to compact before sending (catches aborted responses; next model turn keeps pending prompt).
 			const lastAssistant = this.deps.findLastAssistantMessage();
 			if (lastAssistant) {
 				await this.deps.checkCompaction(lastAssistant, false);
 			}
-
 			// Build messages array (recall page, then custom message if any, then user message)
 			messages = [];
-
 			// Stable turn-owned timestamps preserve the prompt prefix across requests.
 			const turnTimestamp = new Date(promptMessage.timestamp).toISOString();
-
 			// Past-session history is retrieved with the other memory providers and admitted by the prompt
 			// memory block. This page carries only extension lifecycle providers' own prefetch output.
 			// Recall is data, gated before I/O; ICM and trivial turns skip it.
@@ -1061,18 +1020,14 @@ export class PromptSubmissionController {
 					// recall must never break a turn
 				}
 			}
-
 			// Queue one durable logical cue. ProviderRequestContextController owns its transient preview
 			// and accepted-plan commit, so it never enters or needs cleanup from agent history.
 			if (!options?.internalContextType) this.deps.reflection.queueExternalRootTurnCue();
-
 			// Add user message (built earlier, before the router judge, so it could be painted
 			// immediately — see the early message_start emit above).
 			messages.push(promptMessage);
-
 			// Inject any pending "nextTurn" messages as context alongside the user message
 			stagedNextTurn = stageNextTurnMessages(this.deps, messages);
-
 			const pipelineContextMessage =
 				options?.internalContextType && this.deps.getMemorySystem() !== "icm"
 					? undefined
@@ -1087,7 +1042,6 @@ export class PromptSubmissionController {
 							timestamp: turnTimestamp,
 						});
 			if (pipelineContextMessage) messages.push(pipelineContextMessage);
-
 			// Emit before_agent_start extension event
 			const baseSystemPrompt = this.deps.getBaseSystemPrompt();
 			const result = await this.deps
@@ -1141,12 +1095,9 @@ export class PromptSubmissionController {
 			if (error instanceof SubmissionPreflightAborted) return;
 			throw error;
 		}
-
 		// End routing before either handing off the turn or returning without messages.
 		if (routingStarted) this.deps.emit({ type: "routing_end" });
-
 		if (!messages) return;
-
 		// Attach before checking cancellation. The drive checks this same signal again immediately before
 		// starting the agent, covering the remaining gap between submission preparation and the run.
 		let releaseSubmissionSignal: (() => void) | undefined;
@@ -1160,7 +1111,6 @@ export class PromptSubmissionController {
 			this.releaseEarlyDisplayedUserMessage(userMessage, lifecycle.queued, options?.withdrawUndispatchedEcho);
 			return;
 		}
-
 		let submissionFailure: { readonly error: unknown } | undefined;
 		try {
 			// Recheck ownership after hooks and before consuming the captured context.
@@ -1323,7 +1273,6 @@ export class PromptSubmissionController {
 				submissionFailure,
 			);
 		}
-
 		// Score whether the agent actually used the recalled context, so the recall gate can adapt.
 		// Not for a cancelled submission: it has no response of its own to score (see above).
 		const admittedRecall = this.deps.memory.takeAdmittedRecall();
@@ -1334,7 +1283,6 @@ export class PromptSubmissionController {
 				this.deps.memory.recordRecallOutcome(scoredRecall, admittedRecall?.query ?? recallQuery, responseText);
 			}
 		}
-
 		this.deps.scheduleIdleWork(options, true);
 		return this.deps.sessionManager.captureBranchContext();
 	}

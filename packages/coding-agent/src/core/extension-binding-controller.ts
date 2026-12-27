@@ -109,9 +109,9 @@ export interface ExtensionBindingControllerDeps {
 		runtimeLease?: RuntimeWorkLease,
 	): Promise<void>;
 	setSessionName(name: string, assertCurrent?: () => void): void;
-	registerMemoryProvider(provider: MemoryProvider, assertCurrent?: () => void): void;
+	registerMemoryProvider(provider: MemoryProvider, assertCurrent?: () => void): boolean;
 	unregisterMemoryProvider?(provider: MemoryProvider): void;
-	registerContextMemoryProvider(provider: ContextMemoryProvider, assertCurrent?: () => void): void;
+	registerContextMemoryProvider(provider: ContextMemoryProvider, assertCurrent?: () => void): boolean;
 	unregisterContextMemoryProvider?(provider: ContextMemoryProvider): void;
 	addSpawnedUsage(
 		usage: Usage,
@@ -653,14 +653,14 @@ export class ExtensionBindingController {
 				getEffectiveResourceProfile: () => compileEffectiveResourceProfileSnapshot(this.deps.getSettingsManager()),
 				registerMemoryProvider: (provider) => {
 					assertResourceMutation();
-					this.deps.registerMemoryProvider(provider, assertResourceMutation);
+					return this.deps.registerMemoryProvider(provider, assertResourceMutation);
 				},
 				unregisterMemoryProvider: (provider) => {
 					this.deps.unregisterMemoryProvider?.(provider);
 				},
 				registerContextMemoryProvider: (provider) => {
 					assertResourceMutation();
-					this.deps.registerContextMemoryProvider(provider, assertResourceMutation);
+					return this.deps.registerContextMemoryProvider(provider, assertResourceMutation);
 				},
 				unregisterContextMemoryProvider: (provider) => {
 					this.deps.unregisterContextMemoryProvider?.(provider);

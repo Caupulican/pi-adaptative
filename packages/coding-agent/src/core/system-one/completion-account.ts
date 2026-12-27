@@ -479,13 +479,18 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 		const segments = normalized.split("/");
 		for (let i = 0; i < segments.length; i++) {
 			const suffix = segments.slice(i).join("/");
-			if (!suffix) continue;
+			if (!suffix || (!suffix.includes("/") && RELATIVE_STOP_WORDS.has(suffix.toLowerCase()))) continue;
 			const existing = suffixOwners.get(suffix);
 			if (existing === undefined) suffixOwners.set(suffix, normalized);
 			else if (existing !== normalized) suffixOwners.set(suffix, null);
 		}
 	}
-	const findExtEndBeforeSuppressionVerb = (start: number, cursor: number, maxTokens: number): number | undefined => {
+	const findExtEndBeforeSuppressionVerb = (
+		start: number,
+		cursor: number,
+		maxTokens: number,
+		requireClausePredicate = false,
+	): number | undefined => {
 		let pos = cursor;
 		let prevKnownEnd: number | undefined;
 		let prevKnownExact = false;
@@ -503,7 +508,10 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 			if (!trimmed) return provisionalEnd;
 			const lower = trimmed.toLowerCase();
 			if (SUPPRESSION_VERBS.has(lower) && prevKnownEnd !== undefined) {
-				if (!provisionalExact || prevKnownExact || CLAUSE_PREDICATE_VERBS.has(lower)) {
+				if (
+					(!requireClausePredicate || CLAUSE_PREDICATE_VERBS.has(lower)) &&
+					(!provisionalExact || prevKnownExact || CLAUSE_PREDICATE_VERBS.has(lower))
+				) {
 					provisionalEnd = prevKnownEnd;
 					provisionalExact = prevKnownExact;
 				}
@@ -543,16 +551,12 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 		const initialTrimmed = initialRaw.replace(TRAILING_SENTENCE_PUNCT, "");
 		if (!initialTrimmed) continue;
 		let end = start + initialTrimmed.length;
-		if (
-			initialTrimmed.length === initialRaw.length &&
-			!initialTrimmed.endsWith("/") &&
-			!HAS_FILE_EXTENSION.test(initialTrimmed)
-		) {
+		if (initialTrimmed.length === initialRaw.length && !initialTrimmed.endsWith("/")) {
 			let cursor = start + initialRaw.length;
 			let pendingEnd: number | undefined;
 			let sawVerb = false;
 			let sawNonVerbAfterVerb = false;
-			let sawExt = false;
+			let sawExt = HAS_FILE_EXTENSION.test(initialTrimmed);
 			for (let count = 0; count < 7; count++) {
 				const wsMatch = HORIZONTAL_WS.exec(target.slice(cursor));
 				if (!wsMatch) break;
@@ -577,10 +581,11 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 									.replace(/\/+$/, "");
 								const knownPrefix =
 									normalizeRelativeMention(prefixMention, byNormalized) !== null ||
-									(lastTok.length > 0 && (suffixOwners.has(lastTok) || HAS_FILE_EXTENSION.test(lastTok)));
+									(lastTok.length > 0 && suffixOwners.has(lastTok));
+								const extPrefix = lastTok.length > 0 && HAS_FILE_EXTENSION.test(lastTok);
 								const lookaheadEnd = knownPrefix
 									? undefined
-									: findExtEndBeforeSuppressionVerb(start, nextStart + nextRaw.length, 6 - count);
+									: findExtEndBeforeSuppressionVerb(start, nextStart + nextRaw.length, 6 - count, extPrefix);
 								if (lookaheadEnd !== undefined) end = lookaheadEnd;
 								break;
 							}

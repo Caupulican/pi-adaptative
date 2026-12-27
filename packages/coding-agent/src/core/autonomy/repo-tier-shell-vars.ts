@@ -659,6 +659,7 @@ export function applyShellAssignment(
 		readonly vars: ShellVarMap;
 		readonly namerefs?: ReadonlyMap<string, string | "unknown">;
 		readonly transformed?: ReadonlySet<string>;
+		readonly integerVars?: ReadonlySet<string>;
 		envCleared?: boolean;
 		allexport?: boolean | "unknown";
 	},
@@ -698,6 +699,8 @@ export function applyShellAssignment(
 						: "unknown";
 	if (isSubscript || state.transformed?.has(name) || state.transformed?.has("*"))
 		return void state.vars.set(name, unknownBinding(nextExported));
+	if (state.integerVars?.has(name) || state.integerVars?.has("*"))
+		return void state.vars.set(name, unknownBinding(nextExported, !state.integerVars.has("*")));
 	const commit = (val: string) => {
 		if (!append) return void state.vars.set(name, setBinding(val, nextExported));
 		const prevRead = lookupShellVarBinding(readVars, name, state.envCleared);
@@ -735,6 +738,7 @@ export function buildCommandEnvVars(
 		envCleared?: boolean;
 		namerefs?: ReadonlyMap<string, string | "unknown">;
 		transformed?: ReadonlySet<string>;
+		integerVars?: ReadonlySet<string>;
 		readVars?: ReadonlyShellVarMap;
 	},
 ): ShellVarMap {
@@ -756,7 +760,14 @@ export function buildCommandEnvVars(
 		applyShellAssignment(
 			p.name,
 			p.value,
-			{ cwd, vars: cmdVars, namerefs: opts.namerefs, transformed: opts.transformed, envCleared: opts.envCleared },
+			{
+				cwd,
+				vars: cmdVars,
+				namerefs: opts.namerefs,
+				transformed: opts.transformed,
+				integerVars: opts.integerVars,
+				envCleared: opts.envCleared,
+			},
 			scratchDirs,
 			undefined,
 			p.rawValue,
@@ -1174,27 +1185,4 @@ export function findDeleteRoots(rest: readonly string[]): string[] | undefined {
 	}
 	for (; i < rest.length && !/^(?:-|[()!,]$)/.test(rest[i]!); i++) roots.push(rest[i]!);
 	return roots.length > 0 ? roots : ["."];
-}
-
-export function reconstructSimplePrintf(fmt: ExpandedShellArg, vals: readonly ExpandedShellArg[]): string | undefined {
-	if (fmt.unresolved || fmt.value.includes("\\") || vals.some((v) => v.unresolved || v.maySplit)) return undefined;
-	let [out, idx] = ["", 0];
-	do {
-		const startIdx = idx;
-		for (let i = 0; i < fmt.value.length; i++) {
-			if (fmt.value[i] !== "%") out += fmt.value[i];
-			else {
-				const sp = fmt.value[++i];
-				if (sp === "%") out += "%";
-				else if (sp === "s") out += vals[idx++]?.value ?? "";
-				else if (sp === "d" || sp === "i" || sp === "u") {
-					const v = vals[idx++]?.value ?? "0";
-					if (!(sp === "u" ? /^\+?\d+$/ : /^[+-]?\d+$/).test(v)) return undefined;
-					out += v;
-				} else return undefined;
-			}
-		}
-		if (idx === startIdx) break;
-	} while (idx < vals.length);
-	return out;
 }

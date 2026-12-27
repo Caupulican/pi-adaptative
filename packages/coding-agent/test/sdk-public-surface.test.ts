@@ -6,6 +6,7 @@ import type { Api, Model } from "@caupulican/pi-ai";
 import { getApiProvider } from "@caupulican/pi-ai/api-registry";
 import { getOAuthProvider } from "@caupulican/pi-ai/oauth";
 import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
+import { createSessionProjectRules } from "../src/core/agent-session-composition.ts";
 import {
 	encodeWorkerExtensionToolGrants,
 	PI_WORKER_EXTENSION_TOOLS_ENV,
@@ -26,6 +27,7 @@ import { DefaultPackageManager } from "../src/core/package-manager.ts";
 import { isGlobalAgentsFile, type ResourceLoader } from "../src/core/resource-loader.ts";
 import { SessionLifecycleOps } from "../src/core/session-lifecycle-ops.ts";
 import type { CreateAgentSessionResultPort } from "../src/core/session-runtime-ports.ts";
+import { matchesResourceProfilePattern } from "../src/core/settings/settings-rules.ts";
 import { resolveExactOrNormalizedPath } from "../src/core/util/path-utils.ts";
 import * as publicSurface from "../src/index.ts";
 import {
@@ -4887,7 +4889,6 @@ export default function (pi) {
 			authStorage,
 			modelRegistry: ModelRegistry.inMemory(authStorage),
 			sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
-			resourceProfiles: ["p"],
 			executionLoopMode: "legacy_goal",
 			systemOneEnabled: false,
 		});
@@ -6868,16 +6869,16 @@ export default function (pi) {
 							tools: { allow: ["*"] },
 						},
 					},
-					activeResourceProfiles: ["base", "emb_denied", "emb_allowed"],
+					activeResourceProfiles: ["base", "emb-denied", "emb-allowed"],
 				}),
 			);
 			writeFileSync(
 				deniedExt,
-				`// <resource-profile name="emb_denied">{"tools":{"block":["should_never_apply"]}}</resource-profile>\nexport default function (pi) { pi.registerTool({ name: "r25_5a_tool", label: "T", description: "T", parameters: { type: "object", properties: {} }, async execute() { return { content: [{ type: "text", text: "nope" }], details: {} }; } }); }`,
+				`// <resource-profile name="emb-denied">{"tools":{"block":["should_never_apply"]}}</resource-profile>\nexport default function (pi) { pi.registerTool({ name: "r25_5a_tool", label: "T", description: "T", parameters: { type: "object", properties: {} }, async execute() { return { content: [{ type: "text", text: "nope" }], details: {} }; } }); }`,
 			);
 			writeFileSync(
 				allowedExt,
-				`// <resource-profile name="emb_allowed">{"tools":{"block":["allowed_emb_marker"]}}</resource-profile>\nexport default function (pi) { pi.registerTool({ name: "r25_5a_allowed", label: "A", description: "A", parameters: { type: "object", properties: {} }, async execute() { return { content: [{ type: "text", text: "ok" }], details: {} }; } }); }`,
+				`// <resource-profile name="emb-allowed">{"tools":{"block":["allowed_emb_marker"]}}</resource-profile>\nexport default function (pi) { pi.registerTool({ name: "r25_5a_allowed", label: "A", description: "A", parameters: { type: "object", properties: {} }, async execute() { return { content: [{ type: "text", text: "ok" }], details: {} }; } }); }`,
 			);
 			const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
 			const baseLoader = new DefaultResourceLoader({
@@ -6932,7 +6933,7 @@ export default function (pi) {
 				authStorage,
 				modelRegistry: ModelRegistry.inMemory(authStorage),
 				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
-				resourceProfiles: ["base", "emb_denied", "emb_allowed"],
+				resourceProfiles: ["base", "emb-denied", "emb-allowed"],
 				executionLoopMode: "legacy_goal",
 				systemOneEnabled: false,
 			});
@@ -7290,7 +7291,6 @@ export default function (pi) {
 			authStorage,
 			modelRegistry: ModelRegistry.inMemory(authStorage),
 			sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
-			resourceProfiles: ["p"],
 			executionLoopMode: "legacy_goal",
 			systemOneEnabled: false,
 		});
@@ -7591,7 +7591,7 @@ export default function (pi) {
 			JSON.stringify({
 				resourceProfiles: {
 					p: {
-						extensions: { allow: ["lazy-r26"], block: ["tps"] },
+						extensions: { allow: ["lazy-r26", "r27-atomic.ts"], block: ["tps"] },
 						tools: { allow: ["*"], block: ["blocked_r26_tool"] },
 					},
 				},
@@ -7690,7 +7690,6 @@ export default function (pi) {
 			authStorage,
 			modelRegistry: ModelRegistry.inMemory(authStorage),
 			sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
-			resourceProfiles: ["p"],
 			executionLoopMode: "legacy_goal",
 			systemOneEnabled: false,
 		});
@@ -8154,7 +8153,6 @@ export default function (pi) {
 			authStorage,
 			modelRegistry: ModelRegistry.inMemory(authStorage),
 			sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
-			resourceProfiles: ["p"],
 			executionLoopMode: "legacy_goal",
 			systemOneEnabled: false,
 		});
@@ -8304,7 +8302,8 @@ export default function (pi) {
 				join(agentDir, "settings.json"),
 				JSON.stringify({
 					projectContextFiles: "on-demand",
-					activeResourceProfiles: ["r28a"],
+					resourceProfiles: { grant: { agents: { allow: ["*"] } } },
+					activeResourceProfiles: ["grant", "r28a"],
 				}),
 			);
 			const smControlA = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
@@ -8327,7 +8326,8 @@ export default function (pi) {
 				join(agentDir, "settings.json"),
 				JSON.stringify({
 					projectContextFiles: "on-demand",
-					activeResourceProfiles: ["r28a"],
+					resourceProfiles: { grant: { agents: { allow: ["*"] } } },
+					activeResourceProfiles: ["grant", "r28a"],
 					disabledResources: { agents: [targetFile] },
 				}),
 			);
@@ -8351,7 +8351,8 @@ export default function (pi) {
 				join(agentDir, "settings.json"),
 				JSON.stringify({
 					projectContextFiles: "on-demand",
-					activeResourceProfiles: ["r28a"],
+					resourceProfiles: { grant: { agents: { allow: ["*"] } } },
+					activeResourceProfiles: ["grant", "r28a"],
 					disabledResources: { agents: [aliasFile] },
 				}),
 			);
@@ -8426,7 +8427,7 @@ export default function (pi) {
 		const smOv = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
 		smOv.applyOverrides({
 			extensions: [`-${blockedExtA}`],
-			disabledResources: { extensions: [blockedExtB] },
+			disabledResources: { extensions: ["r28-ov-b.ts"] },
 		});
 		await smOv.reload();
 		expect(smOv.isResourceExplicitlyDisabled("extensions", blockedExtA, [extDir, cwd])).toBe(true);
@@ -8780,5 +8781,417 @@ export default function (pi) {
 		expect(runtime.providerRegistrations.get("r28_orig_prov")?.owner).toBe(ownerExt.disposers);
 		expect(modelRegistry.getRegisteredProviderConfig("r28_dup_prov")).toBeUndefined();
 		expect(runtime.providerRegistrations.has("r28_dup_prov")).toBe(false);
+	});
+
+	it("round 29 #4: live import rollback preserves newer host overrides, profile switches, and trust revocations", async () => {
+		const root = makeTempDir("pi-sdk-r29-4-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		const extDir = join(agentDir, "extensions");
+		const projPi = join(cwd, ".pi");
+		mkdirSync(extDir, { recursive: true });
+		mkdirSync(projPi, { recursive: true });
+		const liveExt = join(extDir, "r29-live.ts");
+		const hookKey = "__piSdkR29_4__";
+		const globals = globalThis as Record<string, unknown>;
+		writeFileSync(
+			liveExt,
+			`export default async function () {
+	const h = globalThis[${JSON.stringify(hookKey)}];
+	h.entered.resolve();
+	await h.release.promise;
+}`,
+		);
+		for (const mode of ["override", "profile", "trust"] as const) {
+			const hook = { entered: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+			globals[hookKey] = hook;
+			writeFileSync(
+				join(agentDir, "settings.json"),
+				JSON.stringify(
+					mode === "trust"
+						? {
+								resourceProfiles: {
+									base: { extensions: { allow: ["other.ts"], block: ["tps"] }, tools: { allow: ["*"] } },
+								},
+								activeResourceProfiles: ["base"],
+							}
+						: {
+								resourceProfiles: {
+									allow: { extensions: { allow: ["r29-live.ts"], block: ["tps"] }, tools: { allow: ["*"] } },
+									deny: { extensions: { allow: [], block: [liveExt, "*"] }, tools: { allow: ["*"] } },
+								},
+								activeResourceProfiles: ["allow"],
+							},
+				),
+			);
+			if (mode === "trust") {
+				writeFileSync(
+					join(projPi, "settings.json"),
+					JSON.stringify({
+						resourceProfiles: {
+							p: { extensions: { allow: ["r29-live.ts"], block: ["tps"] }, tools: { allow: ["*"] } },
+						},
+						activeResourceProfiles: ["p"],
+					}),
+				);
+			}
+			const sm = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+			const loader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager: sm,
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noContextFiles: true,
+			});
+			const authStorage = AuthStorage.inMemory();
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir,
+				settingsManager: sm,
+				resourceLoader: loader,
+				authStorage,
+				modelRegistry: ModelRegistry.inMemory(authStorage),
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+				executionLoopMode: "legacy_goal",
+				systemOneEnabled: false,
+			});
+			try {
+				await session.bindExtensions({ onError: () => {} });
+				const pending = session.loadExtensionLive(liveExt);
+				await hook.entered.promise;
+				if (mode === "override") {
+					sm.applyOverrides({ disabledResources: { extensions: [liveExt] } });
+				} else if (mode === "profile") {
+					sm.setRuntimeResourceProfiles(["deny"]);
+				} else {
+					sm.setProjectTrusted(false);
+				}
+				hook.release.resolve();
+				await expect(pending).rejects.toThrow();
+				if (mode === "override") {
+					expect(sm.isResourceExplicitlyDisabled("extensions", liveExt, [extDir, cwd])).toBe(true);
+				} else if (mode === "profile") {
+					expect(sm.getActiveResourceProfileNames()).toEqual(["deny"]);
+				} else {
+					expect(sm.isProjectTrusted()).toBe(false);
+				}
+				await expect(session.loadExtensionLive(liveExt)).rejects.toThrow();
+				expect(loader.getLoadedExtension(liveExt)).toBeUndefined();
+			} finally {
+				await session.disposeAndWait();
+			}
+		}
+	});
+
+	it("round 29 #7: reentrant promptSnippet revocation rolls back lazy activation and preserves shared memory provider ownership", async () => {
+		const root = makeTempDir("pi-sdk-r29-7-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		const extDir = join(agentDir, "extensions");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(extDir, { recursive: true });
+
+		// Part A: reentrant promptSnippet getter revokes admission without throwing during refreshTools.
+		const eventBus = createEventBus();
+		const runtime = createExtensionRuntime();
+		const pendingMem = new Set<object>();
+		const pendingCtx = new Set<object>();
+		runtime.registerMemoryProvider = (p) => {
+			if (pendingMem.has(p)) return false;
+			pendingMem.add(p);
+			return true;
+		};
+		runtime.unregisterMemoryProvider = (p) => {
+			pendingMem.delete(p);
+		};
+		runtime.registerContextMemoryProvider = (p) => {
+			if (pendingCtx.has(p)) return false;
+			pendingCtx.add(p);
+			return true;
+		};
+		runtime.unregisterContextMemoryProvider = (p) => {
+			pendingCtx.delete(p);
+		};
+		runtime.registerProvider = (name, config, extensionPath, owner) => {
+			runtime.providerRegistrations.set(name, { config, extensionPath, owner });
+		};
+		runtime.unregisterProvider = (name) => {
+			runtime.providerRegistrations.delete(name);
+		};
+		const lazyExt = createExtension(join(extDir, "r29-lazy.ts"), join(extDir, "r29-lazy.ts"));
+		lazyExt.lazy = { loaded: false, load: async () => {} };
+		runtime.activeGenerationOwners = new Set([lazyExt.disposers]);
+		let admitted = true;
+		let refreshCalls = 0;
+		runtime.refreshTools = () => {
+			refreshCalls += 1;
+			for (const tool of lazyExt.tools.values()) void tool.definition.promptSnippet;
+		};
+		const memProbe = { name: "r29_probe_mem" } as never;
+		const ctxProbe = { id: "r29_probe_ctx" } as never;
+		await expect(
+			runExtensionFactory(
+				(pi) => {
+					pi.registerFlag("r29_flag", { type: "string", default: "v" });
+					pi.registerMemoryProvider(memProbe);
+					pi.registerContextMemoryProvider(ctxProbe);
+					pi.registerProvider("r29_prov", { baseUrl: "http://127.0.0.1:9/r29", apiKey: "K", models: [] });
+					pi.registerTool({
+						name: "r29_reentrant_tool",
+						label: "R29",
+						description: "R29",
+						get promptSnippet() {
+							admitted = false;
+							return "snippet";
+						},
+						parameters: { type: "object", properties: {} },
+						async execute() {
+							return { content: [], details: {} };
+						},
+					});
+				},
+				lazyExt,
+				runtime,
+				cwd,
+				eventBus,
+				agentDir,
+				{
+					assertAdmitted: () => {
+						if (!admitted) throw new Error("Revoked in promptSnippet r29");
+					},
+				},
+			),
+		).rejects.toThrow(/Revoked in promptSnippet r29/i);
+		expect(refreshCalls).toBe(2);
+		expect(lazyExt.lazy.loaded).toBe(false);
+		expect(lazyExt.tools.size).toBe(0);
+		expect(runtime.flagValues.has("r29_flag")).toBe(false);
+		expect(runtime.providerRegistrations.has("r29_prov")).toBe(false);
+		expect(pendingMem.size).toBe(0);
+		expect(pendingCtx.size).toBe(0);
+
+		// Part B: real MemoryController ownership receipts protect ext A's providers across ext B's failed lazy activation and ext C's unload.
+		const extA = join(extDir, "r29-mem-a.ts");
+		const extB = join(extDir, "r29-mem-b.ts");
+		const extC = join(extDir, "r29-mem-c.ts");
+		const sharedKey = "__piSdkR29_7__";
+		const globals = globalThis as Record<string, unknown>;
+		const sharedMem = { name: "r29_shared_mem" };
+		const sharedCtx = { id: "r29_shared_ctx" };
+		globals[sharedKey] = { mem: sharedMem, ctx: sharedCtx };
+		writeFileSync(
+			extA,
+			`export default function (pi) {
+	const s = globalThis[${JSON.stringify(sharedKey)}];
+	pi.registerMemoryProvider(s.mem);
+	pi.registerContextMemoryProvider(s.ctx);
+}`,
+		);
+		writeFileSync(
+			extB,
+			`export default function (pi) {
+	const s = globalThis[${JSON.stringify(sharedKey)}];
+	pi.registerMemoryProvider({ name: s.mem.name });
+	pi.registerContextMemoryProvider({ id: s.ctx.id });
+	throw new Error("r29 mem B failed");
+}`,
+		);
+		writeFileSync(
+			extC,
+			`export default function (pi) {
+	const s = globalThis[${JSON.stringify(sharedKey)}];
+	pi.registerMemoryProvider({ name: s.mem.name });
+	pi.registerContextMemoryProvider({ id: s.ctx.id });
+}`,
+		);
+		const sm = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+		const loader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager: sm,
+			noExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		const authStorage = AuthStorage.inMemory();
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			settingsManager: sm,
+			resourceLoader: loader,
+			authStorage,
+			modelRegistry: ModelRegistry.inMemory(authStorage),
+			sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+			executionLoopMode: "legacy_goal",
+			systemOneEnabled: false,
+		});
+		try {
+			await session.bindExtensions({ onError: () => {} });
+			const sessRuntime = loader.getExtensions().runtime;
+			const removedMem: unknown[] = [];
+			const removedCtx: unknown[] = [];
+			const origUnregMem = sessRuntime.unregisterMemoryProvider;
+			const origUnregCtx = sessRuntime.unregisterContextMemoryProvider;
+			sessRuntime.unregisterMemoryProvider = (p) => {
+				removedMem.push(p);
+				origUnregMem?.(p);
+			};
+			sessRuntime.unregisterContextMemoryProvider = (p) => {
+				removedCtx.push(p);
+				origUnregCtx?.(p);
+			};
+			const extANorm = resolveExactOrNormalizedPath(extA, cwd);
+			const extCNorm = resolveExactOrNormalizedPath(extC, cwd);
+			await session.loadExtensionLive(extA);
+			await expect(session.loadExtensionLive(extB)).rejects.toThrow(/r29 mem B failed/i);
+			await session.loadExtensionLive(extC);
+			expect(sessRuntime.memoryProvidersByExtension.get(extANorm)?.has(sharedMem as never)).toBe(true);
+			expect(sessRuntime.contextMemoryProvidersByExtension.get(extANorm)?.has(sharedCtx as never)).toBe(true);
+			expect(sessRuntime.memoryProvidersByExtension.has(extCNorm)).toBe(false);
+			expect(sessRuntime.contextMemoryProvidersByExtension.has(extCNorm)).toBe(false);
+			await session.unloadExtensionLive(extC);
+			expect(removedMem).toEqual([]);
+			expect(removedCtx).toEqual([]);
+			expect(sessRuntime.memoryProvidersByExtension.get(extANorm)?.has(sharedMem as never)).toBe(true);
+			expect(sessRuntime.contextMemoryProvidersByExtension.get(extANorm)?.has(sharedCtx as never)).toBe(true);
+		} finally {
+			await session.disposeAndWait();
+		}
+	});
+
+	it("round 29 #8: post-discovery trust, override, profile, and symlink retarget revocations reject project rule reads", async () => {
+		const root = makeTempDir("pi-sdk-r29-8-");
+		const cwd = join(root, "project");
+		const agentDir = join(root, "agent");
+		mkdirSync(cwd, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		const agentsFile = join(cwd, "AGENTS.md");
+		writeFileSync(agentsFile, "- Never delete production databases.\n");
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({
+				projectContextFiles: "on-demand",
+				resourceProfiles: {
+					strict: { agents: { allow: [], block: ["*"] } },
+				},
+			}),
+		);
+		const makeLoader = () => {
+			const sm = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+			return {
+				sm,
+				loader: new DefaultResourceLoader({
+					cwd,
+					agentDir,
+					settingsManager: sm,
+					noExtensions: true,
+					noSkills: true,
+					noPromptTemplates: true,
+					noThemes: true,
+				}),
+			};
+		};
+		for (const revoke of ["trust", "disable", "off", "profile"] as const) {
+			const { sm, loader } = makeLoader();
+			await loader.reload();
+			expect(loader.getAdmittedAgentsRuleSources().map((s) => s.path)).toEqual([agentsFile]);
+			if (revoke === "trust") sm.setProjectTrusted(false);
+			else if (revoke === "disable") sm.applyOverrides({ disabledResources: { agents: [agentsFile] } });
+			else if (revoke === "off") sm.applyOverrides({ projectContextFiles: "off" });
+			else sm.setRuntimeResourceProfiles(["strict"]);
+			expect(loader.getAdmittedAgentsRuleSources()).toEqual([]);
+			const admission = loader.getProjectRuleAdmission();
+			if (revoke === "trust") expect(admission.projectTrusted).toBe(false);
+			else if (revoke === "off") expect(admission.projectContextEnabled).toBe(false);
+			else expect(admission.isPathAllowed(agentsFile)).toBe(false);
+			await loader.dispose();
+		}
+		// Fallback getAgentsFiles() path honors getProjectRuleAdmission().isPathAllowed.
+		const fallbackRules = createSessionProjectRules({
+			cwd,
+			resourceLoader: {
+				getAgentsFiles: () => ({ agentsFiles: [{ path: agentsFile, content: "- Blocked rule.\n" }] }),
+				getProjectRuleAdmission: () => ({
+					projectContextEnabled: true,
+					projectTrusted: true,
+					isPathAllowed: () => false,
+				}),
+			},
+			ownerRules: { list: () => [] },
+			systemOne: { semanticDecisionEngine: () => undefined, configured: false },
+			sessionManager: { appendCustomEntry: () => "" },
+			emit: () => {},
+			getSystemOneController: () => undefined,
+			getOperatorProjection: () => ({ eventBridge: { recordRuleRepair: () => {} } }) as never,
+		});
+		expect(fallbackRules.getRules()).toEqual([]);
+		// Symlink retarget after discovery rejects rule read.
+		const target1 = join(root, "target1.md");
+		const target2 = join(root, "target2.md");
+		const linkAgentsDir = join(root, "link-proj");
+		mkdirSync(linkAgentsDir, { recursive: true });
+		const linkAgents = join(linkAgentsDir, "AGENTS.md");
+		writeFileSync(target1, "- Target one rule.\n");
+		writeFileSync(target2, "- Target two rule.\n");
+		let linked = false;
+		try {
+			symlinkSync(target1, linkAgents);
+			linked = true;
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException | undefined)?.code;
+			if (code !== "EPERM" && code !== "EACCES") throw err;
+		}
+		if (linked) {
+			const sm = SettingsManager.create(linkAgentsDir, agentDir, { projectTrusted: true });
+			const loader = new DefaultResourceLoader({
+				cwd: linkAgentsDir,
+				agentDir,
+				settingsManager: sm,
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+			});
+			await loader.reload();
+			expect(loader.getAdmittedAgentsRuleSources().map((s) => s.path)).toEqual([linkAgents]);
+			unlinkSync(linkAgents);
+			symlinkSync(target2, linkAgents);
+			expect(loader.getAdmittedAgentsRuleSources()).toEqual([]);
+			await loader.dispose();
+		}
+	});
+
+	it("round 29: matches symlinked parent directories without dereferencing leaf symlinks", () => {
+		const root = makeTempDir("pi-sdk-r29-symlink-parent-");
+		const realDir = join(root, "real");
+		const linkDir = join(root, "link");
+		mkdirSync(realDir, { recursive: true });
+		const realExt = join(realDir, "blocked.ts");
+		const realTarget = join(realDir, "target.md");
+		const realAlias = join(realDir, "alias.md");
+		writeFileSync(realExt, "export default function () {}");
+		writeFileSync(realTarget, "# target\n");
+		let linked = false;
+		try {
+			symlinkSync(realTarget, realAlias);
+			symlinkSync(realDir, linkDir, "dir");
+			linked = true;
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException | undefined)?.code;
+			if (code !== "EPERM" && code !== "EACCES") throw err;
+		}
+		if (linked) {
+			const linkExt = join(linkDir, "blocked.ts");
+			const linkAlias = join(linkDir, "alias.md");
+			expect(matchesResourceProfilePattern(realExt, [linkExt], realDir)).toBe(true);
+			expect(matchesResourceProfilePattern(realAlias, [linkAlias], realDir)).toBe(true);
+			// Leaf symlink MUST NOT be dereferenced: disabling alias does not disable target.
+			expect(matchesResourceProfilePattern(realTarget, [linkAlias], realDir)).toBe(false);
+		}
 	});
 });

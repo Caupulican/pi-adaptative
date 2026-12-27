@@ -215,6 +215,7 @@ export function isLocalGitEndpoint(endpoint: string, platform: NodeJS.Platform =
 }
 
 function sanitizeSchemeUrl(endpoint: string): string {
+	const hadTrailingSlash = /\/$/.test(endpoint.replace(/[?#].*$/, ""));
 	let cleaned = endpoint;
 	try {
 		const url = new URL(endpoint);
@@ -226,7 +227,8 @@ function sanitizeSchemeUrl(endpoint: string): string {
 	} catch {
 		cleaned = endpoint;
 	}
-	return cleaned.replace(/[?#].*$/, "").replace(SCHEME_USERINFO_RE, "$1");
+	cleaned = cleaned.replace(/[?#].*$/, "").replace(SCHEME_USERINFO_RE, "$1");
+	return !hadTrailingSlash && cleaned.endsWith("/") ? cleaned.slice(0, -1) : cleaned;
 }
 
 function sanitizeSchemeUrlToken(token: string): string {

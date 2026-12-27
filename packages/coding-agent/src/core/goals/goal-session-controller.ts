@@ -975,15 +975,23 @@ export class GoalSessionController {
 			if (!sameGoalExecution(state, this.getState())) throw new ObjectiveExecutionInterruptedError("goal_changed");
 			if ("error" in pass) throw pass.error;
 			const terminal = pass.value;
-			if (terminal?.status !== "complete") surfaceRecoveryReceipt();
 			const restart =
 				terminal && (await settleObjectiveTerminal(this.terminalPort(snapshot), terminal, state.goalId, signal));
+			const settledState = this.getState();
+			const completed =
+				terminal !== undefined &&
+				!restart &&
+				settledState !== undefined &&
+				sameGoalInstance(state, settledState) &&
+				(settledState.executionEpoch ?? 0) === (state.executionEpoch ?? 0) &&
+				settledState.status === "completed";
+			if (!completed) surfaceRecoveryReceipt();
 			return {
 				result: {
 					submitted,
 					snapshot: snapshot(),
 					...(restart ? { continuationRestartScheduled: true } : {}),
-					...(terminal?.status !== "complete" ? recoveryMeta : {}),
+					...(!completed ? recoveryMeta : {}),
 					...(turn ? { turnOutcome: turn.result?.outcome ?? "completed" } : {}),
 					...(turn?.result?.endedEmpty ? { endedEmpty: true } : {}),
 				},

@@ -13,7 +13,7 @@ import {
 	dispatchBoundTagRef,
 	TagPublicationIndeterminateError,
 } from "../src/core/objective-execution/delivery-bound-commit.ts";
-import { formatDeliveryRecoveryWarning } from "../src/core/objective-execution/delivery-bundle.ts";
+import { formatDeliveryRecoveryWarning, provePublishReceipt } from "../src/core/objective-execution/delivery-bundle.ts";
 import {
 	type DeliveryExecutionInput,
 	deliveryCandidateIdentityLost,
@@ -33,6 +33,7 @@ import {
 	type DeliveryProofObservation,
 	type DeliveryProofQuery,
 	provePushReceipt,
+	TagPushProofError,
 } from "../src/core/objective-execution/delivery-proof.ts";
 import { applyLocalCommitCharter } from "../src/core/objective-execution/local-commit-delivery.ts";
 import { ObjectiveExecutionController } from "../src/core/objective-execution/objective-execution-controller.ts";
@@ -166,7 +167,11 @@ it("rejects a dirty push before dispatch but permits re-evaluation before any ef
 it("does not certify a remote ref that disagrees with the reviewed revision", async () => {
 	const { input, git, local } = fixture(false);
 	git.proveDelivery.mockResolvedValueOnce({ ...local, push: { ...upstream, observedSha: "another" } });
-	expect((await executeDelivery(input)).push).toEqual({ state: "failed", error: "push_sha_mismatch" });
+	expect((await executeDelivery(input)).push).toEqual({
+		state: "failed",
+		error: "push_sha_mismatch",
+		detail: { ...upstream, expectedSha: local.head, observedSha: "another" },
+	});
 });
 
 it("refuses a missing pre-review candidate even if the adapter could certify the current tree", async () => {
@@ -440,6 +445,7 @@ it("rejects refs/tags/release as a branch push target and enforces endpoint pari
 	expect((await executeDelivery({ ...input, charter: pushCharter })).push).toEqual({
 		state: "failed",
 		error: "push_upstream_drift",
+		detail: { ...upstream, endpoint: evilEndpoint, expectedSha: local.head, observedSha: "" },
 	});
 	expect(git.proveDelivery).not.toHaveBeenCalled();
 
@@ -451,6 +457,7 @@ it("rejects refs/tags/release as a branch push target and enforces endpoint pari
 	expect((await executeDelivery({ ...input, charter: pushCharter })).push).toEqual({
 		state: "failed",
 		error: "push_remote_mismatch",
+		detail: { ...upstream, endpoint: evilEndpoint, expectedSha: local.head, observedSha: local.head },
 	});
 
 	git.push.mockResolvedValueOnce(pinnedUpstream);
@@ -478,6 +485,15 @@ it("rejects refs/tags/release as a branch push target and enforces endpoint pari
 	expect((await executeDelivery({ ...input, charter: tagCharter })).tag_push).toEqual({
 		state: "failed",
 		error: "tag_push_upstream_drift",
+		detail: {
+			remote: upstream.remote,
+			endpoint: evilEndpoint,
+			tag: "v1",
+			expectedSha: local.head,
+			expectedObjectSha: `tag-obj-${local.head}`,
+			observedSha: local.head,
+			observedObjectSha: `tag-obj-${local.head}`,
+		},
 	});
 
 	git.pushTag.mockResolvedValueOnce({
@@ -632,6 +648,7 @@ it("does not echo pushed.endpoint into proveDelivery query.push when frozen.endp
 	expect((await executeDelivery(input)).push).toEqual({
 		state: "failed",
 		error: "push_remote_mismatch",
+		detail: { ...upstream, endpoint: evilEndpoint, expectedSha: local.head, observedSha: local.head },
 	});
 	expect(git.proveDelivery).toHaveBeenLastCalledWith({ candidateUntrackedPaths: [], push: expectedTarget }, undefined);
 	expect("endpoint" in (git.proveDelivery.mock.calls[0]?.[0]?.push ?? {})).toBe(false);
@@ -641,7 +658,11 @@ it("does not echo pushed.endpoint into proveDelivery query.push when frozen.endp
 			{ ...expectedTarget, endpoint: goodEndpoint },
 			{ ...local, push: { ...upstream, endpoint: evilEndpoint, observedSha: local.head } },
 		),
-	).toEqual({ state: "failed", error: "push_remote_mismatch" });
+	).toEqual({
+		state: "failed",
+		error: "push_remote_mismatch",
+		detail: { ...upstream, endpoint: evilEndpoint, expectedSha: local.head, observedSha: local.head },
+	});
 
 	git.push.mockResolvedValueOnce({ ...upstream, endpoint: goodEndpoint });
 	git.proveDelivery.mockResolvedValueOnce({
@@ -823,6 +844,7 @@ it("preserves post-push failure receipt when proveDelivery throws after git.push
 		detail: {
 			...upstream,
 			endpoint: "https://good.example/repo.git",
+			expectedSha: input.candidateRevision,
 			observedSha: "",
 		},
 	});
@@ -1237,4 +1259,198 @@ it("formatDeliveryRecoveryWarning includes structured recovery identifiers (R28 
 	]) {
 		expect(warning).toContain(token);
 	}
+});
+
+it("redacts private registry URLs, strips query/control chars, and preserves bare origins (R28 #3)", async () => {
+	const rawReg = ["https://", "u", ":", "p", "@reg.invalid?tok=secret#frag"].join("");
+	const cleanReg = "https://reg.invalid";
+	const rawErr = `npm publish --registry ${rawReg}\nline2\t${"x".repeat(260)}`;
+	const warning = formatDeliveryRecoveryWarning("g-r29\nwarn", {
+		publish: {
+			state: "failed",
+			error: rawErr,
+			detail: { publicationId: "pkg@1.0.0", registry: rawReg },
+		},
+		push: {
+			state: "failed",
+			error: "push_sha_mismatch",
+			detail: {
+				remote: "origin",
+				ref: "refs/heads/main",
+				endpoint: "/tmp/local\nrepo.git",
+				expectedSha: "1".repeat(40),
+				observedSha: "2".repeat(40),
+			},
+		},
+	});
+	expect(warning).not.toContain("\n");
+	expect(warning).not.toContain("tok=secret");
+	expect(warning).not.toContain(["u", ":", "p", "@"].join(""));
+	expect(warning).toContain(`registry=${cleanReg}`);
+	expect(warning).toContain("endpoint=/tmp/local repo.git");
+	expect(warning).toContain(`expectedSha=${"1".repeat(40)}`);
+	expect(warning).toContain(`observedSha=${"2".repeat(40)}`);
+
+	const proven = provePublishReceipt({
+		reportedId: "pkg@1.0.0",
+		reportedMetadata: { registry: rawReg },
+		observation: { publicationId: "pkg@1.0.0", registry: rawReg },
+	});
+	expect(proven).toEqual({
+		state: "proven",
+		detail: { publicationId: "pkg@1.0.0", registry: cleanReg },
+	});
+	const failed = provePublishReceipt({
+		reportedId: "pkg@1.0.0",
+		error: "proof_failed",
+		reportedMetadata: { registry: rawReg },
+	});
+	expect(failed).toEqual({
+		state: "failed",
+		error: "proof_failed",
+		detail: { publicationId: "pkg@1.0.0", registry: cleanReg },
+	});
+
+	const root = mkdtempSync(join(tmpdir(), "pi-r29-reg-"));
+	try {
+		writeFileSync(join(root, "package.json"), JSON.stringify({ name: "r29-pkg", version: "1.0.0" }));
+		const fakeNpm = join(root, "fake-npm.mjs");
+		writeFileSync(
+			fakeNpm,
+			[
+				'import { writeFileSync } from "node:fs";',
+				'import { join } from "node:path";',
+				"const args = process.argv.slice(2);",
+				'if (args[0] === "pack") {',
+				'  const dest = args[args.indexOf("--pack-destination") + 1];',
+				'  writeFileSync(join(dest, "r29-pkg-1.0.0.tgz"), "tar");',
+				'  process.stdout.write(JSON.stringify([{ filename: "r29-pkg-1.0.0.tgz" }]));',
+				"} else {",
+				'  process.stderr.write("err " + args.join(" "));',
+				"  process.exit(1);",
+				"}",
+			].join("\n"),
+		);
+		const rel = createRepoReleaseDelivery(root, {
+			packageIntent: { packageName: "r29-pkg", version: "1.0.0", registry: rawReg },
+			npmCommand: [process.execPath, fakeNpm],
+		});
+		const prepared = await rel!.preparePublish!();
+		expect(prepared.registry).toBe(cleanReg);
+		let message = "";
+		try {
+			await rel!.publish!();
+		} catch (e) {
+			message = e instanceof Error ? e.message : String(e);
+		}
+		expect(message).not.toBe("");
+		expect(message).not.toContain("tok=secret");
+		expect(message).not.toContain(["u", ":", "p", "@"].join(""));
+		expect(message).toContain(cleanReg);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+it("preserves sanitized target and expected vs observed IDs for push mismatch and TagPushProofError (R28 #9)", async () => {
+	const rawEndpoint = ["https://", "u", ":", "p", "@git.invalid/org/repo.git?tok=1"].join("");
+	const cleanEndpoint = "https://git.invalid/org/repo.git";
+	const { input, git, local } = fixture(false);
+	const expectedSha = local.head;
+	const wrongSha = "d".repeat(40);
+	const expectedObj = `tag-obj-${expectedSha}`;
+	const wrongObj = "e".repeat(40);
+	const tagCharter = compileExecutionCharter({
+		objectiveId: "r29-tag-proof-err",
+		initialGrants: { git: { tag_name: "v1", tag_push: true } },
+		admission: {
+			upstream: { ...upstream, endpoint: rawEndpoint },
+			baselineDirty: false,
+			detached: false,
+		},
+	});
+	git.pushTag.mockRejectedValueOnce(
+		new TagPushProofError("tag_push_object_mismatch", {
+			remote: upstream.remote,
+			endpoint: rawEndpoint,
+			tag: "v1",
+			expectedSha,
+			expectedObjectSha: expectedObj,
+			observedSha: wrongSha,
+			observedObjectSha: wrongObj,
+		}),
+	);
+	const res = await executeDelivery({ ...input, charter: tagCharter });
+	expect(res.tag_push).toEqual({
+		state: "failed",
+		error: "tag_push_object_mismatch",
+		detail: {
+			remote: upstream.remote,
+			endpoint: cleanEndpoint,
+			tag: "v1",
+			expectedSha,
+			expectedObjectSha: expectedObj,
+			observedSha: wrongSha,
+			observedObjectSha: wrongObj,
+		},
+	});
+});
+
+it("GoalSessionController preserves recovery receipt when settleObjectiveTerminal refuses completion (R28 #9)", async () => {
+	const at = "2026-11-26T00:00:00.000Z";
+	const sha = "c".repeat(40);
+	const cwd = process.cwd();
+	const manager = SessionManager.inMemory(ownerSessionStorageRoots(cwd), cwd);
+	const orig = createGoalState({ goalId: "g-refuse", userGoal: "Deliver", now: at });
+	let current = orig;
+	appendGoalStateSnapshot(manager, orig);
+	const objId = goalObjectiveId(orig.goalId);
+	const receipt = { commit: { state: "proven" as const, detail: { sha } } };
+	const objController = new ObjectiveExecutionController({
+		runtime: { reconcileObjective: async () => emptyProjection(), getEvidenceRevision: () => 1 },
+		completionProfile: "mechanical",
+		executionCharter: compileExecutionCharter({ objectiveId: objId }),
+	});
+	vi.spyOn(objController, "runCycles").mockResolvedValue({
+		status: "complete",
+		goalCompletionKey: "stale-key",
+		reasonCodes: ["completion_passed"],
+		cycleCount: 1,
+		deliveryBundle: {
+			schema_version: "2.0",
+			objective_id: objId,
+			terminal_status: "complete",
+			source_revision: sha,
+			acceptance: {},
+			verification: [],
+			artifacts: [],
+			limitations: [],
+			side_effects: receipt,
+		},
+	});
+	const emitWarning = vi.fn();
+	const goalController = new GoalSessionController({
+		getSessionManager: () => manager,
+		getObjectiveExecutionController: () => objController,
+		getExecutionLoopMode: () => "objective_primary",
+		timers: SYSTEM_TIMER_SOURCE,
+		getModel: () => undefined,
+		runtimeFacts: () => ({}),
+		waitForObjectiveWorkers: async () => undefined,
+		getOwnerEvidence: () => {
+			throw new Error("Unexpected owner evidence access");
+		},
+		synchronizeGoalState: (next) => {
+			current = next;
+		},
+		scheduleGoalAutoContinueFromIdle: vi.fn(),
+		prompt: async () => {},
+		getForegroundSubmissionEpoch: () => 1,
+		emitWarning,
+	});
+	const result = await goalController.continueOnce({ maxStallTurns: 3 });
+	expect(current.status).toBe("active");
+	expect(emitWarning).toHaveBeenCalledTimes(1);
+	expect(result.deliveryRecoveryGoalId).toBe("g-refuse");
+	expect(result.deliveryRecoveryReceipt).toEqual(receipt);
 });

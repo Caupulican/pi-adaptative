@@ -103,7 +103,6 @@ const SNAPSHOT_FIELDS = [
 	"digest",
 ] as const;
 const BASELINE_FIELDS = ["version", "throughOrdinal", "digest", "snapshotFile"] as const;
-
 function readSnapshotRecord(filePath: string, kind: "snapshot baseline" | "projection snapshot") {
 	const baseline = kind === "snapshot baseline";
 	const limit = baseline ? MAX_BASELINE_BYTES : MAX_ORCHESTRATION_PROJECTION_SNAPSHOT_BYTES;
@@ -111,7 +110,6 @@ function readSnapshotRecord(filePath: string, kind: "snapshot baseline" | "proje
 	const parsed = readStoreJson(filePath, limit, kind);
 	return isRecordObject(parsed) && hasExactFields(parsed, fields) && parsed.version === 1 ? parsed : undefined;
 }
-
 interface SynchronizedIndexes {
 	baselineOrdinal: number;
 	baselineDigest: string | undefined;
@@ -119,7 +117,6 @@ interface SynchronizedIndexes {
 	tailBytes: number;
 	idempotencyEvents: Map<string, OrchestrationEvent>;
 }
-
 interface ProjectionSnapshotContent {
 	version: 1;
 	schemaVersion: typeof ORCHESTRATION_SCHEMA_VERSION;
@@ -128,18 +125,15 @@ interface ProjectionSnapshotContent {
 	projection: JsonObject;
 	idempotencyEvents: OrchestrationEvent[];
 }
-
 interface ProjectionSnapshot extends ProjectionSnapshotContent {
 	digest: string;
 }
-
 interface SnapshotBaseline {
 	version: 1;
 	throughOrdinal: number;
 	digest: string;
 	snapshotFile: string;
 }
-
 interface VerifiedSnapshotBaseline {
 	baseline: SnapshotBaseline;
 	signature: SnapshotFileSignature;
@@ -196,7 +190,6 @@ function isCanonicalIdentifier(value: unknown): value is string {
 		value.trim() === value
 	);
 }
-
 function canonicalIdentifier(value: unknown, label: string): string {
 	if (!isCanonicalIdentifier(value)) {
 		throw new OrchestrationEventStoreError(
@@ -205,14 +198,12 @@ function canonicalIdentifier(value: unknown, label: string): string {
 	}
 	return value;
 }
-
 function canonicalIsoTimestamp(value: unknown, label: string): string {
 	if (!isCanonicalIsoTimestamp(value)) {
 		throw new OrchestrationEventStoreError(`${label} must be a canonical ISO-8601 timestamp.`);
 	}
 	return value;
 }
-
 function canonicalJsonObject(value: unknown, label: string): JsonObject {
 	try {
 		return toJsonObject(value);
@@ -222,7 +213,6 @@ function canonicalJsonObject(value: unknown, label: string): JsonObject {
 		);
 	}
 }
-
 function normalizeAppendInput(input: AppendOrchestrationEventInput): AppendOrchestrationEventInput {
 	if (!isRecordObject(input)) {
 		throw new OrchestrationEventStoreError("Orchestration append input must be an object.");
@@ -260,7 +250,6 @@ function normalizeAppendInput(input: AppendOrchestrationEventInput): AppendOrche
 		payload: canonicalJsonObject(raw.payload, "Orchestration event payload"),
 	};
 }
-
 function isCanonicalOrchestrationEvent(value: unknown): value is OrchestrationEvent {
 	if (!isOrchestrationEvent(value)) return false;
 	if (firstUnknownKey(value, EVENT_FIELDS) !== undefined) return false;
@@ -276,13 +265,11 @@ function isCanonicalOrchestrationEvent(value: unknown): value is OrchestrationEv
 		return false;
 	}
 }
-
 function assertCanonicalOrchestrationEvent(value: unknown): asserts value is OrchestrationEvent {
 	if (!isCanonicalOrchestrationEvent(value)) {
 		throw new OrchestrationEventStoreError("Constructed orchestration event is not canonical.");
 	}
 }
-
 /** Reports how a listener's call ended once it is known: at once for a synchronous listener, later for an async one. */
 function settleListenerResult(value: unknown, onSettled: (error: unknown, failed: boolean) => void): void {
 	let asyncResult: boolean;
@@ -301,7 +288,6 @@ function settleListenerResult(value: unknown, onSettled: (error: unknown, failed
 		(error: unknown) => onSettled(error, true),
 	);
 }
-
 function assertExactIdempotentReplay(existing: OrchestrationEvent, input: AppendOrchestrationEventInput): void {
 	const matches =
 		existing.type === input.type &&
@@ -316,16 +302,13 @@ function assertExactIdempotentReplay(existing: OrchestrationEvent, input: Append
 		);
 	}
 }
-
 /** A file the store keeps in its snapshots directory: a snapshot or a carried manifest. */
 function isSnapshotDirectoryFile(name: string): boolean {
 	return EVENT_FILE_PATTERN.test(name) || isCarriedFileName(name);
 }
-
 function eventFileName(ordinal: number): string {
 	return `${String(ordinal).padStart(16, "0")}.json`;
 }
-
 function storeFileNames(directory: string, limit: number, label: string): string[] {
 	try {
 		return readBoundedDirectoryNamesSync(directory, limit, label);
@@ -334,12 +317,10 @@ function storeFileNames(directory: string, limit: number, label: string): string
 		throw error;
 	}
 }
-
 /** Only called on the fixed-width names selected by eventFileNamesUnlocked. */
 function eventFileOrdinal(name: string): number {
 	return Number(EVENT_FILE_PATTERN.exec(name)![1]);
 }
-
 function positiveSafeInteger(value: number | undefined, fallback: number, maximum: number, label: string): number {
 	const resolved = value ?? fallback;
 	if (!Number.isSafeInteger(resolved) || resolved < 1) {
@@ -348,7 +329,6 @@ function positiveSafeInteger(value: number | undefined, fallback: number, maximu
 	if (resolved > maximum) throw new OrchestrationEventStoreError(`${label} must not exceed ${maximum}.`);
 	return resolved;
 }
-
 /**
  * Append-only event tail with a replaceable full-state projection snapshot. Each immutable event is
  * its own commit record: idempotency data is derived directly from the bounded tail, while a small
@@ -383,7 +363,6 @@ export class OrchestrationEventStore {
 	private baselineRead: SignedRead<SnapshotBaseline> | undefined;
 	private transactionActive = false;
 	private storageIdentity: WorkerStorageIdentity | undefined;
-
 	constructor(options: OrchestrationEventStoreOptions) {
 		this.orchestrationHome = options.orchestrationHome;
 		this.sessionId = options.sessionId;
@@ -417,7 +396,6 @@ export class OrchestrationEventStore {
 			"maxIdempotencyEvents",
 		);
 	}
-
 	/**
 	 * Where the bundle's records name its worker storage: what they read is translated through it, never rewritten. Read
 	 * on the store's first read of its records, so a bundle's invalid former roots fail that read, not the store's creation.
@@ -426,15 +404,12 @@ export class OrchestrationEventStore {
 		this.storageIdentity ??= sessionWorkerStorage(this.orchestrationHome, this.sessionId);
 		return this.storageIdentity;
 	}
-
 	append(input: AppendOrchestrationEventInput, options: AppendOrchestrationEventOptions = {}): OrchestrationEvent {
 		return this.transact(undefined, (transaction) => transaction.append(input, options), options.lockOptions);
 	}
-
 	findIdempotentEvent(key: string): OrchestrationEvent | undefined {
 		return this.transact(undefined, (transaction) => transaction.findIdempotentEvent(key));
 	}
-
 	/**
 	 * One non-reentrant lock scope. Callers may hold outer mailbox/transcript locks, then borrow this
 	 * capability for exact authority checks and append-after-effect receipts without reacquiring it.
@@ -515,7 +490,6 @@ export class OrchestrationEventStore {
 				}
 		}
 	}
-
 	/** One warning when a listener starts failing, none while it keeps failing, and a fresh one after it recovers. */
 	private noteListenerOutcome(
 		listener: (event: OrchestrationEvent) => void,
@@ -535,7 +509,6 @@ export class OrchestrationEventStore {
 			error: error instanceof Error ? error.name : typeof error,
 		}));
 	}
-
 	private appendUnlocked(
 		input: AppendOrchestrationEventInput,
 		options: Omit<AppendOrchestrationEventOptions, "lockOptions">,
@@ -561,7 +534,6 @@ export class OrchestrationEventStore {
 				throw new OrchestrationConcurrencyError(options.expectedLastOrdinal, actual);
 			}
 		}
-
 		const ordinal = actual + 1;
 		const next: OrchestrationEvent = {
 			schemaVersion: ORCHESTRATION_SCHEMA_VERSION,
@@ -601,13 +573,11 @@ export class OrchestrationEventStore {
 		this.cursorRead = undefined;
 		return { event: next, appended: true };
 	}
-
 	readAll(): OrchestrationEvent[] {
 		const names = this.eventFileNamesUnlocked();
 		const baseline = this.readProjectionSnapshotUnlocked()?.throughOrdinal ?? 0;
 		return this.readTailUnlocked(names, baseline, baseline);
 	}
-
 	readAfter(ordinal: number): OrchestrationEvent[] {
 		const baseline = this.readBaselineUnlocked();
 		if (baseline && ordinal < baseline.throughOrdinal) {
@@ -623,7 +593,6 @@ export class OrchestrationEventStore {
 		}
 		return this.readTailUnlocked(this.eventFileNamesUnlocked(), baseline?.throughOrdinal ?? 0, ordinal);
 	}
-
 	private readTailUnlocked(names: readonly string[], baseline: number, ordinal: number): OrchestrationEvent[] {
 		this.assertReadableTailUnlocked(names, baseline);
 		const events: OrchestrationEvent[] = [];
@@ -632,7 +601,6 @@ export class OrchestrationEventStore {
 		}
 		return events;
 	}
-
 	/**
 	 * The ordinal of the last committed event (the published snapshot's when no event follows it, 0 for none), read from
 	 * the baseline and the event files' names without reading an event: what `readTaskRuntimeProjection` would end on.
@@ -643,7 +611,6 @@ export class OrchestrationEventStore {
 		const names = this.eventFileNamesUnlocked();
 		return this.assertReadableTailUnlocked(names, baselineOrdinal);
 	}
-
 	/** The published snapshot, with the carry bound to it (`snapshot-carry-file.ts`) when one is. */
 	readProjectionSnapshot():
 		| { throughOrdinal: number; projection: JsonObject; carried?: ReadonlyMap<string, CarriedEntry> }
@@ -658,7 +625,6 @@ export class OrchestrationEventStore {
 			carried: carried && this.currentCarried(carried),
 		};
 	}
-
 	/** The carried entries, read with the paths the bundle holds now, as the store reads its own events and snapshot. */
 	private currentCarried(carried: ReadonlyMap<string, CarriedEntry>): ReadonlyMap<string, CarriedEntry> {
 		const storage = this.storage;
@@ -675,7 +641,6 @@ export class OrchestrationEventStore {
 			]),
 		);
 	}
-
 	/**
 	 * Replace a large replay prefix with one verified current-state snapshot and a bounded tail. `fold` makes the snapshot
 	 * from what it replaces, and names what the snapshot cannot hold, kept verbatim beside it (`snapshot-carry-file.ts`).
@@ -736,7 +701,6 @@ export class OrchestrationEventStore {
 						);
 						if (!force && tailNames.length < this.maxTailEvents && cursor.tailBytes < this.maxTailBytes)
 							return false;
-
 						// Snapshot events first, then the tail in ordinal order, so a retirement in the tail applies last.
 						const retainedByKey = new Map<string, OrchestrationEvent>();
 						const prior = this.readProjectionSnapshotUnlocked();
@@ -794,7 +758,6 @@ export class OrchestrationEventStore {
 						writeFileAtomicSync(join(this.snapshotsDir, snapshotFile), serializedSnapshot, { fs: this.fs });
 						writeFileAtomicSync(this.baselinePath, serializedBaseline, { fs: this.fs });
 						this.baselineRead = undefined;
-
 						for (const name of storeFileNames(
 							this.idempotencyDir,
 							MAX_IDEMPOTENCY_DIRECTORY_ENTRIES,
@@ -836,25 +799,21 @@ export class OrchestrationEventStore {
 		);
 		return maintenance.admitted ? maintenance.value : false;
 	}
-
 	subscribe(listener: (event: OrchestrationEvent) => void): () => void {
 		this.listeners.add(listener);
 		return () => this.listeners.delete(listener);
 	}
-
 	/** A lock call's options with this store's lock sleep; a caller's own option still wins. */
 	private withLockSleep(
 		lockOptions: Readonly<AtomicFileLockOptions> | undefined,
 	): Readonly<AtomicFileLockOptions> | undefined {
 		return this.sleepSync === undefined ? lockOptions : { sleepSync: this.sleepSync, ...lockOptions };
 	}
-
 	private eventFileNamesUnlocked(): string[] {
 		return storeFileNames(this.eventsDir, MAX_EVENT_DIRECTORY_ENTRIES, "Orchestration events directory")
 			.filter((candidate) => EVENT_FILE_PATTERN.test(candidate))
 			.sort();
 	}
-
 	/** Event files are a contiguous append-only tail after the published snapshot. */
 	private assertReadableTailUnlocked(names: readonly string[], baselineOrdinal: number): number {
 		let expectedOrdinal = baselineOrdinal + 1;
@@ -879,17 +838,14 @@ export class OrchestrationEventStore {
 		}
 		return highestCommittedOrdinal;
 	}
-
 	private readCursorUnlocked(): EventCursor | undefined {
 		this.cursorRead = readIfChanged(this.cursorPath, this.cursorRead, () => parseCursor(this.cursorPath));
 		return this.cursorRead?.value;
 	}
-
 	private readBaselineUnlocked(): SnapshotBaseline | undefined {
 		this.baselineRead = readIfChanged(this.baselinePath, this.baselineRead, () => this.parseBaselineUnlocked());
 		return this.baselineRead?.value;
 	}
-
 	private parseBaselineUnlocked(): SnapshotBaseline {
 		const parsed = readSnapshotRecord(this.baselinePath, "snapshot baseline");
 		if (
@@ -908,7 +864,6 @@ export class OrchestrationEventStore {
 			snapshotFile: parsed.snapshotFile,
 		};
 	}
-
 	private readProjectionSnapshotUnlocked(): ProjectionSnapshot | undefined {
 		const baseline = this.readBaselineUnlocked();
 		if (!baseline) return undefined;
@@ -950,7 +905,6 @@ export class OrchestrationEventStore {
 		// Verified as written; read with the paths the bundle holds now.
 		return { ...currentStorageRecord(this.storage, content), digest: baseline.digest };
 	}
-
 	/**
 	 * Appends need a verified snapshot baseline but must not deserialize its projection on every event.
 	 * The baseline pointer remains small and is reread each time; an immutable snapshot is reparsed only
@@ -987,7 +941,6 @@ export class OrchestrationEventStore {
 		};
 		return this.verifiedSnapshotBaseline;
 	}
-
 	private snapshotFileSignatureUnlocked(baseline: SnapshotBaseline): SnapshotFileSignature {
 		try {
 			const stats = statSync(join(this.snapshotsDir, baseline.snapshotFile));
@@ -1001,7 +954,6 @@ export class OrchestrationEventStore {
 			);
 		}
 	}
-
 	private unlinkManagedFile(filePath: string): void {
 		try {
 			this.fs.unlinkSync(filePath);
@@ -1009,12 +961,10 @@ export class OrchestrationEventStore {
 			ignoreMissing(error);
 		}
 	}
-
 	/** Contiguity makes one existence check exact: no file for `ordinal` means no event at or past it. */
 	private hasEventFileUnlocked(ordinal: number): boolean {
 		return existsSync(join(this.eventsDir, eventFileName(ordinal)));
 	}
-
 	private readEventFileUnlocked(name: string): OrchestrationEvent {
 		const parsed = readStoreJson(join(this.eventsDir, name), this.maxTailBytes, `event ${name}`);
 		if (!isCanonicalOrchestrationEvent(parsed)) {
@@ -1024,7 +974,6 @@ export class OrchestrationEventStore {
 			throw new OrchestrationEventStoreError(`Event ordinal does not match file name: ${name}`);
 		return currentStorageRecord(this.storage, parsed);
 	}
-
 	/**
 	 * Reconcile the bounded immutable tail into an in-memory index. Independent writers are detected
 	 * from new ordinals while holding the shared lock, so normal same-process appends parse only events
@@ -1053,7 +1002,6 @@ export class OrchestrationEventStore {
 			cached.lastOrdinal >= baselineOrdinal &&
 			cached.lastOrdinal <= highest;
 		if (canExtendCached && cached.lastOrdinal === highest) return cached;
-
 		const indexes: SynchronizedIndexes = canExtendCached
 			? cached
 			: {

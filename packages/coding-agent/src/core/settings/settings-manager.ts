@@ -174,6 +174,7 @@ import type {
 	Settings,
 	SettingsError,
 	SettingsErrorScope,
+	SettingsReloadRestoreOptions,
 	SettingsReloadSnapshot,
 	SettingsScope,
 	StreamStallModelClass,
@@ -236,11 +237,15 @@ export class SettingsManager {
 	private projectSettings: Settings;
 	private directoryProfileSettings: Settings;
 	private runtimeOverrides: Settings = {};
+	private runtimeOverridesVersion = 0;
 	private runtimeResourceProfiles: string[] | undefined;
+	private runtimeResourceProfilesVersion = 0;
 	private inlineResourceProfileDefinitions: Record<string, ProfileDefinitionInput> = {};
+	private inlineResourceProfileDefinitionsVersion = 0;
 	private discoveredResourceProfileDefinitions: Record<string, ResourceProfileSettings> = {};
 	settings: Settings;
 	private projectTrusted: boolean;
+	private projectTrustedVersion = 0;
 	private modifiedFields = new Set<keyof Settings>(); // Track global fields modified during session
 	private modifiedNestedFields = new Map<keyof Settings, Set<string>>(); // Track global nested field modifications
 	private modifiedProjectFields = new Set<keyof Settings>(); // Track project fields modified during session
@@ -649,6 +654,7 @@ export class SettingsManager {
 	setProjectTrusted(trusted: boolean): void {
 		if (this.projectTrusted === trusted) return;
 		this.projectTrusted = trusted;
+		this.projectTrustedVersion += 1;
 		this.modifiedProjectFields.clear();
 		if (!trusted) {
 			this.projectSettings = {};
@@ -708,13 +714,17 @@ export class SettingsManager {
 			projectSettings: structuredClone(this.projectSettings),
 			directoryProfileSettings: structuredClone(this.directoryProfileSettings),
 			runtimeOverrides: structuredClone(this.runtimeOverrides),
+			runtimeOverridesVersion: this.runtimeOverridesVersion,
 			runtimeResourceProfiles:
 				this.runtimeResourceProfiles === undefined ? undefined : [...this.runtimeResourceProfiles],
+			runtimeResourceProfilesVersion: this.runtimeResourceProfilesVersion,
 			inlineResourceProfileDefinitions: structuredClone(this.inlineResourceProfileDefinitions),
+			inlineResourceProfileDefinitionsVersion: this.inlineResourceProfileDefinitionsVersion,
 			discoveredResourceProfileDefinitions: structuredClone(this.discoveredResourceProfileDefinitions),
 			effectiveSettings: structuredClone(this.settings),
 			orchestratorSelection: this.orchestratorSelection,
 			projectTrusted: this.projectTrusted,
+			projectTrustedVersion: this.projectTrustedVersion,
 			modifiedFields: new Set(this.modifiedFields),
 			modifiedNestedFields: structuredClone(this.modifiedNestedFields),
 			modifiedProjectFields: new Set(this.modifiedProjectFields),
@@ -725,29 +735,47 @@ export class SettingsManager {
 			errors: [...this.errors],
 		};
 	}
-	/** Restore a failed runtime reload without changing the on-disk settings generation. */
-	restoreReloadSnapshot(snapshot: SettingsReloadSnapshot): void {
+	/** Restore a failed runtime reload while preserving newer live host revocations. */
+	restoreReloadSnapshot(snapshot: SettingsReloadSnapshot, options?: SettingsReloadRestoreOptions): boolean {
+		const keepOverrides =
+			snapshot.runtimeOverridesVersion !== undefined &&
+			this.runtimeOverridesVersion !== snapshot.runtimeOverridesVersion;
+		const keepTrust =
+			snapshot.projectTrustedVersion !== undefined && this.projectTrustedVersion !== snapshot.projectTrustedVersion;
+		const keepProfiles =
+			options?.preserveRuntimeProfiles === true &&
+			snapshot.runtimeResourceProfilesVersion !== undefined &&
+			this.runtimeResourceProfilesVersion !== snapshot.runtimeResourceProfilesVersion;
+		const keepInline =
+			options?.preserveRuntimeProfiles === true &&
+			snapshot.inlineResourceProfileDefinitionsVersion !== undefined &&
+			this.inlineResourceProfileDefinitionsVersion !== snapshot.inlineResourceProfileDefinitionsVersion;
 		this.globalSettings = structuredClone(snapshot.globalSettings);
-		this.projectSettings = structuredClone(snapshot.projectSettings);
+		if (!keepTrust) {
+			this.projectSettings = structuredClone(snapshot.projectSettings);
+			this.projectTrusted = snapshot.projectTrusted;
+			this.modifiedProjectFields = new Set(snapshot.modifiedProjectFields);
+			this.projectSettingsLoadError = snapshot.projectSettingsLoadError;
+		}
 		this.directoryProfileSettings = structuredClone(snapshot.directoryProfileSettings);
-		this.runtimeOverrides = structuredClone(snapshot.runtimeOverrides ?? {});
-		this.runtimeResourceProfiles =
-			snapshot.runtimeResourceProfiles === undefined ? undefined : [...new Set(snapshot.runtimeResourceProfiles)];
-		this.inlineResourceProfileDefinitions = structuredClone(snapshot.inlineResourceProfileDefinitions);
+		if (!keepOverrides) this.runtimeOverrides = structuredClone(snapshot.runtimeOverrides ?? {});
+		if (!keepProfiles) {
+			this.runtimeResourceProfiles =
+				snapshot.runtimeResourceProfiles === undefined ? undefined : [...new Set(snapshot.runtimeResourceProfiles)];
+		}
+		if (!keepInline) {
+			this.inlineResourceProfileDefinitions = structuredClone(snapshot.inlineResourceProfileDefinitions);
+		}
 		this.discoveredResourceProfileDefinitions = structuredClone(snapshot.discoveredResourceProfileDefinitions);
-		this.settings = structuredClone(snapshot.effectiveSettings);
 		this.orchestratorSelection = snapshot.orchestratorSelection;
-		this.projectTrusted = snapshot.projectTrusted;
 		this.modifiedFields = new Set(snapshot.modifiedFields);
 		this.modifiedNestedFields = structuredClone(snapshot.modifiedNestedFields);
-		this.modifiedProjectFields = new Set(snapshot.modifiedProjectFields);
 		this.globalSettingsLoadError = snapshot.globalSettingsLoadError;
-		this.projectSettingsLoadError = snapshot.projectSettingsLoadError;
 		this.directoryProfileSettingsLoadError = snapshot.directoryProfileSettingsLoadError;
 		this.directoryProfileInfo = snapshot.directoryProfileInfo ? { ...snapshot.directoryProfileInfo } : null;
 		this.errors = [...snapshot.errors];
-		this.refreshProfileRegistry();
-		this.notifyChanges();
+		this.recomputeSettings();
+		return keepOverrides || keepTrust || keepProfiles || keepInline;
 	}
 	/** Apply additional overrides on top of current settings */
 	applyOverrides(overrides: Partial<Settings>): void {
@@ -758,11 +786,13 @@ export class SettingsManager {
 			else delete normalizedOverrides.workerDelegation;
 		}
 		this.runtimeOverrides = deepMergeSettings(this.runtimeOverrides, normalizedOverrides);
+		this.runtimeOverridesVersion += 1;
 		this.recomputeSettings();
 	}
 	/** Select runtime-only resource profiles, e.g. from CLI/subagent launch options. */
 	setRuntimeResourceProfiles(profileNames: string[]): void {
 		this.runtimeResourceProfiles = normalizeResourceProfileNames(profileNames);
+		this.runtimeResourceProfilesVersion += 1;
 		this.recomputeSettings();
 	}
 	/** Add one-shot profile definitions from CLI/SDK/ephemeral agent launch input. Never writes to disk. */
@@ -773,6 +803,7 @@ export class SettingsManager {
 			this.inlineResourceProfileDefinitions,
 			profiles,
 		);
+		this.inlineResourceProfileDefinitionsVersion += 1;
 		this.refreshProfileRegistry();
 	}
 	/** Replace profile definitions discovered inside loaded resource files. Never writes to disk. */
@@ -791,6 +822,7 @@ export class SettingsManager {
 	private rewriteProfileSelections(scope: "session" | "reusable-file", oldName: string, newName?: string): void {
 		if (this.runtimeResourceProfiles?.includes(oldName)) {
 			this.runtimeResourceProfiles = rewriteProfileNames(this.runtimeResourceProfiles, oldName, newName);
+			this.runtimeResourceProfilesVersion += 1;
 		}
 		if (scope === "session") {
 			if (this.runtimeResourceProfiles) this.recomputeSettings();
@@ -831,6 +863,7 @@ export class SettingsManager {
 				delete next[name];
 			}
 			this.inlineResourceProfileDefinitions = next;
+			this.inlineResourceProfileDefinitionsVersion += 1;
 			this.refreshProfileRegistry();
 			return;
 		}
@@ -857,6 +890,7 @@ export class SettingsManager {
 			const next = { ...this.inlineResourceProfileDefinitions };
 			delete next[name];
 			this.inlineResourceProfileDefinitions = next;
+			this.inlineResourceProfileDefinitionsVersion += 1;
 			this.rewriteProfileSelections(scope, name);
 			return;
 		}
@@ -880,6 +914,7 @@ export class SettingsManager {
 			if (!profile) throw new Error(`Profile not found: ${oldName}`);
 			delete this.inlineResourceProfileDefinitions[oldName];
 			this.inlineResourceProfileDefinitions[newName] = profile;
+			this.inlineResourceProfileDefinitionsVersion += 1;
 			this.rewriteProfileSelections(scope, oldName, newName);
 			return;
 		}
@@ -943,6 +978,7 @@ export class SettingsManager {
 			const previous = snapshot.inlineResourceProfileDefinitions[name];
 			if (previous) this.inlineResourceProfileDefinitions[name] = structuredClone(previous);
 			else delete this.inlineResourceProfileDefinitions[name];
+			this.inlineResourceProfileDefinitionsVersion += 1;
 			this.refreshProfileRegistry();
 			return;
 		}

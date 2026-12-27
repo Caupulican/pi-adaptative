@@ -312,23 +312,31 @@ function createAttemptJournal(runtime: ExtensionRuntime, extension: Extension): 
 		set.delete(item);
 		if (set.size === 0) map.delete(extension.path);
 	};
+	const ownedByAny = <T>(map: Map<string, Set<T>>, item: T) => {
+		for (const set of map.values()) if (set.has(item)) return true;
+		return false;
+	};
 	return {
 		recordFlag: (name, value) => addedFlags.push({ name, value }),
 		registerMemoryProvider: (provider) => {
-			runtime.registerMemoryProvider(provider);
+			const inserted = runtime.registerMemoryProvider(provider);
+			if (inserted === false) return;
+			if (inserted === undefined && ownedByAny(runtime.memoryProvidersByExtension, provider)) return;
 			const set = runtime.memoryProvidersByExtension.get(extension.path) ?? new Set();
 			const had = set.has(provider);
 			set.add(provider);
 			runtime.memoryProvidersByExtension.set(extension.path, set);
-			if (!had) addedMem.push(provider);
+			if (!committed && !had) addedMem.push(provider);
 		},
 		registerContextMemoryProvider: (provider) => {
-			runtime.registerContextMemoryProvider(provider);
+			const inserted = runtime.registerContextMemoryProvider(provider);
+			if (inserted === false) return;
+			if (inserted === undefined && ownedByAny(runtime.contextMemoryProvidersByExtension, provider)) return;
 			const set = runtime.contextMemoryProvidersByExtension.get(extension.path) ?? new Set();
 			const had = set.has(provider);
 			set.add(provider);
 			runtime.contextMemoryProvidersByExtension.set(extension.path, set);
-			if (!had) addedCtxMem.push(provider);
+			if (!committed && !had) addedCtxMem.push(provider);
 		},
 		registerProvider: (name, config) => {
 			const activeTx = ensureTx();
@@ -548,11 +556,20 @@ function createExtensionAPI(
 			}
 			const previousTool = extension.tools.get(tool.name);
 			extension.tools.set(tool.name, registered);
+			let refreshed = false;
 			try {
 				runtime.refreshTools();
+				refreshed = true;
+				runtime.assertActive();
+				assertRegistrationAdmitted();
 			} catch (error) {
 				if (previousTool !== undefined) extension.tools.set(tool.name, previousTool);
 				else extension.tools.delete(tool.name);
+				if (refreshed) {
+					try {
+						runtime.refreshTools();
+					} catch {}
+				}
 				throw error;
 			}
 		},
@@ -921,6 +938,7 @@ export async function runExtensionFactory(
 			if (extension.lazy) extension.lazy.loaded = true;
 			toolsCommitted = true;
 			runtime.refreshTools?.();
+			assertCurrent();
 			journal.commit();
 			registration.state = "live";
 			registration.staged = undefined;

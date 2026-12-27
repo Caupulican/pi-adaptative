@@ -55,7 +55,6 @@ export function footerCacheStatus(hitPercent?: number, remainingMs?: number) {
 
 export function formatCwdForFooter(cwd: string, home: string | undefined): string {
 	if (!home) return cwd;
-
 	const relativeToHome = relative(home, cwd);
 	if (!isRelativeContained(relativeToHome)) return cwd;
 	return relativeToHome === "" ? "~" : `~${sep}${relativeToHome}`;
@@ -82,18 +81,15 @@ type FooterUsageSnapshot = {
 	contextUsage: ReturnType<AgentSession["getContextUsage"]>;
 	gauge: SelfCompactionGauge | null;
 };
-
 type CacheUsageSample = {
 	input: number;
 	output: number;
 	cacheRead: number;
 	cacheWrite: number;
 };
-
 function hasCacheInputUsage(usage: CacheUsageSample | undefined): usage is CacheUsageSample {
 	return usage !== undefined && usage.input + usage.cacheRead + usage.cacheWrite > 0;
 }
-
 type FooterCacheHitCache = {
 	includePersisted: boolean;
 	sessionManager: SessionManager;
@@ -117,7 +113,6 @@ type FooterCacheHitCache = {
 
 export class FooterComponent implements Component {
 	private readonly revision = new RenderRevision();
-
 	get renderRevision(): number {
 		if (this.operatorFooter && !this.diagnosticsMode) return this.revision.read([false]);
 		const state = this.session.state;
@@ -147,7 +142,6 @@ export class FooterComponent implements Component {
 			...Array.from(this.footerData.getExtensionStatuses()).flat(),
 		]);
 	}
-
 	/** One status row when the width allows (Workbench); otherwise the classic stacked rows. */
 	private compact = false;
 	private operatorFooter = false;
@@ -164,13 +158,11 @@ export class FooterComponent implements Component {
 		leafId: string | null | undefined;
 		usage?: CacheUsageSample;
 	};
-
 	constructor(session: AgentSession, services: FooterServices, footerData: ReadonlyFooterDataProvider) {
 		this.session = session;
 		this.services = services;
 		this.footerData = footerData;
 	}
-
 	setSession(session: AgentSession, services: FooterServices): void {
 		this.revision.invalidate();
 		this.session = session;
@@ -180,23 +172,18 @@ export class FooterComponent implements Component {
 		this.cacheHitCache = undefined;
 		this.persistedCacheUsage = undefined;
 	}
-
 	setCompact(compact: boolean): void {
 		this.compact = compact;
 	}
-
 	setOperatorFooter(enabled: boolean): void {
 		this.operatorFooter = enabled;
 	}
-
 	setDiagnosticsMode(enabled: boolean): void {
 		this.diagnosticsMode = enabled;
 	}
-
 	isDiagnosticsMode(): boolean {
 		return this.diagnosticsMode;
 	}
-
 	/**
 	 * Invalidate cached footer stats when session state changes.
 	 */
@@ -206,7 +193,6 @@ export class FooterComponent implements Component {
 		this.cacheHitCache = undefined;
 		this.persistedCacheUsage = undefined;
 	}
-
 	/**
 	 * Clean up resources.
 	 * Git watcher cleanup now handled by provider.
@@ -214,21 +200,18 @@ export class FooterComponent implements Component {
 	dispose(): void {
 		// Git watcher cleanup handled by provider
 	}
-
 	private getSessionEntryCount(): number {
 		const sessionManager = this.services.sessionManager as SessionManager & {
 			getEntryCount?: () => number;
 		};
 		return sessionManager.getEntryCount?.() ?? sessionManager.getEntries().length;
 	}
-
 	private getUsageSnapshot(messageCount: number): FooterUsageSnapshot {
 		const entryCount = this.getSessionEntryCount();
 		const cached = this.usageSnapshot;
 		if (cached && cached.entryCount === entryCount && cached.messageCount === messageCount) {
 			return cached;
 		}
-
 		// Session entries are append ordered. Reuse accumulated totals and process only the delta;
 		// invalidating footer layout/context state must not force a full history scan.
 		const previous = this.cumulativeUsage;
@@ -240,7 +223,6 @@ export class FooterComponent implements Component {
 		let totalOutput = canExtend ? previous.totalOutput : 0;
 		let totalCacheRead = canExtend ? previous.totalCacheRead : 0;
 		let totalCacheWrite = canExtend ? previous.totalCacheWrite : 0;
-
 		const entries =
 			canExtend && incrementalSessionManager.getEntriesSince
 				? incrementalSessionManager.getEntriesSince(previous.entryCount)
@@ -255,7 +237,6 @@ export class FooterComponent implements Component {
 			totalCacheRead += usage.cacheRead;
 			totalCacheWrite += usage.cacheWrite;
 		}
-
 		this.cumulativeUsage = {
 			entryCount,
 			totalInput,
@@ -274,7 +255,6 @@ export class FooterComponent implements Component {
 		this.usageSnapshot = snapshot;
 		return snapshot;
 	}
-
 	fastModeEnabled(): boolean {
 		return getFastModeStatus({
 			model: this.session.model,
@@ -282,7 +262,6 @@ export class FooterComponent implements Component {
 			getFastModeCatalog: (model) => this.session.getFastModeCatalog(model),
 		}).enabled;
 	}
-
 	cacheHitPercent(includePersisted = false): number | undefined {
 		const messages = this.session.state.messages;
 		const messageCount = messages?.length ?? 0;
@@ -297,7 +276,6 @@ export class FooterComponent implements Component {
 		const rev = messages && messageRevision(messages);
 		const contentEpoch = messageContentEpoch();
 		const entryCount = includePersisted ? this.getSessionEntryCount() : 0;
-
 		const cached = this.cacheHitCache;
 		if (
 			rev !== undefined &&
@@ -321,7 +299,6 @@ export class FooterComponent implements Component {
 		) {
 			return cached.value;
 		}
-
 		let lastAssistantUsage: CacheUsageSample | undefined;
 		if (messages && messageCount > 0) {
 			for (let i = messageCount - 1; i >= 0; i--) {
@@ -354,7 +331,6 @@ export class FooterComponent implements Component {
 			}
 			lastAssistantUsage = this.persistedCacheUsage.usage;
 		}
-
 		let value: number | undefined;
 		if (lastAssistantUsage) {
 			const totalInputWithCache =
@@ -363,7 +339,6 @@ export class FooterComponent implements Component {
 				value = Math.round((lastAssistantUsage.cacheRead / totalInputWithCache) * 100);
 			}
 		}
-
 		if (rev === undefined) return value;
 		this.cacheHitCache = {
 			messagesRevision: rev,
@@ -387,14 +362,12 @@ export class FooterComponent implements Component {
 		};
 		return value;
 	}
-
 	render(width: number): string[] {
 		if (this.operatorFooter && !this.diagnosticsMode) {
 			// Location and branch live on the Workbench title strip; operator truth lives on the POV
 			// lane. Nothing is shown twice, so the band carries only notices and widgets here.
 			return [];
 		}
-
 		const text = interfaceText().frame.footer;
 		const state = this.session.state;
 		const usageSnapshot = this.getUsageSnapshot(state.messages?.length ?? 0);
@@ -403,35 +376,28 @@ export class FooterComponent implements Component {
 		const contextWindow = contextUsage?.contextWindow ?? state.model?.contextWindow ?? 0;
 		const contextPercentValue = contextUsage?.percent ?? 0;
 		const contextPercent = contextUsage?.percent !== null ? contextPercentValue.toFixed(1) : "?";
-
 		// Replace home directory with ~
 		let pwd = formatCwdForFooter(this.services.sessionManager.getCwd(), process.env.HOME || process.env.USERPROFILE);
-
 		// Add git branch if available
 		const branch = this.footerData.getGitBranch();
 		if (branch) {
 			pwd = `${pwd} (${branch})`;
 		}
-
 		// Add session name if set
 		const sessionName = this.services.sessionManager.getSessionName();
 		if (sessionName) {
 			pwd = `${pwd} • ${sessionName}`;
 		}
-
 		// Build stats line
 		const statsParts: string[] = [];
 		if (totalInput) statsParts.push(`↑${formatTokens(totalInput)}`);
 		if (totalOutput) statsParts.push(`↓${formatTokens(totalOutput)}`);
 		if (totalCacheRead) statsParts.push(`R${formatTokens(totalCacheRead)}`);
 		if (totalCacheWrite) statsParts.push(`W${formatTokens(totalCacheWrite)}`);
-
 		const { hitText } = footerCacheStatus(this.cacheHitPercent(true));
 		if (hitText) statsParts.push(hitText);
-
 		const usingSubscription = state.model ? this.services.modelRegistry.isUsingSubscription(state.model) : false;
 		statsParts.push(...formatFooterCostParts(costSummary, 3, { subscription: usingSubscription }));
-
 		// Keep the warning-only guard proactive without duplicating the authoritative
 		// CURRENT/TODAY/SUBAGENTS totals rendered above.
 		const costGuard = this.session.getLastCostGuardDecision?.();
@@ -440,7 +406,6 @@ export class FooterComponent implements Component {
 				theme.fg("warning", text.overLimit(interfaceText().reports.formats.amount(costGuard.estUsd, 2))),
 			);
 		}
-
 		const autoIndicator = this.session.autoCompactionEnabled ? ` ${text.autoCompaction}` : "";
 		const contextPercentDisplay =
 			contextPercent === "?"
@@ -464,15 +429,12 @@ export class FooterComponent implements Component {
 				.join(" ");
 			return contextTone ? theme.fg(contextTone, text) : text;
 		};
-
 		// Add model display name on the right side, plus thinking level if model supports it
 		const modelName = state.model?.name || state.model?.id || text.noModel;
 		const fastModeEnabled = this.fastModeEnabled();
 		const modelDisplayName = fastModeEnabled ? `${modelName} ${text.fastBadge}` : modelName;
-
 		// Calculate available space for padding (minimum 2 spaces between stats and model)
 		const minPadding = 2;
-
 		// Add thinking level indicator if model supports reasoning
 		let rightSideWithoutProvider = modelDisplayName;
 		if (state.model?.reasoning) {
@@ -482,13 +444,11 @@ export class FooterComponent implements Component {
 				thinkingLevel === "off" ? text.thinkingOff : thinkingLevel,
 			);
 		}
-
 		const rightSideRoom = minPadding + visibleWidth(rightSideWithoutProvider);
 		const statsVariants = ([0, 1, 2] as const).map((detail) => [...statsParts, contextText(detail)].join(" "));
 		let statsLeft =
 			statsVariants.find((variant) => visibleWidth(variant) + rightSideRoom <= width) ??
 			statsVariants[gauge ? 2 : 0];
-
 		let statsLeftWidth = visibleWidth(statsLeft);
 
 		if (statsLeftWidth > width) {

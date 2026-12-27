@@ -314,10 +314,11 @@ export function createSessionProjectRules(deps: SessionProjectRulesWiringDeps): 
 		getTrustedRuleSources: () => {
 			const admitted = deps.resourceLoader.getAdmittedAgentsRuleSources?.();
 			if (admitted !== undefined) return admitted;
+			const admission = deps.resourceLoader.getProjectRuleAdmission?.();
 			return deps.resourceLoader
 				.getAgentsFiles()
 				.agentsFiles.flatMap((file) =>
-					file.content && !file.content.startsWith("[BLOCKED:")
+					file.content && !file.content.startsWith("[BLOCKED:") && admission?.isPathAllowed?.(file.path) !== false
 						? [{ path: file.path, content: file.content }]
 						: [],
 				);

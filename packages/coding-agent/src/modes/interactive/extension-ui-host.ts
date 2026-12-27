@@ -70,7 +70,6 @@ export interface ExtensionUiHostUi {
 	readonly defaultEditor: CustomEditor;
 	readonly widgetContainerAbove: Container;
 	readonly widgetContainerBelow: Container;
-
 	getEditor(): EditorComponent;
 	setEditor(editor: EditorComponent): void;
 	getWorkbenchView(): WorkbenchComponent | undefined;
@@ -80,7 +79,6 @@ export interface ExtensionUiHostUi {
 	getToolsExpanded(): boolean;
 	pushAutocompleteProviderWrapper(factory: AutocompleteProviderFactory): void;
 	resetAutocompleteProviderWrappers(): void;
-
 	setupAutocompleteProvider(): void;
 	setWorkingVisible(visible: boolean): void;
 	setWorkingIndicator(options?: LoaderIndicatorOptions): void;
@@ -106,41 +104,31 @@ type DisposableComponent = Component & { dispose?(): void };
 
 export class ExtensionUiHost {
 	private readonly deps: ExtensionUiHostDeps;
-
 	// Extension UI state
 	/** Settles the mounted extension dialog before another dialog can replace its overlay. */
 	private activeExtensionDialogCancel: (() => void) | undefined;
 	private extensionTerminalInputUnsubscribers = new Set<() => void>();
-
 	private readonly extensionWidgetsAbove = new Map<string, DisposableComponent>();
 	private readonly extensionWidgetsBelow = new Map<string, DisposableComponent>();
-
 	// Custom footer from extension (undefined = use built-in footer)
 	private customFooter: (Component & { dispose?(): void }) | undefined = undefined;
-
 	// Custom header from extension (undefined = use built-in header)
 	private customHeader: (Component & { dispose?(): void }) | undefined = undefined;
-
 	// Current custom editor-component factory (undefined = default editor)
 	private editorComponentFactory: EditorFactory | undefined;
-
 	constructor(deps: ExtensionUiHostDeps) {
 		this.deps = deps;
 	}
-
 	private get ui(): ExtensionUiHostUi {
 		return this.deps.ui;
 	}
-
 	syncHeaderExpansion(header = this.customHeader ?? this.ui.getBuiltInHeader()): void {
 		if (isExpandable(header)) header.setExpanded(this.ui.getToolsExpanded());
 	}
-
 	/** Set up keyboard shortcuts registered by extensions. */
 	setupExtensionShortcuts(extensionRunner: ExtensionRunner): void {
 		const shortcuts = extensionRunner.getShortcuts(this.ui.keybindings.getEffectiveConfig());
 		if (shortcuts.size === 0) return;
-
 		// Create a context for shortcut handlers
 		const createContext = (extensionPath: string): ExtensionContext => ({
 			ui: this.createExtensionUIContext(),
@@ -166,7 +154,6 @@ export class ExtensionUiHost {
 			},
 			getSystemPrompt: () => this.deps.getSession().systemPrompt,
 		});
-
 		// Set up the extension shortcut handler on the default editor
 		this.ui.defaultEditor.onExtensionShortcut = (data: string) => {
 			for (const [shortcutStr, shortcut] of shortcuts) {
@@ -189,22 +176,18 @@ export class ExtensionUiHost {
 			return false;
 		};
 	}
-
 	/** Set extension status text in the footer. */
 	private setExtensionStatus(key: string, text: string | undefined): void {
 		this.ui.footerDataProvider.setExtensionStatus(key, text);
 		this.ui.tui.requestRender();
 	}
-
 	// Maximum total widget lines to prevent viewport overflow
 	private static readonly MAX_WIDGET_LINES = 10;
-
 	private removeWidget(map: Map<string, DisposableComponent>, key: string): void {
 		const existing = map.get(key);
 		existing?.dispose?.();
 		map.delete(key);
 	}
-
 	/** Set an extension widget (string array or custom component). */
 	private setExtensionWidget(
 		key: string,
@@ -214,14 +197,11 @@ export class ExtensionUiHost {
 		const placement = options?.placement ?? "aboveEditor";
 		this.removeWidget(this.extensionWidgetsAbove, key);
 		this.removeWidget(this.extensionWidgetsBelow, key);
-
 		if (content === undefined) {
 			this.renderWidgets();
 			return;
 		}
-
 		let component: DisposableComponent;
-
 		if (Array.isArray(content)) {
 			// Wrap string array in a Container with Text components
 			const container = new Container();
@@ -236,12 +216,10 @@ export class ExtensionUiHost {
 			// Factory function - create component
 			component = content(this.ui.tui, theme);
 		}
-
 		const targetMap = placement === "belowEditor" ? this.extensionWidgetsBelow : this.extensionWidgetsAbove;
 		targetMap.set(key, component);
 		this.renderWidgets();
 	}
-
 	private clearExtensionWidgets(): void {
 		for (const widget of this.extensionWidgetsAbove.values()) {
 			widget.dispose?.();
@@ -253,7 +231,6 @@ export class ExtensionUiHost {
 		this.extensionWidgetsBelow.clear();
 		this.renderWidgets();
 	}
-
 	resetExtensionUI(): void {
 		// A reset/reload must settle the active dialog before disposing its component.
 		this.activeExtensionDialogCancel?.();
@@ -271,7 +248,6 @@ export class ExtensionUiHost {
 		this.ui.updateTerminalTitle();
 		this.ui.resetWorkingIndicators();
 	}
-
 	renderWidgets(): void {
 		const { widgetContainerAbove: above, widgetContainerBelow: below, tui } = this.ui;
 		if (!above || !below) return;
@@ -282,7 +258,6 @@ export class ExtensionUiHost {
 		for (const widget of this.extensionWidgetsBelow.values()) below.addChild(widget);
 		tui.requestRender();
 	}
-
 	/** Set a custom footer component, or restore the built-in footer. */
 	private setExtensionFooter(
 		factory:
@@ -293,14 +268,12 @@ export class ExtensionUiHost {
 		if (this.customFooter?.dispose) {
 			this.customFooter.dispose();
 		}
-
 		const previous = this.customFooter ?? this.ui.footer;
 		const next = factory ? factory(this.ui.tui, theme, this.ui.footerDataProvider) : this.ui.footer;
 		this.customFooter = factory ? next : undefined;
 		this.ui.getWorkbenchView()?.replaceDockComponent(previous, next);
 		this.ui.tui.requestRender();
 	}
-
 	/** Set a custom header component, or restore the built-in header. */
 	private setExtensionHeader(factory: ((tui: TUI, thm: Theme) => Component & { dispose?(): void }) | undefined): void {
 		// Header may not be initialized yet if called during early initialization
@@ -308,25 +281,20 @@ export class ExtensionUiHost {
 		if (!builtInHeader) {
 			return;
 		}
-
 		// Dispose existing custom header
 		if (this.customHeader?.dispose) {
 			this.customHeader.dispose();
 		}
-
 		// Find the index of the current header in the header container
 		const currentHeader = this.customHeader || builtInHeader;
 		const index = this.ui.headerContainer.children.indexOf(currentHeader);
-
 		this.customHeader = factory?.(this.ui.tui, theme);
 		const header = this.customHeader ?? builtInHeader;
 		this.syncHeaderExpansion(header);
 		if (index !== -1) this.ui.headerContainer.children[index] = header;
 		else if (this.customHeader) this.ui.headerContainer.children.unshift(header);
-
 		this.ui.tui.requestRender();
 	}
-
 	private addExtensionTerminalInputListener(
 		handler: (data: string) => { consume?: boolean; data?: string } | undefined,
 	): () => void {
@@ -353,14 +321,12 @@ export class ExtensionUiHost {
 			this.extensionTerminalInputUnsubscribers.delete(unsubscribe);
 		};
 	}
-
 	clearExtensionTerminalInputListeners(): void {
 		for (const unsubscribe of this.extensionTerminalInputUnsubscribers) {
 			unsubscribe();
 		}
 		this.extensionTerminalInputUnsubscribers.clear();
 	}
-
 	/** Create the ExtensionUIContext for extensions. */
 	createExtensionUIContext(): ExtensionUIContext {
 		return {
@@ -414,7 +380,6 @@ export class ExtensionUiHost {
 			setToolsExpanded: (expanded) => this.ui.setToolsExpanded(expanded),
 		};
 	}
-
 	private showHumanInput(
 		request: HumanInputPresentationRequest,
 		opts?: Pick<ExtensionUIDialogOptions, "signal">,
@@ -460,7 +425,6 @@ export class ExtensionUiHost {
 				if (onAbort) signal?.removeEventListener("abort", onAbort);
 			});
 	}
-
 	/** Show a selector for extensions. */
 	showExtensionSelector(
 		title: string,
@@ -477,7 +441,6 @@ export class ExtensionUiHost {
 				}),
 		);
 	}
-
 	/** Show a confirmation dialog for extensions. */
 	async showExtensionConfirm(title: string, message: string, opts?: ExtensionUIDialogOptions): Promise<boolean> {
 		const words = interfaceText().interactive;
@@ -485,7 +448,6 @@ export class ExtensionUiHost {
 		const result = await this.showExtensionSelector(`${title}\n${message}`, answers, opts);
 		return result === answers[0];
 	}
-
 	/** Show a text input for extensions. */
 	private showExtensionInput(
 		title: string,
@@ -502,7 +464,6 @@ export class ExtensionUiHost {
 				}),
 		);
 	}
-
 	showExtensionEditor(title: string, prefill?: string, options?: ExtensionEditorOptions): Promise<string | undefined> {
 		// The dialog host owns cancellation. Disposing the editor also fences an outstanding external edit.
 		const { signal, ...editorOptions } = options ?? {};
@@ -520,7 +481,6 @@ export class ExtensionUiHost {
 				),
 		);
 	}
-
 	private showExtensionDialog(
 		signal: AbortSignal | undefined,
 		create: (finish: (value: string) => void, cancel: () => void) => Component & { dispose(): void },
@@ -550,19 +510,15 @@ export class ExtensionUiHost {
 			this.ui.overlayHost.swap(component, { onUnmount: () => finish(undefined, false) });
 		});
 	}
-
 	/** Set a custom editor component from an extension. Pass undefined to restore the default editor. */
 	private setCustomEditorComponent(factory: EditorFactory | undefined): void {
 		this.editorComponentFactory = factory;
-
 		// Save the current editor's words before switching: expanded (a collapsed paste is its content, which the next
 		// editor does not hold) and with the ranges the owner pasted, which stay pasted in the next editor.
 		const { text, pasted } = editorWords(this.ui.getEditor());
-
 		if (factory) {
 			// Create the custom editor with tui, theme, and keybindings
 			const newEditor = factory(this.ui.tui, getEditorTheme(), this.ui.keybindings);
-
 			// Wire up callbacks from the default editor
 			newEditor.onSubmit = this.ui.defaultEditor.onSubmit;
 			if (newEditor.supportsChangeSummary) {
@@ -576,10 +532,8 @@ export class ExtensionUiHost {
 						? (text) => onChangeSummary({ firstNonWhitespace: firstNonWhitespaceCharacter(text) })
 						: undefined);
 			}
-
 			// Copy text from previous editor
 			newEditor.setText(text, pasted);
-
 			// Copy appearance settings if supported
 			if (newEditor.borderColor !== undefined) {
 				newEditor.borderColor = this.ui.defaultEditor.borderColor;
@@ -587,13 +541,11 @@ export class ExtensionUiHost {
 			if (newEditor.setPaddingX !== undefined) {
 				newEditor.setPaddingX(this.ui.defaultEditor.getPaddingX());
 			}
-
 			// Set autocomplete if supported
 			const autocompleteProvider = this.ui.getAutocompleteProvider();
 			if (newEditor.setAutocompleteProvider && autocompleteProvider) {
 				newEditor.setAutocompleteProvider(autocompleteProvider);
 			}
-
 			// If extending CustomEditor, copy app-level handlers
 			// Use duck typing since instanceof fails across jiti module boundaries
 			const customEditor = newEditor as unknown as Record<string, unknown>;
@@ -615,17 +567,14 @@ export class ExtensionUiHost {
 					(customEditor.actionHandlers as Map<string, () => void>).set(action, handler);
 				}
 			}
-
 			this.ui.setEditor(newEditor);
 		} else {
 			// Restore default editor with text from custom editor
 			this.ui.defaultEditor.setText(text, pasted);
 			this.ui.setEditor(this.ui.defaultEditor);
 		}
-
 		this.ui.overlayHost.swap(this.ui.getEditor() as Component);
 	}
-
 	/** Show a notification for extensions. */
 	private showExtensionNotify(message: string, type?: "info" | "warning" | "error"): void {
 		if (type === "error") {
@@ -636,7 +585,6 @@ export class ExtensionUiHost {
 			this.ui.showStatus(message);
 		}
 	}
-
 	/** Show a custom component with keyboard focus. Overlay mode renders on top of existing content. */
 	private async showExtensionCustom<T>(
 		factory: (
@@ -654,7 +602,6 @@ export class ExtensionUiHost {
 		this.activeExtensionDialogCancel?.();
 		const saved = editorWords(this.ui.getEditor());
 		const isOverlay = options?.overlay ?? false;
-
 		return new Promise((resolve, reject) => {
 			let component: DisposableComponent | undefined;
 			let overlayHandle: OverlayHandle | undefined;
@@ -703,7 +650,6 @@ export class ExtensionUiHost {
 					onUnmount,
 				});
 			}
-
 			Promise.resolve()
 				.then(() => (closed ? undefined : factory(this.ui.tui, theme, this.ui.keybindings, close)))
 				.then((createdComponent) => {
@@ -734,7 +680,6 @@ export class ExtensionUiHost {
 				.catch((error) => finish({ error }));
 		});
 	}
-
 	/** Show an extension error in the UI. */
 	showExtensionError(extensionPath: string, error: string, stack?: string): void {
 		const errorMsg = interfaceText().notices.extensionError(extensionPath, error);

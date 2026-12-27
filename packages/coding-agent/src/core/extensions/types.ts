@@ -1389,9 +1389,9 @@ export interface ExtensionActions {
 	setThinkingLevel: SetThinkingLevelHandler;
 	getExternalResourceRoots: () => string[];
 	getEffectiveResourceProfile: () => ResourceProfileSettings;
-	registerMemoryProvider: (provider: MemoryProvider) => void;
+	registerMemoryProvider: (provider: MemoryProvider) => boolean | undefined;
 	unregisterMemoryProvider?: (provider: MemoryProvider) => void;
-	registerContextMemoryProvider: (provider: ContextMemoryProvider) => void;
+	registerContextMemoryProvider: (provider: ContextMemoryProvider) => boolean | undefined;
 	unregisterContextMemoryProvider?: (provider: ContextMemoryProvider) => void;
 	reportSpawnedUsage: (usage: Usage, opts?: { label?: string; sourceSessionId?: string; reportId?: string }) => void;
 	reportManagedLane: (event: ManagedLaneEvent) => void;

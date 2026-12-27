@@ -50,7 +50,6 @@ const MIGRATION_GUIDE_URL =
 	"https://github.com/earendil-works/pi-mono/blob/main/packages/coding-agent/CHANGELOG.md#extensions-migration";
 const EXTENSIONS_DOC_URL =
 	"https://github.com/earendil-works/pi-mono/blob/main/packages/coding-agent/docs/extensions.md";
-
 /**
  * Migrate legacy oauth.json and settings.json apiKeys to auth.json.
  *
@@ -63,13 +62,10 @@ export function migrateAuthToAuthJson(): string[] {
 	const authPath = join(agentDir, "auth.json");
 	const oauthPath = join(agentDir, "oauth.json");
 	const settingsPath = join(agentDir, "settings.json");
-
 	// Skip if auth.json already exists
 	if (existsSync(authPath)) return [];
-
 	const migrated: Record<string, unknown> = {};
 	const providers: string[] = [];
-
 	// Migrate oauth.json
 	if (existsSync(oauthPath)) {
 		try {
@@ -83,7 +79,6 @@ export function migrateAuthToAuthJson(): string[] {
 			// Skip on error
 		}
 	}
-
 	// Migrate settings.json apiKeys
 	if (existsSync(settingsPath)) {
 		try {
@@ -103,12 +98,10 @@ export function migrateAuthToAuthJson(): string[] {
 			// Skip on error
 		}
 	}
-
 	if (Object.keys(migrated).length > 0) {
 		mkdirSync(dirname(authPath), { recursive: true });
 		writeFileSync(authPath, JSON.stringify(migrated, null, 2), { mode: 0o600 });
 	}
-
 	return providers;
 }
 
@@ -117,7 +110,6 @@ interface ConfigValueMigration {
 	from: string;
 	to: string;
 }
-
 function migrateStringProperty(
 	record: Record<string, unknown>,
 	key: string,
@@ -130,27 +122,22 @@ function migrateStringProperty(
 	record[key] = migrated;
 	migrations.push({ location, from: value, to: migrated });
 }
-
 function migrateHeadersConfig(headers: unknown, location: string, migrations: ConfigValueMigration[]): void {
 	if (!isRecordObject(headers)) return;
 	for (const key of Object.keys(headers))
 		migrateStringProperty(headers, key, `${location}[${JSON.stringify(key)}]`, migrations);
 }
-
 function migrateAuthJsonConfigValues(agentDir: string): ConfigValueMigration[] {
 	const authPath = join(agentDir, "auth.json");
 	if (!existsSync(authPath)) return [];
-
 	try {
 		const parsed = JSON.parse(stripBom(readFileSync(authPath, "utf-8"))) as unknown;
 		if (!isRecordObject(parsed)) return [];
-
 		const migrations: ConfigValueMigration[] = [];
 		for (const [provider, credential] of Object.entries(parsed)) {
 			if (!isRecordObject(credential) || credential.type !== "api_key") continue;
 			migrateStringProperty(credential, "key", `auth.json[${JSON.stringify(provider)}].key`, migrations);
 		}
-
 		if (migrations.length === 0) return [];
 		writeFileSync(authPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf-8");
 		chmodSync(authPath, 0o600);
@@ -159,11 +146,9 @@ function migrateAuthJsonConfigValues(agentDir: string): ConfigValueMigration[] {
 		return [];
 	}
 }
-
 function migrateModelsJsonConfigValues(agentDir: string): ConfigValueMigration[] {
 	const modelsPath = join(agentDir, "models.json");
 	if (!existsSync(modelsPath)) return [];
-
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(stripBom(stripJsonComments(readFileSync(modelsPath, "utf-8")))) as unknown;
@@ -173,14 +158,12 @@ function migrateModelsJsonConfigValues(agentDir: string): ConfigValueMigration[]
 	if (!isRecordObject(parsed)) return [];
 	const providers = parsed.providers;
 	if (!isRecordObject(providers)) return [];
-
 	const migrations: ConfigValueMigration[] = [];
 	for (const [provider, providerConfig] of Object.entries(providers)) {
 		if (!isRecordObject(providerConfig)) continue;
 		const providerLocation = `models.json.providers[${JSON.stringify(provider)}]`;
 		migrateStringProperty(providerConfig, "apiKey", `${providerLocation}.apiKey`, migrations);
 		migrateHeadersConfig(providerConfig.headers, `${providerLocation}.headers`, migrations);
-
 		if (Array.isArray(providerConfig.models)) {
 			for (let index = 0; index < providerConfig.models.length; index++) {
 				const modelConfig = providerConfig.models[index];
@@ -189,7 +172,6 @@ function migrateModelsJsonConfigValues(agentDir: string): ConfigValueMigration[]
 				migrateHeadersConfig(modelConfig.headers, `${providerLocation}.models[${modelKey}].headers`, migrations);
 			}
 		}
-
 		const modelOverrides = providerConfig.modelOverrides;
 		if (isRecordObject(modelOverrides)) {
 			for (const [modelId, modelOverride] of Object.entries(modelOverrides)) {
@@ -202,17 +184,14 @@ function migrateModelsJsonConfigValues(agentDir: string): ConfigValueMigration[]
 			}
 		}
 	}
-
 	if (migrations.length === 0) return [];
 	writeFileSync(modelsPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf-8");
 	return migrations;
 }
-
 function migrateExplicitEnvVarConfigValues(): void {
 	const agentDir = getAgentDir();
 	const migrations = [...migrateAuthJsonConfigValues(agentDir), ...migrateModelsJsonConfigValues(agentDir)];
 	if (migrations.length === 0) return;
-
 	const details = migrations.map((migration) => `  - ${migration.location}: ${migration.from} -> ${migration.to}`);
 	console.log(
 		chalk.yellow(
@@ -223,19 +202,16 @@ function migrateExplicitEnvVarConfigValues(): void {
 		),
 	);
 }
-
 /** Leave occupied targets, including dangling links, for a future migration attempt. */
 function moveIfVacant(source: string, target: string): boolean {
 	if (lstatSync(target, { throwIfNoEntry: false })) return false;
 	renameSync(source, target);
 	return true;
 }
-
 function prepareMigrationDirectory(path: string): boolean {
 	mkdirSync(path, { recursive: true });
 	return isRealDirectory(path);
 }
-
 /** v0.30.0 saved transcripts at the root. Leave any unrecognized JSONL in place. */
 export function migrateRootSession(
 	agentDir: string,
@@ -277,7 +253,6 @@ function migrateCommandsToPrompts(baseDir: string, label: string): void {
 		);
 	}
 }
-
 function migrateKeybindingsConfigFile(): void {
 	const configPath = join(getAgentDir(), "keybindings.json");
 	try {
@@ -287,39 +262,31 @@ function migrateKeybindingsConfigFile(): void {
 		// Ignore malformed files during migration
 	}
 }
-
 /**
  * Move fd/rg binaries from tools/ to bin/ if they exist.
  */
 const MANAGED_BINARIES = ["fd", "rg", "fd.exe", "rg.exe"];
-
 function migrateToolsToBin(): void {
 	const agentDir = getAgentDir();
 	const toolsDir = join(agentDir, "tools");
 	const binDir = getBinDir();
-
 	if (!isRealDirectory(toolsDir)) return;
 	let movedAny = false;
-
 	for (const bin of MANAGED_BINARIES) {
 		const oldPath = join(toolsDir, bin);
 		const newPath = join(binDir, bin);
-
 		try {
 			if (!lstatSync(oldPath, { throwIfNoEntry: false })?.isFile()) continue;
 			if (prepareMigrationDirectory(binDir) && moveIfVacant(oldPath, newPath)) movedAny = true;
 		} catch {}
 	}
-
 	if (movedAny) {
 		console.log(chalk.green(`Migrated managed binaries tools/ → bin/`));
 	}
 }
-
 const MAX_SESSION_NAMESPACES_TO_PRUNE = 10_000;
 const MAX_LEGACY_DIRECTORY_ENTRIES_TO_MIGRATE = 10_000;
 const MAX_MIGRATION_CONFLICT_SUFFIXES = 1_000;
-
 /** Merge only two readable stores under the canonical lock. Canonical decisions win conflicts. */
 function migrateTrustState(agentDir: string): void {
 	const oldPath = join(agentDir, TRUST_FILE);
@@ -339,7 +306,6 @@ function migrateTrustState(agentDir: string): void {
 		unlinkSync(oldPath);
 	});
 }
-
 function migrationDestination(
 	agentDir: string,
 	canonical: string,
@@ -357,7 +323,6 @@ function migrationDestination(
 	}
 	return undefined;
 }
-
 /**
  * Relocate one known legacy root without traversing its contents. A whole-root rename is O(1);
  * partial migrations scan a bounded number of top-level entries and preserve collisions under
@@ -372,7 +337,6 @@ function migrateLegacyAgentDirectory(agentDir: string, legacyName: string, canon
 		renameSync(legacyDir, canonicalDir);
 		return;
 	}
-
 	if (!canonicalStats.isDirectory() || canonicalStats.isSymbolicLink()) return;
 	const entries = readdirSync(legacyDir).slice(0, MAX_LEGACY_DIRECTORY_ENTRIES_TO_MIGRATE);
 	for (const entry of entries) {
@@ -381,12 +345,10 @@ function migrateLegacyAgentDirectory(agentDir: string, legacyName: string, canon
 			if (target) renameSync(join(legacyDir, entry), target);
 		} catch {}
 	}
-
 	try {
 		rmdirSync(legacyDir);
 	} catch {}
 }
-
 function migrateLegacyAgentFile(agentDir: string, legacyName: string, canonicalPath: string): void {
 	const legacyPath = join(agentDir, legacyName);
 	if (!lstatSync(legacyPath, { throwIfNoEntry: false })?.isFile()) return;
@@ -409,7 +371,6 @@ function migrateLegacyAgentFile(agentDir: string, legacyName: string, canonicalP
 		}
 	}
 }
-
 /** Restore memory as a unit. Channels only own files, remote also owns chat directories. */
 function restoreArchivedRootEntries(agentDir: string, name: "memory" | "channels" | "remote"): void {
 	if (!isCanonicalAgentRootEntry(name)) return;
@@ -433,7 +394,6 @@ function restoreArchivedRootEntries(agentDir: string, name: "memory" | "channels
 		rmdirSync(archived);
 	} catch {}
 }
-
 /** Remove only empty real per-project session directories; transcript files are never retention-pruned. */
 export function pruneEmptySessionNamespaces(agentDir: string): string[] {
 	const root = sessionsDir(agentDir);
@@ -447,7 +407,6 @@ export function pruneEmptySessionNamespaces(agentDir: string): string[] {
 	} catch {
 		return [];
 	}
-
 	const removed: string[] = [];
 	for (const candidate of candidates) {
 		try {
@@ -533,11 +492,9 @@ function checkDeprecatedExtensionDirs(baseDir: string, label: string): string[] 
 	const hooksDir = join(baseDir, "hooks");
 	const toolsDir = join(baseDir, "tools");
 	const warnings: string[] = [];
-
 	if (existsSync(hooksDir)) {
 		warnings.push(`${label} hooks/ directory found. Hooks have been renamed to extensions.`);
 	}
-
 	if (existsSync(toolsDir)) {
 		// Check if tools/ contains anything other than fd/rg (which are auto-extracted binaries)
 		try {
@@ -551,36 +508,29 @@ function checkDeprecatedExtensionDirs(baseDir: string, label: string): string[] 
 			// Ignore read errors
 		}
 	}
-
 	return warnings;
 }
-
 /**
  * Run extension system migrations (commands→prompts) and collect warnings about deprecated directories.
  */
 function migrateExtensionSystem(cwd: string): string[] {
 	const agentDir = getAgentDir();
 	const projectDir = join(cwd, CONFIG_DIR_NAME);
-
 	// Migrate commands/ to prompts/
 	migrateCommandsToPrompts(agentDir, "Global");
 	migrateCommandsToPrompts(projectDir, "Project");
-
 	// Check for deprecated directories
 	const warnings = [
 		...checkDeprecatedExtensionDirs(agentDir, "Global"),
 		...checkDeprecatedExtensionDirs(projectDir, "Project"),
 	];
-
 	return warnings;
 }
-
 /**
  * Print deprecation warnings and wait for keypress.
  */
 export async function showDeprecationWarnings(warnings: string[]): Promise<void> {
 	if (warnings.length === 0) return;
-
 	for (const warning of warnings) {
 		console.log(chalk.yellow(`Warning: ${warning}`));
 	}
@@ -592,7 +542,6 @@ export async function showDeprecationWarnings(warnings: string[]): Promise<void>
 		return;
 	}
 	console.log(chalk.dim(`\nPress any key to continue...`));
-
 	process.stdin.setRawMode?.(true);
 	process.stdin.resume();
 	await waitForStdinEvent();

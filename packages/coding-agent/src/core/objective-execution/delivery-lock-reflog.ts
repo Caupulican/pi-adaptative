@@ -66,23 +66,38 @@ export function assertRegularIndexFileSync(indexPath: string): void {
 	}
 }
 
-export function writeAllSync(fd: number, buffer: Buffer, length: number, position?: number): void {
+export function writeAllSync(
+	fd: number,
+	buffer: Buffer,
+	length: number,
+	position?: number,
+	onWritten?: (chunk: Buffer) => void,
+): void {
 	let offset = 0;
 	while (offset < length) {
 		const pos = position !== undefined ? position + offset : undefined;
-		offset += writeSync(fd, buffer, offset, length - offset, pos);
+		const n = writeSync(fd, buffer, offset, length - offset, pos);
+		if (n <= 0) throw new Error("short_write");
+		onWritten?.(buffer.subarray(offset, offset + n));
+		offset += n;
 	}
 }
 
-export function copyFdToFdSync(srcFd: number, dstFd: number): { readonly size: bigint; readonly digest: string } {
+export function copyFdToFdSync(
+	srcFd: number,
+	dstFd: number,
+	onWritten?: (chunk: Buffer) => void,
+): { readonly size: bigint; readonly digest: string } {
 	const hash = createHash("sha256");
 	const buf = Buffer.allocUnsafe(COPY_CHUNK_BYTES);
 	let dstOffset = 0;
 	while (true) {
 		const n = readSync(srcFd, buf, 0, buf.length, dstOffset);
 		if (n === 0) break;
-		hash.update(buf.subarray(0, n));
-		writeAllSync(dstFd, buf, n, dstOffset);
+		writeAllSync(dstFd, buf, n, dstOffset, (chunk) => {
+			hash.update(chunk);
+			onWritten?.(chunk);
+		});
 		dstOffset += n;
 	}
 	return { size: BigInt(dstOffset), digest: hash.digest("hex") };
@@ -131,13 +146,14 @@ export function readHeadLineSync(headPath: string): string {
 }
 
 function matchesLockInode(
-	st: { isFile(): boolean; isSymbolicLink?(): boolean; dev: bigint; ino: bigint },
+	st: { isFile(): boolean; isSymbolicLink?(): boolean; dev: bigint; ino: bigint; nlink: bigint },
 	id: OwnedLockIdentity,
 	checkSymlink: boolean,
 ): boolean {
 	if (checkSymlink && st.isSymbolicLink?.()) return false;
 	return (
 		st.isFile() &&
+		st.nlink === 1n &&
 		hasReliableFileIdentity(id) &&
 		hasReliableFileIdentity(st) &&
 		st.dev === id.dev &&
@@ -157,7 +173,8 @@ export function acquireOwnedLockSync(lockPath: string): OwnedLockHandle {
 	let acquiredId: FileIdentity | undefined;
 	try {
 		const fst = fstatSync(fd, { bigint: true });
-		if (!fst.isFile() || !hasReliableFileIdentity(fst)) throw new Error("lock_identity_unreliable");
+		if (!fst.isFile() || fst.nlink !== 1n || !hasReliableFileIdentity(fst))
+			throw new Error("lock_identity_unreliable");
 		acquiredId = { dev: fst.dev, ino: fst.ino };
 		const id: OwnedLockIdentity = {
 			dev: fst.dev,
@@ -179,7 +196,13 @@ export function acquireOwnedLockSync(lockPath: string): OwnedLockHandle {
 		if (acquiredId && hasReliableFileIdentity(acquiredId)) {
 			try {
 				const lst = lstatSync(lockPath, { bigint: true });
-				if (!lst.isSymbolicLink() && lst.isFile() && lst.dev === acquiredId.dev && lst.ino === acquiredId.ino) {
+				if (
+					!lst.isSymbolicLink() &&
+					lst.isFile() &&
+					lst.nlink === 1n &&
+					lst.dev === acquiredId.dev &&
+					lst.ino === acquiredId.ino
+				) {
 					unlinkSync(lockPath);
 				}
 			} catch {
@@ -195,7 +218,7 @@ export function isOwnedLockPathSync(handle: OwnedLockHandle): boolean {
 	if (handle.fd !== undefined) {
 		try {
 			const fst = fstatSync(handle.fd, { bigint: true });
-			if (fst.nlink <= 0n || !matchesLockInode(fst, handle.id, false)) return false;
+			if (fst.nlink !== 1n || !matchesLockInode(fst, handle.id, false)) return false;
 		} catch {
 			return false;
 		}
@@ -232,59 +255,55 @@ export function hasExpectedLockBytesSync(handle: OwnedLockHandle): boolean {
 	}
 }
 
-function syncPartialLockIdentity(fd: number, handle: OwnedLockHandle): void {
-	try {
-		const fst = fstatSync(fd, { bigint: true });
-		if (fst.isFile()) {
-			handle.id.expectedSize = fst.size;
-			handle.id.expectedDigest = sha256FdSync(fd);
-		}
-	} catch {
-		// Keep last known expected state if re-inspection fails.
-	}
-}
-
-export function replaceLockFromFileSync(srcPath: string, handle: OwnedLockHandle): void {
+function rewriteOwnedLockSync(
+	handle: OwnedLockHandle,
+	run: (dstFd: number, beginTruncate: () => void, onWritten: (chunk: Buffer) => void) => void,
+): void {
 	if (!handle.owned || handle.fd === undefined) throw new Error("lock_not_owned");
 	const dstFd = handle.fd;
+	const hash = createHash("sha256");
+	let written = 0n;
 	let truncated = false;
-	try {
-		const { size, digest } = withRegularReadFdSync(srcPath, (srcFd) => {
-			assertLockIntactSync(handle);
-			ftruncateSync(dstFd, 0);
-			truncated = true;
-			handle.id.expectedSize = 0n;
-			handle.id.expectedDigest = EMPTY_SHA256;
-			const copied = copyFdToFdSync(srcFd, dstFd);
-			fsyncSync(dstFd);
-			return copied;
-		});
-		handle.id.expectedSize = size;
-		handle.id.expectedDigest = digest;
-	} catch (error) {
-		if (truncated) syncPartialLockIdentity(dstFd, handle);
-		throw error;
-	}
-}
-
-export function writeOwnedLockBytesSync(handle: OwnedLockHandle, data: Buffer): void {
-	if (!handle.owned || handle.fd === undefined) throw new Error("lock_not_owned");
-	const dstFd = handle.fd;
-	let truncated = false;
-	try {
+	const beginTruncate = () => {
 		assertLockIntactSync(handle);
 		ftruncateSync(dstFd, 0);
 		truncated = true;
 		handle.id.expectedSize = 0n;
 		handle.id.expectedDigest = EMPTY_SHA256;
-		writeAllSync(dstFd, data, data.length, 0);
-		fsyncSync(dstFd);
-		handle.id.expectedSize = BigInt(data.length);
-		handle.id.expectedDigest = sha256Hex(data);
+	};
+	const onWritten = (chunk: Buffer) => {
+		hash.update(chunk);
+		written += BigInt(chunk.length);
+	};
+	try {
+		run(dstFd, beginTruncate, onWritten);
+		handle.id.expectedSize = written;
+		handle.id.expectedDigest = hash.digest("hex");
 	} catch (error) {
-		if (truncated) syncPartialLockIdentity(dstFd, handle);
+		if (truncated) {
+			handle.id.expectedSize = written;
+			handle.id.expectedDigest = hash.digest("hex");
+		}
 		throw error;
 	}
+}
+
+export function replaceLockFromFileSync(srcPath: string, handle: OwnedLockHandle): void {
+	rewriteOwnedLockSync(handle, (dstFd, beginTruncate, onWritten) => {
+		withRegularReadFdSync(srcPath, (srcFd) => {
+			beginTruncate();
+			copyFdToFdSync(srcFd, dstFd, onWritten);
+			fsyncSync(dstFd);
+		});
+	});
+}
+
+export function writeOwnedLockBytesSync(handle: OwnedLockHandle, data: Buffer): void {
+	rewriteOwnedLockSync(handle, (dstFd, beginTruncate, onWritten) => {
+		beginTruncate();
+		writeAllSync(dstFd, data, data.length, 0, onWritten);
+		fsyncSync(dstFd);
+	});
 }
 
 function assertLockIntactSync(handle: OwnedLockHandle): void {

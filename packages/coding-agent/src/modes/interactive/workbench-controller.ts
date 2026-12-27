@@ -79,7 +79,6 @@ const HEADER_HITS: ReadonlySet<WorkbenchHit> = new Set([
 	"inspectorTitle",
 	"executionTitle",
 ]);
-
 type ResizeAxis = "rows" | "split" | "columns" | "graph";
 type SelectionPress = ViewportSelectionPoint & ViewportSelectionFrame & { phase: "pressed" | "selecting" };
 type PointerGesture =
@@ -93,21 +92,18 @@ type PointerGesture =
 			startColumn: number;
 			origin: WorkbenchGeometry;
 	  };
-
 const resizeHandles: Partial<Record<WorkbenchHit, ResizeAxis>> = {
 	divider: "rows",
 	split: "split",
 	columnSplit: "columns",
 	graphSplit: "graph",
 };
-
 /** One receipt keeps its place and disclosure state when progress replaces its component. */
 interface PreviewSlot {
 	preview: Component;
 	choice?: EntryView;
 	drawn?: EntryView;
 }
-
 type ExecutionRowTarget =
 	| { readonly slot: PreviewSlot; readonly id: string; readonly role: Exclude<RowRole, "body"> }
 	| undefined;
@@ -116,7 +112,6 @@ interface ExecutionLayout {
 	targets: ExecutionRowTarget[];
 	entries: WorkbenchPaneEntry[];
 }
-
 interface WorkbenchPorts {
 	keybindings: KeybindingsManager;
 	isInteractive: () => boolean;
@@ -161,7 +156,6 @@ interface WorkbenchPorts {
 	/** The goals handed to leaders, in plain words: the Team's Leaders group. */
 	leaders?: () => readonly LeaderRow[];
 }
-
 /** What the Team section lists of a persistent team. */
 export interface WorkbenchPersistentTeam {
 	readonly teamId: string;
@@ -228,7 +222,6 @@ export class WorkbenchController {
 	private observationReady?: Promise<void>;
 	private observationTurn = 0;
 	private submissionEpoch?: number;
-
 	constructor(view: WorkbenchComponent, ports: WorkbenchPorts, workspace = new WorkspaceObservation()) {
 		this.view = view;
 		this.ports = ports;
@@ -236,7 +229,6 @@ export class WorkbenchController {
 		if (ports.onOpenTranscript) view.setTranscriptKey(() => primaryKeyText("app.transcript.open", ports.keybindings));
 		if (ports.graph) view.setDecisionGraph(ports.graph, ports.clock, ports.requestPresentationRender);
 	}
-
 	/** Receipts of the current cycle: completed actions, observed file effects, negative outcomes. */
 	evidenceCounts(): WorkbenchEvidenceCounts {
 		const { current } = this.invocations.snapshot();
@@ -246,7 +238,6 @@ export class WorkbenchController {
 			failures: current.negative + current.postprocessing + current.conflicts,
 		};
 	}
-
 	reset(): void {
 		this.workspace.dispose();
 		this.observationReady = undefined;
@@ -272,13 +263,11 @@ export class WorkbenchController {
 		if (!this.disposed)
 			for (const record of this.ports.semanticEvaluations?.() ?? []) this.recordSystemOneEvaluation(record);
 	}
-
 	dispose(): void {
 		this.disposed = true;
 		this.view.disposeGraphMotion();
 		this.reset();
 	}
-
 	beginCycle(cwd?: string, epoch?: number): void {
 		this.view.dismissUserShell();
 		this.clearRunning();
@@ -294,17 +283,14 @@ export class WorkbenchController {
 		}
 		this.refreshExecution();
 	}
-
 	complete(): void {
 		if (this.runningPreviews.size) this.clearRunning();
 		else this.refreshExecution();
 	}
-
 	private previewLimit(): number {
 		const limit = finiteNumberOrUndefined(this.ports.previewLimit?.());
 		return limit !== undefined && limit >= 1 ? Math.floor(limit) : DEFAULT_WORKBENCH_SETTINGS.previews;
 	}
-
 	/** The first evidence of a cycle replaces the previous cycle's previews and counters. */
 	private beginEvidence(): void {
 		if (!this.staleEvidence) return;
@@ -315,22 +301,18 @@ export class WorkbenchController {
 		this.resetSystemOneEvidence();
 		this.fileEffects = 0;
 	}
-
 	/** The folder the session works in, for showing output paths relative to it. */
 	workingDirectory(): string | undefined {
 		return this.ports.workingDirectory?.();
 	}
-
 	/** The attribution a receipt created now carries; absent when the host gives none. */
 	attribution(): PreviewAttribution | undefined {
 		return this.ports.attribution?.();
 	}
-
 	/** Forgets System One evidence for the objective that just ended or completed. */
 	resetSystemOneEvidence(): void {
 		this.systemOneFailures.clear();
 	}
-
 	/** Replace `previous` with `next` where it stands, or append `next` when it is not shown, and enforce `previewLimit()`. */
 	private placePreview(previous: Component | undefined, next: Component): void {
 		const slot = previous && this.previews.find(({ preview }) => preview === previous);
@@ -338,12 +320,10 @@ export class WorkbenchController {
 		else this.previews.push({ preview: next });
 		this.trimPreviews();
 	}
-
 	private removePreview(target: Component): void {
 		const index = this.previews.findIndex(({ preview }) => preview === target);
 		if (index >= 0) this.previews.splice(index, 1);
 	}
-
 	private trimPreviews(): void {
 		for (const limit = this.previewLimit(); this.previews.length > limit; ) {
 			const dropped = this.previews.shift()?.preview;
@@ -351,7 +331,6 @@ export class WorkbenchController {
 				for (const [id, candidate] of tracked) if (candidate === dropped) tracked.delete(id);
 		}
 	}
-
 	trackRunning(toolCallId: string, preview: Component | undefined): void {
 		if (this.disposed || !preview) return;
 		this.view.dismissUserShell();
@@ -361,7 +340,6 @@ export class WorkbenchController {
 		this.placePreview(previous, preview);
 		this.refreshExecution();
 	}
-
 	clearRunning(id?: string): void {
 		const targets = id !== undefined ? [this.runningPreviews.get(id)] : [...this.runningPreviews.values()];
 		if (id !== undefined) this.runningPreviews.delete(id);
@@ -369,7 +347,6 @@ export class WorkbenchController {
 		for (const target of targets) if (target) this.removePreview(target);
 		if (targets.some(Boolean)) this.refreshExecution();
 	}
-
 	/**
 	 * A routine System One judgment is not Execution evidence: the Decision graph already shows the count, the
 	 * last verdict and the kinds. A FAILED evaluation needs attention, so it keeps its own row here.
@@ -383,14 +360,12 @@ export class WorkbenchController {
 		this.placePreview(previous, failure);
 		this.refreshExecution();
 	}
-
 	beforeTool(name: string, cwd: string, toolCallId?: string): void {
 		if (name !== "python" && name !== "bash" && name !== "execute") return;
 		const ready = this.workspace.begin(cwd);
 		this.observationReady ??= ready;
 		this.workspace.noteExecution(toolCallId, cwd);
 	}
-
 	async afterTool(name: string, details?: unknown, toolCallId?: string, cwd?: string): Promise<void> {
 		if (name !== "python" && name !== "bash" && name !== "execute") return;
 		if ((cwd === undefined && !this.observationReady) || toolReceiptOutcome(details) === "running") return;
@@ -445,7 +420,6 @@ export class WorkbenchController {
 		this.placePreview(undefined, createExecutionPreview(entry));
 		this.refreshExecution();
 	}
-
 	record(preview: Component | undefined, observation: ToolInvocationObservation): void {
 		this.view.dismissUserShell();
 		this.beginEvidence();
@@ -456,7 +430,6 @@ export class WorkbenchController {
 		else if (existing) this.removePreview(existing);
 		this.refreshExecution();
 	}
-
 	recordBackground(message: AgentMessage): void {
 		if (message.role !== "custom") return;
 		const observations = backgroundToolInvocationObservations(message);
@@ -470,12 +443,10 @@ export class WorkbenchController {
 		}
 		if (observations.length) this.refreshExecution();
 	}
-
 	private clearExecutionLayouts(): void {
 		this.executionRev++;
 		this.executionLayouts.clear();
 	}
-
 	refreshExecution(): void {
 		if (this.disposed) return;
 		this.clearExecutionLayouts();
@@ -531,7 +502,6 @@ export class WorkbenchController {
 		});
 		this.ports.requestRender();
 	}
-
 	/**
 	 * The pane manages its entries so a long run stays readable: the newest entry and any failed one are open,
 	 * older ones fold to their call bar (with their output's summary), and an operator's click overrides the policy
@@ -591,14 +561,12 @@ export class WorkbenchController {
 		}
 		return rows;
 	}
-
 	/** A new receipt must not fold an open entry out from under a reader. */
 	private autoView(preview: ExecutionPreview, newest: boolean, drawn?: EntryView): EntryView {
 		return preview.failed || newest || !preview.collapsible || (this.readingExecution && drawn === "expanded")
 			? "expanded"
 			: "collapsed";
 	}
-
 	/** A click on an Execution row: a bar folds or unfolds its entry, the show-all row opens the whole output. */
 	toggleExecutionRow(row: number): boolean {
 		const target = this.executionLayout?.targets[row];
@@ -610,14 +578,12 @@ export class WorkbenchController {
 		this.ports.requestPresentationRender();
 		return true;
 	}
-
 	refresh(snapshot: AgentsOverlaySnapshot): void {
 		this.snapshot = snapshot;
 		this.publishSections(snapshot);
 		this.workTitle = workTitle(snapshot.items);
 		this.view.setHeadline({ title: this.workTitle });
 	}
-
 	/** The inspector's sections from one snapshot and the live sources; every writer goes through here. */
 	private publishSections(snapshot: AgentsOverlaySnapshot): void {
 		this.view.setInspector(
@@ -632,21 +598,17 @@ export class WorkbenchController {
 			}),
 		);
 	}
-
 	invalidate(): void {
 		if (this.snapshot) this.refresh(this.snapshot);
 	}
-
 	cancelPointerGesture(): void {
 		if (this.gesture?.phase === "selecting") this.clearSelections();
 		this.gesture = undefined;
 	}
-
 	private clearSelections(): void {
 		this.view.viewportSelection.clear();
 		this.view.conversation.clearSelection();
 	}
-
 	private paneClick(column: number, row: number, graph: boolean): (() => void) | undefined {
 		if (!graph) {
 			const index = this.view.executionRowAt(column, row);
@@ -676,7 +638,6 @@ export class WorkbenchController {
 				this.changeGeometry(() => this.view.toggleGraphStage(stage));
 		};
 	}
-
 	private headerOrTitleClick(hit: WorkbenchHit, column: number, row: number): (() => void) | undefined {
 		const action =
 			hit === "conversationHeader" ? this.view.headerAction(column) : this.view.paneTitleAction(column, row);
@@ -703,7 +664,6 @@ export class WorkbenchController {
 					: undefined);
 		return mutate ? () => this.changeGeometry(mutate) : undefined;
 	}
-
 	private pressLeft(hit: WorkbenchHit, column: number, row: number): void {
 		this.cancelPointerGesture();
 		if (hit === "conversation") {
@@ -757,7 +717,6 @@ export class WorkbenchController {
 			};
 		}
 	}
-
 	handleInput(data: string): { consume: true } | undefined {
 		if (this.disposed) return undefined;
 		const mouseSequence = isMouseSequence(data);
@@ -913,7 +872,6 @@ export class WorkbenchController {
 		this.ports.requestPresentationRender();
 		return { consume: true };
 	}
-
 	/** Every operator change to the work area is applied to the view and persisted in one step. */
 	private changeGeometry(mutate: (() => void) | (() => boolean)): void {
 		this.cancelPointerGesture();
@@ -922,7 +880,6 @@ export class WorkbenchController {
 		if (this.snapshot) this.publishSections(this.snapshot);
 		this.ports.geometry?.save(this.view.geometry());
 	}
-
 	/** Hand the mouse to the workbench or back to the terminal; the status line names the terminal as owner. */
 	toggleMouse(): void {
 		this.cancelPointerGesture();
@@ -937,11 +894,9 @@ export class WorkbenchController {
 		const pane = interfaceText().panes.executionPane;
 		this.ports.notice(enabled ? pane.mouseWorkbench : pane.mouseTerminal);
 	}
-
 	selectionText(): string | undefined {
 		return this.view.conversation.selectionText() ?? this.view.viewportSelection.selectionText();
 	}
-
 	async copy(all: boolean): Promise<void> {
 		const requestId = ++this.copyRequestId;
 		const pane = interfaceText().panes.executionPane;
@@ -963,11 +918,9 @@ export class WorkbenchController {
 
 /** The row headings that belong to the Team block rather than the plan's checklist. */
 const TEAM_SECTIONS: ReadonlySet<string> = new Set(["workers", "backgroundTools"]);
-
 function rowsComponent(model: OrchestrationPanelModel): Component {
 	return { render: (width) => renderOrchestrationPanelRows(theme, model, width), invalidate() {} };
 }
-
 /** Plan or goal label the activity lane would show; commentary and tools never name the work. */
 export function workTitle(items: readonly ActivityLaneItem[]): string | undefined {
 	const live = (kind: ActivityLaneItem["kind"]) =>
@@ -1025,7 +978,6 @@ function renderRootRow(facts: WorkbenchTeamFacts): string {
 	const glyph = running ? theme.fg("accent", "●") : theme.fg("muted", "○");
 	return `  ${glyph} ${theme.fg("muted", interfaceText().inspector.root)} ${theme.fg(running ? "accent" : "text", model)}${running ? `  ${theme.fg("muted", projection.current_action)}` : ""}`;
 }
-
 const LEADER_TONE = {
 	working: "accent",
 	waiting: "muted",
@@ -1033,7 +985,6 @@ const LEADER_TONE = {
 	done: "success",
 	attention: "warning",
 } as const;
-
 /** The Leaders group: who leads which goal and where it stands, in plain words; no ids. */
 export function renderLeaderRows(rows: readonly LeaderRow[]): string[] {
 	return rows.map((row) => {

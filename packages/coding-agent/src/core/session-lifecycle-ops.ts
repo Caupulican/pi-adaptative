@@ -1053,8 +1053,8 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 	registerMemoryProvider(provider: MemoryProvider): void {
 		this._registerMemoryProvider(provider);
 	}
-	protected override _registerMemoryProvider(provider: MemoryProvider, assertCurrent?: () => void): void {
-		this._runtimeAdmission.mutateResources(
+	protected override _registerMemoryProvider(provider: MemoryProvider, assertCurrent?: () => void): boolean {
+		return this._runtimeAdmission.mutateResources(
 			"memory provider registration",
 			() => this._memory.registerMemoryProvider(provider),
 			assertCurrent,
@@ -1067,8 +1067,8 @@ export abstract class SessionLifecycleOps extends SessionWiringRuntime {
 	protected override _registerContextMemoryProvider(
 		provider: ContextMemoryProvider,
 		assertCurrent?: () => void,
-	): void {
-		this._runtimeAdmission.mutateResources(
+	): boolean {
+		return this._runtimeAdmission.mutateResources(
 			"context memory provider registration",
 			() => this._memory.registerContextMemoryProvider(provider),
 			assertCurrent,

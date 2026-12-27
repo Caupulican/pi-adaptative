@@ -53,14 +53,13 @@ import {
 	initShellBranchAcc,
 	mergeShellBranchInto,
 	mergeShellWalkStates,
-	peelEnvPrefix,
 	poisonShellWalkState,
-	posixShellInlineScript,
 	type ShellWalkState,
 	shellWalkStatesEqual,
 	type WordExpansionHooks,
 	walkShellLoop,
 } from "./repo-tier-shell-decl.ts";
+import { peelEnvPrefix, posixShellInlineScript } from "./repo-tier-shell-env.ts";
 import {
 	applyDirectoryChange,
 	applySetOptions,
@@ -882,6 +881,7 @@ function classifyPosixCommand(cmd: string, st: ShellWalkState, ctx: WalkCtx, d: 
 			envCleared: ts.envCleared,
 			namerefs: ts.namerefs,
 			transformed: ts.transformed,
+			integerVars: ts.integerVars,
 			...(preRedirVars ? { readVars: preRedirVars } : {}),
 		});
 		const inProcVars = buildCommandEnvVars(prefix, ts.cwd, ts.vars, scratchDirs, envOpts(false));
@@ -1051,6 +1051,7 @@ function applySimpleLexedSegments(segs: readonly (readonly string[])[], st: Shel
 			envCleared: lexState.envCleared,
 			namerefs: lexState.namerefs,
 			transformed: lexState.transformed,
+			integerVars: lexState.integerVars,
 		});
 		const inProcVars = buildCommandEnvVars(prefix, lexState.cwd, lexState.vars, ctx.scratchDirs, envOpts(false));
 		const nextDir = applyDirectoryChange(

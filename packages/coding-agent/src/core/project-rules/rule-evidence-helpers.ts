@@ -577,7 +577,7 @@ const YAML_BLOCK_SCALAR_HEAD = "[|>](?:[+-]?([1-9])|([1-9])[+-]?|[+-])?(?:[ \\t]
 const YAML_SKIP_PREFIX_RE = new RegExp(`^[ \\t]*(?:${YAML_PROP}[ \\t]+)*`);
 const YAML_BLOCK_SCALAR_TAIL_RE = new RegExp(`^[ \\t]*(?:${YAML_PROP}[ \\t]+)*${YAML_BLOCK_SCALAR_HEAD}`);
 const YAML_PENDING_TAIL_RE = new RegExp(
-	`^(?:[ \\t]*${YAML_PROP}(?:[ \\t]+${YAML_PROP})*(?:[ \\t]+#.*|[ \\t]*)|[ \\t]+#.*|[ \\t]*)$`,
+	`^(?:([ \\t]*${YAML_PROP}(?:[ \\t]+${YAML_PROP})*)(?:[ \\t]+#.*|[ \\t]*)|[ \\t]+#.*|[ \\t]*)$`,
 );
 const UNTERMINATED_FENCE_RE = /^ {0,3}(?:```|~~~)/;
 const UNTERMINATED_SCOPE_KEY_RE = /(?:^|[{,\s])["']?(?:paths|globs)["']?[ \t]*:/im;
@@ -600,7 +600,14 @@ const asQKind = (q: boolean, k: YamlTailKind): YamlKind =>
 const isYamlEnd = (c: string | undefined) => !c || c === " " || c === "\t";
 const isYamlColon = (s: string, i: number) => s[i] === ":" && isYamlEnd(s[i + 1]);
 const skipYamlWs = (s: string, i: number) => i + /^[ \t]*/.exec(s.slice(i))![0].length;
-const skipYamlProps = (s: string, i: number) => i + YAML_SKIP_PREFIX_RE.exec(s.slice(i))![0].length;
+const addYamlAnchors = (props: string | undefined, anchors?: Set<string>) => {
+	if (anchors && props) for (const m of props.matchAll(/(?:^|[ \t])&([^\s,[\]{}]+)/g)) anchors.add(m[1]!);
+};
+const skipYamlProps = (s: string, i: number, anchors?: Set<string>) => {
+	const m = YAML_SKIP_PREFIX_RE.exec(s.slice(i))![0];
+	addYamlAnchors(m, anchors);
+	return i + m.length;
+};
 const yamlBlockIndent = (tail: string) => {
 	const m = YAML_BLOCK_SCALAR_TAIL_RE.exec(tail);
 	return m ? Number(m[1] ?? m[2]) || undefined : undefined;
@@ -628,48 +635,57 @@ function isYamlScopeName(raw: string): boolean {
 		return false;
 	}
 }
-function scanYamlFlow(line: string, i: number, d: number, ns: boolean, aq = false, ps = false): YamlFlow {
+function scanYamlFlow(s: string, i: number, d: number, ns: boolean, aq = false, ps = false, a?: Set<string>): YamlFlow {
 	let [hasScope, afterScope, depth, nodeStart, afterQ] = [false, ps, d, ns, aq];
-	while (i < line.length) {
-		i = nodeStart ? skipYamlProps(line, i) : skipYamlWs(line, i);
-		if (i >= line.length) break;
-		const c = line[i]!;
-		if (c === "#" && (!i || line[i - 1] === " " || line[i - 1] === "\t")) break;
+	while (i < s.length) {
+		i = nodeStart ? skipYamlProps(s, i, a) : skipYamlWs(s, i);
+		if (i >= s.length) break;
+		const c = s[i]!;
+		if (c === "#" && (!i || s[i - 1] === " " || s[i - 1] === "\t")) break;
 		if (c === "[" || c === "{") [depth, nodeStart, afterQ, afterScope, i] = [depth + 1, true, false, false, i + 1];
 		else if (c === "]" || c === "}") {
 			[depth, nodeStart, afterQ, afterScope, i] = [Math.max(0, depth - 1), false, false, false, i + 1];
 			if (!depth) return { depth: 0, nodeStart: false, close: i, hasScope };
-		} else if (c === "," || (c === "?" && isYamlEnd(line[i + 1])))
+		} else if (c === "," || (c === "?" && isYamlEnd(s[i + 1])))
 			[nodeStart, afterQ, afterScope, i] = [true, false, false, i + 1];
-		else if (c === ":" && (afterQ || isYamlEnd(line[i + 1]) || "[]{},".includes(line[i + 1]!))) {
+		else if (c === ":" && (afterQ || isYamlEnd(s[i + 1]) || "[]{},".includes(s[i + 1]!))) {
 			hasScope ||= afterScope;
 			[nodeStart, afterQ, afterScope, i] = [true, false, false, i + 1];
 		} else if (nodeStart && (c === '"' || c === "'")) {
-			const close = scanYamlQuoted(line, i + 1, c);
-			if (close === -1) return { depth, quote: c, nodeStart: false, hasScope, quoteBuf: line.slice(i) };
-			[i, nodeStart, afterQ, afterScope] = [close, false, true, isYamlScopeName(line.slice(i, close))];
+			const close = scanYamlQuoted(s, i + 1, c);
+			if (close === -1) return { depth, quote: c, nodeStart: false, hasScope, quoteBuf: s.slice(i) };
+			[i, nodeStart, afterQ, afterScope] = [close, false, true, isYamlScopeName(s.slice(i, close))];
 		} else {
-			if (nodeStart && depth > 0 && YAML_PENDING_TAIL_RE.test(line.slice(i))) break;
+			const pending = nodeStart && depth > 0 ? YAML_PENDING_TAIL_RE.exec(s.slice(i)) : null;
+			if (pending) {
+				addYamlAnchors(pending[1], a);
+				break;
+			}
 			let end = i + 1;
 			while (
-				end < line.length &&
-				!/[ \t,[\]{}]/.test(line[end]!) &&
-				!(line[end] === ":" && (isYamlEnd(line[end + 1]) || "[]{},".includes(line[end + 1]!)))
+				end < s.length &&
+				!/[ \t,[\]{}]/.test(s[end]!) &&
+				!(s[end] === ":" && (isYamlEnd(s[end + 1]) || "[]{},".includes(s[end + 1]!)))
 			)
 				end++;
-			const tok = line.slice(i, end);
+			const tok = s.slice(i, end);
 			const isAlias = nodeStart && YAML_ALIAS_RE.test(tok);
 			[nodeStart, afterQ, afterScope, i] = [false, isAlias, isAlias || (nodeStart && SCOPE_NAME_RE.test(tok)), end];
 		}
 	}
 	return { depth, nodeStart, hasScope, afterScope, afterQ };
 }
-function yamlTailKind(tail: string): YamlTailKind {
+function yamlTailKind(tail: string, anchors?: Set<string>): YamlTailKind {
+	const i = skipYamlProps(tail, 0, anchors);
 	if (YAML_BLOCK_SCALAR_TAIL_RE.test(tail)) return "block";
-	if (YAML_PENDING_TAIL_RE.test(tail)) return "pending";
-	const [i, ch] = [skipYamlProps(tail, 0), tail[skipYamlProps(tail, 0)]];
+	const pending = YAML_PENDING_TAIL_RE.exec(tail);
+	if (pending) {
+		addYamlAnchors(pending[1], anchors);
+		return "pending";
+	}
+	const ch = tail[i];
 	if (ch === "[" || ch === "{") {
-		const flow = scanYamlFlow(tail, i, 0, true);
+		const flow = scanYamlFlow(tail, i, 0, true, false, false, anchors);
 		return flow.depth > 0 || flow.hasScope ? flow : "value";
 	}
 	return ch === '"' || ch === "'" ? (scanYamlQuoted(tail, i + 1, ch) === -1 ? ch : "value") : "value";
@@ -681,7 +697,7 @@ function closesYamlQuotedKey(lines: readonly string[], from: number, limit: numb
 	}
 	return false;
 }
-function yamlHeaderValueKind(lines: readonly string[], idx: number, limit: number, sawAnchor = false) {
+function yamlHeaderValueKind(lines: readonly string[], idx: number, limit: number, anchors?: Set<string>) {
 	const line = lines[idx]!;
 	let i = skipYamlWs(line, 0);
 	if (i >= line.length || line[i] === "#") return undefined;
@@ -691,11 +707,11 @@ function yamlHeaderValueKind(lines: readonly string[], idx: number, limit: numbe
 		[indent, tailStart, i] = [i, i + 1, skipYamlWs(line, i + 1)];
 	}
 	const isSeq = tailStart !== -1;
-	const seqTail = isSeq ? line.slice(tailStart) : "";
-	if (isSeq && (YAML_BLOCK_SCALAR_TAIL_RE.test(seqTail) || YAML_PENDING_TAIL_RE.test(seqTail)))
-		return { kind: asQKind(qIndent !== -1, yamlTailKind(seqTail)), indent, blockIndent: yamlBlockIndent(seqTail) };
+	const st = isSeq ? line.slice(tailStart) : "";
+	if (isSeq && (YAML_BLOCK_SCALAR_TAIL_RE.test(st) || YAML_PENDING_TAIL_RE.test(st)))
+		return { kind: asQKind(qIndent !== -1, yamlTailKind(st, anchors)), indent, blockIndent: yamlBlockIndent(st) };
 	const nodeStart = i;
-	i = skipYamlProps(line, i);
+	i = skipYamlProps(line, i, anchors);
 	if (i >= line.length || line[i] === "#") return undefined;
 	const ch = line[i];
 	if (qIndent !== -1) {
@@ -707,11 +723,11 @@ function yamlHeaderValueKind(lines: readonly string[], idx: number, limit: numbe
 		k || hasScope ? { kind: k, indent: nodeStart, blockIndent, hasScope, quoteBuf } : undefined;
 	const atTail = (from: number, hasScope?: boolean) => {
 		const tail = line.slice(from);
-		return at(yamlTailKind(tail), yamlBlockIndent(tail), hasScope);
+		return at(yamlTailKind(tail, anchors), yamlBlockIndent(tail), hasScope);
 	};
 	if (isYamlColon(line, i)) return atTail(i + 1);
 	if (ch === "[" || ch === "{") {
-		const flow = scanYamlFlow(line, i, 0, true);
+		const flow = scanYamlFlow(line, i, 0, true, false, false, anchors);
 		if (flow.depth > 0) return at(flow);
 		const after = flow.close !== undefined ? skipYamlWs(line, flow.close) : -1;
 		if (after !== -1 && isYamlColon(line, after)) return atTail(after + 1, flow.hasScope);
@@ -732,8 +748,10 @@ function yamlHeaderValueKind(lines: readonly string[], idx: number, limit: numbe
 	}
 	const keyStart = i;
 	for (; i < line.length; i++) {
-		if (isYamlColon(line, i))
-			return atTail(i + 1, sawAnchor && YAML_ALIAS_RE.test(line.slice(keyStart, i).trimEnd()));
+		if (isYamlColon(line, i)) {
+			const key = line.slice(keyStart, i).trimEnd();
+			return atTail(i + 1, Boolean(anchors && YAML_ALIAS_RE.test(key) && anchors.has(key.slice(1))));
+		}
 		if (line[i] === "#" && (line[i - 1] === " " || line[i - 1] === "\t")) break;
 	}
 	return undefined;
@@ -742,9 +760,11 @@ function unterminatedHeaderSlice(body: string): { slice: string; hasScope: boole
 	const charTruncated = body.length > 8192;
 	const lines = body.slice(0, 8192).split("\n");
 	const limit = Math.min(lines.length, 256);
-	let [sawBlank, bounded, hasScope, sawAnchor, flowDepth] = [false, false, false, false, 0];
-	let [flowNodeStart, flowAfterScope, flowAfterQ] = [false, false, false];
-	let [pendingQ, qBlock] = [false, 0 as 0 | 1 | 2];
+	let [sawBlank, bounded, hasScope, flowDepth] = [false, false, false, 0];
+	const anchors = new Set<string>();
+	const scanFlow = (s: string, i: number, d: number, ns: boolean, aq = false, ps = false) =>
+		scanYamlFlow(s, i, d, ns, aq, ps, anchors);
+	let [flowNodeStart, flowAfterScope, flowAfterQ, pendingQ, qBlock] = [false, false, false, false, 0 as 0 | 1 | 2];
 	let blockScalarIndent: number | undefined, blockContentIndent: number | undefined, pendingIndent: number | undefined;
 	let q: { ch: '"' | "'"; indent?: number; mode?: "k" | "q"; buf: string } | undefined;
 	let flowKeyIndent: number | undefined, scopeKeyIndent: number | undefined;
@@ -763,7 +783,7 @@ function unterminatedHeaderSlice(body: string): { slice: string; hasScope: boole
 		}
 	};
 	const applyTail = (tail: string, line: string, keyIndent: number | undefined) =>
-		applyKind(yamlTailKind(tail), line, keyIndent, yamlBlockIndent(tail));
+		applyKind(yamlTailKind(tail, anchors), line, keyIndent, yamlBlockIndent(tail));
 	const applyKind = (kind: YamlKind | undefined, line: string, ki?: number, bi?: number, buf = "") => {
 		if (kind === "block" || kind === "qblock") {
 			[blockScalarIndent, qBlock] = [ki, kind === "qblock" ? 1 : 0];
@@ -777,25 +797,18 @@ function unterminatedHeaderSlice(body: string): { slice: string; hasScope: boole
 	};
 	const kept: string[] = [];
 	for (let i = 0; i < limit; i++) {
-		const [line, clipped, isBlank, leadingSpaces] = [
-			lines[i]!,
-			charTruncated && i === lines.length - 1,
-			!lines[i]!.trim(),
-			/^ */.exec(lines[i]!)![0].length,
-		];
+		const [line, isBlank, leadingSpaces] = [lines[i]!, !lines[i]!.trim(), /^ */.exec(lines[i]!)![0].length];
+		const clipped = charTruncated && i === lines.length - 1;
 		if (q) {
 			const close = scanYamlQuoted(line, 0, q.ch);
 			if (close !== -1) {
 				const [prev, decoded] = [q, q.buf ? `${q.buf}\n${line.slice(0, close)}` : ""];
 				const after = prev.indent === undefined ? -1 : skipYamlWs(line, close);
 				q = undefined;
-				if (flowDepth > 0)
-					applyFlow(
-						scanYamlFlow(line, close, flowDepth, false, true, !!decoded && isYamlScopeName(decoded)),
-						line,
-						flowKeyIndent,
-					);
-				else if (prev.mode === "q") {
+				if (flowDepth > 0) {
+					const f = scanFlow(line, close, flowDepth, false, true, !!decoded && isYamlScopeName(decoded));
+					applyFlow(f, line, flowKeyIndent);
+				} else if (prev.mode === "q") {
 					if (/^(?:[ \t]+#.*|[ \t]*)$/.test(line.slice(close)) && decoded && isYamlScopeName(decoded))
 						scopeKeyIndent = prev.indent;
 				} else if (prev.indent !== undefined && isYamlColon(line, after)) {
@@ -804,7 +817,7 @@ function unterminatedHeaderSlice(body: string): { slice: string; hasScope: boole
 				}
 			} else if (flowDepth > 0 || q.mode) q.buf = `${q.buf}\n${line}`;
 		} else if (flowDepth > 0)
-			applyFlow(scanYamlFlow(line, 0, flowDepth, flowNodeStart, flowAfterQ, flowAfterScope), line, flowKeyIndent);
+			applyFlow(scanFlow(line, 0, flowDepth, flowNodeStart, flowAfterQ, flowAfterScope), line, flowKeyIndent);
 		else if (
 			(blockScalarIndent !== undefined &&
 				(isBlank || leadingSpaces >= (blockContentIndent ?? blockScalarIndent + 1))) ||
@@ -819,21 +832,14 @@ function unterminatedHeaderSlice(body: string): { slice: string; hasScope: boole
 			[blockScalarIndent, blockContentIndent, qBlock] = [undefined, undefined, 0];
 			if (pendingIndent !== undefined) {
 				const [pvIndent, pvQ, ok] = [pendingIndent, pendingQ, !clipped && leadingSpaces > pendingIndent];
-				const pk = ok ? yamlTailKind(line) : "value";
+				const pk = ok ? yamlTailKind(line, anchors) : "value";
 				if (pk !== "pending") [pendingIndent, pendingQ] = [undefined, false];
 				const propStart = skipYamlProps(line, 0);
 				if (ok && (pk !== "value" || (pvQ && isYamlScopeName(line.slice(propStart))))) {
+					const buf = pk === '"' || pk === "'" ? line.slice(propStart) : "";
 					if (pk === "value") scopeKeyIndent = pvIndent;
-					else
-						applyKind(
-							asQKind(pvQ, pk),
-							line,
-							pvIndent,
-							yamlBlockIndent(line),
-							pk === '"' || pk === "'" ? line.slice(propStart) : "",
-						);
+					else applyKind(asQKind(pvQ, pk), line, pvIndent, yamlBlockIndent(line), buf);
 					sawBlank = false;
-					sawAnchor ||= /(?:^|[\s,[{])&[^\s,[\]{}]+/.test(line);
 					kept.push(line);
 					continue;
 				}
@@ -842,7 +848,7 @@ function unterminatedHeaderSlice(body: string): { slice: string; hasScope: boole
 				hasScope ||= leadingSpaces === scopeKeyIndent && isYamlColon(line, leadingSpaces);
 				scopeKeyIndent = undefined;
 			}
-			const kind = !clipped && !isBlank ? yamlHeaderValueKind(lines, i, limit, sawAnchor) : undefined;
+			const kind = !clipped && !isBlank ? yamlHeaderValueKind(lines, i, limit, anchors) : undefined;
 			if (
 				!clipped &&
 				(UNTERMINATED_FENCE_RE.test(line) ||
@@ -855,7 +861,6 @@ function unterminatedHeaderSlice(body: string): { slice: string; hasScope: boole
 			applyKind(kind?.kind, line, kind?.indent ?? leadingSpaces, kind?.blockIndent, kind?.quoteBuf);
 		}
 		sawBlank = isBlank;
-		sawAnchor ||= /(?:^|[\s,[{])&[^\s,[\]{}]+/.test(line);
 		kept.push(line);
 	}
 	return { slice: kept.join("\n"), hasScope, exhausted: !bounded && (lines.length > 256 || charTruncated) };

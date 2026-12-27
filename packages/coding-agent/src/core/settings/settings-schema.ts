@@ -763,12 +763,16 @@ export interface SettingsReloadSnapshot {
 	projectSettings: Settings;
 	directoryProfileSettings: Settings;
 	runtimeOverrides?: Settings;
+	runtimeOverridesVersion?: number;
 	runtimeResourceProfiles: string[] | undefined;
+	runtimeResourceProfilesVersion?: number;
 	inlineResourceProfileDefinitions: Record<string, ProfileDefinitionInput>;
+	inlineResourceProfileDefinitionsVersion?: number;
 	discoveredResourceProfileDefinitions: Record<string, ResourceProfileSettings>;
 	effectiveSettings: Settings;
 	orchestratorSelection?: OrchestratorSelection;
 	projectTrusted: boolean;
+	projectTrustedVersion?: number;
 	modifiedFields: Set<keyof Settings>;
 	modifiedNestedFields: Map<keyof Settings, Set<string>>;
 	modifiedProjectFields: Set<keyof Settings>;
@@ -777,6 +781,9 @@ export interface SettingsReloadSnapshot {
 	directoryProfileSettingsLoadError: Error | null;
 	directoryProfileInfo: DirectoryResourceProfileInfo | null;
 	errors: SettingsError[];
+}
+export interface SettingsReloadRestoreOptions {
+	readonly preserveRuntimeProfiles?: boolean;
 }
 export interface GlobalResourceProfileConfiguration {
 	resourceProfiles?: Settings["resourceProfiles"];

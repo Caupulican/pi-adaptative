@@ -77,7 +77,6 @@ export const CI_SOURCE_MAX_THREAD_EVENTS = 512;
 export const CI_SOURCE_MAX_THREAD_BYTES = 1024 * 1024;
 const MAX_THREAD_REPOSITORIES = 8;
 const MAX_REVIEW_CURSORS = 64;
-
 /** A journal written by a newer release is never rewritten or quarantined by an older reader. */
 export class CiSourceVersionError extends Error {}
 
@@ -108,7 +107,6 @@ interface ConsumerStart {
 	registration: HostEventSourceRegistration;
 	catchUp: HostEventCatchUp;
 }
-
 interface Consumer {
 	id: string;
 	startingSequence: number;
@@ -134,7 +132,6 @@ interface Consumer {
 	/** The consumer's GitHub listeners, kept while it is parked: collection serves the union of every consumer's. */
 	interests: GithubThreadInterest[];
 }
-
 /** One repository's GitHub collection positions; an endpoint no interest needs has none. */
 export interface GithubThreadCursor {
 	key: string;
@@ -150,7 +147,6 @@ interface DepartedConsumer {
 	cause: "consumer_expired" | "consumer_evicted";
 	at: number;
 }
-
 interface RetainedRun {
 	key: string;
 	headSha: string;
@@ -158,7 +154,6 @@ interface RetainedRun {
 	throughAttempt: number;
 	latest: CiHostEventEnvelope;
 }
-
 interface SourceState {
 	version: typeof CI_SOURCE_VERSION;
 	sourceId: string;
@@ -189,11 +184,9 @@ export interface CiSourceSnapshot {
 function workflowKey(subject: Pick<CiSubject, "host" | "repositoryId" | "workflowId">): string {
 	return `${subject.host}/${subject.repositoryId}/${subject.workflowId}`;
 }
-
 function runKey(identity: CiAttemptIdentity): string {
 	return `${workflowKey(identity)}/${identity.runId}`;
 }
-
 function parseConsumer(value: unknown): Consumer {
 	const entry = hostEventRecord(
 		value,
@@ -247,7 +240,6 @@ function parseConsumer(value: unknown): Consumer {
 		throw new Error("CI consumer must be either active or parked.");
 	return consumer;
 }
-
 function parseConsumerActivation(value: unknown): NonNullable<Consumer["activation"]> {
 	const entry = hostEventRecord(value, ["id", "owner", "role"], "CI consumer activation");
 	const owner = hostEventRecord(entry.owner, ["pid", "startTime", "hostname", "machineId"], "CI consumer owner");
@@ -258,12 +250,10 @@ function parseConsumerActivation(value: unknown): NonNullable<Consumer["activati
 		...(entry.role === undefined ? {} : { role: parseConsumerRole(entry.role) }),
 	};
 }
-
 function parseConsumerRole(value: unknown): CiConsumerRole {
 	if (value !== "away-host") throw new Error("CI consumer role is unknown.");
 	return value;
 }
-
 function parseConsumerGap(value: unknown): NonNullable<Consumer["pendingGap"]> {
 	const entry = hostEventRecord(value, ["afterSequence", "throughSequence", "cause"], "CI consumer pending gap");
 	const afterSequence = hostEventInteger(entry.afterSequence, "gap after sequence", 0);
@@ -272,7 +262,6 @@ function parseConsumerGap(value: unknown): NonNullable<Consumer["pendingGap"]> {
 	if (!isHostEventReplayGapReason(entry.cause)) throw new Error("CI consumer replay gap cause is unknown.");
 	return { afterSequence, throughSequence, cause: entry.cause };
 }
-
 function parseConsumerConnection(value: unknown): NonNullable<Consumer["connection"]> {
 	const entry = hostEventRecord(value, ["state", "reason", "since", "text", "role"], "CI consumer connection");
 	if (entry.state !== "waiting" && entry.state !== "suspended")
@@ -287,14 +276,12 @@ function parseConsumerConnection(value: unknown): NonNullable<Consumer["connecti
 		...(entry.role === undefined ? {} : { role: parseConsumerRole(entry.role) }),
 	};
 }
-
 function parseDeparted(value: unknown): DepartedConsumer {
 	const entry = hostEventRecord(value, ["id", "cause", "at"], "departed CI consumer");
 	if (entry.cause !== "consumer_expired" && entry.cause !== "consumer_evicted")
 		throw new Error("Departed CI consumer cause is unknown.");
 	return { id: hostEventString(entry.id, "consumer id"), cause: entry.cause, at: hostEventInteger(entry.at, "at", 0) };
 }
-
 function parseConsumerStart(value: unknown): ConsumerStart {
 	const entry = hostEventRecord(value, ["registration", "catchUp"], "CI consumer pending start");
 	const registration = parseHostEventSourceRegistration(entry.registration);
@@ -307,7 +294,6 @@ function parseConsumerStart(value: unknown): ConsumerStart {
 		throw new Error("CI pending start has inconsistent source identity.");
 	return { registration, catchUp };
 }
-
 function parseCommentCursor(value: unknown): GithubCommentCursor {
 	const entry = hostEventRecord(value, ["at", "ids"], "GitHub comment cursor");
 	return {
@@ -315,12 +301,10 @@ function parseCommentCursor(value: unknown): GithubCommentCursor {
 		ids: hostEventArray(entry.ids, 1_000, (id) => hostEventInteger(id, "comment id"), "cursor ids"),
 	};
 }
-
 function parseIdCursor(value: unknown): GithubIdCursor {
 	const entry = hostEventRecord(value, ["afterId", "since"], "GitHub id cursor");
 	return { afterId: hostEventInteger(entry.afterId, "afterId", 0), since: hostEventDate(entry.since, "cursor since") };
 }
-
 function parseThreadCursor(value: unknown): GithubThreadCursor {
 	const entry = hostEventRecord(
 		value,
@@ -346,7 +330,6 @@ function parseThreadCursor(value: unknown): GithubThreadCursor {
 		),
 	};
 }
-
 function parseRetiredRange(value: unknown): CiRetiredRunRange {
 	const range = hostEventRecord(value, ["from", "through"], "retired run range");
 	const from = hostEventInteger(range.from, "from");
@@ -354,7 +337,6 @@ function parseRetiredRange(value: unknown): CiRetiredRunRange {
 	if (through < from) throw new Error("CI retired run range is reversed.");
 	return { from, through };
 }
-
 function parseState(value: unknown): SourceState {
 	const entry = hostEventRecord(
 		value,
@@ -460,7 +442,6 @@ function parseState(value: unknown): SourceState {
 		throw new Error("CI source registry is inconsistent.");
 	return state;
 }
-
 function activeConsumer(state: SourceState, consumerId: string, activationId: string): Consumer {
 	const consumer = state.consumers.find((entry) => entry.id === consumerId);
 	if (consumer?.activation && consumer.activation.id !== activationId)
@@ -469,18 +450,15 @@ function activeConsumer(state: SourceState, consumerId: string, activationId: st
 		throw new Error("CI source consumer activation is absent or was replaced.");
 	return consumer;
 }
-
 /** Parking keeps acknowledged custody and the sealed observations that pin current runs. */
 function parkConsumer(consumer: Consumer, now: number): void {
 	delete consumer.activation;
 	consumer.parkedAt = now;
 }
-
 function reclaimDeadConsumers(state: SourceState, now: number): void {
 	for (const consumer of state.consumers)
 		if (consumer.activation && judgeOwner(consumer.activation.owner) === "dead") parkConsumer(consumer, now);
 }
-
 /** Removes a parked consumer and remembers why, so its next claim names the cause of its replay gap. */
 function removeConsumer(state: SourceState, consumer: Consumer, cause: DepartedConsumer["cause"], now: number): void {
 	state.consumers = state.consumers.filter((entry) => entry !== consumer);
@@ -488,7 +466,6 @@ function removeConsumer(state: SourceState, consumer: Consumer, cause: DepartedC
 		.sort((a, b) => a.at - b.at)
 		.slice(-MAX_DEPARTED);
 }
-
 /**
  * The parked consumer whose custody pins the most history. Removing it is an explicit disposition:
  * its next claim records a replay gap from the session's durable checkpoint.
@@ -498,7 +475,6 @@ function oldestParkedConsumer(state: SourceState): Consumer | undefined {
 		.filter((consumer) => consumer.parkedAt !== undefined)
 		.sort((a, b) => a.acknowledged - b.acknowledged || a.parkedAt! - b.parkedAt!)[0];
 }
-
 function addRetiredRun(state: SourceState, key: string, runNumber: number): void {
 	let frontier = state.retiredRuns.find((entry) => entry.key === key);
 	if (!frontier) {
@@ -510,19 +486,16 @@ function addRetiredRun(state: SourceState, key: string, runNumber: number): void
 	// becomes unobservable; recent never-seen or pending run numbers stay admissible.
 	frontier.ranges = mergeSequenceRanges(frontier.ranges, { from: runNumber, through: runNumber }, MAX_RETIRED_RANGES);
 }
-
 /** One locked, bounded source journal owns occurrence identity and every consumer's custody. */
 export class CiSourceStore {
 	readonly path: string;
 	private readonly onDiagnostic: (message: string) => void;
 	private readonly now: () => number;
-
 	constructor(directory: string, options: { onDiagnostic?: (message: string) => void; now?: () => number } = {}) {
 		this.path = join(directory, "source", `journal-v${CI_SOURCE_VERSION}.json`);
 		this.onDiagnostic = options.onDiagnostic ?? (() => {});
 		this.now = options.now ?? Date.now;
 	}
-
 	private fresh(): SourceState {
 		return {
 			version: CI_SOURCE_VERSION,
@@ -538,7 +511,6 @@ export class CiSourceStore {
 			threads: [],
 		};
 	}
-
 	/**
 	 * Only called under the source lock: an unreadable journal of this version is moved aside (one bounded
 	 * copy) and a new epoch starts; consumers then register the new source explicitly.
@@ -567,7 +539,6 @@ export class CiSourceStore {
 			return { state: this.quarantine(error) };
 		}
 	}
-
 	private quarantine(error: unknown): SourceState {
 		renameSync(this.path, `${this.path}.unreadable`);
 		this.onDiagnostic(
@@ -575,7 +546,6 @@ export class CiSourceStore {
 		);
 		return this.fresh();
 	}
-
 	private change<T>(operation: (state: SourceState) => T): T {
 		return withFileLockSync(this.path, () => {
 			const { state, text } = this.read();
@@ -589,11 +559,9 @@ export class CiSourceStore {
 			return result;
 		});
 	}
-
 	identity(): { sourceId: string; sourceEpoch: string } {
 		return this.change((state) => ({ sourceId: state.sourceId, sourceEpoch: state.sourceEpoch }));
 	}
-
 	/**
 	 * Claims the consumer for one activation. A session's claim (no `role`) takes custody back from a live away
 	 * activation; any other live activation holds it ({@link CiConsumerHeldError}). When a session claims, it receives the
@@ -674,7 +642,6 @@ export class CiSourceStore {
 			return awayConnection ? { awayConnection } : {};
 		});
 	}
-
 	/** Stop suspends custody; only expiry or capacity disposition removes a parked consumer. */
 	release(consumerId: string, activationId: string): void {
 		this.change((state) => {
@@ -683,7 +650,6 @@ export class CiSourceStore {
 			parkConsumer(consumer, this.now());
 		});
 	}
-
 	begin(
 		consumerId: string,
 		activationId: string,
@@ -725,7 +691,6 @@ export class CiSourceStore {
 			return start;
 		});
 	}
-
 	confirmBegin(consumerId: string, activationId: string, start: ConsumerStart): void {
 		this.change((state) => {
 			const consumer = activeConsumer(state, consumerId, activationId);
@@ -734,7 +699,6 @@ export class CiSourceStore {
 			delete consumer.pendingStart;
 		});
 	}
-
 	/** Durable record of a connection transition; a replaced activation records nothing. */
 	recordConnection(
 		consumerId: string,
@@ -761,7 +725,6 @@ export class CiSourceStore {
 			};
 		});
 	}
-
 	confirmGap(consumerId: string, activationId: string, gap: NonNullable<Consumer["pendingGap"]>): void {
 		this.change((state) => {
 			const consumer = activeConsumer(state, consumerId, activationId);
@@ -770,7 +733,6 @@ export class CiSourceStore {
 			delete consumer.pendingGap;
 		});
 	}
-
 	/**
 	 * The consumer's current GitHub listeners. A listener already recorded keeps its start; a new one starts no earlier
 	 * than now, so the occurrences collection skipped before the source knew it stay history.
@@ -789,7 +751,6 @@ export class CiSourceStore {
 			});
 		});
 	}
-
 	/**
 	 * Retains one collection's thread occurrences and moves its repository's cursor in the same journal write, so a
 	 * crash neither repeats nor drops an occurrence. An occurrence already retained is not appended again. Compare-and-set:
@@ -825,7 +786,6 @@ export class CiSourceStore {
 			return true;
 		});
 	}
-
 	retain(events: readonly CiAttemptTerminalEvent[]): void {
 		if (!events.length) return;
 		this.change((state) => {
@@ -881,7 +841,6 @@ export class CiSourceStore {
 			}
 		});
 	}
-
 	/**
 	 * Admission at capacity first drops an unpinned run cursor, then expires the parked consumer
 	 * pinning the most history. Live consumers' custody is never evicted: that is backpressure. A thread occurrence
@@ -905,7 +864,6 @@ export class CiSourceStore {
 			removeConsumer(state, evicted, "consumer_evicted", this.now());
 		}
 	}
-
 	/** Drops the oldest run cursor no retained event or consumer observation still needs. */
 	private dropUnpinnedRun(state: SourceState): boolean {
 		const observed = new Set(
@@ -926,12 +884,10 @@ export class CiSourceStore {
 		state.runs = state.runs.filter((run) => run !== candidate);
 		return true;
 	}
-
 	/** Read under the source lock, so an unreadable journal is quarantined rather than rethrown. */
 	snapshot(): CiSourceSnapshot {
 		return this.change((state) => structuredClone(state));
 	}
-
 	acknowledge(consumerId: string, activationId: string, receipt: HostEventReceipt, generation: number): void {
 		this.change((state) => {
 			const consumer = activeConsumer(state, consumerId, activationId);
@@ -952,7 +908,6 @@ export class CiSourceStore {
 			consumer.acknowledged = Math.max(consumer.acknowledged, receipt.sourceSequence);
 		});
 	}
-
 	retireAcknowledged(): number {
 		return this.change((state) => {
 			const now = this.now();
@@ -961,13 +916,11 @@ export class CiSourceStore {
 			return this.compact(state);
 		});
 	}
-
 	private expire(state: SourceState, now: number): void {
 		for (const consumer of state.consumers)
 			if (consumer.parkedAt !== undefined && now - consumer.parkedAt >= CI_PARKED_CONSUMER_TTL_MS)
 				removeConsumer(state, consumer, "consumer_expired", now);
 	}
-
 	/** Events retire once every registered consumer, live or parked, has acknowledged them. */
 	private compact(state: SourceState): number {
 		state.retiredThrough = state.consumers.length
@@ -976,7 +929,6 @@ export class CiSourceStore {
 		state.events = state.events.filter((event) => event.sourceSequence > state.retiredThrough);
 		return state.retiredThrough;
 	}
-
 	recordSeal(
 		consumerId: string,
 		activationId: string,

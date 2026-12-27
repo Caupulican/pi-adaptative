@@ -12,13 +12,13 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { sanitizeDeliveryErrorText } from "../../kernel/delivery-intent.ts";
 import { resolveAnchoredRealpathSync } from "../../kernel/path-scope.ts";
 import { readBoundedFileSync } from "../../kernel/storage/bounded-file.ts";
+import { spawnProcessSync } from "../../utils/child-process.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
 import { execCommand, withoutInheritedGitLocation } from "../util/exec.ts";
-import { createProcessScratchDirectory, removeProcessScratchDirectory } from "../util/process-scratch.ts";
 import {
 	acquireOwnedLockSync,
 	appendWorktreeHeadReflogSync,
@@ -39,7 +39,7 @@ import {
 } from "./delivery-lock-reflog.ts";
 
 const LOCAL_GIT_TIMEOUT_MS = 30_000;
-const RECONCILE_TIMEOUT_MS = 5_000;
+export const RECONCILE_TIMEOUT_MS = 5_000;
 const POST_COMMIT_TIMEOUT_MS = 10_000;
 const GIT_OUTPUT_MAX_BYTES = 1_048_576;
 const REPO_CONFIG_MAX_BYTES = 262_144;
@@ -86,6 +86,37 @@ export class TagPublicationIndeterminateError extends Error {
 		this.objectSha = objectSha;
 		this.cause = cause;
 		this.reconciliationCause = reconciliationCause;
+	}
+}
+
+export interface TagPushProofDetail {
+	readonly remote: string;
+	readonly endpoint?: string;
+	readonly tag: string;
+	readonly expectedSha: string;
+	readonly expectedObjectSha: string;
+	readonly observedSha: string;
+	readonly observedObjectSha?: string;
+}
+
+export class TagPushProofError extends Error {
+	readonly remote: string;
+	readonly endpoint?: string;
+	readonly tag: string;
+	readonly expectedSha: string;
+	readonly expectedObjectSha: string;
+	readonly observedSha: string;
+	readonly observedObjectSha?: string;
+	constructor(message: string, detail: TagPushProofDetail, cause?: unknown) {
+		super(message, cause !== undefined ? { cause } : undefined);
+		this.name = "TagPushProofError";
+		this.remote = detail.remote;
+		this.endpoint = detail.endpoint;
+		this.tag = detail.tag;
+		this.expectedSha = detail.expectedSha;
+		this.expectedObjectSha = detail.expectedObjectSha;
+		this.observedSha = detail.observedSha;
+		this.observedObjectSha = detail.observedObjectSha;
 	}
 }
 
@@ -470,14 +501,11 @@ export async function captureTagSigningPolicy(
 	};
 }
 
-export async function assertTagSigningPolicyUnchanged(
-	repoRoot: string,
+function assertTagPolicyMatch(
+	live: TagSigningPolicy,
 	expected: TagSigningPolicy,
-	git: TagPolicyGitOps,
 	candidateChanged: (reason: string) => Error,
-	signal?: AbortSignal,
-): Promise<void> {
-	const live = await captureTagSigningPolicy(repoRoot, git, signal);
+): void {
 	if (
 		live.mustSign !== expected.mustSign ||
 		live.configSnapshot !== expected.configSnapshot ||
@@ -489,59 +517,75 @@ export async function assertTagSigningPolicyUnchanged(
 	}
 }
 
-function parseGitConfigNullPairs(raw: string): string[] {
-	const args: string[] = [];
-	for (const entry of raw.split("\0")) {
-		if (!entry) continue;
-		const nl = entry.indexOf("\n");
-		if (nl < 0) args.push("-c", entry);
-		else if (nl > 0) args.push("-c", `${entry.slice(0, nl)}=${entry.slice(nl + 1)}`);
-	}
-	return args;
-}
-
-function formatAlternateObjectsDir(objectsDir: string): string {
-	const entry =
-		objectsDir.includes(delimiter) || objectsDir.startsWith('"')
-			? `"${objectsDir.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`
-			: objectsDir;
-	const existing = process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES;
-	return existing ? `${entry}${delimiter}${existing}` : entry;
-}
-
-export async function prepareSignedTagObject(
-	deliveryRoot: string,
-	tagName: string,
-	sha: string,
-	configSnapshot: string,
-	git: Pick<BoundCommitGitOps, "rawOutput" | "output" | "text">,
+export async function assertTagSigningPolicyUnchanged(
+	repoRoot: string,
+	expected: TagSigningPolicy,
+	git: TagPolicyGitOps,
+	candidateChanged: (reason: string) => Error,
 	signal?: AbortSignal,
-): Promise<{ readonly objectSha: string; readonly rawTag: string }> {
-	const tmpDir = createProcessScratchDirectory("pi-signed-tag-");
-	try {
-		const objectFormat = await git.text(deliveryRoot, ["rev-parse", "--show-object-format"], { signal });
-		const objectsDir = resolve(
-			deliveryRoot,
-			await git.output(deliveryRoot, ["rev-parse", "--git-path", "objects"], { signal }),
-		);
-		const configArgs = configSnapshot ? parseGitConfigNullPairs(configSnapshot) : [];
-		await git.text(deliveryRoot, ["init", "--bare", `--object-format=${objectFormat}`, tmpDir], { signal });
-		const opts = { signal, env: { GIT_ALTERNATE_OBJECT_DIRECTORIES: formatAlternateObjectsDir(objectsDir) } };
-		await git.text(
-			deliveryRoot,
-			[`--git-dir=${tmpDir}`, ...configArgs, "tag", "-s", "-m", tagName, "--", tagName, sha],
-			opts,
-		);
-		const objectSha = await git.text(
-			deliveryRoot,
-			["--git-dir", tmpDir, "show-ref", "--verify", "--hash", "--", `refs/tags/${tagName}`],
-			opts,
-		);
-		const rawTag = await git.rawOutput(deliveryRoot, ["--git-dir", tmpDir, "cat-file", "tag", objectSha], opts);
-		return { objectSha, rawTag };
-	} finally {
-		removeProcessScratchDirectory(tmpDir);
+): Promise<void> {
+	assertTagPolicyMatch(await captureTagSigningPolicy(repoRoot, git, signal), expected, candidateChanged);
+}
+
+function runTagGitSync(deliveryRoot: string, args: readonly string[]) {
+	const res = spawnProcessSync("git", [...args], {
+		cwd: deliveryRoot,
+		encoding: "utf8",
+		timeout: LOCAL_GIT_TIMEOUT_MS,
+		maxBuffer: GIT_OUTPUT_MAX_BYTES,
+		stdio: ["ignore", "pipe", "pipe"],
+		env: { ...withoutInheritedGitLocation(), GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" },
+	});
+	if (res.error || res.signal !== null) {
+		throw new Error(formatIndexGitError(res.stderr || res.error?.message || `signal ${res.signal}`));
 	}
+	return res;
+}
+
+export function verifyTagDispatchSync(input: {
+	readonly deliveryRoot: string;
+	readonly ref: string;
+	readonly sha: string;
+	readonly tagPolicy: TagSigningPolicy;
+	readonly candidateChanged: (reason: string) => Error;
+}): void {
+	const { deliveryRoot, ref, sha, tagPolicy, candidateChanged } = input;
+	const mustOk = (args: readonly string[]) => {
+		const r = runTagGitSync(deliveryRoot, args);
+		if (r.status !== 0) throw new Error(formatIndexGitError(r.stderr || r.stdout));
+		return r.stdout;
+	};
+	if (mustOk(["status", "--porcelain=v1", "-z", "--untracked-files=all"]).length > 0)
+		throw candidateChanged("commit_required_for_dirty_candidate");
+	if (
+		mustOk(["rev-parse", "HEAD"])
+			.replace(/\r?\n$/u, "")
+			.trim() !== sha
+	)
+		throw candidateChanged("stale_candidate");
+	const sym = runTagGitSync(deliveryRoot, ["symbolic-ref", "-q", ref]);
+	if (sym.status === 0) throw new Error("tag_ref_symbolic");
+	if (sym.status !== 1) throw new Error(formatIndexGitError(sym.stderr));
+	const exists = runTagGitSync(deliveryRoot, ["show-ref", "--verify", "--quiet", "--", ref]);
+	if (exists.status === 0) throw new Error("tag_already_exists");
+	if (exists.status !== 1) throw new Error(formatIndexGitError(exists.stderr));
+	const getBool = (k: string) => mustOk(["config", "--type=bool", "--default=false", "--get", k]).trim();
+	const mustSign = getBool("tag.gpgSign") === "true" || getBool("tag.forceSignAnnotated") === "true";
+	const cfg = runTagGitSync(deliveryRoot, ["config", "--null", "--get-regexp", "^(user|committer|gpg|tag|i18n)\\."]);
+	if (cfg.status !== 0 && cfg.status !== 1) throw new Error(formatIndexGitError(cfg.stderr));
+	assertTagPolicyMatch(
+		{
+			mustSign,
+			configSnapshot: cfg.status === 0 ? cfg.stdout : "",
+			fullConfigSnapshot: mustOk(["-c", "core.bare=false", "config", "--list", "--null"]),
+			committerIdentity: mustOk(["var", "GIT_COMMITTER_IDENT"])
+				.replace(/\r?\n$/u, "")
+				.replace(/\s+\d+\s+[+-]\d{4}$/u, ""),
+			gnupgHome: process.env.GNUPGHOME ?? "",
+		},
+		tagPolicy,
+		candidateChanged,
+	);
 }
 
 type HeadReconciliation =
@@ -688,7 +732,7 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 			admittedRefTx = { hookPath: info.hookPath, resolvedPath, mode: info.mode, dev, ino, sha256 };
 			refTxHooksDir = join(directory, "ref-tx-hooks");
 			mkdirSync(refTxHooksDir);
-			writeHookShimSync(refTxHooksDir, hookName, resolvedPath);
+			writeHookShimSync(refTxHooksDir, hookName, info.hookPath);
 		} else {
 			writeHookShimSync(scratchHooksDir, hookName, info.hookPath);
 		}
@@ -925,6 +969,11 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 						git,
 					});
 					if (reconciled.status === "published_superseded") {
+						try {
+							if (readHeadLineSync(realHeadPath) === `ref: ${headRefBefore}`) appendReflogOnceSync();
+						} catch {
+							// Best-effort reflog append must not mask CommitIndexSyncError.
+						}
 						throw new CommitIndexSyncError(sha, new Error("head_advanced_after_publish", { cause: pubError }));
 					}
 					if (
@@ -949,7 +998,8 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 					if (!admittedRefTx || !refTxHooksDir) return false;
 					try {
 						const info = inspectExecutableHookSync(realHooksDir, "reference-transaction");
-						if (!info || info.mode !== admittedRefTx.mode) return false;
+						if (!info || info.hookPath !== admittedRefTx.hookPath || info.mode !== admittedRefTx.mode)
+							return false;
 						const live = sha256HookFileSync(info.hookPath);
 						return (
 							live.resolvedPath === admittedRefTx.resolvedPath &&
@@ -1093,6 +1143,7 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 				try {
 					if (headRefBefore !== undefined) {
 						verifyHeadAttached();
+						appendReflogOnceSync();
 						const verifyRef = await git.exec(
 							deliveryRoot,
 							["show-ref", "--verify", "--hash", "--", headRefBefore],
@@ -1105,7 +1156,6 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 							throw new Error("head_ref_changed_after_publish");
 						}
 						verifyHeadAttached();
-						appendReflogOnceSync();
 					} else if (readHeadLineSync(realHeadPath) !== sha) {
 						throw new Error("head_changed_after_publish");
 					}

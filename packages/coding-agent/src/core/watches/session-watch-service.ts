@@ -68,7 +68,6 @@ import { sessionWatchDeliveryId, sessionWatchWakeDetails, sessionWatchWakeText }
 const WATCH_WAKE_RETRY_DELAY_MS = 5_000;
 /** The delivery the session's own arming notes held behind a stop of the bot are warned under. */
 const ARMING_NOTES_DELIVERY = "watch-auto-arm";
-
 /** Who reads or ends a session's watches: a turn of the session, under its authority, or one of its worker runtimes. */
 export type SessionWatchCaller =
 	| {
@@ -238,12 +237,10 @@ export class SessionWatchService implements WatchObservationStore {
 	/** The typed watches past their end time waiting for their deadline read, by incarnation: since when (routines clock) and whether that read settled. In memory: a reopen reads each again, as the end time passed while nothing read it. */
 	private readonly deadlineReads = new Map<string, { readonly since: number; settled: boolean }>();
 	private readonly readListeners = new Set<() => void>();
-
 	constructor(deps: SessionWatchServiceDeps) {
 		this.deps = deps;
 		this.armingNotes = new SessionArmingNotes(() => deps.stopWaiting());
 	}
-
 	/** Ends what reached its end time while the session was closed, delivers what is owed, and follows the end times. */
 	start(): void {
 		if (this.started || this.stopped) return;
@@ -253,7 +250,6 @@ export class SessionWatchService implements WatchObservationStore {
 		this.expireDue();
 		this.drain();
 	}
-
 	/** Stops the timers, joins the delivery in flight and records that the session closed. */
 	async stop(): Promise<void> {
 		if (this.stopped) return;
@@ -266,21 +262,17 @@ export class SessionWatchService implements WatchObservationStore {
 		await this.draining;
 		this.deps.ledger.close();
 	}
-
 	private get active(): boolean {
 		return this.started && !this.stopped && !this.deps.isDisposed();
 	}
-
 	/** Watches of the session still waiting (the operator bar's and a bot roster's count): live, or past their end time awaiting the deadline read that may still fire them, as the slots count them. */
 	liveCount(nowMs = this.deps.timers.now()): number {
 		return this.deps.ledger.list().filter((record) => this.armed(record, nowMs)).length;
 	}
-
 	/** Every watch of the session, for its own readers (the operator's status); a caller reads only its own ({@link listFor}). */
 	list(): SessionWatchView[] {
 		return this.deps.ledger.list().map(view);
 	}
-
 	/** The watches `caller` holds ({@link callerHoldsWatch}). */
 	listFor(caller: SessionWatchCaller): SessionWatchView[] {
 		return this.deps.ledger
@@ -288,12 +280,10 @@ export class SessionWatchService implements WatchObservationStore {
 			.filter((record) => callerHoldsWatch(record, caller))
 			.map(view);
 	}
-
 	/** Whether the ledger holds watch `watchId` at all, whoever armed it. */
 	holds(watchId: string): boolean {
 		return this.deps.ledger.get(watchId) !== undefined;
 	}
-
 	/** End watches armed by `stopAt` and settle their owed wakes without turning; takes back matching arming notes. */
 	endArmedByStop(stopAt: number, carried: (deliveryId: string) => boolean): { ended: number; settled: number } {
 		// Recorded before the ledger is touched: the owner stopped at `stopAt` whether or not the write succeeds, and a call
@@ -304,14 +294,12 @@ export class SessionWatchService implements WatchObservationStore {
 		this.followEndTimes();
 		return outcome;
 	}
-
 	/** Queue an in-memory host note delivered after owed wakes while no owner stop ended `callStartedAt`. */
 	noteSession(deliveryId: string, content: string, callStartedAt: number): void {
 		if (!this.active) return;
 		this.notes.set(deliveryId, { content, callStartedAt });
 		this.drain();
 	}
-
 	/** Deliver or hold an auto-arming note for `callStartedAt`; resolves immediately if ended by an owner stop. */
 	tellArmingNote(callStartedAt: number, steer: () => SteeredMessage): Promise<void> {
 		if (this.stopEnded(callStartedAt)) return Promise.resolve();
@@ -319,18 +307,15 @@ export class SessionWatchService implements WatchObservationStore {
 		if (this.armingNotes.holding) this.drain();
 		return told;
 	}
-
 	/** Whether an owner's stop applied here ended the work of a call begun at `callStartedAt` (on `OWNER_STOP_CLOCK`). */
 	stopEnded(callStartedAt: number): boolean {
 		return this.latestStopAt !== undefined && callStartedAt <= this.latestStopAt;
 	}
-
 	/** Watch `watchId` when `caller` holds it; absent to it otherwise, as a watch never armed is. */
 	get(watchId: string, caller: SessionWatchCaller): SessionWatchView | undefined {
 		const record = this.deps.ledger.get(watchId);
 		return record && callerHoldsWatch(record, caller) ? view(record) : undefined;
 	}
-
 	/** Arm one watch after admission checks and slot-limit enforcement (rechecked before commit). */
 	async arm(request: SessionWatchArmRequest, signal?: AbortSignal): Promise<SessionWatchView> {
 		this.check(signal);
@@ -416,7 +401,6 @@ export class SessionWatchService implements WatchObservationStore {
 		this.followEndTimes();
 		return view(record);
 	}
-
 	/** Why one more watch may not be armed now, as a numeric bound: the end time, a watch of the same id still live or still owed a wake, the slots. */
 	private requireRoom(request: SessionWatchArmRequest): void {
 		const nowMs = this.deps.timers.now();
@@ -454,7 +438,6 @@ export class SessionWatchService implements WatchObservationStore {
 				`This worker already holds ${MAX_WORKER_ARMED_WATCHES} watches, the most one may; wait for one to fire or end.`,
 			);
 	}
-
 	/** Stops a live watch `caller` holds; it wakes nobody. One it does not hold is absent to it. */
 	cancel(watchId: string, caller: SessionWatchCaller, signal?: AbortSignal): SessionWatchView {
 		this.check(signal);
@@ -468,7 +451,6 @@ export class SessionWatchService implements WatchObservationStore {
 		this.followEndTimes();
 		return view(cancelled);
 	}
-
 	/** Current requirement waits, including bounded recovery of a pending deadline read. */
 	boundTo(goalId: string, nowMs = this.deps.timers.now()): GoalBoundWatch[] {
 		return projectRequirementWatches({
@@ -482,12 +464,10 @@ export class SessionWatchService implements WatchObservationStore {
 					: undefined,
 		});
 	}
-
 	/** System One's answers about the session's goal requirements, as the ledger keeps them across restarts. */
 	requirementJudgments(): readonly SessionRequirementJudgment[] {
 		return this.deps.ledger.requirementJudgments();
 	}
-
 	/** Keeps an answer about a goal requirement; one that cannot be written is warned and asked again after a restart. */
 	saveRequirementJudgment(judgment: SessionRequirementJudgment): void {
 		try {
@@ -496,12 +476,10 @@ export class SessionWatchService implements WatchObservationStore {
 			this.warn(error);
 		}
 	}
-
 	/** Whether a watch the session armed for itself, not a worker's, still waits (its deadline read included). */
 	ownLive(nowMs = this.deps.timers.now()): boolean {
 		return this.deps.ledger.list().some((record) => record.armedBy.kind !== "worker" && this.armed(record, nowMs));
 	}
-
 	/** Only an unbound session watch can cover an otherwise unwatched outside requirement. */
 	unboundRemainingMs(nowMs = this.deps.timers.now()): number | undefined {
 		let earliest: number | undefined;
@@ -518,7 +496,6 @@ export class SessionWatchService implements WatchObservationStore {
 		}
 		return earliest;
 	}
-
 	/** The incarnations of the session's own watches that ended: one not seen before fired, timed out or was cancelled. */
 	endedOwn(): string[] {
 		return this.deps.ledger
@@ -527,7 +504,6 @@ export class SessionWatchService implements WatchObservationStore {
 				record.armedBy.kind !== "worker" && record.status !== "live" ? [record.incarnationId] : [],
 			);
 	}
-
 	/** Hears every change of the ledger, and a typed watch starting to wait for its deadline read. */
 	subscribe(listener: () => void): () => void {
 		const unsubscribe = this.deps.ledger.subscribe(listener);
@@ -537,12 +513,10 @@ export class SessionWatchService implements WatchObservationStore {
 			this.readListeners.delete(listener);
 		};
 	}
-
 	/** Whether `record` still waits: live before its end time, or for its deadline read. */
 	private armed(record: SessionWatchRecord, nowMs: number): boolean {
 		return isLiveSessionWatch(record, nowMs) || this.awaitsDeadlineRead(record, nowMs);
 	}
-
 	/** Whether `record` is a typed watch past its end time whose deadline read has not settled (it may still fire). */
 	private awaitsDeadlineRead(record: SessionWatchRecord, nowMs: number): boolean {
 		return (
@@ -552,7 +526,6 @@ export class SessionWatchService implements WatchObservationStore {
 			this.deadlineReads.get(record.incarnationId)?.settled !== true
 		);
 	}
-
 	/** The live watches on a condition the routine watch monitor samples; a typed source is read by its own poller. */
 	observedWatches(nowMs: number): readonly ObservedWatch[] {
 		return this.deps.ledger.list().flatMap((record) => {
@@ -571,7 +544,6 @@ export class SessionWatchService implements WatchObservationStore {
 			];
 		});
 	}
-
 	/** The live watches on a typed GitHub source, for the poller that reads them (`github-watch-poller.ts`), and those past their end time whose deadline read is owed, with since when it is owed and the completed attempt each carries. */
 	githubWatches(nowMs: number): readonly {
 		watchId: string;
@@ -594,7 +566,6 @@ export class SessionWatchService implements WatchObservationStore {
 			return [{ watchId, incarnationId, source: condition, deadlineReadSince: since, ...carried }];
 		});
 	}
-
 	/** The poller's deadline read of a typed watch settled, whether it read it or failed: one it did not fire on ends now as timed out, with what it last read. */
 	settleDeadlineRead(watchId: string, incarnationId: string): void {
 		const nowMs = this.deps.timers.now();
@@ -606,7 +577,6 @@ export class SessionWatchService implements WatchObservationStore {
 		});
 		if (this.active) this.expireDue();
 	}
-
 	/** The watch on the thing `source` names, live or ended, that wakes whom `armer` would: a worker runtime its own, the session one the session or the host armed for it. One wait per subject and recipient, so a worker's call is woken by a watch of its own though the session already waits on the same subject, and the other way round. */
 	armedOn(source: GithubWatchSource, armer: SessionWatchArmer): SessionWatchView | undefined {
 		const subject = githubWatchSubject(source);
@@ -622,7 +592,6 @@ export class SessionWatchService implements WatchObservationStore {
 			);
 		return record && view(record);
 	}
-
 	/** One reading of a typed source, judged by {@link githubReadingOutcome} on the routines clock (which stamps it): a result it fires on fires the watch in the same write that records the wake it owes, as a condition's firing does; any other is recorded when it changed, and the deadline read that made it ends the watch as timed out, telling what it holds. A failed attempt a `ci` watch fires on here waits for its failed job, as in claimCi. */
 	observeGithub(
 		watchId: string,
@@ -648,7 +617,6 @@ export class SessionWatchService implements WatchObservationStore {
 		}
 		return this.fire(record, nowMs, result);
 	}
-
 	/** Prepare the terminal transition and its wake together. CI claims publish several in one transaction. */
 	private ended(
 		record: SessionWatchRecord,
@@ -673,14 +641,12 @@ export class SessionWatchService implements WatchObservationStore {
 			}),
 		};
 	}
-
 	private fire(record: SessionWatchRecord, nowMs: number, result?: GithubWatchResult): "fired" {
 		this.replace(this.ended(record, nowMs, "fired", result));
 		this.followEndTimes();
 		this.drain();
 		return "fired";
 	}
-
 	/** Fire live `ci` watches matching the event's commit in one commit and report whether a session watch covers it. */
 	claimCi(event: CiAttemptTerminalEvent): boolean {
 		const nowMs = this.deps.timers.now();
@@ -724,7 +690,6 @@ export class SessionWatchService implements WatchObservationStore {
 					ofAttempt(record),
 			);
 	}
-
 	/** The fired `ci` watches whose failed attempt's first failed job is still to be read, for the poller that reads it. */
 	ciJobsAwaited(): readonly {
 		watchId: string;
@@ -740,7 +705,6 @@ export class SessionWatchService implements WatchObservationStore {
 			return [{ watchId, incarnationId, sha: condition.sha, runId: result.runId, runAttempt: result.runAttempt }];
 		});
 	}
-
 	/** Records what the read of a fired watch's failed job found: the job's name, none, or why it could not be read. */
 	settleFailedJob(watchId: string, incarnationId: string, read: { job?: string } | { unread: GithubJobUnread }): void {
 		const record = this.deps.ledger.get(watchId);
@@ -759,7 +723,6 @@ export class SessionWatchService implements WatchObservationStore {
 		});
 		this.drain();
 	}
-
 	/** The edge rule over a watch's cursor: a firing ends the watch in the same write that records the wake it owes. */
 	observeWatch(input: RoutineWatchObservationInput): RoutineWatchOutcome {
 		const record = this.deps.ledger.get(input.routineId);
@@ -789,7 +752,6 @@ export class SessionWatchService implements WatchObservationStore {
 		}
 		return this.fire({ ...record, cursor: decision.cursor, event }, input.nowMs);
 	}
-
 	/** A failing streak the monitor reported: one more wake for the armer, keyed by when it was reported. */
 	noteFailing(failing: WatchFailing): void {
 		const nowMs = this.deps.timers.now();
@@ -809,13 +771,11 @@ export class SessionWatchService implements WatchObservationStore {
 		});
 		this.drain();
 	}
-
 	private replace(record: SessionWatchRecord): void {
 		this.deps.ledger.commit(
 			this.deps.ledger.list().map((entry) => (entry.watchId === record.watchId ? record : entry)),
 		);
 	}
-
 	/** Ends the live watches of worker runtimes that can no longer be woken (retired, cancelled, gone): what they waited for ended with the worker, so they free their slots and wake nobody. Read from the durable task state, so it holds across a restart. */
 	private endWatchesOfEndedWorkers(): void {
 		if (!this.active) return;
@@ -845,7 +805,6 @@ export class SessionWatchService implements WatchObservationStore {
 		}
 		this.followEndTimes();
 	}
-
 	/** Ends every live watch whose end time passed, with what it last saw and the wake it owes; a typed one only once its deadline read settled, the poller hearing of each that starts to wait for one. */
 	private expireDue(): void {
 		const nowMs = this.deps.timers.now();
@@ -883,7 +842,6 @@ export class SessionWatchService implements WatchObservationStore {
 		this.followEndTimes();
 		this.drain();
 	}
-
 	/** One timer at the nearest end time of a live watch; one waiting for its deadline read is ended by its settling. */
 	private followEndTimes(): void {
 		this.clearTimer("expiryTimer");
@@ -904,7 +862,6 @@ export class SessionWatchService implements WatchObservationStore {
 			Math.max(0, next - this.deps.timers.now()),
 		);
 	}
-
 	/** Delivers every owed wake in order, one delivery at a time; one that cannot be delivered now is tried again later. */
 	private drain(): void {
 		if (!this.active) return;
@@ -920,7 +877,6 @@ export class SessionWatchService implements WatchObservationStore {
 			}
 		});
 	}
-
 	private async deliverOwed(): Promise<void> {
 		let retry = false;
 		// Only the deliveries still failing carry their warned reason to the next pass.
@@ -967,14 +923,12 @@ export class SessionWatchService implements WatchObservationStore {
 		this.deliveryFaults = faults;
 		if (retry) this.retryLater();
 	}
-
 	/** Warns a delivery that failed, once while the same reason repeats for that delivery, and keeps the reason for the next pass. */
 	private deliveryFault(deliveryId: string, error: unknown, faults: Map<string, string>): void {
 		const reason = error instanceof Error ? error.message : String(error);
 		if (reason !== this.deliveryFaults.get(deliveryId)) this.warn(error);
 		faults.set(deliveryId, reason);
 	}
-
 	/** Delivers one wake: `"later"` when its worker did not take it now and the retry window is still open, `"settled"` when it was no longer owed at the append (the owner's stop settled it). */
 	private async deliver(
 		record: SessionWatchRecord,
@@ -1008,7 +962,6 @@ export class SessionWatchService implements WatchObservationStore {
 			owed,
 		);
 	}
-
 	/** Tells the owner a wake's result on the phone, once per wake (`OwnerPush` keeps one push per key), whether or not its armer takes it now. A sentence that cannot be built is warned and does not hold the armer's wake back. */
 	private tellOwner(record: SessionWatchRecord, wake: SessionWatchWake): void {
 		try {
@@ -1020,7 +973,6 @@ export class SessionWatchService implements WatchObservationStore {
 			this.warn(error);
 		}
 	}
-
 	private markDelivered(watchId: string, wakeId: string): void {
 		const record = this.deps.ledger.get(watchId);
 		if (!record) return;
@@ -1029,7 +981,6 @@ export class SessionWatchService implements WatchObservationStore {
 			wakes: record.wakes.map((wake) => (wake.deliveryId === wakeId ? { ...wake, delivered: true } : wake)),
 		});
 	}
-
 	private retryLater(): void {
 		if (!this.active || this.retryTimer !== undefined) return;
 		this.retryTimer = this.deps.timers.setTimeout(() => {
@@ -1037,18 +988,15 @@ export class SessionWatchService implements WatchObservationStore {
 			this.drain();
 		}, WATCH_WAKE_RETRY_DELAY_MS);
 	}
-
 	private clearTimer(name: "expiryTimer" | "retryTimer"): void {
 		if (this[name] === undefined) return;
 		this.deps.timers.clearTimeout(this[name]);
 		this[name] = undefined;
 	}
-
 	private check(signal?: AbortSignal): void {
 		signal?.throwIfAborted();
 		if (this.stopped || this.deps.isDisposed()) throw new Error("Session watches are stopped.");
 	}
-
 	private warn(error: unknown): void {
 		this.deps.warn(
 			`Session watch: ${boundedRedactedDiagnosticText(error instanceof Error ? error.message : String(error)) ?? "operation unavailable"}`,

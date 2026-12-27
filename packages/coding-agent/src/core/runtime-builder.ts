@@ -171,6 +171,7 @@ import type {
 	ResolvedWorktreeSyncSettings,
 	ResourceProfileFilterSettings,
 	Settings,
+	SettingsReloadRestoreOptions,
 	SettingsReloadSnapshot,
 } from "./settings/settings-schema.ts";
 import { readShellSettings, type ShellSettingsSource } from "./settings/tool-runtime-settings.ts";
@@ -288,7 +289,7 @@ export interface RuntimeBuilderSettingsSource extends ShellSettingsSource {
 	getWorkerModelPinPolicy(): WorkerModelPinPolicy;
 	getWorktreeSyncSettings(): ResolvedWorktreeSyncSettings;
 	reload(): Promise<void>;
-	restoreReloadSnapshot(snapshot: SettingsReloadSnapshot): void;
+	restoreReloadSnapshot(snapshot: SettingsReloadSnapshot, options?: SettingsReloadRestoreOptions): boolean | undefined;
 	settings: Settings;
 }
 interface ToolDefinitionEntry {
@@ -1259,19 +1260,30 @@ export class RuntimeBuilder {
 			baseSystemPrompt: this.deps.getBaseSystemPrompt(),
 		};
 	}
-	private _restoreReloadRuntimeSnapshot(snapshot: ReloadRuntimeSnapshot, options?: { skipProviders?: boolean }): void {
-		this.deps.getSettingsManager().restoreReloadSnapshot(snapshot.settings);
+	private _restoreReloadRuntimeSnapshot(
+		snapshot: ReloadRuntimeSnapshot,
+		options?: { skipProviders?: boolean; skipSettings?: boolean },
+	): void {
+		const preservedSettings = options?.skipSettings
+			? true
+			: Boolean(
+					this.deps
+						.getSettingsManager()
+						.restoreReloadSnapshot(snapshot.settings, { preserveRuntimeProfiles: true }),
+				);
 		if (!options?.skipProviders) this.deps.getModelRegistry().restoreReloadSnapshot(snapshot.modelRegistry);
+		this.deps.profileFilter().restoreReloadSnapshot(snapshot.profileFilter);
 		this.deps.setToolProfileFilter(
-			snapshot.toolProfileFilter
-				? { allow: [...snapshot.toolProfileFilter.allow], block: [...snapshot.toolProfileFilter.block] }
-				: undefined,
+			preservedSettings
+				? this.deps.profileFilter().deriveToolProfileFilter()
+				: snapshot.toolProfileFilter
+					? { allow: [...snapshot.toolProfileFilter.allow], block: [...snapshot.toolProfileFilter.block] }
+					: undefined,
 		);
 		this.deps.setRequestedActiveToolNames(
 			snapshot.requestedActiveToolNames ? [...snapshot.requestedActiveToolNames] : undefined,
 		);
 		this.deps.memory.restoreReloadSnapshot(snapshot.memory);
-		this.deps.profileFilter().restoreReloadSnapshot(snapshot.profileFilter);
 		this.deps.setUnboundToolGrantWarnings([...snapshot.unboundToolGrantWarnings]);
 		// setExtensionRunner restores both _extensionRunner and _extensionRunnerRef.current together
 		// (the same field-then-ref pair the host wrote at every assignment site); nothing reads the
@@ -2464,7 +2476,8 @@ export class RuntimeBuilder {
 						return loaded;
 					},
 					buildCandidate: (_ext, onError) => this.buildRuntime({ ...rebuild, onError }),
-					restoreSnapshot: () => this._restoreReloadRuntimeSnapshot(snapshot, { skipProviders: true }),
+					restoreSnapshot: () =>
+						this._restoreReloadRuntimeSnapshot(snapshot, { skipProviders: true, skipSettings: true }),
 					pruneMemory,
 					onRollbackComplete,
 				});

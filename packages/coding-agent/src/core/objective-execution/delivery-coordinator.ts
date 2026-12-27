@@ -8,7 +8,12 @@ import type { ExecutionCharter } from "../autonomy/execution-charter.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
 import { ObjectiveExecutionInterruptedError } from "./current-objective-execution.ts";
 import type { CommitReceipt, DeliverySideEffects, PushReceipt, SideEffectReceipt } from "./delivery-bundle.ts";
-import { endpointMatchesPinned, formatDeliveryReceiptEndpoint, unresolvedError } from "./delivery-intent.ts";
+import {
+	endpointMatchesPinned,
+	formatDeliveryReceiptEndpoint,
+	formatDeliveryReceiptRegistry,
+	unresolvedError,
+} from "./delivery-intent.ts";
 import {
 	type ApprovedCandidateTree,
 	CandidateChangedBeforeDispatch,
@@ -24,6 +29,7 @@ import {
 	provePushReceipt,
 	proveTagReceipt,
 	TagPublicationIndeterminateError,
+	TagPushProofError,
 } from "./delivery-proof.ts";
 
 export interface PreparedPackageArtifact {
@@ -173,8 +179,20 @@ async function pushCandidate(
 			pushed.ref !== frozen.ref ||
 			(pushed.remote !== undefined && pushed.remote !== frozen.remote) ||
 			(frozen.endpoint !== undefined && !endpointMatchesPinned(pushed.endpoint, frozen.endpoint))
-		)
-			return { state: "failed", error: "push_upstream_drift" };
+		) {
+			const driftEndpoint = pushed.endpoint ?? frozen.endpoint;
+			return {
+				state: "failed",
+				error: "push_upstream_drift",
+				detail: {
+					remote: frozen.remote,
+					ref: frozen.ref,
+					...(driftEndpoint !== undefined ? { endpoint: formatDeliveryReceiptEndpoint(driftEndpoint) } : {}),
+					expectedSha: sha,
+					observedSha: "",
+				},
+			};
+		}
 		const receiptTarget =
 			target.endpoint === undefined && pushed.endpoint !== undefined
 				? { ...target, endpoint: pushed.endpoint }
@@ -195,6 +213,7 @@ async function pushCandidate(
 					...(receiptTarget.endpoint !== undefined
 						? { endpoint: formatDeliveryReceiptEndpoint(receiptTarget.endpoint) }
 						: {}),
+					expectedSha: receiptTarget.expectedSha,
 					observedSha: "",
 				},
 			};
@@ -320,11 +339,26 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 				const pushed = input.beforeEffect
 					? await input.git.pushTag(pushTagRequest, input.signal, undefined, input.beforeEffect)
 					: await input.git.pushTag(pushTagRequest, input.signal);
+				const tagEndpoint = pushed?.endpoint ?? tag.endpoint;
+				const tagFail = (err: string) => ({
+					state: "failed" as const,
+					error: err,
+					detail: {
+						remote: tag.remote!,
+						...(tagEndpoint !== undefined ? { endpoint: formatDeliveryReceiptEndpoint(tagEndpoint) } : {}),
+						tag: tag.name,
+						expectedSha: targetSha,
+						expectedObjectSha,
+						observedSha: pushed?.observedSha ?? "",
+						...(pushed?.observedObjectSha !== undefined ? { observedObjectSha: pushed.observedObjectSha } : {}),
+					},
+				});
 				if (pushed?.tag !== tag.name || pushed.observedSha !== targetSha || pushed.remote !== tag.remote)
-					throw new Error("tag_push_sha_mismatch");
+					return { ...sideEffects, tag_push: tagFail("tag_push_sha_mismatch") };
 				if (tag.endpoint !== undefined && !endpointMatchesPinned(pushed.endpoint, tag.endpoint))
-					throw new Error("tag_push_upstream_drift");
-				if (pushed.observedObjectSha !== expectedObjectSha) throw new Error("tag_push_object_mismatch");
+					return { ...sideEffects, tag_push: tagFail("tag_push_upstream_drift") };
+				if (pushed.observedObjectSha !== expectedObjectSha)
+					return { ...sideEffects, tag_push: tagFail("tag_push_object_mismatch") };
 				sideEffects.tag_push = {
 					state: "proven",
 					detail: {
@@ -338,6 +372,28 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 					},
 				};
 			} catch (error) {
+				if (error instanceof TagPushProofError) {
+					return {
+						...sideEffects,
+						tag_push: {
+							state: "failed",
+							error: deliveryFailureMessage(error),
+							detail: {
+								remote: error.remote,
+								...(error.endpoint !== undefined
+									? { endpoint: formatDeliveryReceiptEndpoint(error.endpoint) }
+									: {}),
+								tag: error.tag,
+								expectedSha: error.expectedSha,
+								expectedObjectSha: error.expectedObjectSha,
+								observedSha: error.observedSha,
+								...(error.observedObjectSha !== undefined
+									? { observedObjectSha: error.observedObjectSha }
+									: {}),
+							},
+						},
+					};
+				}
 				return { ...sideEffects, tag_push: gitFailure(error, sideEffects) };
 			}
 		}
@@ -381,7 +437,7 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 					if ("version" in pubRes && typeof pubRes.version === "string" && pubRes.version)
 						meta.version = pubRes.version;
 					if ("registry" in pubRes && typeof pubRes.registry === "string" && pubRes.registry)
-						meta.registry = pubRes.registry;
+						meta.registry = formatDeliveryReceiptRegistry(pubRes.registry);
 					if ("integrity" in pubRes && typeof pubRes.integrity === "string" && pubRes.integrity) {
 						reportedIntegrity = pubRes.integrity;
 						meta.integrity = pubRes.integrity;

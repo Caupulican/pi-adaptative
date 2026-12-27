@@ -9,16 +9,24 @@ import {
 } from "../system-one/completion-proof.ts";
 import type { DeliveryBundle, DeliveryTerminalStatus, SideEffectReceipt } from "./delivery-bundle.ts";
 import { deliveryReceiptFailed } from "./delivery-coordinator.ts";
-import { formatDeliveryReceiptEndpoint } from "./delivery-intent.ts";
+import { formatDeliveryReceiptEndpoint, formatDeliveryReceiptRegistry } from "./delivery-intent.ts";
 import { judgeTransition, type TransitionCertificate, type TransitionCertifier } from "./transition-judgment.ts";
 
-function sanitizeReceiptForReview<T extends { readonly endpoint?: string }>(
+function sanitizeReceiptForReview<T extends { readonly endpoint?: string; readonly registry?: string }>(
 	receipt: SideEffectReceipt<T> | undefined,
 ): SideEffectReceipt<T> | undefined {
 	if (!receipt) return receipt;
 	const detail =
-		receipt.detail?.endpoint !== undefined
-			? { ...receipt.detail, endpoint: formatDeliveryReceiptEndpoint(receipt.detail.endpoint) }
+		receipt.detail?.endpoint !== undefined || receipt.detail?.registry !== undefined
+			? {
+					...receipt.detail,
+					...(receipt.detail.endpoint !== undefined
+						? { endpoint: formatDeliveryReceiptEndpoint(receipt.detail.endpoint) }
+						: {}),
+					...(receipt.detail.registry !== undefined
+						? { registry: formatDeliveryReceiptRegistry(receipt.detail.registry) }
+						: {}),
+				}
 			: receipt.detail;
 	if (receipt.state === "failed") {
 		return {
@@ -46,7 +54,7 @@ function sanitizeDeliveryBundleForReview(bundle: DeliveryBundle): DeliveryBundle
 			...(sideEffects.push !== undefined ? { push: sanitizeReceiptForReview(sideEffects.push) } : {}),
 			...(sideEffects.tag !== undefined ? { tag: sanitizeErrorOnlyReceipt(sideEffects.tag) } : {}),
 			...(sideEffects.tag_push !== undefined ? { tag_push: sanitizeReceiptForReview(sideEffects.tag_push) } : {}),
-			...(sideEffects.publish !== undefined ? { publish: sanitizeErrorOnlyReceipt(sideEffects.publish) } : {}),
+			...(sideEffects.publish !== undefined ? { publish: sanitizeReceiptForReview(sideEffects.publish) } : {}),
 			...(sideEffects.github_release !== undefined
 				? { github_release: sanitizeErrorOnlyReceipt(sideEffects.github_release) }
 				: {}),

@@ -480,6 +480,16 @@ function skipLineContinuation(command, i, limit) {
 	return i;
 }
 
+function nextLogicalIdx(text, idx, end) {
+	let p = idx;
+	while (p < end && text[p] === "\\") {
+		const after = skipLineContinuation(text, p, end);
+		if (after === p) break;
+		p = after;
+	}
+	return p;
+}
+
 function skipHorizontalSpace(command, start, limit, allowNewlines = false) {
 	let i = start;
 	while (i < limit) {
@@ -500,16 +510,21 @@ function skipHorizontalSpace(command, start, limit, allowNewlines = false) {
 
 function matchUnquotedRedirOp(src, i, limit) {
 	const ch = src[i];
-	const next = i + 1 < limit ? src[i + 1] : "";
-	if (ch === ">") return next === "|" || next === "&" || next === ">" ? 2 : 1;
+	const i1 = nextLogicalIdx(src, i + 1, limit);
+	const next = i1 < limit ? src[i1] : "";
+	if (ch === ">") return next === "|" || next === "&" || next === ">" ? i1 + 1 - i : 1;
 	if (ch === "<") {
 		if (next === "<") {
-			const third = i + 2 < limit ? src[i + 2] : "";
-			return third === "<" || third === "-" ? 3 : 2;
+			const i2 = nextLogicalIdx(src, i1 + 1, limit);
+			const third = i2 < limit ? src[i2] : "";
+			return third === "<" || third === "-" ? i2 + 1 - i : i1 + 1 - i;
 		}
-		return next === "&" || next === ">" ? 2 : 1;
+		return next === "&" || next === ">" ? i1 + 1 - i : 1;
 	}
-	if (ch === "&" && next === ">") return i + 2 < limit && src[i + 2] === ">" ? 3 : 2;
+	if (ch === "&" && next === ">") {
+		const i2 = nextLogicalIdx(src, i1 + 1, limit);
+		return i2 < limit && src[i2] === ">" ? i2 + 1 - i : i1 + 1 - i;
+	}
 	return 0;
 }
 
@@ -525,9 +540,10 @@ function stepNestedSubst(
 	markUnclosed = true,
 ) {
 	const ch = command[j];
-	if (ch === "`" || (ch === "$" && j + 1 < end && command[j + 1] === "(")) {
+	const nextIdx = ch === "$" ? nextLogicalIdx(command, j + 1, end) : j + 1;
+	if (ch === "`" || (ch === "$" && nextIdx < end && command[nextIdx] === "(")) {
 		const isBacktick = ch === "`";
-		const bodyStart = j + (isBacktick ? 1 : 2);
+		const bodyStart = isBacktick ? j + 1 : nextIdx + 1;
 		const closeIdx = findSubstClose(command, bodyStart, end, isBacktick, nest + 1, budget, markUnclosed);
 		if (substSink) {
 			substSink.out.push({
@@ -542,8 +558,8 @@ function stepNestedSubst(
 		}
 		return closeIdx;
 	}
-	if (includeParam && ch === "$" && j + 1 < end && command[j + 1] === "{")
-		return findParamSubstClose(command, j + 2, end, nest + 1, budget, insideDouble, substSink, markUnclosed);
+	if (includeParam && ch === "$" && nextIdx < end && command[nextIdx] === "{")
+		return findParamSubstClose(command, nextIdx + 1, end, nest + 1, budget, insideDouble, substSink, markUnclosed);
 	return -1;
 }
 
@@ -622,7 +638,7 @@ function readShellToken(
 		i >= limit ||
 		/[;|\n\r)]/.test(command[i]) ||
 		(stopAtHash && command[i] === "#") ||
-		(command[i] === "&" && command[i + 1] !== ">")
+		(command[i] === "&" && command[nextLogicalIdx(command, i + 1, limit)] !== ">")
 	) {
 		return null;
 	}
@@ -687,10 +703,11 @@ function readShellToken(
 		const redirLen = matchUnquotedRedirOp(command, i, limit);
 		if (redirLen > 0) {
 			if (redir !== null) break;
-			const op = command.slice(i, i + redirLen);
+			const opRaw = command.slice(i, i + redirLen);
+			const op = opRaw.replace(/\\\r?\n/g, "");
 			if (raw === "" || (op[0] !== "&" && /^\d+$/.test(raw))) {
 				redir = { fd: raw, op, operandRaw: "", operand: "" };
-				raw += op;
+				raw += opRaw;
 				unquoted += op;
 				i += redirLen;
 				continue;
@@ -1019,7 +1036,7 @@ function tokenizeProducerSegment(rawSeg, segStart, insideDouble = false, budget 
 			}
 			const c = rawSeg[i];
 			if (PRODUCER_WS_RE.test(c) || c === "(" || c === ")") break;
-			if (c === "<" || c === ">" || (c === "&" && rawSeg[i + 1] === ">")) {
+			if (c === "<" || c === ">" || (c === "&" && rawSeg[nextLogicalIdx(rawSeg, i + 1, len)] === ">")) {
 				if (c !== "&" && !hasQuote && (text === "" || text === "&" || /^\d+$/.test(text))) {
 					const opLen = matchUnquotedRedirOp(rawSeg, i, len);
 					if (opLen > 0) {
@@ -1036,17 +1053,18 @@ function tokenizeProducerSegment(rawSeg, segStart, insideDouble = false, budget 
 			}
 			const tryPushSubst = (ch, inDouble = insideDouble) => {
 				const isBacktick = ch === "`";
-				const isCmdSubst = ch === "$" && i + 1 < len && rawSeg[i + 1] === "(";
+				const nextIdx = ch === "$" ? nextLogicalIdx(rawSeg, i + 1, len) : i + 1;
+				const isCmdSubst = ch === "$" && nextIdx < len && rawSeg[nextIdx] === "(";
 				if (isBacktick || isCmdSubst) {
 					hasSubst = true;
-					const s = consumeSubst(i, isBacktick ? 1 : 2, isBacktick);
+					const s = consumeSubst(i, isBacktick ? 1 : nextIdx + 1 - i, isBacktick);
 					(substs ??= []).push({ text: s.body, start: segStart + s.bodyStart });
 					i = s.end;
 					return true;
 				}
-				if (ch === "$" && i + 1 < len && rawSeg[i + 1] === "{") {
+				if (ch === "$" && nextIdx < len && rawSeg[nextIdx] === "{") {
 					const nested = [];
-					const closeIdx = findParamSubstClose(rawSeg, i + 2, len, 0, budget, inDouble, {
+					const closeIdx = findParamSubstClose(rawSeg, nextIdx + 1, len, 0, budget, inDouble, {
 						out: nested,
 						baseOffset: segStart,
 					});
@@ -1194,11 +1212,14 @@ function tryStepCasePatternClose(state) {
 }
 
 function tryStepCaseTerminator(src, idx, limit, state) {
-	if (src[idx] !== ";" || idx + 1 >= limit || (src[idx + 1] !== ";" && src[idx + 1] !== "&")) return 0;
-	const adv = src[idx + 1] === ";" && idx + 2 < limit && src[idx + 2] === "&" ? 2 : 1;
+	if (src[idx] !== ";") return 0;
+	const i1 = nextLogicalIdx(src, idx + 1, limit);
+	if (i1 >= limit || (src[i1] !== ";" && src[i1] !== "&")) return 0;
+	const i2 = src[i1] === ";" ? nextLogicalIdx(src, i1 + 1, limit) : limit;
+	const endIdx = i2 < limit && src[i2] === "&" ? i2 : i1;
 	if (state.caseStack[state.caseStack.length - 1] === "body") state.caseStack[state.caseStack.length - 1] = "pat-start";
 	resetCaseCmdStart(state);
-	return adv;
+	return endIdx - idx;
 }
 
 function isCasePatternPipe(ch, next, state) {
@@ -1338,7 +1359,8 @@ function splitSubstSegments(text, baseOffset, budget = null) {
 			canStartComment = false;
 			continue;
 		}
-		const next = i + 1 < len ? text[i + 1] : "";
+		const nextIdx = ch === "|" || ch === "&" ? nextLogicalIdx(text, i + 1, len) : i + 1;
+		const next = nextIdx < len ? text[nextIdx] : "";
 		if (isCasePatternPipe(ch, next, caseState)) {
 			markCaseWord(caseState);
 			canStartComment = true;
@@ -1349,7 +1371,7 @@ function splitSubstSegments(text, baseOffset, budget = null) {
 		const isSingleBg = ch === "&" && next !== "&";
 		if (ch === ";" || ch === "\n" || ch === "\r" || isPipe || isDoubleSep || isSingleBg) {
 			if (i > segStart) segments.push({ text: text.slice(segStart, i), start: baseOffset + segStart });
-			if (isDoubleSep) i++;
+			if (isDoubleSep) i = nextIdx;
 			segStart = i + 1;
 			resetCaseCmdStart(caseState);
 			canStartComment = true;
@@ -1404,6 +1426,7 @@ function scanPipeProducer(
 	insideDouble = false,
 	inQuotedLiteral = false,
 	budget = null,
+	pipeEnd = pipeIdx + (isPipeStderr ? 2 : 1),
 ) {
 	const rawSeg = command.slice(segStart, pipeIdx);
 	const words = tokenizeProducerSegment(rawSeg, segStart, insideDouble, budget);
@@ -1426,7 +1449,7 @@ function scanPipeProducer(
 		if (!hit) hit = fallbackMatch();
 	}
 	if (!hit) return;
-	const receiverEnd = matchShellReceiverAt(command, pipeIdx + (isPipeStderr ? 2 : 1), limit, budget);
+	const receiverEnd = matchShellReceiverAt(command, pipeEnd, limit, budget);
 	if (receiverEnd !== -1) {
 		matches.push({ label: hit.label, start: hit.start, end: receiverEnd });
 	}
@@ -1441,7 +1464,8 @@ function findSubstClose(command, bodyStart, end, isBacktick, nest = 0, budget = 
 		for (let j = bodyStart; j < end; j++) {
 			const ch = command[j];
 			if (ch === "\\" && j + 1 < end) {
-				j++;
+				const cont = skipLineContinuation(command, j, end);
+				j = cont > j ? cont - 1 : j + 1;
 				continue;
 			}
 			if (ch === "`") return j;
@@ -1527,7 +1551,8 @@ function findSubstClose(command, bodyStart, end, isBacktick, nest = 0, budget = 
 			canStartComment = false;
 			continue;
 		}
-		const nextCh = j + 1 < end ? command[j + 1] : "";
+		const nextIdx = ch === "|" || ch === "&" ? nextLogicalIdx(command, j + 1, end) : j + 1;
+		const nextCh = nextIdx < end ? command[nextIdx] : "";
 		if (isCasePatternPipe(ch, nextCh, caseState)) {
 			markCaseWord(caseState);
 			canStartComment = true;
@@ -1537,7 +1562,7 @@ function findSubstClose(command, bodyStart, end, isBacktick, nest = 0, budget = 
 		const isDoubleSep = (ch === "&" && nextCh === "&") || (isPipe && (nextCh === "|" || nextCh === "&"));
 		const isSingleBg = ch === "&" && nextCh !== "&";
 		if (ch === ";" || ch === "\n" || isPipe || isDoubleSep || isSingleBg) {
-			if (isDoubleSep) j++;
+			if (isDoubleSep) j = nextIdx;
 			resetCaseCmdStart(caseState);
 			canStartComment = true;
 			continue;
@@ -1644,22 +1669,24 @@ function findSuspiciousScriptMatches(command, budget = { incomplete: false }) {
 		for (let j = openIdx + 1; j < end; j++) {
 			const qch = command[j];
 			if (qch === "\\" && j + 1 < end) {
-				j++;
+				const cont = skipLineContinuation(command, j, end);
+				j = cont > j ? cont - 1 : j + 1;
 				continue;
 			}
 			if (qch === "`") {
 				j = scanSubst(j, 1, true);
 				continue;
 			}
-			if (qch === "$" && j + 1 < end && command[j + 1] === "(") {
-				j = scanSubst(j, 2, false);
+			const nextIdx = qch === "$" ? nextLogicalIdx(command, j + 1, end) : j + 1;
+			if (qch === "$" && nextIdx < end && command[nextIdx] === "(") {
+				j = scanSubst(j, nextIdx + 1 - j, false);
 				continue;
 			}
-			if (qch === "$" && j + 1 < end && command[j + 1] === "{") {
+			if (qch === "$" && nextIdx < end && command[nextIdx] === "{") {
 				const nested = [];
 				const closeIdx = findParamSubstClose(
 					command,
-					j + 2,
+					nextIdx + 1,
 					end,
 					execDepth,
 					budget,
@@ -1770,11 +1797,13 @@ function findSuspiciousScriptMatches(command, budget = { incomplete: false }) {
 				i = stop - 1;
 				continue;
 			}
-			if (ch === "$" && i + 1 < end && command[i + 1] === "{") {
+			const nextSubstIdx = ch === "$" ? nextLogicalIdx(command, i + 1, end) : i + 1;
+			if (ch === "$" && nextSubstIdx < end && command[nextSubstIdx] === "{") {
+				const bodyStart = nextSubstIdx + 1;
 				const nested = [];
 				const closeIdx = findParamSubstClose(
 					command,
-					i + 2,
+					bodyStart,
 					end,
 					execDepth,
 					budget,
@@ -1783,8 +1812,9 @@ function findSuspiciousScriptMatches(command, budget = { incomplete: false }) {
 					!inQuotedLiteral,
 				);
 				const stop = closeIdx < end ? closeIdx + 1 : end;
-				if (inQuotedLiteral && nested.length === 0 && closeIdx > i + 2) {
-					if (execDepth < MAX_EXEC_SUBST_DEPTH) scanRange(i + 2, closeIdx, quoteDepth, execDepth + 1, insideDouble, true);
+				if (inQuotedLiteral && nested.length === 0 && closeIdx > bodyStart) {
+					if (execDepth < MAX_EXEC_SUBST_DEPTH)
+						scanRange(bodyStart, closeIdx, quoteDepth, execDepth + 1, insideDouble, true);
 					else budget.incomplete = true;
 				}
 				appendMasked(
@@ -1795,10 +1825,10 @@ function findSuspiciousScriptMatches(command, budget = { incomplete: false }) {
 				i = closeIdx;
 				continue;
 			}
-			if (ch === "`" || (ch === "$" && i + 1 < end && command[i + 1] === "(")) {
+			if (ch === "`" || (ch === "$" && nextSubstIdx < end && command[nextSubstIdx] === "(")) {
 				const { substEnd, masked: substMasked } = scanMaskedSubst(
 					i,
-					ch === "`" ? 1 : 2,
+					ch === "`" ? 1 : nextSubstIdx + 1 - i,
 					ch === "`",
 					end,
 					quoteDepth,
@@ -1847,7 +1877,8 @@ function findSuspiciousScriptMatches(command, budget = { incomplete: false }) {
 				canStartComment = false;
 				continue;
 			}
-			const nextCh = i + 1 < end ? command[i + 1] : "";
+			const nextOpIdx = ch === "|" || ch === "&" ? nextLogicalIdx(command, i + 1, end) : i + 1;
+			const nextCh = nextOpIdx < end ? command[nextOpIdx] : "";
 			if (isCasePatternPipe(ch, nextCh, caseState)) {
 				markCaseWord(caseState);
 				appendMasked(ch);
@@ -1896,11 +1927,12 @@ function findSuspiciousScriptMatches(command, budget = { incomplete: false }) {
 					insideDouble,
 					inQuotedLiteral,
 					budget,
+					isPipeStderr ? nextOpIdx + 1 : i + 1,
 				);
 			}
 			if (isPipeStderr || isLogicalOr || isLogicalAnd) {
-				outMasked += "  ";
-				i++;
+				outMasked += " ".repeat(nextOpIdx - i + 1);
+				i = nextOpIdx;
 			} else {
 				outMasked += " ";
 			}
@@ -1921,7 +1953,14 @@ function findSuspiciousScriptMatches(command, budget = { incomplete: false }) {
 	return { matches, incomplete: budget.incomplete };
 }
 
-function isPipedToShellAt(command, pipeIdx, isPipeStderr, unquotedSeg, budget = null) {
+function isPipedToShellAt(
+	command,
+	pipeIdx,
+	isPipeStderr,
+	unquotedSeg,
+	budget = null,
+	pipeEnd = pipeIdx + (isPipeStderr ? 2 : 1),
+) {
 	const prodBudget = { incomplete: false };
 	const hitsPipe = producerStdoutHitsPipe(unquotedSeg, isPipeStderr, prodBudget);
 	if (prodBudget.incomplete && budget) budget.incomplete = true;
@@ -1930,13 +1969,7 @@ function isPipedToShellAt(command, pipeIdx, isPipeStderr, unquotedSeg, budget = 
 	const recvFds = new Map([["0", "pipe"]]);
 	const onRedir = (resolved) =>
 		applyReceiverRedir(recvFds, resolved.fd, resolved.op, resolved.operand, resolved.operandRaw);
-	const { state, readNext, matchedTok } = scanReceiverPrefix(
-		command,
-		pipeIdx + (isPipeStderr ? 2 : 1),
-		command.length,
-		recvBudget,
-		onRedir,
-	);
+	const { state, readNext, matchedTok } = scanReceiverPrefix(command, pipeEnd, command.length, recvBudget, onRedir);
 	if (matchedTok) {
 		while (readNext()) {}
 		if (state.missingRedir) recvFds.set("0", "unknown");
@@ -1998,15 +2031,11 @@ function findQuotedOutputSpans(command, budget = null) {
 			continue;
 		}
 		if (ch === "\\" && i + 1 < command.length) {
-			if (quote !== '"') {
-				const cont = skipLineContinuation(command, i, command.length);
-				if (cont === i) {
-					canStartComment = false;
-					i++;
-				} else {
-					i = cont - 1;
-				}
+			const cont = skipLineContinuation(command, i, command.length);
+			if (cont > i) {
+				i = cont - 1;
 			} else {
+				if (quote !== '"') canStartComment = false;
 				i++;
 			}
 			continue;
@@ -2014,18 +2043,19 @@ function findQuotedOutputSpans(command, budget = null) {
 		if (quote === '"') {
 			const wasInExec = inBacktick || cmdSubstDepth > 0;
 			const execStart = i;
+			const nextIdx = ch === "$" ? nextLogicalIdx(command, i + 1, command.length) : i + 1;
 			if (ch === "`") {
 				if (cmdSubstDepth > 0) quoteComplexExec = true;
 				inBacktick = !inBacktick;
-			} else if (ch === "$" && command[i + 1] === "(") {
+			} else if (ch === "$" && nextIdx < command.length && command[nextIdx] === "(") {
 				if (inBacktick || cmdSubstDepth > 0) quoteComplexExec = true;
 				else execOpenIdx = i;
 				cmdSubstDepth++;
-				i++;
-			} else if (ch === "$" && command[i + 1] === "{") {
+				i = nextIdx;
+			} else if (ch === "$" && nextIdx < command.length && command[nextIdx] === "{") {
 				if (!wasInExec) {
 					const nested = [];
-					const closeIdx = findParamSubstClose(command, i + 2, command.length, 0, budget, true, {
+					const closeIdx = findParamSubstClose(command, nextIdx + 1, command.length, 0, budget, true, {
 						out: nested,
 						baseOffset: 0,
 					});
@@ -2043,6 +2073,7 @@ function findQuotedOutputSpans(command, budget = null) {
 					continue;
 				}
 				quoteComplexExec = true;
+				i = nextIdx;
 			} else if (ch === ")" && cmdSubstDepth > 0) {
 				if (cmdSubstDepth === 1 && execOpenIdx >= 0 && CASE_KEYWORD_RE.test(command.slice(execOpenIdx, i))) {
 					quoteComplexExec = true;
@@ -2076,13 +2107,14 @@ function findQuotedOutputSpans(command, budget = null) {
 			canStartComment = true;
 			continue;
 		}
+		const nextIdx = ch === "$" || ch === "|" || ch === "&" ? nextLogicalIdx(command, i + 1, command.length) : i + 1;
 		if (ch === "`") {
 			inBacktick = !inBacktick;
 			canStartComment = inBacktick;
-		} else if (ch === "$" && command[i + 1] === "(") {
+		} else if (ch === "$" && nextIdx < command.length && command[nextIdx] === "(") {
 			cmdSubstDepth++;
 			canStartComment = true;
-			i++;
+			i = nextIdx;
 		} else if (ch === ")" && cmdSubstDepth > 0) {
 			cmdSubstDepth--;
 			canStartComment = false;
@@ -2102,17 +2134,18 @@ function findQuotedOutputSpans(command, budget = null) {
 				}
 				quoteIsOutputArg = segIsOutputCmd;
 			}
-		} else if (!inBacktick && ch === "$" && command[i + 1] === "{") {
-			const closeIdx = findParamSubstClose(command, i + 2, command.length, 0, budget, false);
+		} else if (!inBacktick && ch === "$" && nextIdx < command.length && command[nextIdx] === "{") {
+			const closeIdx = findParamSubstClose(command, nextIdx + 1, command.length, 0, budget, false);
 			if (closeIdx < command.length) {
 				if (cmdSubstDepth === 0) segUnquoted += command.slice(i, closeIdx + 1);
 				canStartComment = false;
 				i = closeIdx;
 				continue;
 			}
-			if (cmdSubstDepth === 0) segUnquoted += ch;
+			if (cmdSubstDepth === 0) segUnquoted += command.slice(i, nextIdx + 1);
 			segIncompleteParam = true;
 			canStartComment = false;
+			i = nextIdx;
 		} else if (cmdSubstDepth === 0 && !inBacktick) {
 			const redirLen = matchUnquotedRedirOp(command, i, command.length);
 			if (redirLen > 0) {
@@ -2125,17 +2158,18 @@ function findQuotedOutputSpans(command, budget = null) {
 				segIsOutputCmd = null;
 				segUnquoted = "";
 				canStartComment = true;
-			} else if ((ch === "&" && command[i + 1] === "&") || (ch === "|" && command[i + 1] === "|")) {
+			} else if ((ch === "&" || ch === "|") && nextIdx < command.length && command[nextIdx] === ch) {
 				flushSeg(segIncompleteParam);
-				segHeadStart = i + 2;
+				segHeadStart = nextIdx + 1;
 				segIsOutputCmd = null;
 				segUnquoted = "";
 				canStartComment = true;
-				i++;
+				i = nextIdx;
 			} else if (ch === "|") {
-				const isPipeStderr = command[i + 1] === "&";
-				flushSeg(isPipedToShellAt(command, i, isPipeStderr, segUnquoted, budget));
-				if (isPipeStderr) i++;
+				const isPipeStderr = nextIdx < command.length && command[nextIdx] === "&";
+				const pipeEnd = isPipeStderr ? nextIdx + 1 : i + 1;
+				flushSeg(isPipedToShellAt(command, i, isPipeStderr, segUnquoted, budget, pipeEnd));
+				if (isPipeStderr) i = nextIdx;
 				segHeadStart = i + 1;
 				segIsOutputCmd = null;
 				segUnquoted = "";

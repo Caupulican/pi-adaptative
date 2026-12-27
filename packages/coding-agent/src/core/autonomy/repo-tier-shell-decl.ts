@@ -1,6 +1,6 @@
-/** POSIX shell walk state, nameref/transform lattice, env/inline-shell peelers, assign mutations, and decl builtins. */
+/** POSIX shell walk state, nameref/transform lattice, assign mutations, and decl builtins. */
 import type { ShellCompoundNode, ShellToken } from "../../kernel/tool-contracts/shell-command-parser.ts";
-import { commandBasename } from "./edge-policy.ts";
+import { type OptFlag, reconstructSimplePrintf } from "./repo-tier-shell-env.ts";
 import {
 	applyShellAssignment,
 	type ExpandedShellArg,
@@ -13,7 +13,6 @@ import {
 	parseSubscriptTarget,
 	poisonVarMap,
 	type ReadonlyShellVarMap,
-	reconstructSimplePrintf,
 	resolveEnvDir,
 	resolveNamerefTarget,
 	SHELL_PREFIX_ASSIGN_RE,
@@ -36,9 +35,9 @@ const ARITH_PREFIX_INC_RE = /(?:\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)(?:\s*\[([^\]
 const ARITH_IDENT_RE = /(?<![A-Za-z0-9_#])([A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_])/g;
 const PRINTF_PCT_N_RE = /(?:^|[^%])(?:%%)*%[0-9$# +\-'.*]*(?:hh?|ll?|[jtzL]|\([^)]*\))?n/;
 const VALUE_ASSIGN_BUILTINS_RE = /^(?:printf|read|mapfile|readarray|getopts)$/u;
+const EARLY_EXIT_CMD_RE = /^(?:break|continue|return|eval|\.|source|exec|trap|mapfile|readarray)$/u;
 const [MAX_LOOP_PASSES, MAX_FOR_ITEM_PROBES] = [6, 16];
 
-type OptFlag = boolean | "unknown";
 export type ShellWalkState = {
 	cwd: string;
 	readonly vars: ShellVarMap;
@@ -130,7 +129,8 @@ export function applyPwdChange(ts: ShellWalkState, nextCwd: string, touched?: Se
 		}
 		const prev = ts.vars.get(name);
 		const exp: ShellVarExport = prev?.exported === true || ts.allexport === true ? true : "unknown";
-		const tainted = ts.transformed.has(name) || ts.transformed.has("*");
+		const tainted =
+			ts.transformed.has(name) || ts.transformed.has("*") || ts.integerVars.has(name) || ts.integerVars.has("*");
 		ts.vars.set(name, nextVal === undefined || tainted ? unknownBinding(exp) : setBinding(nextVal, exp));
 		touched?.add(name);
 	};
@@ -211,167 +211,6 @@ export function initInlineShellState(
 		envCleared,
 		allexport,
 		physical,
-	};
-}
-
-function splitEnvSplitString(raw: string): string[] | undefined {
-	const words: string[] = [];
-	let [word, hasWord, quote] = ["", false, "" as "" | "'" | '"'];
-	for (let i = 0; i < raw.length; i++) {
-		const ch = raw[i]!;
-		if (quote === "'") {
-			if (ch === "'") quote = "";
-			else if (ch === "\\" && (raw[i + 1] === "'" || raw[i + 1] === "\\")) word += raw[++i]!;
-			else if (ch === "\\") return undefined;
-			else word += ch;
-		} else if (quote === '"') {
-			if (ch === '"') quote = "";
-			else if (ch === "$") return undefined;
-			else if (ch === "\\") {
-				const n = raw[++i];
-				if (n === "_") word += " ";
-				else if (n === '"' || n === "\\" || n === "#" || n === " ") word += n;
-				else return undefined;
-			} else word += ch;
-		} else if (/\s/.test(ch)) {
-			if (hasWord) words.push(word);
-			[word, hasWord] = ["", false];
-		} else if (ch === "'" || ch === '"') [quote, hasWord] = [ch, true];
-		else if (ch === "$" || ch === "#") return undefined;
-		else if (ch === "\\") {
-			const n = raw[++i];
-			if (n === "_") {
-				if (hasWord) words.push(word);
-				[word, hasWord] = ["", false];
-			} else if (n === "'" || n === '"' || n === "\\" || n === "#" || n === " ") [word, hasWord] = [word + n, true];
-			else return undefined;
-		} else [word, hasWord] = [word + ch, true];
-	}
-	return quote ? undefined : hasWord ? [...words, word] : words;
-}
-
-export type PeeledEnv =
-	| { argv: ExpandedShellArg[]; vars: ShellVarMap; cwd: string; envCleared: boolean }
-	| { unreadable: true };
-
-export function peelEnvPrefix(
-	args: readonly ExpandedShellArg[],
-	baseVars: ReadonlyShellVarMap,
-	baseCwd: string,
-	baseCleared = false,
-): PeeledEnv | undefined {
-	let [cur, vars, cwd, cleared, splitCount] = [
-		[...args],
-		undefined as ShellVarMap | undefined,
-		baseCwd,
-		baseCleared,
-		0,
-	];
-	while (cur.length > 0 && !cur[0]!.unresolved && commandBasename(cur[0]!.value) === "env") {
-		const next: ShellVarMap = new Map(vars ?? baseVars);
-		let [nextCwd, nextCleared, i, optsDone] = [cwd, cleared, 1, false];
-		for (; i < cur.length; i++) {
-			const arg = cur[i]!;
-			const a = arg.value;
-			if (!optsDone) {
-				if (arg.unresolved) return { unreadable: true };
-				if (a === "--") optsDone = true;
-				else if (a === "-" || a === "-i" || a === "--ignore-environment") [nextCleared] = [true, next.clear()];
-				else if (a === "-C" || a === "--chdir" || a.startsWith("--chdir=")) {
-					const valArg = a.startsWith("--chdir=") ? { ...arg, value: a.slice(8) } : cur[++i];
-					if (valArg?.maySplit) return { unreadable: true };
-					nextCwd = !valArg || valArg.unresolved ? UNKNOWN_CWD : resolveEnvDir(nextCwd, valArg.value);
-				} else if (a === "-u" || a === "--unset" || a.startsWith("--unset=")) {
-					const valArg = a.startsWith("--unset=") ? { ...arg, value: a.slice(8) } : cur[++i];
-					if (valArg?.maySplit) return { unreadable: true };
-					if (!valArg || valArg.unresolved) poisonVarMap(next);
-					else next.set(valArg.value, unsetBinding(false));
-				} else if (a === "-S" || a === "--split-string" || a.startsWith("-S") || a.startsWith("--split-string=")) {
-					if (++splitCount > 4) return { unreadable: true };
-					const separate = a === "-S" || a === "--split-string";
-					const valArg = separate ? cur[i + 1] : { ...arg, value: a.startsWith("-S") ? a.slice(2) : a.slice(15) };
-					const splitWords = !valArg || valArg.unresolved ? undefined : splitEnvSplitString(valArg.value);
-					if (!splitWords) return { unreadable: true };
-					cur = [...cur.slice(0, i), ...splitWords.map(toExpandedArg), ...cur.slice(i + (separate ? 2 : 1))];
-					i--;
-				} else if (a.startsWith("-")) return { unreadable: true };
-				else optsDone = true;
-				if (!optsDone || a === "--") continue;
-			}
-			const rawAssign =
-				arg.raw !== undefined ? SHELL_PREFIX_ASSIGN_RE.exec(stripPosixLineContinuations(arg.raw)) : null;
-			if (arg.unresolved) {
-				if (rawAssign && !arg.maySplit) next.set(rawAssign[1]!, unknownBinding(true));
-				else return { unreadable: true };
-				continue;
-			}
-			const eq = a.indexOf("=");
-			if (eq <= 0) break;
-			next.set(a.slice(0, eq), setBinding(a.slice(eq + 1), true));
-		}
-		if (i >= cur.length) return undefined;
-		[cur, vars, cwd, cleared] = [cur.slice(i), next, nextCwd, nextCleared];
-	}
-	return vars ? { argv: cur, vars, cwd, envCleared: cleared } : undefined;
-}
-
-export type InlineScriptResult =
-	| { script: string; shell: string; unresolved: boolean; allexport?: OptFlag; physical?: OptFlag }
-	| { unresolved: true }
-	| undefined;
-
-export function posixShellInlineScript(args: readonly ExpandedShellArg[]): InlineScriptResult {
-	const shell = commandBasename(args[0]?.value ?? "");
-	if (args[0]?.unresolved || !/^(?:sh|bash|dash|ash|zsh|ksh|mksh)$/.test(shell)) return undefined;
-	let [sawC, optUnresolved, i] = [false, false, 1];
-	let allexport: OptFlag | undefined;
-	let physical: OptFlag | undefined;
-	for (; i < args.length; i++) {
-		const a = args[i]!;
-		if (a.unresolved) {
-			optUnresolved = true;
-			if (sawC) break;
-			[allexport, physical] = ["unknown", "unknown"];
-			continue;
-		}
-		const v = a.value;
-		if (v === "--" || v === "-") {
-			i++;
-			break;
-		}
-		if (v === "--rcfile" || v === "--init-file") {
-			if (args[++i]?.unresolved) optUnresolved = true;
-		} else if (/^[-+][A-Za-z]+$/.test(v)) {
-			if (v === "-s" && !sawC) return optUnresolved ? { unresolved: true } : undefined;
-			const on = v[0] === "-";
-			for (let k = 1; k < v.length; k++) {
-				const ch = v[k]!;
-				if (on && ch === "c") sawC = true;
-				else if (ch === "a") allexport = on;
-				else if (ch === "P") physical = on;
-				else if (ch === "o" || ch === "O") {
-					const inline = v.slice(k + 1);
-					const optArg = inline ? undefined : args[++i];
-					if (optArg?.unresolved) {
-						optUnresolved = true;
-						if (ch === "o") [allexport, physical] = ["unknown", "unknown"];
-					} else if (ch === "o") {
-						const opt = inline || optArg?.value;
-						if (opt === "allexport") allexport = on;
-						else if (opt === "physical") physical = on;
-					}
-					break;
-				}
-			}
-		} else if (!v.startsWith("--")) break;
-	}
-	if (!sawC) return optUnresolved ? { unresolved: true } : undefined;
-	return {
-		script: args[i]?.value ?? "",
-		shell,
-		unresolved: optUnresolved || Boolean(args[i]?.unresolved),
-		...(allexport !== undefined ? { allexport } : {}),
-		...(physical !== undefined ? { physical } : {}),
 	};
 }
 
@@ -528,7 +367,7 @@ function scanWordInOrder(
 						if (target === "*" || ctx.integerVars.has(target) || ctx.integerVars.has("*"))
 							scanArithInOrder(rhs, ctx, depth + 1, curInDouble);
 						else scanInner(rhs, curInDouble);
-						ctx.onAssignTarget(name);
+						ctx.onAssignTarget(name, target !== "*" && ctx.integerVars.has(target));
 					} else if (op === ":" && (op2 === undefined || !"-+?=".includes(op2))) {
 						scanArithInOrder(rest.slice(pos + 1), ctx, depth + 1, curInDouble);
 					} else if (op !== undefined) {
@@ -623,13 +462,17 @@ function scanArithVarValue(ident: string, ctx: WordScanCtx, depth: number, expli
 	const ref = explicitBound === undefined ? resolveNamerefTarget(ctx.namerefs, ident) : undefined;
 	if (ref?.poisonAll) {
 		ctx.onAssignTarget("*");
+		ctx.onUnresolved?.("arithmetic reads variable with unresolved nameref");
 		return;
 	}
 	const key = ref?.isRef ? ref.target : ident;
 	if (ctx.seenArithVars.has(key)) return;
 	const bound = explicitBound ?? lookupShellVarBinding(ctx.vars, key, ctx.envCleared);
 	if (bound?.kind === "unknown") {
-		if (!bound.numeric) ctx.onAssignTarget("*");
+		if (!bound.numeric) {
+			ctx.onAssignTarget("*");
+			ctx.onUnresolved?.(`arithmetic reads unknown non-numeric variable ${key}`);
+		}
 	} else if (bound?.kind === "set" && !/^\s*(?:[+-]?\d+)?\s*$/.test(bound.value)) {
 		if (/^[+\-<>]|[+\-<>]=?$/.test(bound.value.trim())) ctx.onAssignTarget("*");
 		ctx.seenArithVars.add(key);
@@ -640,6 +483,7 @@ function scanArithVarValue(ident: string, ctx: WordScanCtx, depth: number, expli
 function scanArithInOrder(expr: string, ctx: WordScanCtx, depth = 0, inDouble = false): void {
 	if (depth > 32) {
 		ctx.onAssignTarget("*");
+		ctx.onUnresolved?.("arithmetic expression depth exceeded");
 		return;
 	}
 	const stripped = scanWordInOrder(expr, ctx, depth + 1, inDouble, inDouble, false, true);
@@ -774,6 +618,61 @@ export function mergeShellBranchInto(acc: ShellBranchAcc, cur: ShellWalkState, s
 	for (const k of st.transformed) acc.transformed.add(k);
 	for (const k of st.integerVars) acc.integerVars.add(k);
 }
+function hasUnquotedGlob(w: ShellToken): boolean {
+	const src = w.raw ?? w.value;
+	let [quote, inDS] = ["" as "" | "'" | '"', false];
+	for (let i = 0; i < src.length; i++) {
+		const ch = src[i]!;
+		if (quote === "'") {
+			if (inDS && ch === "\\" && i + 1 < src.length) i++;
+			else if (ch === "'") [quote, inDS] = ["", false];
+		} else if (quote === '"') {
+			if (ch === "\\" && i + 1 < src.length) i++;
+			else if (ch === '"') quote = "";
+		} else if (ch === "\\" && i + 1 < src.length) i++;
+		else if (ch === "'" || ch === '"') quote = ch;
+		else if (ch === "$" && src[i + 1] === "'") [quote, inDS, i] = ["'", true, i + 1];
+		else if (/[*?[\]{$`]/.test(ch) || (i === 0 && ch === "~")) return true;
+	}
+	return false;
+}
+function bodyMayEarlyExit(nodes: readonly ShellCompoundNode[]): boolean {
+	for (const n of nodes) {
+		if (n.kind === "simple") {
+			let i = 0;
+			while (i < n.words.length) {
+				const w = n.words[i]!;
+				if (!parseShellPrefixAssign(stripPosixLineContinuations(w.raw ?? w.value))) break;
+				i++;
+			}
+			while (i < n.words.length) {
+				const w = n.words[i]!;
+				if (w.expansions?.length || /[$`]/.test(w.raw ?? w.value)) return true;
+				if (w.value === "command" || w.value === "builtin") {
+					i++;
+					while (i < n.words.length) {
+						const opt = n.words[i]!;
+						if (opt.expansions?.length || /[$`]/.test(opt.raw ?? opt.value)) return true;
+						if (opt.value === "--") {
+							i++;
+							break;
+						}
+						if (opt.value.startsWith("-") && opt.value !== "-") i++;
+						else break;
+					}
+					continue;
+				}
+				if (EARLY_EXIT_CMD_RE.test(w.value)) return true;
+				break;
+			}
+		} else if (n.kind === "if" || n.kind === "case") {
+			if (n.lists.some(bodyMayEarlyExit)) return true;
+		} else if (n.kind === "group") {
+			if (!n.subshell && bodyMayEarlyExit(n.body)) return true;
+		} else if (n.kind === "loop" && (bodyMayEarlyExit(n.condition) || bodyMayEarlyExit(n.body))) return true;
+	}
+	return false;
+}
 export function walkShellLoop(
 	node: Extract<ShellCompoundNode, { kind: "loop" }>,
 	cur: ShellWalkState,
@@ -789,12 +688,13 @@ export function walkShellLoop(
 		canContinue: () => boolean;
 	},
 ): void {
-	const [vn, bt] = [node.variable?.value, new Set<string>()];
+	const [vn, bt, btBody] = [node.variable?.value, new Set<string>(), new Set<string>()];
 	const concrete = Boolean(vn && !node.positional);
 	const forItems = concrete
 		? expandCallerPosixWords(node.words, cur.vars, cur.envCleared, (w) => hooks.visitWord(w, cur, bt))
 		: [];
 	const finish = () => {
+		for (const n of btBody) bt.add(n);
 		for (const n of bt) t?.add(n);
 	};
 	if (concrete && forItems.length === 0) return void finish();
@@ -807,6 +707,13 @@ export function walkShellLoop(
 	};
 	if (concrete && forItems.length > MAX_FOR_ITEM_PROBES)
 		return void poisonOut("for-loop item list exceeds analysis limit");
+	const exactItems =
+		concrete &&
+		node.redirections.length === 0 &&
+		forItems.every((it) => !it.maySplit) &&
+		!node.words.some(hasUnquotedGlob);
+	const exactFor = exactItems && !bodyMayEarlyExit(node.body);
+	const allNum = concrete && forItems.every((it) => !it.unresolved && /^-?\d+$/.test(it.value));
 	const acc = initShellBranchAcc(cur);
 	const mergeIntoNext = (st: ShellWalkState) => mergeShellBranchInto(acc, cur, st);
 	const join = (a: ShellWalkState, b: ShellWalkState) => (a === b ? a : mergeShellWalkStates(a, b, bt));
@@ -846,18 +753,19 @@ export function walkShellLoop(
 	const bindMany = (s: ShellWalkState, items?: readonly ExpandedShellArg[]) => {
 		if (items) for (const it of items) bindForItem(s, it);
 		else bindForItem(s, undefined);
-		if (items && items.length > 1 && !isIntVar(s)) invalidateAssignTarget(vn!, s, bt);
+		if (items && items.length > 1 && !isIntVar(s)) invalidateAssignTarget(vn!, s, bt, allNum);
 		mergeIntoNext(s);
 	};
-	const run = (list: readonly ShellCompoundNode[], base: ShellWalkState) => {
+	const run = (list: readonly ShellCompoundNode[], base: ShellWalkState, bodyTouched?: Set<string>) => {
 		const st = cloneShellWalkState(base);
-		const out = hooks.runNodes(list, st, bt);
+		const out = hooks.runNodes(list, st, bodyTouched ?? bt);
 		mergeIntoNext(st);
 		return out;
 	};
 	const writeAcc = (s: ShellWalkState) => {
 		[s.cwd, s.physical, s.allexport] = [acc.cwd, acc.physical, acc.allexport];
 		copyShellWalkSetsInto(s, acc.namerefs, acc.transformed, acc.integerVars);
+		for (const n of btBody) bt.add(n);
 		dropTouchedVars(s, bt);
 	};
 	const mkIter = () => {
@@ -867,11 +775,17 @@ export function walkShellLoop(
 	};
 	if (concrete) {
 		if (isIntVar(cur)) bindMany(cloneShellWalkState(cur), forItems);
-		for (let seq = cloneShellWalkState(cur), i = 0; i < forItems.length && hooks.canContinue(); i++) {
+		let seq = cloneShellWalkState(cur);
+		for (let i = 0; i < forItems.length && hooks.canContinue(); i++) {
 			bindMany(seq, [forItems[i]!]);
-			const b = run(node.body, seq);
+			const b = run(node.body, seq, btBody);
 			if (!hooks.canContinue()) break;
 			seq = join(b.ok, b.fail);
+		}
+		if (exactFor) {
+			if (!hooks.canContinue()) return void poisonOut();
+			assignShellWalkState(cur, seq);
+			return void finish();
 		}
 	}
 	let [iter, converged] = [concrete ? mkIter() : cloneShellWalkState(cur), false];
@@ -880,7 +794,7 @@ export function walkShellLoop(
 		if (vn) bindMany(step, node.positional ? undefined : forItems);
 		const c = run(node.condition, step);
 		if (!hooks.canContinue()) break;
-		const b = run(node.body, join(c.ok, c.fail));
+		const b = run(node.body, join(c.ok, c.fail), btBody);
 		if (!hooks.canContinue()) break;
 		if (vn && node.positional && isIntVar(join(b.ok, b.fail))) bindMany(join(b.ok, b.fail));
 		const nextIter = mkIter();
@@ -892,6 +806,7 @@ export function walkShellLoop(
 	}
 	if (!converged) return void poisonOut();
 	writeAcc(cur);
+	if (exactItems && allNum && !btBody.has(vn!) && !btBody.has("*")) invalidateAssignTarget(vn!, cur, bt, true);
 	finish();
 }
 
@@ -936,8 +851,8 @@ export function applyShellDeclBuiltin(
 		if (declInt) ts.integerVars.add(target);
 		else if (!ts.integerVars.has("*")) ts.integerVars.delete(target);
 	};
-	const markUnknown = (name: string, exp?: ShellVarExport) => {
-		ts.vars.set(name, unknownBinding(exp ?? ts.vars.get(name)?.exported ?? "unknown"));
+	const markUnknown = (name: string, exp?: ShellVarExport, numeric = false) => {
+		ts.vars.set(name, unknownBinding(exp ?? ts.vars.get(name)?.exported ?? "unknown", numeric && !isProtected(name)));
 		touched?.add(name);
 	};
 	const resolveRef = (name: string) => {
@@ -947,7 +862,7 @@ export function applyShellDeclBuiltin(
 		markUnknown(name, "unknown");
 		return undefined;
 	};
-	const drop = (arg: ExpandedShellArg, flagLen = 0, expOverride?: ShellVarExport) => {
+	const drop = (arg: ExpandedShellArg, flagLen = 0, expOverride?: ShellVarExport, numeric = false) => {
 		if (cmdName === "read") readVar = true;
 		if (arg.unresolved) return poisonOrFailInt();
 		const resolved = flagLen > 0 ? arg.value.slice(flagLen) : arg.value;
@@ -970,7 +885,7 @@ export function applyShellDeclBuiltin(
 			return void touched?.add(target);
 		}
 		if (isValBuiltin && (ts.integerVars.has(target) || ts.integerVars.has("*"))) return failIntValue();
-		markUnknown(name, ref.isRef ? "unknown" : expOverride);
+		markUnknown(name, ref.isRef ? "unknown" : expOverride, numeric && !ref.isRef && !isProtected(target));
 		if (ref.isRef) {
 			markUnknown(ref.target, "unknown");
 			if (declTransform) ts.transformed.add(ref.target);
@@ -999,7 +914,7 @@ export function applyShellDeclBuiltin(
 	if (cmdName === "let") {
 		for (let j = 1, end = false; j < args.length; j++) {
 			if (!end && args[j]!.value === "--") end = true;
-			else if (args[j]!.unresolved) return void poisonAll();
+			else if (args[j]!.unresolved) return void failIntValue();
 			else applyArithAssignMutations(args[j]!.value, ts, touched, hooks);
 		}
 		return;
@@ -1094,7 +1009,7 @@ export function applyShellDeclBuiltin(
 				if (a.includes("x")) declExport = a[0] === "-";
 				if (a.includes("n")) declNameref = a[0] === "-";
 				if (a.includes("i")) declInt = a[0] === "-";
-				if (a[0] === "-" && /[iluAar]/.test(a)) declTransform = true;
+				if (a[0] === "-" && /[luAar]/.test(a)) declTransform = true;
 				if (a.includes("f") || a.includes("F")) sawF = true;
 			}
 		} else if (!end && a.startsWith("-")) {
@@ -1118,7 +1033,8 @@ export function applyShellDeclBuiltin(
 					} else if (rawAssign.append || declTransform || rawAssign.subscript !== undefined || intLhs) {
 						if (intLhs) applyArithAssignMutations(rawAssign.value, ts, touched, hooks);
 						updateIntAttr(lhs);
-						drop({ ...arg, value: lhs, unresolved: false }, 0, effExport);
+						const keepNum = intLhs && !declTransform && rawAssign.subscript === undefined;
+						drop({ ...arg, value: lhs, unresolved: false }, 0, effExport, keepNum);
 						markRo(lhs);
 					} else {
 						if (redecl && declNameref === false && !isProtected(lhs)) ts.namerefs.delete(lhs);
@@ -1126,7 +1042,9 @@ export function applyShellDeclBuiltin(
 						assignDecl(lhs, rawAssign.value, rawAssign.value, false, effExport);
 						markRo(lhs);
 					}
-				} else poisonAll();
+				} else if (declInt === true || (rawAssign ? isIntLhs(rawAssign.name) : ts.integerVars.size > 0))
+					failIntValue();
+				else poisonAll();
 				continue;
 			}
 			const m = SHELL_PREFIX_ASSIGN_RE.exec(a);
@@ -1172,7 +1090,7 @@ export function applyShellDeclBuiltin(
 				const tp = parseSubscriptTarget(target);
 				if (tp) {
 					updateIntAttr(tp.name);
-					drop({ ...arg, value: target }, 0, effExport);
+					drop({ ...arg, value: target }, 0, effExport, intLhs && !declTransform && tp.subscript === undefined);
 					markRo(tp.name);
 				} else if (arg.expanded || target.includes("[")) poisonAll();
 			} else {

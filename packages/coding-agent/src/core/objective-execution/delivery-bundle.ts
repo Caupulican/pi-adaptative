@@ -1,3 +1,16 @@
+import {
+	isValidBranchPushRef,
+	type LocalGitDestinationIdentity,
+	sanitizeDeliveryErrorText,
+} from "../../kernel/delivery-intent.ts";
+import { sha256Hex } from "../../kernel/utils/sha256.ts";
+import { redactKnownSecrets } from "../security/secret-text.ts";
+import {
+	endpointMatchesPinned,
+	formatDeliveryReceiptEndpoint,
+	formatDeliveryReceiptRegistry,
+} from "./delivery-intent.ts";
+
 export type DeliveryTerminalStatus =
 	| "complete"
 	| "incomplete"
@@ -58,6 +71,7 @@ export interface PushReceipt {
 	readonly remote: string;
 	readonly ref: string;
 	readonly endpoint?: string;
+	readonly expectedSha?: string;
 	readonly observedSha: string;
 }
 
@@ -93,6 +107,8 @@ export interface DeliverySideEffects {
 		remote: string;
 		endpoint?: string;
 		tag: string;
+		expectedSha?: string;
+		expectedObjectSha?: string;
 		observedSha: string;
 		observedObjectSha?: string;
 	}>;
@@ -296,6 +312,8 @@ const RECOVERY_DETAIL_FIELDS = [
 	"remote",
 	"ref",
 	"endpoint",
+	"expectedSha",
+	"expectedObjectSha",
 	"observedSha",
 	"observedObjectSha",
 	"publicationId",
@@ -307,13 +325,28 @@ const RECOVERY_DETAIL_FIELDS = [
 	"deploymentId",
 ] as const;
 
+const RECOVERY_FIELD_MAX = 200;
+const RECOVERY_WARNING_MAX = 1200;
+const collapseCtrl = (s: string) => s.replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ").trim();
+const capText = (s: string, max = RECOVERY_FIELD_MAX) => (s.length > max ? `${s.slice(0, max - 3)}...` : s);
+const cleanText = (s: string, max = RECOVERY_FIELD_MAX) =>
+	capText(collapseCtrl(redactKnownSecrets(sanitizeDeliveryErrorText(s))), max);
+
 export function formatDeliveryRecoveryWarning(goalId: string, sideEffects: DeliverySideEffects): string {
 	const fmt = (d: unknown) => {
 		if (!d || typeof d !== "object") return "";
 		const rec = d as Record<string, unknown>;
 		const kv = RECOVERY_DETAIL_FIELDS.flatMap((k) => {
 			const v = rec[k];
-			return v === undefined || v === "" || v === false ? [] : [`${k}=${String(v)}`];
+			if (v === undefined || v === "" || v === false) return [];
+			const raw = String(v);
+			const val =
+				k === "registry"
+					? capText(collapseCtrl(formatDeliveryReceiptRegistry(raw)))
+					: k === "endpoint"
+						? capText(collapseCtrl(formatDeliveryReceiptEndpoint(raw)))
+						: cleanText(raw);
+			return val ? [`${k}=${val}`] : [];
 		});
 		return kv.length ? `[${kv.join(", ")}]` : "";
 	};
@@ -322,7 +355,7 @@ export function formatDeliveryRecoveryWarning(goalId: string, sideEffects: Deliv
 		if (!r) return;
 		const d = fmt(r.detail);
 		if (r.state !== "failed") parts.push(`${name}:${r.state}${d}`);
-		else if (r.detail !== undefined) parts.push(`${name}:failed(${r.error})${d}`);
+		else if (r.detail !== undefined) parts.push(`${name}:failed(${cleanText(r.error)})${d}`);
 	};
 	add("commit", sideEffects.commit);
 	add("tag", sideEffects.tag);
@@ -334,8 +367,212 @@ export function formatDeliveryRecoveryWarning(goalId: string, sideEffects: Deliv
 	}
 	for (const d of sideEffects.deploy ?? []) {
 		const info = fmt(d.detail);
-		if (d.state !== "failed") parts.push(`deploy(${d.detail.target}):${d.state}${info}`);
-		else if (d.detail?.deploymentId) parts.push(`deploy(${d.detail.target}):failed(${d.error})${info}`);
+		const target = cleanText(d.detail?.target ?? "");
+		if (d.state !== "failed") parts.push(`deploy(${target}):${d.state}${info}`);
+		else if (d.detail?.deploymentId) parts.push(`deploy(${target}):failed(${cleanText(d.error)})${info}`);
 	}
-	return `Delivery side effects recorded for goal ${goalId} before interruption (${parts.join(", ") || "recorded receipt"}). Inspect git/release state before retrying.`;
+	const prefix = `Delivery side effects recorded for goal ${cleanText(goalId)} before interruption (`;
+	const suffix = "). Inspect git/release state before retrying.";
+	const summary = capText(
+		parts.join(", ") || "recorded receipt",
+		Math.max(32, RECOVERY_WARNING_MAX - prefix.length - suffix.length),
+	);
+	return `${prefix}${summary}${suffix}`;
+}
+
+export interface BranchPushTarget {
+	readonly remote: string;
+	readonly ref: string;
+	readonly expectedSha: string;
+	readonly endpoint?: string;
+	readonly localDestination?: LocalGitDestinationIdentity;
+}
+
+export interface DeliveryProofObservation {
+	readonly head: string;
+	readonly parent: string;
+	readonly tree: string;
+	readonly push?: PushReceipt;
+	/** Residue still in the worktree that belongs to the approved candidate. */
+	readonly attributableResidue: readonly string[];
+}
+
+export interface ApprovedCandidateTree {
+	readonly parent: string;
+	readonly tree: string;
+	readonly digest: string;
+	readonly approvalBinding?: string;
+}
+
+export interface TagProofObservation {
+	readonly tag: string;
+	readonly commitSha: string;
+	readonly objectSha: string;
+}
+
+export interface PublishProofObservation {
+	readonly publicationId: string;
+	readonly packageName?: string;
+	readonly version?: string;
+	readonly registry?: string;
+	readonly integrity?: string;
+	readonly shasum?: string;
+}
+
+export interface DeployProofObservation {
+	readonly target: string;
+	readonly deploymentId: string;
+	readonly deployedRevision?: string;
+	readonly artifactDigest?: string;
+}
+
+export const candidateTreeDigest: (treeOid: string) => string = sha256Hex;
+
+export function proveCommitReceipt(
+	approved: ApprovedCandidateTree,
+	sha: string,
+	observation: DeliveryProofObservation,
+): SideEffectReceipt<CommitReceipt> {
+	if (!approved.tree || !approved.parent || !approved.digest)
+		return { state: "failed", error: "candidate_tree_unavailable" };
+	if (observation.tree !== approved.tree) return { state: "failed", error: "candidate_tree_mismatch" };
+	if (observation.parent !== approved.parent) return { state: "failed", error: "commit_parent_mismatch" };
+	if (approved.digest !== candidateTreeDigest(observation.tree))
+		return { state: "failed", error: "candidate_digest_mismatch" };
+	if (observation.head !== sha) return { state: "failed", error: "commit_sha_not_head" };
+	if (observation.attributableResidue.length) return { state: "failed", error: "candidate_residue_remains" };
+	return { state: "proven", detail: { sha } };
+}
+
+export function provePushReceipt(
+	target: BranchPushTarget,
+	observation: DeliveryProofObservation,
+): SideEffectReceipt<PushReceipt> {
+	if (!isValidBranchPushRef(target.ref)) return { state: "failed", error: "push_upstream_unavailable" };
+	const remote = observation.push;
+	const rawEndpoint = remote?.endpoint ?? target.endpoint;
+	const failDetail: PushReceipt = {
+		remote: target.remote,
+		ref: target.ref,
+		...(rawEndpoint !== undefined ? { endpoint: formatDeliveryReceiptEndpoint(rawEndpoint) } : {}),
+		expectedSha: target.expectedSha,
+		observedSha: remote?.observedSha ?? "",
+	};
+	if (!remote || remote.remote !== target.remote)
+		return { state: "failed", error: "push_remote_mismatch", detail: failDetail };
+	if (target.endpoint !== undefined && !endpointMatchesPinned(remote.endpoint, target.endpoint))
+		return { state: "failed", error: "push_remote_mismatch", detail: failDetail };
+	if (remote.ref !== target.ref || remote.observedSha !== target.expectedSha)
+		return { state: "failed", error: "push_sha_mismatch", detail: failDetail };
+	const detail: PushReceipt =
+		remote.endpoint !== undefined ? { ...remote, endpoint: formatDeliveryReceiptEndpoint(remote.endpoint) } : remote;
+	// A remote update already happened. Drift here cannot be retried as an undispatched candidate.
+	if (observation.head !== target.expectedSha || observation.attributableResidue.length)
+		return {
+			state: "failed",
+			error: "checkout_changed_after_push",
+			detail: { ...detail, expectedSha: target.expectedSha },
+		};
+	return { state: "proven", detail };
+}
+
+export function proveTagReceipt(input: {
+	readonly reportedTag?: string;
+	readonly tagError?: string;
+	readonly expectedTargetSha?: string;
+	readonly expectedObjectSha?: string;
+	readonly observation?: TagProofObservation;
+}): SideEffectReceipt<{ tag: string; targetSha: string; objectSha: string }> {
+	if (input.tagError) return { state: "failed", error: input.tagError };
+	if (!input.reportedTag) return { state: "failed", error: "Missing tag" };
+	if (!input.expectedTargetSha) return { state: "failed", error: "tag_target_unspecified" };
+	if (!input.observation) return { state: "failed", error: "tag_proof_unavailable" };
+	if (input.observation.tag !== input.reportedTag) return { state: "failed", error: "tag_name_mismatch" };
+	if (
+		!input.expectedObjectSha ||
+		!input.observation.objectSha ||
+		input.observation.objectSha !== input.expectedObjectSha
+	) {
+		return { state: "failed", error: "tag_object_mismatch" };
+	}
+	if (!input.observation.commitSha || input.observation.commitSha !== input.expectedTargetSha) {
+		return { state: "failed", error: "tag_commit_mismatch" };
+	}
+	return {
+		state: "proven",
+		detail: {
+			tag: input.observation.tag,
+			targetSha: input.observation.commitSha,
+			objectSha: input.observation.objectSha,
+		},
+	};
+}
+
+export function provePublishReceipt(input: {
+	readonly reportedId?: string;
+	readonly error?: string;
+	readonly expectedIntegrity?: string;
+	readonly reportedMetadata?: Pick<PublishReceipt, "packageName" | "version" | "registry" | "integrity">;
+	readonly observation?: PublishProofObservation;
+}): SideEffectReceipt<PublishReceipt> {
+	const cleanMeta = input.reportedMetadata
+		? (() => {
+				const { registry, ...rest } = input.reportedMetadata;
+				const cleanReg = registry !== undefined ? formatDeliveryReceiptRegistry(registry) : "";
+				return { ...rest, ...(cleanReg ? { registry: cleanReg } : {}) };
+			})()
+		: undefined;
+	const failDetail = input.reportedId ? { detail: { publicationId: input.reportedId, ...cleanMeta } } : {};
+	if (input.error) return { state: "failed", error: input.error, ...failDetail };
+	if (!input.reportedId) return { state: "failed", error: "Missing id" };
+	if (!input.observation) return { state: "failed", error: "publish_proof_unavailable", ...failDetail };
+	if (input.observation.publicationId !== input.reportedId)
+		return { state: "failed", error: "publish_id_mismatch", ...failDetail };
+	if (input.expectedIntegrity && input.observation.integrity !== input.expectedIntegrity)
+		return { state: "failed", error: "publish_integrity_mismatch", ...failDetail };
+	const obsReg = input.observation.registry ? formatDeliveryReceiptRegistry(input.observation.registry) : "";
+	return {
+		state: "proven",
+		detail: {
+			publicationId: input.observation.publicationId,
+			...(input.observation.packageName ? { packageName: input.observation.packageName } : {}),
+			...(input.observation.version ? { version: input.observation.version } : {}),
+			...(obsReg ? { registry: obsReg } : {}),
+			...(input.observation.integrity ? { integrity: input.observation.integrity } : {}),
+		},
+	};
+}
+
+export function proveDeployReceipt(input: {
+	readonly target: string;
+	readonly reportedId?: string;
+	readonly error?: string;
+	readonly expectedRevision?: string;
+	readonly expectedArtifactDigest?: string;
+	readonly observation?: DeployProofObservation;
+}): SideEffectReceipt<{ target: string; deploymentId?: string }> {
+	const detail = input.reportedId
+		? { target: input.target, deploymentId: input.reportedId }
+		: { target: input.target };
+	if (input.error) return { state: "failed", error: input.error, detail };
+	if (!input.reportedId) return { state: "failed", error: "Missing id", detail };
+	if (!input.observation) return { state: "failed", error: "deploy_proof_unavailable", detail };
+	if (input.observation.target !== input.target || input.observation.deploymentId !== input.reportedId)
+		return { state: "failed", error: "deploy_id_mismatch", detail };
+	if (
+		input.observation.deployedRevision !== undefined &&
+		input.expectedRevision !== undefined &&
+		input.observation.deployedRevision !== input.expectedRevision
+	)
+		return { state: "failed", error: "deploy_revision_mismatch", detail };
+	if (
+		input.observation.artifactDigest !== undefined &&
+		input.expectedArtifactDigest !== undefined &&
+		input.observation.artifactDigest !== input.expectedArtifactDigest
+	)
+		return { state: "failed", error: "deploy_artifact_mismatch", detail };
+	return {
+		state: "proven",
+		detail: { target: input.observation.target, deploymentId: input.observation.deploymentId },
+	};
 }

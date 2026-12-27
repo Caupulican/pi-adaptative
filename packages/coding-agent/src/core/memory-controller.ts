@@ -2586,19 +2586,19 @@ export class MemoryController {
 			});
 		return this._lifecycleTail;
 	}
-	registerMemoryProvider(provider: MemoryProvider): void {
-		if (!this._pendingMemoryProviders.some((p) => p.name === provider.name)) {
-			this._pendingMemoryProviders.push(provider);
-		}
+	registerMemoryProvider(provider: MemoryProvider): boolean {
+		if (this._pendingMemoryProviders.some((p) => p.name === provider.name)) return false;
+		this._pendingMemoryProviders.push(provider);
+		return true;
 	}
 	unregisterMemoryProvider(provider: MemoryProvider): void {
 		const index = this._pendingMemoryProviders.indexOf(provider);
 		if (index >= 0) this._pendingMemoryProviders.splice(index, 1);
 	}
-	registerContextMemoryProvider(provider: ContextMemoryProvider): void {
-		if (!this._pendingContextMemoryProviders.some((p) => p.id === provider.id)) {
-			this._pendingContextMemoryProviders.push(provider);
-		}
+	registerContextMemoryProvider(provider: ContextMemoryProvider): boolean {
+		if (this._pendingContextMemoryProviders.some((p) => p.id === provider.id)) return false;
+		this._pendingContextMemoryProviders.push(provider);
+		return true;
 	}
 	unregisterContextMemoryProvider(provider: ContextMemoryProvider): void {
 		const index = this._pendingContextMemoryProviders.indexOf(provider);

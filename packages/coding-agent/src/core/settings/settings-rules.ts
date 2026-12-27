@@ -1,5 +1,6 @@
+import { lstatSync } from "node:fs";
 import { Minimatch } from "minimatch";
-import { basename, dirname, join, relative } from "path";
+import { basename, dirname, isAbsolute, join, relative } from "path";
 import { directoryResourceProfileHash, findDirectoryProfileRoot } from "../../kernel/settings-contracts.ts";
 
 export {
@@ -14,7 +15,7 @@ export {
 
 import { isValidThinkingLevel as isThinkingLevel, normalizeProfileThinking } from "../../kernel/thinking-level.ts";
 import { toPosixPath } from "../../kernel/utils/paths.ts";
-import { resolvePath } from "../../utils/paths.ts";
+import { canonicalizePath, resolvePath } from "../../utils/paths.ts";
 import type { GnuToolsDirSetting } from "../../utils/shell.ts";
 import { stripBom } from "../../utils/text.ts";
 import {
@@ -333,6 +334,25 @@ export function getDirectoryResourceProfileInfo(
 		path: join(directoryProfilesDir(resolvePath(agentDir)), hash, "settings.json"),
 	};
 }
+function canonicalizePatternPath(pattern: string): string | undefined {
+	if (!isAbsolute(pattern)) return undefined;
+	try {
+		if (!lstatSync(pattern).isSymbolicLink()) {
+			const canonical = canonicalizePath(pattern);
+			return canonical !== pattern ? canonical : undefined;
+		}
+	} catch {}
+	const parent = dirname(pattern);
+	const canonicalParent = canonicalizePath(parent);
+	return canonicalParent === parent ? undefined : join(canonicalParent, basename(pattern));
+}
+function expandPatternCandidates(pattern: string): string[] {
+	const normalized = toPosixPath(pattern);
+	const canonical = canonicalizePatternPath(pattern);
+	if (!canonical) return [normalized];
+	const canonicalPosix = toPosixPath(canonical);
+	return canonicalPosix === normalized ? [normalized] : [normalized, canonicalPosix];
+}
 function getResourceProfileMatchCandidates(
 	resourcePath: string,
 	baseDir: string | readonly string[],
@@ -347,6 +367,13 @@ function getResourceProfileMatchCandidates(
 		const resolvedBase = resolvePath(dir);
 		candidates.add(toPosixPath(relative(resolvedBase, resourcePath)));
 		candidates.add(toPosixPath(relative(resolvedBase, parentDir)));
+		if (!resourcePath.startsWith("<")) {
+			const canonicalBase = canonicalizePath(resolvedBase);
+			if (canonicalBase !== resolvedBase) {
+				candidates.add(toPosixPath(relative(canonicalBase, resourcePath)));
+				candidates.add(toPosixPath(relative(canonicalBase, parentDir)));
+			}
+		}
 	}
 	return [...candidates];
 }
@@ -359,16 +386,17 @@ export function matchesResourceProfilePattern(
 ): boolean {
 	if (patterns.length === 0) return false;
 	const candidates = getResourceProfileMatchCandidates(resourcePath, baseDir);
-	return patterns.some((pattern) => {
-		const normalizedPattern = toPosixPath(pattern);
-		let glob = resourceGlobs.get(normalizedPattern);
-		if (!glob) {
-			glob = new Minimatch(normalizedPattern);
-			if (resourceGlobs.size >= 1024) resourceGlobs.delete(resourceGlobs.keys().next().value!);
-			resourceGlobs.set(normalizedPattern, glob);
-		}
-		return candidates.some((candidate) => glob.match(candidate));
-	});
+	return patterns.some((pattern) =>
+		expandPatternCandidates(pattern).some((normalizedPattern) => {
+			let glob = resourceGlobs.get(normalizedPattern);
+			if (!glob) {
+				glob = new Minimatch(normalizedPattern);
+				if (resourceGlobs.size >= 1024) resourceGlobs.delete(resourceGlobs.keys().next().value!);
+				resourceGlobs.set(normalizedPattern, glob);
+			}
+			return candidates.some((candidate) => glob.match(candidate));
+		}),
+	);
 }
 /** An explicit block overrides a matching allow. An empty allow list imposes no restriction. */
 export function resourceProfileAllowsPath(
@@ -390,7 +418,7 @@ function matchesExactResourceProfilePattern(
 	const candidates = getResourceProfileMatchCandidates(resourcePath, baseDir);
 	return patterns.some((pattern) => {
 		const withoutRelativePrefix = pattern.startsWith("./") || pattern.startsWith(".\\") ? pattern.slice(2) : pattern;
-		return candidates.includes(toPosixPath(withoutRelativePrefix));
+		return expandPatternCandidates(withoutRelativePrefix).some((variant) => candidates.includes(variant));
 	});
 }
 /** Whether a resource entry overrides inclusion instead of naming a source. */

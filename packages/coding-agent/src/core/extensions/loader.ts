@@ -39,7 +39,6 @@ export { createExtensionRuntime, loadExtensionFromFactory } from "./factory-runt
 function uniquePaths(paths: string[]): string[] {
 	return [...new Set(paths)];
 }
-
 function safeRealpath(filePath: string): string {
 	try {
 		return fs.realpathSync(filePath);
@@ -47,16 +46,13 @@ function safeRealpath(filePath: string): string {
 		return filePath;
 	}
 }
-
 /**
  * Get aliases for jiti (used in Node.js/development mode).
  * In Bun binary mode, virtualModules is used instead.
  */
 let _aliases: Record<string, string> | null = null;
-
 function getAliases(): Record<string, string> {
 	if (_aliases) return _aliases;
-
 	const loaderFile = fileURLToPath(import.meta.url);
 	const realLoaderFile = safeRealpath(loaderFile);
 	const __dirname = path.dirname(loaderFile);
@@ -66,7 +62,6 @@ function getAliases(): Record<string, string> {
 		path.resolve(__dirname, "../..", "index.js"),
 	].find((candidate) => fs.existsSync(candidate));
 	if (!packageIndex) throw new Error("Unable to resolve the coding-agent package entry");
-
 	const moduleRequires = uniquePaths([loaderFile, realLoaderFile]).map((file) => createRequire(file));
 	const resolveModule = (specifier: string): string => {
 		for (const moduleRequire of moduleRequires) {
@@ -80,11 +75,9 @@ function getAliases(): Record<string, string> {
 		}
 		return fileURLToPath(import.meta.resolve(specifier));
 	};
-
 	const typeboxEntry = resolveModule("typebox");
 	const typeboxCompileEntry = resolveModule("typebox/compile");
 	const typeboxValueEntry = resolveModule("typebox/value");
-
 	const packagesRoots = uniquePaths([
 		path.resolve(__dirname, "../../../../"),
 		path.resolve(realDirname, "../../../../"),
@@ -98,7 +91,6 @@ function getAliases(): Record<string, string> {
 		}
 		return resolveModule(specifier);
 	};
-
 	const subpaths = (name: string, paths: Record<string, string>) =>
 		Object.fromEntries(
 			Object.entries(paths).map(([key, file]) => [
@@ -118,10 +110,8 @@ function getAliases(): Record<string, string> {
 		compile: typeboxCompileEntry,
 		value: typeboxValueEntry,
 	});
-
 	return _aliases;
 }
-
 /**
  * How host packages resolve for an extension. Inside a session they are the running program's own
  * modules: the extension shares its singletons, and loading it evaluates only the extension's files.
@@ -139,11 +129,9 @@ function hostModuleOptions():
 	}
 	return virtualModules ? { virtualModules } : { alias: getAliases() };
 }
-
 function yieldToEventLoop(): Promise<void> {
 	return new Promise((resolve) => setImmediate(resolve));
 }
-
 async function loadExtensionModule(
 	extensionPath: string,
 	transformCacheAgentDir: string | undefined,
@@ -172,7 +160,6 @@ async function loadExtensionModule(
 		// source: the extension shares the host's singletons and loading it evaluates only its own files.
 		...hostModuleOptions(),
 	});
-
 	// Every call gets a fresh jiti instance with moduleCache disabled. Do not append a query string:
 	// jiti's Windows path resolver treats it as part of the .ts filename.
 	const timeoutMs = opts?.moduleTimeoutMs ?? EXTENSION_FACTORY_TIMEOUT_MS;
@@ -209,7 +196,6 @@ export async function loadExtension(
 		: resolvePath(extensionPath, cwd, { normalizeUnicodeSpaces: true });
 	const resolvedAgentDir = resolvePath(opts?.agentDir ?? getAgentDir());
 	const transformCacheAgentDir = opts?.agentDir ? resolvedAgentDir : undefined;
-
 	try {
 		opts?.assertAdmitted?.();
 		const factory = await loadExtensionModule(resolvedPath, transformCacheAgentDir, opts);
@@ -217,7 +203,6 @@ export async function loadExtension(
 			return { extension: null, error: `Extension does not export a valid factory function: ${extensionPath}` };
 		}
 		opts?.assertAdmitted?.();
-
 		const extension = createExtension(extensionPath, resolvedPath);
 		await runExtensionFactory(factory, extension, runtime, cwd, eventBus, resolvedAgentDir, opts);
 		return { extension, error: null };
@@ -242,7 +227,6 @@ function assertLazyExtensionActive(
 	const denial = runtime.getExtensionDenial?.(extension);
 	if (denial !== undefined) throw new Error(denial);
 }
-
 function createLazyToolDefinition(
 	extension: Extension,
 	runtime: ExtensionRuntime,
@@ -281,7 +265,6 @@ function createLazyToolDefinition(
 	};
 	return definition;
 }
-
 function createLazyExtension(
 	extensionPath: string,
 	resolvedPath: string,
@@ -306,7 +289,6 @@ function createLazyExtension(
 			assertCurrent();
 			return;
 		}
-
 		const loading = (async () => {
 			assertCurrent();
 			const factory = await loadExtensionModule(resolvedPath, transformCacheAgentDir);
@@ -322,7 +304,6 @@ function createLazyExtension(
 			assertCurrent();
 			if (extension.lazy) extension.lazy.loaded = true;
 		})();
-
 		if (extension.lazy) extension.lazy.loading = loading;
 		try {
 			await loading;
@@ -331,7 +312,6 @@ function createLazyExtension(
 			if (extension.lazy) extension.lazy.loading = undefined;
 		}
 	};
-
 	extension.lazy = { loaded: false, load };
 	for (const tool of lazyTools) {
 		const name = String(tool.name).trim();
@@ -342,7 +322,6 @@ function createLazyExtension(
 	}
 	return extension;
 }
-
 /**
  * Load extensions from paths.
  */
@@ -359,7 +338,6 @@ export async function loadExtensions(
 	const resolvedAgentDir = resolvePath(options.agentDir ?? getAgentDir());
 	const transformCacheAgentDir = options.agentDir ? resolvedAgentDir : undefined;
 	const runtime = createExtensionRuntime();
-
 	for (const spec of paths) {
 		const normalized = typeof spec === "string" ? { path: spec } : spec;
 		const extPath = normalized.path;
@@ -411,7 +389,6 @@ export async function loadExtensions(
 			await yieldToEventLoop();
 			continue;
 		}
-
 		const { extension, error } = await loadExtension(extPath, resolvedCwd, resolvedEventBus, runtime, {
 			...(options.alreadyResolved ? { alreadyResolved: true } : {}),
 			...(options.agentDir ? { agentDir: resolvedAgentDir } : {}),
@@ -419,12 +396,10 @@ export async function loadExtensions(
 			...(normalized.assertAdmitted ? { assertAdmitted: normalized.assertAdmitted } : {}),
 		});
 		await yieldToEventLoop();
-
 		if (error) {
 			errors.push({ path: extPath, error });
 			continue;
 		}
-
 		if (extension) {
 			extensions.push(extension);
 			// A grant names a tool the file must provide; a granted tool the file never registered is reported
@@ -439,7 +414,6 @@ export async function loadExtensions(
 			}
 		}
 	}
-
 	return {
 		extensions,
 		errors,
@@ -488,11 +462,9 @@ function getManifestLazyTools(manifest: PiManifest | null): LazyToolManifest[] |
 			: undefined;
 	return tools?.filter((tool) => tool && typeof tool.name === "string" && tool.name.trim());
 }
-
 function defaultLazyToolParameters(): ToolDefinition["parameters"] {
 	return { type: "object", properties: {}, additionalProperties: false } as ToolDefinition["parameters"];
 }
-
 function lazyToolsForEntry(tools: LazyToolManifest[] | undefined, dir: string, entryPath: string, entryCount: number) {
 	if (!tools?.length) return undefined;
 	const selected = tools.filter((tool) => {
@@ -503,7 +475,6 @@ function lazyToolsForEntry(tools: LazyToolManifest[] | undefined, dir: string, e
 	});
 	return selected.length > 0 ? selected : undefined;
 }
-
 function inferLazyToolsForExtensionPath(resolvedPath: string): LazyToolManifest[] | undefined {
 	const dir = path.dirname(resolvedPath);
 	const manifest = readPiManifest(path.join(dir, "package.json"));
@@ -513,7 +484,6 @@ function inferLazyToolsForExtensionPath(resolvedPath: string): LazyToolManifest[
 	if (!resolvedEntries.includes(resolvedPath)) return undefined;
 	return lazyToolsForEntry(lazyTools, dir, resolvedPath, resolvedEntries.length);
 }
-
 function readPiManifest(packageJsonPath: string): PiManifest | null {
 	try {
 		const content = fs.readFileSync(packageJsonPath, "utf-8");
@@ -526,16 +496,13 @@ function readPiManifest(packageJsonPath: string): PiManifest | null {
 		return null;
 	}
 }
-
 function isExtensionFile(name: string): boolean {
 	return name.endsWith(".ts") || name.endsWith(".js");
 }
-
 const BUNDLED_EXTENSIONS_ROOT = path.resolve(
 	path.dirname(fileURLToPath(import.meta.url)),
 	"../../bundled-resources/extensions",
 );
-
 /**
  * Resolve extension entry points from a directory.
  *
@@ -563,14 +530,11 @@ function resolveExtensionEntries(dir: string): ExtensionLoadSpec[] | null {
 			}
 		}
 	}
-
 	// Check for index.ts or index.js
 	const indexEntry = resolveExtensionIndexEntry(dir, BUNDLED_EXTENSIONS_ROOT);
 	if (indexEntry) return [{ path: indexEntry }];
-
 	return null;
 }
-
 /**
  * Discover extensions in a directory.
  *
@@ -583,19 +547,15 @@ function resolveExtensionEntries(dir: string): ExtensionLoadSpec[] | null {
  */
 function discoverExtensionsInDir(dir: string): ExtensionLoadSpec[] {
 	const discovered: ExtensionLoadSpec[] = [];
-
 	try {
 		const entries = fs.readdirSync(dir, { withFileTypes: true });
-
 		for (const entry of entries) {
 			const entryPath = path.join(dir, entry.name);
-
 			// 1. Direct files: *.ts or *.js
 			if ((entry.isFile() || entry.isSymbolicLink()) && isExtensionFile(entry.name)) {
 				discovered.push({ path: entryPath });
 				continue;
 			}
-
 			// 2 & 3. Subdirectories
 			if (entry.isDirectory() || entry.isSymbolicLink()) {
 				const entries = resolveExtensionEntries(entryPath);
@@ -607,10 +567,8 @@ function discoverExtensionsInDir(dir: string): ExtensionLoadSpec[] {
 	} catch {
 		return [];
 	}
-
 	return discovered;
 }
-
 /**
  * Discover and load extensions from standard locations.
  */
@@ -624,7 +582,6 @@ export async function discoverAndLoadExtensions(
 	const resolvedAgentDir = resolvePath(agentDir);
 	const allPaths: ExtensionLoadSpec[] = [];
 	const seen = new Set<string>();
-
 	const addPaths = (paths: Array<string | ExtensionLoadSpec>) => {
 		for (const spec of paths) {
 			const normalized = typeof spec === "string" ? { path: spec } : spec;
@@ -635,15 +592,12 @@ export async function discoverAndLoadExtensions(
 			}
 		}
 	};
-
 	// 1. Project-local extensions: cwd/${CONFIG_DIR_NAME}/extensions/
 	const localExtDir = path.join(resolvedCwd, CONFIG_DIR_NAME, "extensions");
 	addPaths(discoverExtensionsInDir(localExtDir));
-
 	// 2. Global extensions: agentDir/extensions/
 	const globalExtDir = path.join(resolvedAgentDir, "extensions");
 	addPaths(discoverExtensionsInDir(globalExtDir));
-
 	// 3. Explicitly configured paths
 	for (const p of configuredPaths) {
 		const resolved = resolvePath(p, resolvedCwd, { normalizeUnicodeSpaces: true });
@@ -658,9 +612,7 @@ export async function discoverAndLoadExtensions(
 			addPaths(discoverExtensionsInDir(resolved));
 			continue;
 		}
-
 		addPaths([resolved]);
 	}
-
 	return loadExtensions(allPaths, resolvedCwd, eventBus, { agentDir: resolvedAgentDir });
 }

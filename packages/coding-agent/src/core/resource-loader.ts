@@ -211,6 +211,7 @@ interface ResourceLoaderSnapshot {
 	themes: Theme[];
 	themeDiagnostics: ResourceDiagnostic[];
 	agentsFiles: Array<{ path: string; content?: string }>;
+	admittedAgentsCanonical: Map<string, string>;
 	agentsDiagnostics: ResourceDiagnostic[];
 	lastAgentsFilePaths: string[];
 	discoverableSkillPaths: string[];
@@ -437,6 +438,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 	private themes: Theme[] = [];
 	private themeDiagnostics: ResourceDiagnostic[] = [];
 	private agentsFiles: Array<{ path: string; content?: string }> = [];
+	private admittedAgentsCanonical = new Map<string, string>();
 	private systemPrompt?: string;
 	private appendSystemPrompt: string[] = [];
 	private lastSkillPaths: string[] = [];
@@ -539,24 +541,30 @@ export class DefaultResourceLoader implements ResourceLoader {
 	}
 	/** Rule text from already-admitted instruction files (`agentsFiles`); does not discover new paths. */
 	getAdmittedAgentsRuleSources(): Array<{ path: string; content: string }> {
-		const sources: Array<{ path: string; content: string }> = [];
-		for (const file of this.agentsFiles) {
-			const content = file.content ?? this.readAdmittedAgentsContent(file.path);
-			if (!content || content.startsWith("[BLOCKED:")) continue;
-			sources.push({ path: file.path, content });
-		}
-		return sources;
+		const s = this.agentsFiles.map((f) => ({ path: f.path, content: this.isAgentsRuleAdmitted(f) }));
+		return s.filter((x): x is { path: string; content: string } => !!x.content && !x.content.startsWith("[BLOCKED:"));
 	}
 	getProjectRuleAdmission() {
 		return {
 			projectContextEnabled: !this.noContextFiles && this.settingsManager.getProjectContextFiles() === "on-demand",
 			projectTrusted: this.settingsManager.isProjectTrusted(),
-			isPathAllowed: (path: string) => this.allowResource("agents", path),
+			isPathAllowed: (path: string) => this.isInstructionPathAdmitted(path) && this.allowResource("agents", path),
 		};
 	}
-	private readAdmittedAgentsContent(filePath: string): string | undefined {
+	private isAgentsRuleAdmitted(file: { path: string; content?: string }): string | undefined {
+		if (!this.allowResource("agents", file.path)) return undefined;
+		const inline = file.content !== undefined;
+		if (inline && file.path.startsWith("<")) return file.content;
+		const target = canonicalizePath(resolvePath(file.path, this.cwd));
+		const rec = this.admittedAgentsCanonical.get(file.path);
+		if ((rec !== undefined && target !== rec) || !this.isInstructionPathAdmitted(file.path)) return undefined;
+		const ok = !this.noContextFiles && this.settingsManager.isProjectTrusted();
+		const proj = ok && this.settingsManager.areProjectInstructionsEnabled();
+		if (!isGlobalAgentsFile(file.path, this.agentDir) && !proj) return undefined;
+		if (inline) return file.content;
 		try {
-			return sanitizeContextFileContent(filePath, readFileSync(filePath, "utf-8"));
+			if (!statSync(target).isFile()) return undefined;
+			return sanitizeContextFileContent(file.path, readFileSync(target, "utf-8"));
 		} catch {
 			return undefined;
 		}
@@ -1089,6 +1097,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 			themes: this.themes,
 			themeDiagnostics: this.themeDiagnostics,
 			agentsFiles: this.agentsFiles,
+			admittedAgentsCanonical: this.admittedAgentsCanonical,
 			agentsDiagnostics: this.agentsDiagnostics,
 			lastAgentsFilePaths: this.lastAgentsFilePaths,
 			discoverableSkillPaths: this.discoverableSkillPaths,
@@ -1337,28 +1346,25 @@ export class DefaultResourceLoader implements ResourceLoader {
 			};
 			// Surface strict-profile suppression loudly rather than silently dropping AGENTS.md/CLAUDE.md.
 			const withheldAgentsCount = rawAgentsFiles.length - agentsFiles.agentsFiles.length;
-			this.agentsDiagnostics =
-				withheldAgentsCount > 0
-					? [
-							{
-								type: "warning",
-								message: `${withheldAgentsCount} context file(s) (AGENTS.md/CLAUDE.md) withheld by the active resource profile — grant the "agents" kind to restore them`,
-							},
-						]
-					: [];
+			const diagMsg = `${withheldAgentsCount} context file(s) (AGENTS.md/CLAUDE.md) withheld by the active resource profile — grant the "agents" kind to restore them`;
+			this.agentsDiagnostics = withheldAgentsCount > 0 ? [{ type: "warning", message: diagMsg }] : [];
 			const resolvedAgentsFiles = this.agentsFilesOverride ? this.agentsFilesOverride(agentsFiles) : agentsFiles;
-			this.agentsFiles = resolvedAgentsFiles.agentsFiles.filter(
-				(file) => file.content !== undefined || this.isInstructionPathAdmitted(file.path),
+			const agents = resolvedAgentsFiles.agentsFiles.filter(
+				(f) => f.content !== undefined || this.isInstructionPathAdmitted(f.path),
 			);
+			this.agentsFiles = agents;
+			const toPair = (f: { path: string }): [string, string] => [
+				f.path,
+				canonicalizePath(resolvePath(f.path, this.cwd)),
+			];
+			this.admittedAgentsCanonical = new Map(agents.map(toPair));
 			const [baseSystemPrompt] = this.resolvePromptSources(
 				"SYSTEM.md",
 				this.systemPromptSource === undefined ? undefined : [this.systemPromptSource],
 			);
 			this.systemPrompt = this.systemPromptOverride ? this.systemPromptOverride(baseSystemPrompt) : baseSystemPrompt;
-			const baseAppend = this.resolvePromptSources("APPEND_SYSTEM.md", this.appendSystemPromptSource);
-			this.appendSystemPrompt = this.appendSystemPromptOverride
-				? this.appendSystemPromptOverride(baseAppend)
-				: baseAppend;
+			const base = this.resolvePromptSources("APPEND_SYSTEM.md", this.appendSystemPromptSource);
+			this.appendSystemPrompt = this.appendSystemPromptOverride ? this.appendSystemPromptOverride(base) : base;
 			if (options.deferExtensionDispose) {
 				this.pendingReloadSnapshot = snapshot;
 			} else {

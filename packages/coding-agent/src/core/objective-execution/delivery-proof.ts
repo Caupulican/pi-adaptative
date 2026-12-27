@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { lstatSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import {
 	branchNameFromSymbolicHeadRef,
 	isLocalGitEndpoint,
@@ -16,28 +16,45 @@ import {
 	validateExactTagPushTarget,
 } from "../../kernel/delivery-intent.ts";
 import { resolveAnchoredRealpathSync, resolvePhysicalGitMetadataSync } from "../../kernel/path-scope.ts";
-import { sha256Hex } from "../../kernel/utils/sha256.ts";
+import { causeHeadline } from "../../kernel/utils/error-text.ts";
 import { canonicalizePath, resolvePath } from "../../utils/paths.ts";
 import { redactKnownSecrets } from "../security/secret-text.ts";
 import { execCommand, GIT_SNAPSHOT_OPTIONS, withoutInheritedGitLocation } from "../util/exec.ts";
 import { createProcessScratchDirectory, removeProcessScratchDirectory } from "../util/process-scratch.ts";
 import {
 	assertTagSigningPolicyUnchanged,
+	type BoundCommitGitOps,
 	CommitIndexSyncError,
 	CommitPublicationIndeterminateError,
 	captureOwnedIndexState,
 	captureTagSigningPolicy,
 	dispatchBoundTagRef,
 	expectedOwnedIndexStateFromTree,
-	prepareSignedTagObject,
+	RECONCILE_TIMEOUT_MS,
 	TagPublicationIndeterminateError,
+	type TagPushProofDetail,
+	TagPushProofError,
+	verifyTagDispatchSync,
 	writeBoundCommit,
 } from "./delivery-bound-commit.ts";
-import type { CommitReceipt, PublishReceipt, PushReceipt, SideEffectReceipt } from "./delivery-bundle.ts";
+import {
+	type ApprovedCandidateTree,
+	type BranchPushTarget,
+	candidateTreeDigest,
+	type DeliveryProofObservation,
+	type DeployProofObservation,
+	type PublishProofObservation,
+	type PushReceipt,
+	proveCommitReceipt,
+	proveDeployReceipt,
+	provePublishReceipt,
+	provePushReceipt,
+	proveTagReceipt,
+	type TagProofObservation,
+} from "./delivery-bundle.ts";
 import {
 	captureRemotePushTargetsSync,
 	cloneLocalDestinationIdentity,
-	endpointMatchesPinned,
 	formatDeliveryReceiptEndpoint,
 	hasConfiguredRemoteCollision,
 	isPushEndpointFixedPoint,
@@ -67,39 +84,88 @@ const LOCAL_GIT_TIMEOUT_MS = 30_000;
 const NETWORK_GIT_TIMEOUT_MS = 120_000;
 const GIT_OUTPUT_MAX_BYTES = 1_048_576;
 
-export { CommitIndexSyncError, CommitPublicationIndeterminateError, TagPublicationIndeterminateError };
+function parseGitConfigNullPairs(raw: string): string[] {
+	const args: string[] = [];
+	for (const entry of raw.split("\0")) {
+		if (!entry) continue;
+		const nl = entry.indexOf("\n");
+		if (nl < 0) args.push("-c", entry);
+		else if (nl > 0) args.push("-c", `${entry.slice(0, nl)}=${entry.slice(nl + 1)}`);
+	}
+	return args;
+}
+
+function formatAlternateObjectsDir(objectsDir: string): string {
+	const entry =
+		objectsDir.includes(delimiter) || objectsDir.startsWith('"')
+			? `"${objectsDir.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`
+			: objectsDir;
+	const existing = process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES;
+	return existing ? `${entry}${delimiter}${existing}` : entry;
+}
+
+export async function prepareSignedTagObject(
+	deliveryRoot: string,
+	tagName: string,
+	sha: string,
+	configSnapshot: string,
+	git: Pick<BoundCommitGitOps, "rawOutput" | "output" | "text">,
+	signal?: AbortSignal,
+): Promise<{ readonly objectSha: string; readonly rawTag: string }> {
+	const tmpDir = createProcessScratchDirectory("pi-signed-tag-");
+	try {
+		const objectFormat = await git.text(deliveryRoot, ["rev-parse", "--show-object-format"], { signal });
+		const objectsDir = resolve(
+			deliveryRoot,
+			await git.output(deliveryRoot, ["rev-parse", "--git-path", "objects"], { signal }),
+		);
+		const configArgs = configSnapshot ? parseGitConfigNullPairs(configSnapshot) : [];
+		await git.text(deliveryRoot, ["init", "--bare", `--object-format=${objectFormat}`, tmpDir], { signal });
+		const opts = { signal, env: { GIT_ALTERNATE_OBJECT_DIRECTORIES: formatAlternateObjectsDir(objectsDir) } };
+		await git.text(
+			deliveryRoot,
+			[`--git-dir=${tmpDir}`, ...configArgs, "tag", "-s", "-m", tagName, "--", tagName, sha],
+			opts,
+		);
+		const objectSha = await git.text(
+			deliveryRoot,
+			["--git-dir", tmpDir, "show-ref", "--verify", "--hash", "--", `refs/tags/${tagName}`],
+			opts,
+		);
+		const rawTag = await git.rawOutput(deliveryRoot, ["--git-dir", tmpDir, "cat-file", "tag", objectSha], opts);
+		return { objectSha, rawTag };
+	} finally {
+		removeProcessScratchDirectory(tmpDir);
+	}
+}
+
+export {
+	type ApprovedCandidateTree,
+	type BranchPushTarget,
+	CommitIndexSyncError,
+	CommitPublicationIndeterminateError,
+	candidateTreeDigest,
+	type DeliveryProofObservation,
+	type DeployProofObservation,
+	type PublishProofObservation,
+	proveCommitReceipt,
+	proveDeployReceipt,
+	provePublishReceipt,
+	provePushReceipt,
+	proveTagReceipt,
+	type TagProofObservation,
+	TagPublicationIndeterminateError,
+	type TagPushProofDetail,
+	TagPushProofError,
+};
 
 /** Only a check made before a Git write can authorize reconsidering the candidate. */
 export class CandidateChangedBeforeDispatch extends Error {}
-
-export interface BranchPushTarget {
-	readonly remote: string;
-	readonly ref: string;
-	readonly expectedSha: string;
-	readonly endpoint?: string;
-	readonly localDestination?: LocalGitDestinationIdentity;
-}
 
 export interface DeliveryProofQuery {
 	readonly candidateUntrackedPaths: readonly string[];
 	/** Only an attempted push needs a remote observation. */
 	readonly push?: BranchPushTarget;
-}
-
-export interface DeliveryProofObservation {
-	readonly head: string;
-	readonly parent: string;
-	readonly tree: string;
-	readonly push?: PushReceipt;
-	/** Residue still in the worktree that belongs to the approved candidate. */
-	readonly attributableResidue: readonly string[];
-}
-
-export interface ApprovedCandidateTree {
-	readonly parent: string;
-	readonly tree: string;
-	readonly digest: string;
-	readonly approvalBinding?: string;
 }
 
 export interface OwnedCommitRequest {
@@ -111,160 +177,6 @@ export interface OwnedCommitRequest {
 	readonly signal?: AbortSignal;
 	readonly beforeWrite?: () => void;
 	readonly assertAuthority?: () => void;
-}
-
-export const candidateTreeDigest: (treeOid: string) => string = sha256Hex;
-
-export function proveCommitReceipt(
-	approved: ApprovedCandidateTree,
-	sha: string,
-	observation: DeliveryProofObservation,
-): SideEffectReceipt<CommitReceipt> {
-	if (!approved.tree || !approved.parent || !approved.digest)
-		return { state: "failed", error: "candidate_tree_unavailable" };
-	if (observation.tree !== approved.tree) return { state: "failed", error: "candidate_tree_mismatch" };
-	if (observation.parent !== approved.parent) return { state: "failed", error: "commit_parent_mismatch" };
-	if (approved.digest !== candidateTreeDigest(observation.tree))
-		return { state: "failed", error: "candidate_digest_mismatch" };
-	if (observation.head !== sha) return { state: "failed", error: "commit_sha_not_head" };
-	if (observation.attributableResidue.length) return { state: "failed", error: "candidate_residue_remains" };
-	return { state: "proven", detail: { sha } };
-}
-
-export function provePushReceipt(
-	target: BranchPushTarget,
-	observation: DeliveryProofObservation,
-): SideEffectReceipt<PushReceipt> {
-	if (!isValidBranchPushRef(target.ref)) return { state: "failed", error: "push_upstream_unavailable" };
-	const remote = observation.push;
-	if (!remote || remote.remote !== target.remote) return { state: "failed", error: "push_remote_mismatch" };
-	if (target.endpoint !== undefined && !endpointMatchesPinned(remote.endpoint, target.endpoint))
-		return { state: "failed", error: "push_remote_mismatch" };
-	if (remote.ref !== target.ref || remote.observedSha !== target.expectedSha)
-		return { state: "failed", error: "push_sha_mismatch" };
-	const detail: PushReceipt =
-		remote.endpoint !== undefined ? { ...remote, endpoint: formatDeliveryReceiptEndpoint(remote.endpoint) } : remote;
-	// A remote update already happened. Drift here cannot be retried as an undispatched candidate.
-	if (observation.head !== target.expectedSha || observation.attributableResidue.length)
-		return { state: "failed", error: "checkout_changed_after_push", detail };
-	return { state: "proven", detail };
-}
-
-export interface TagProofObservation {
-	readonly tag: string;
-	readonly commitSha: string;
-	readonly objectSha: string;
-}
-
-export interface PublishProofObservation {
-	readonly publicationId: string;
-	readonly packageName?: string;
-	readonly version?: string;
-	readonly registry?: string;
-	readonly integrity?: string;
-	readonly shasum?: string;
-}
-
-export interface DeployProofObservation {
-	readonly target: string;
-	readonly deploymentId: string;
-	readonly deployedRevision?: string;
-	readonly artifactDigest?: string;
-}
-
-export function proveTagReceipt(input: {
-	readonly reportedTag?: string;
-	readonly tagError?: string;
-	readonly expectedTargetSha?: string;
-	readonly expectedObjectSha?: string;
-	readonly observation?: TagProofObservation;
-}): SideEffectReceipt<{ tag: string; targetSha: string; objectSha: string }> {
-	if (input.tagError) return { state: "failed", error: input.tagError };
-	if (!input.reportedTag) return { state: "failed", error: "Missing tag" };
-	if (!input.expectedTargetSha) return { state: "failed", error: "tag_target_unspecified" };
-	if (!input.observation) return { state: "failed", error: "tag_proof_unavailable" };
-	if (input.observation.tag !== input.reportedTag) return { state: "failed", error: "tag_name_mismatch" };
-	if (
-		!input.expectedObjectSha ||
-		!input.observation.objectSha ||
-		input.observation.objectSha !== input.expectedObjectSha
-	) {
-		return { state: "failed", error: "tag_object_mismatch" };
-	}
-	if (!input.observation.commitSha || input.observation.commitSha !== input.expectedTargetSha) {
-		return { state: "failed", error: "tag_commit_mismatch" };
-	}
-	return {
-		state: "proven",
-		detail: {
-			tag: input.observation.tag,
-			targetSha: input.observation.commitSha,
-			objectSha: input.observation.objectSha,
-		},
-	};
-}
-
-export function provePublishReceipt(input: {
-	readonly reportedId?: string;
-	readonly error?: string;
-	readonly expectedIntegrity?: string;
-	readonly reportedMetadata?: Pick<PublishReceipt, "packageName" | "version" | "registry" | "integrity">;
-	readonly observation?: PublishProofObservation;
-}): SideEffectReceipt<PublishReceipt> {
-	const failDetail = input.reportedId
-		? { detail: { publicationId: input.reportedId, ...input.reportedMetadata } }
-		: {};
-	if (input.error) return { state: "failed", error: input.error, ...failDetail };
-	if (!input.reportedId) return { state: "failed", error: "Missing id" };
-	if (!input.observation) return { state: "failed", error: "publish_proof_unavailable", ...failDetail };
-	if (input.observation.publicationId !== input.reportedId)
-		return { state: "failed", error: "publish_id_mismatch", ...failDetail };
-	if (input.expectedIntegrity && input.observation.integrity !== input.expectedIntegrity)
-		return { state: "failed", error: "publish_integrity_mismatch", ...failDetail };
-	return {
-		state: "proven",
-		detail: {
-			publicationId: input.observation.publicationId,
-			...(input.observation.packageName ? { packageName: input.observation.packageName } : {}),
-			...(input.observation.version ? { version: input.observation.version } : {}),
-			...(input.observation.registry ? { registry: input.observation.registry } : {}),
-			...(input.observation.integrity ? { integrity: input.observation.integrity } : {}),
-		},
-	};
-}
-
-export function proveDeployReceipt(input: {
-	readonly target: string;
-	readonly reportedId?: string;
-	readonly error?: string;
-	readonly expectedRevision?: string;
-	readonly expectedArtifactDigest?: string;
-	readonly observation?: DeployProofObservation;
-}): SideEffectReceipt<{ target: string; deploymentId?: string }> {
-	const detail = input.reportedId
-		? { target: input.target, deploymentId: input.reportedId }
-		: { target: input.target };
-	if (input.error) return { state: "failed", error: input.error, detail };
-	if (!input.reportedId) return { state: "failed", error: "Missing id", detail };
-	if (!input.observation) return { state: "failed", error: "deploy_proof_unavailable", detail };
-	if (input.observation.target !== input.target || input.observation.deploymentId !== input.reportedId)
-		return { state: "failed", error: "deploy_id_mismatch", detail };
-	if (
-		input.observation.deployedRevision !== undefined &&
-		input.expectedRevision !== undefined &&
-		input.observation.deployedRevision !== input.expectedRevision
-	)
-		return { state: "failed", error: "deploy_revision_mismatch", detail };
-	if (
-		input.observation.artifactDigest !== undefined &&
-		input.expectedArtifactDigest !== undefined &&
-		input.observation.artifactDigest !== input.expectedArtifactDigest
-	)
-		return { state: "failed", error: "deploy_artifact_mismatch", detail };
-	return {
-		state: "proven",
-		detail: { target: input.observation.target, deploymentId: input.observation.deploymentId },
-	};
 }
 
 interface GitRunOptions {
@@ -1052,6 +964,8 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 			await verifyTagReady();
 			await assertTagSigningPolicyUnchanged(deliveryRoot, tagPolicy, boundCommitGit, candidateChanged, signal);
 			assertReadyToWrite(signal, undefined, assertAuthority);
+			verifyTagDispatchSync({ deliveryRoot, ref, sha, tagPolicy, candidateChanged });
+			assertVerifiedWorktree();
 			return dispatchBoundTagRef({
 				deliveryRoot,
 				tagName,
@@ -1109,21 +1023,51 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 				["push", "--no-follow-tags", "--", pinned.dispatch, `${objectFinal}:${ref}`],
 				netOpts,
 			);
-			await assertDirectPushEndpointSafe(
-				deliveryRoot,
-				pinned.endpoint,
-				"tag_push_upstream_drift",
-				signal,
-				pinned.dispatch,
-			);
-			assertPinnedLocalDestination(pinned.endpoint, pinned.local, "tag_push_upstream_drift");
-			const listed = await gitOutput(deliveryRoot, ["ls-remote", "--", pinned.dispatch, ref, `${ref}^{}`], netOpts);
-			const { objectSha: observedObjectSha, commitSha: observedSha } = parseRemoteTagShas(listed, name);
-			if (!observedObjectSha || observedObjectSha !== objectFinal) throw new Error("tag_push_object_mismatch");
-			if (!observedSha || observedSha !== expectedSha) throw new Error("tag_push_sha_mismatch");
-			return {
+			const baseDetail = {
 				remote,
 				endpoint: formatDeliveryReceiptEndpoint(pinned.endpoint),
+				tag: name,
+				expectedSha,
+				expectedObjectSha: objectFinal,
+			};
+			let observedSha = "";
+			let observedObjectSha: string | undefined;
+			try {
+				const verifySignal = AbortSignal.timeout(RECONCILE_TIMEOUT_MS);
+				await assertDirectPushEndpointSafe(
+					deliveryRoot,
+					pinned.endpoint,
+					"tag_push_upstream_drift",
+					verifySignal,
+					pinned.dispatch,
+				);
+				assertPinnedLocalDestination(pinned.endpoint, pinned.local, "tag_push_upstream_drift");
+				const listed = await gitOutput(
+					deliveryRoot,
+					["ls-remote", "--", pinned.dispatch, ref, `${ref}^{}`],
+					pinnedNetworkOptions(pinned.dispatch, pinned.endpoint, verifySignal),
+				);
+				const parsed = parseRemoteTagShas(listed, name);
+				observedObjectSha = parsed.objectSha || undefined;
+				observedSha = parsed.commitSha;
+				if (!observedObjectSha || observedObjectSha !== objectFinal) {
+					throw new TagPushProofError("tag_push_object_mismatch", {
+						...baseDetail,
+						observedSha,
+						observedObjectSha,
+					});
+				}
+				if (!observedSha || observedSha !== expectedSha) {
+					throw new TagPushProofError("tag_push_sha_mismatch", { ...baseDetail, observedSha, observedObjectSha });
+				}
+			} catch (error) {
+				if (error instanceof TagPushProofError) throw error;
+				const msg = formatGitError(causeHeadline(error), [pinned.endpoint, pinned.dispatch]);
+				throw new TagPushProofError(msg, { ...baseDetail, observedSha, observedObjectSha }, error);
+			}
+			return {
+				remote,
+				endpoint: baseDetail.endpoint,
 				tag: name,
 				observedSha,
 				observedObjectSha,

@@ -80,6 +80,11 @@ export function formatDeliveryReceiptEndpoint(endpoint: string): string {
 	return isLocalGitEndpoint(endpoint) ? sanitized : redactKnownSecrets(sanitized);
 }
 
+export function formatDeliveryReceiptRegistry(registry: string): string {
+	const trimmed = registry.trim();
+	return trimmed ? redactKnownSecrets(sanitizeDeliveryEndpoint(trimmed)) : "";
+}
+
 // Compare an outward reported receipt endpoint against a raw pinned target only; never authorize or substitute request targets.
 export function endpointMatchesPinned(reported: string | undefined, pinned: string): boolean {
 	return reported !== undefined && (reported === pinned || reported === formatDeliveryReceiptEndpoint(pinned));
