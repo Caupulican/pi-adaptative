@@ -9160,6 +9160,16 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				"do not git pull origin main or deploy to staging",
 				"do not git -C repo pull origin main or deploy to staging",
 				"do not git --git-dir /tmp/repo pull origin main or deploy to staging",
+				"do not git --git-dir /tmp/my\\ repo pull origin main or deploy to staging",
+				"do not git.exe --work-tree /tmp/publish pull origin main or deploy to staging",
+				"do not git pull origin feature(main) or commit",
+				"do not git pull origin feature(no-publish) or commit",
+				"do not git pull origin\nmain or deploy to staging",
+				"do not git pull origin/main (fast-forward only) or deploy to staging",
+				"do not git.exe -C C:\\repo\\ pull origin main or deploy to staging",
+				"do not create tag\ngit pull origin\nmain or deploy to staging",
+				"do not create tag\ngit pull origin/main (fast-forward only) or deploy to staging",
+				"do not create tag\ngit pull origin/main,or deploy to staging",
 				'do not git -C "repo path" pull origin main or commit',
 				"do not git pull origin tag v1 or deploy to staging",
 				"do not download https://example.com/file?a=1&b=2 or deploy to staging",
@@ -9239,6 +9249,15 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				"git --git-dir /tmp/publish pull origin main",
 				"git --work-tree /tmp/publish --no-pager pull origin main",
 				"git --git-dir=/tmp/publish pull origin main",
+				"git --git-dir=/tmp/publish,repo pull origin main",
+				"git --work-tree /tmp/my\\ publish pull origin main",
+				'git --work-tree "/tmp/\\" publish" pull origin main',
+				"git -C my\\ publish pull origin main",
+				"git pull origin feature(publish)",
+				"git pull origin feature(no-publish)",
+				"git pull origin feature\\(publish\\)",
+				"git pull origin feature{publish}",
+				"git -C C:\\work\\publish\\ pull origin main",
 			]) {
 				const result = compileExecutionCharter({ objectiveId: "r42-pull-ref", prompt: `${prompt} and commit` });
 				expect(result.release.package_publish).toBe(false);
@@ -9251,9 +9270,25 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				"push, git pull origin/main[don't push]",
 				"push, git pull origin/main foo(bar; do not push",
 				"push, git pull origin/main foo(bar; do not push)",
+				"push, git pull origin/main ref{1; never push}",
+				"push, git pull origin/main foo(bar:do not push)",
+				"push, git pull origin/main foo(bar/do not push)",
+				"push, git pull origin/main foo(bar:don't push)",
 			]) {
 				expect(compileExecutionCharter({ objectiveId: "r43-pull-denial", prompt }).git.push).toBe(false);
 			}
+			expect(
+				compileExecutionCharter({
+					objectiveId: "r44-pull-mid-bracket-neg",
+					prompt: "commit, git pull origin/main foo(bar-never commit)",
+				}).git.commit,
+			).toBe(false);
+			expect(
+				compileExecutionCharter({
+					objectiveId: "r44-pull-backslash-redos",
+					prompt: `git -C ${"\\".repeat(64)} status and commit`,
+				}).git.commit,
+			).toBe(true);
 			expect(
 				compileExecutionCharter({
 					objectiveId: "r43-pull-mid-bracket",
@@ -9280,6 +9315,32 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				compileExecutionCharter({ objectiveId: "r43-pull-tag", prompt: "git pull origin tag v1", admission }).git
 					.create_tag,
 			).toBe(false);
+			for (const prompt of [
+				"create tag\ngit pull origin main",
+				"tag and push\ngit pull origin/main",
+				"deploy to\ngit pull",
+				'create tag "publish git pull"',
+				'create tag "commit git pull"',
+			]) {
+				const charter = compileExecutionCharter({ objectiveId: "r44-pull-target", prompt, admission });
+				expect(charter.git).toMatchObject({ create_tag: false, push: false, commit: false });
+				expect(charter.delivery.git.tag).toBe(false);
+				expect(charter.release).toMatchObject({ package_publish: false, deploy_targets: [] });
+			}
+			const explicitMarkerName = compileExecutionCharter({
+				objectiveId: "r44-explicit-marker-name",
+				prompt: "create tag __pi_pull_action__ and deploy to __pi_tag_action__",
+				admission,
+			});
+			expect(explicitMarkerName.delivery.git.tag).toMatchObject({ exact: true, name: "__pi_pull_action__" });
+			expect(explicitMarkerName.release.deploy_targets).toEqual(["__pi_tag_action__"]);
+			const tagAfterDeploy = compileExecutionCharter({
+				objectiveId: "r44-tag-target",
+				prompt: "deploy to\ncreate tag v1",
+				admission,
+			});
+			expect(tagAfterDeploy.delivery.git.tag).toMatchObject({ exact: true, name: "v1" });
+			expect(tagAfterDeploy.release.deploy_targets).toEqual([]);
 			expect(
 				compileExecutionCharter({
 					objectiveId: "r43-non-pull-options",

@@ -141,8 +141,9 @@ const UNNAMED_TAG_PUSH_RE = new RegExp(
 	`\\b(?:(?:create|creating)\\s+(?:${TAG_JOIN_SRC})\\s+)?push(?:ing)?\\s+${TAG_NOUN_SRC}`,
 	"gi",
 );
-const TAG_ACTION_PLACEHOLDER = "__pi_tag_action__";
-const PULL_ACTION_PLACEHOLDER = "__pi_pull_action__";
+// Each marker is a single token outside both the Git ref and deploy target alphabets.
+const TAG_ACTION_PLACEHOLDER = "\u0000";
+const PULL_ACTION_PLACEHOLDER = "\u0001";
 const DEPLOY_TARGET_WORD_SRC = "(?!(?:when|after|if|only|and|or|to)(?![a-z0-9_-]))[a-z0-9_-]+";
 const DEPLOY_TARGET_RE = new RegExp(`\\bdeploy(?:ing)?\\s+(?:to\\s+)?(${DEPLOY_TARGET_WORD_SRC})\\b`, "gi");
 const ARTICLES = new Set(["the", "a", "an", "this", "that", "new"]);
@@ -162,7 +163,7 @@ const DEST_STOP_WORDS = new Set([...DEST_BOUNDARIES, ...DEST_VERBS]);
 const SHELL_ACTIONS = "run|execute|build|test|compile|script";
 const SHELL_ACTION_RE = new RegExp(`\\b(?:${SHELL_ACTIONS})\\b`, "i");
 const ACQUIRE_VERBS = "install|download|fetch|curl|wget";
-const ACQUIRE_ACTION_RE = new RegExp(`^(?:${ACQUIRE_VERBS}|pull)$`);
+const ACQUIRE_ACTION_RE = new RegExp(`^(?:${ACQUIRE_VERBS}|pull|${PULL_ACTION_PLACEHOLDER})$`);
 const PULL_ASSET_SRC = "pull\\s+(?:(?:the|an?)\\s+)?(?:image|binary|archive)";
 const NETWORK_ACTION_RE = new RegExp(`\\b(?:download|fetch|curl|wget|${PULL_ASSET_SRC})\\b`, "i");
 const DEPENDENCY_SRC = "(?:add\\s+(?:a\\s+)?|set\\s*up\\s+)dependenc(?:y|ies)";
@@ -230,11 +231,15 @@ const COMMAND_ARG_RE = new RegExp(
 	`([\\s,;&]+)(don't\\b|(?:${ARG_PART_SRC}|,(?=[<>=!~])|&(?=[\\w.-]+=))+(?:${OPEN_QUOTE_SRC})?|${OPEN_QUOTE_SRC})`,
 	"iy",
 );
-// Consume option prefixes once, even for non-pull commands. Value-taking short/long options are disjoint.
+// Git option values can contain commas and shell escapes. Keep the alternatives disjoint.
+const GIT_VALUE_SRC =
+	/(?:\\(?:[ \t](?![ \t]*(?:pull\b|-))|[;&|"'`])?|"(?:\\[^\r\n]|[^"\\\r\n])*"|'[^'\r\n]*'|`[^`\r\n]*`|[^\s;&|"'\\`])+/
+		.source;
 const GIT_LONG_VAL_OPT = "(?:git-dir|work-tree|namespace|exec-path|super-prefix|config-env|attr-source)";
-const GIT_OPTION_SRC = `(?:-c[ \\t]*${ARG_PART_SRC}+|-(?!c)[a-z]|--${GIT_LONG_VAL_OPT}(?:=|[ \\t]+)${ARG_PART_SRC}+|--(?!${GIT_LONG_VAL_OPT}(?:[= \\t]|$))[\\w-]+(?:=${ARG_PART_SRC}+)?)`;
+const GIT_OPTION_SRC = `(?:-c[ \\t]*${GIT_VALUE_SRC}|-(?!c)[a-z]|--${GIT_LONG_VAL_OPT}(?:=|[ \\t]+)${GIT_VALUE_SRC}|--(?!${GIT_LONG_VAL_OPT}(?:[= \\t]|$))[\\w-]+(?:=${GIT_VALUE_SRC})?)`;
+// Consume option prefixes once, even for non-pull commands.
 const PULL_MASK_RE = new RegExp(
-	`\\bgit(?:[ \\t]+${GIT_OPTION_SRC})*(?:[ \\t]+(pull)\\b)?|\\b(pull)(?=[ \\t]+(?:--?[\\w-]+|[\\w.-]+/|(?:origin|upstream)\\b))`,
+	`\\bgit(?:\\.exe)?(?:[ \\t]+${GIT_OPTION_SRC})*(?:[ \\t]+(pull)\\b)?|\\b(pull)(?=[ \\t]+(?:--?[\\w-]+|[\\w.-]+/|(?:origin|upstream)\\b))`,
 	"gi",
 );
 function commandArgsEnd(text: string, end: number, singleLine = false): number {
@@ -249,17 +254,19 @@ function commandArgsEnd(text: string, end: number, singleLine = false): number {
 			return end;
 		if (arg === TAG_ACTION_PLACEHOLDER || (singleLine && /^[[({]/.test(arg))) return end;
 		end = COMMAND_ARG_RE.lastIndex;
-		let q = "";
+		let [q, openAt] = ["", -1];
 		for (let k = 0; k < raw.length; k++) {
 			const c = raw[k]!;
 			if (q) q = c === q ? "" : q;
 			else if (`"'\``.includes(c)) q = c;
 			else if ("([{".includes(c)) {
 				const pos = end - raw.length + k;
-				if (singleLine || /^\s*(?:do|don'?t|never|no|without)\b/i.test(text.slice(pos + 1))) return pos;
+				if (/^\s*(?:do|don'?t|never|no|without)\s/i.test(text.slice(pos + 1))) return pos;
+				if (!depth.some(Boolean)) openAt = pos;
 				depth["([{".indexOf(c)]!++;
 			} else if (")]}".includes(c) && --depth[")]}".indexOf(c)]! < 0) return end - raw.length + k;
 		}
+		if (singleLine && depth.some(Boolean)) return openAt;
 		if (!q && !depth.some(Boolean) && /[.!?]$/.test(arg) && !/^\.{1,2}$/.test(arg)) return end - 1;
 	}
 }
@@ -425,9 +432,11 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 		if (DEST_BOUNDARIES.has(bare) || (!nounless && ARTICLES.has(bare))) continue;
 		let end = TAG_DIRECTIVE_RE.lastIndex - parsed.trailingLength;
 		let nextAction = false;
-		let ambiguous = DEST_VERBS.has(bare) || (nounless && /\bor\b/.test(verb));
+		let ambiguous =
+			rawToken.includes(PULL_ACTION_PLACEHOLDER) || DEST_VERBS.has(bare) || (nounless && /\bor\b/.test(verb));
 		if (nounless && (ARTICLES.has(bare) || /\S\s+\S/.test(bare))) ambiguous = true;
-		if (nounless && !parsed.trailingLength) {
+		const barePull = !parsed.quoted && parsed.token === PULL_ACTION_PLACEHOLDER;
+		if (nounless && !parsed.trailingLength && !barePull) {
 			NEXT_DEST_RE.lastIndex = end;
 			const next = NEXT_DEST_RE.exec(rawPrompt);
 			if (next) {
@@ -442,6 +451,7 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 		}
 		if (ambiguous) {
 			negScopePrompt += rawPrompt.slice(cursor, TAG_DIRECTIVE_RE.lastIndex - rawToken.length);
+			if (barePull) negScopePrompt += ` and ${PULL_ACTION_PLACEHOLDER}`;
 		} else {
 			const conj = TAG_JOIN_RE.exec(verb)?.[1];
 			negScopePrompt += rawPrompt.slice(cursor, match.index);
