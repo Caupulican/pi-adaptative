@@ -59,7 +59,6 @@ import {
 } from "./bot-stop.ts";
 
 type WatchStore = Pick<PersistentBotTeamStore, "listRoutines" | "listPendingRoutineDeliveries" | "deleteRoutine">;
-
 /** Whether the bot session has live watch work or undelivered wakes/deliveries. */
 export function owesWatchWork(
 	store: WatchStore,
@@ -81,7 +80,6 @@ interface RecordedRefusal {
 	/** When the cause is recorded to end (a quota exhaustion's reset): the retake alarm is armed then. */
 	readonly clearsAt: number | undefined;
 }
-
 /** Cancel watches targeting sessions other than `sessionId` in the bot's home. */
 export function cancelOtherSessionsWatches(
 	store: WatchStore,
@@ -156,7 +154,6 @@ export interface BotOwedWorkPorts {
 interface AskPass {
 	again?: { readonly swept: boolean };
 }
-
 /**
  * What {@link BotOwedWork.applyOwnerStop} left: whether a stop still waits in the bot's inbox, holding back the work it
  * stops; whether applying it failed (the owner told); and whether it is tried again after a backoff.
@@ -166,7 +163,6 @@ interface OwnerStopOutcome {
 	readonly failed: boolean;
 	readonly retrying: boolean;
 }
-
 /** Opens unhosted bot sessions that owe work and records refusals/waits once per cause. */
 export class BotOwedWork {
 	private readonly ports: BotOwedWorkPorts;
@@ -219,13 +215,11 @@ export class BotOwedWork {
 			retry: (agentId) => this.ask(agentId),
 		});
 	}
-
 	/** Schedule retry for transient open failures within retry caps. */
 	openLater(agentId: string, error: unknown): boolean {
 		const failure = botOpenFailure(error);
 		return failure !== undefined && this.openRetries.arm(agentId, cappedFailure(failure));
 	}
-
 	/** Record and report why owed work waits on a failed open. */
 	waitsForOpen(agentId: string, error: unknown, shown = false): string {
 		const reason = botFailureText(agentId, error);
@@ -234,17 +228,14 @@ export class BotOwedWork {
 		else this.tellWaits(agentId, text);
 		return reason;
 	}
-
 	/** Record a run refusal so owed work waits until definition or cause changes. */
 	refused(agentId: string, key: string, error: unknown): void {
 		this.record(agentId, "run", key, error);
 	}
-
 	/** A run of the bot's session was admitted: no refusal holds its work back any more. */
 	admitted(agentId: string): void {
 		this.forgetRefusal(agentId);
 	}
-
 	/** Reset cached waits and retry state once the bot session loads. */
 	loaded(agentId: string): void {
 		this.told.delete(agentId);
@@ -254,7 +245,6 @@ export class BotOwedWork {
 		this.openRetries.forget(agentId);
 		this.forgetOwedTimes(agentId);
 	}
-
 	/** Snapshot undelivered items and closed-goal state when a bot session closes here. */
 	closed(agentId: string): void {
 		const { ports } = this;
@@ -284,7 +274,6 @@ export class BotOwedWork {
 		}
 		this.unhosted(agentId, saved);
 	}
-
 	/** Whether a loaded bot's workers owe execution now. */
 	owesLoadedExecution(agentId: string, home: OrchestrationHome, sessionId: string): boolean {
 		const read = this.workerWork.read(agentId, home, sessionId);
@@ -294,7 +283,6 @@ export class BotOwedWork {
 			this.owesPlacedTerminal(sessionId)
 		);
 	}
-
 	/**
 	 * No process hosts the bot now (this process found it so, or its session closed here): its session is opened at the time
 	 * its saved session `saved` continues what a usage limit stopped (`savedUsageResumeAt`), and now for what it owes
@@ -311,7 +299,6 @@ export class BotOwedWork {
 			this.tellAskFailed(agentId, error, interfaceText().botTeam.botReadAgain.everyMinute);
 		}
 	}
-
 	/**
 	 * {@link openIfOwed} for a caller nothing above answers for (an alarm, a session's close, a refusal's end): a read that
 	 * throws is told once per cause, as the periodic listing tells it, which asks again within a minute.
@@ -323,7 +310,6 @@ export class BotOwedWork {
 			this.tellAskFailed(agentId, error, interfaceText().botTeam.botReadAgain.everyMinute);
 		}
 	}
-
 	/** The bot's saved session; undefined when its home does not read, which {@link openIfOwed} tells the owner. */
 	private savedRead(agentId: string): SavedBotSession | undefined {
 		try {
@@ -332,13 +318,11 @@ export class BotOwedWork {
 			return undefined;
 		}
 	}
-
 	/** When the bot's saved session continues what a usage limit stopped; none while a process hosts it (its own wait runs). */
 	private usageResumeAt(agentId: string, saved: SavedBotSession | undefined): number | undefined {
 		const facts = this.savedFacts(agentId, saved);
 		return facts && savedUsageResumeAt(facts.usage, this.ports.usageRules());
 	}
-
 	/**
 	 * What the bot's saved session `saved` holds for its owed work, read through the ledger; none while a process hosts it
 	 * (its own session takes it up) or for a session that never ran. A file that does not read is told to the owner once.
@@ -359,7 +343,6 @@ export class BotOwedWork {
 		}
 		return read.kind === "read" ? read.facts : undefined;
 	}
-
 	/**
 	 * Whether the goal the bot's saved session holds opens it: one its load takes up (`SavedGoal.resumes`), unless its
 	 * session closed holding that goal (`closedGoals`). `unreadable`: the saved session did not read. Throws when the
@@ -369,7 +352,6 @@ export class BotOwedWork {
 		const facts = this.savedFacts(agentId, saved, unreadable);
 		return facts?.goal?.resumes === true && !this.closedGoals.holds(agentId, facts.instance, facts.goal.key);
 	}
-
 	/** The owner is told what of the bot's session store did not read (`storeFailure`). */
 	private notReadable(agentId: string, error: unknown): void {
 		this.tellWaits(
@@ -380,7 +362,6 @@ export class BotOwedWork {
 			),
 		);
 	}
-
 	/** The bot was released (retired, or off the session path): nothing of it is kept. */
 	released(agentId: string): void {
 		this.offered.delete(agentId);
@@ -396,7 +377,6 @@ export class BotOwedWork {
 		this.forgetOwedTimes(agentId);
 		this.unrecorded.drop(agentId);
 	}
-
 	/**
 	 * The host stopped: no alarm takes work up after it. The stops it held stay held, for the host that replaces it in its
 	 * process (`bot-session-registry.ts`).
@@ -409,7 +389,6 @@ export class BotOwedWork {
 		this.sweep?.stop();
 		this.sweep = undefined;
 	}
-
 	/**
 	 * The bot's session closed, or this process found it hosted by none: `usageResumeAt` is when its saved session continues
 	 * what a usage limit stopped (`savedUsageResumeAt`), undefined when nothing waits. The session is opened at that time,
@@ -420,7 +399,6 @@ export class BotOwedWork {
 		this.armUsageWait(agentId, usageResumeAt);
 		this.openIfOwed(agentId);
 	}
-
 	/** Opens the bot's session at `usageResumeAt`, on the provider admission clock; any earlier usage alarm ends. */
 	private armUsageWait(agentId: string, usageResumeAt: number | undefined): void {
 		this.usageWaits.get(agentId)?.stop();
@@ -435,7 +413,6 @@ export class BotOwedWork {
 				}),
 			);
 	}
-
 	/** Opens the bot's session at `at`, the next time its workers come due; any earlier alarm ends, the same time keeps it. */
 	private armRetry(agentId: string, at: number | undefined): void {
 		const armed = this.retryWaits.get(agentId);
@@ -449,7 +426,6 @@ export class BotOwedWork {
 		});
 		this.retryWaits.set(agentId, { at, alarm });
 	}
-
 	/** Ends the bot's usage and retry alarms, its usage wait's due mark and its bundle's read. */
 	private forgetOwedTimes(agentId: string): void {
 		this.usageWaits.get(agentId)?.stop();
@@ -459,18 +435,15 @@ export class BotOwedWork {
 		this.retryWaits.delete(agentId);
 		this.workerWork.forget(agentId);
 	}
-
 	/** The link has persisted a terminal that only the bot's own session can apply to its managed lane. */
 	private owesPlacedTerminal(sessionId: string): boolean {
 		this.placedJobs ??= new JobStore(this.ports.agentDir());
 		return this.placedJobs.hasUnappliedTerminal(sessionId);
 	}
-
 	/** What the workers of the bot's saved session `sessionId` owe, read from its bundle. */
 	private workerFacts(agentId: string, sessionId: string): BundleRead {
 		return this.workerWork.read(agentId, botSessionHome(this.ports.agentDir(), agentId, sessionId), sessionId);
 	}
-
 	/**
 	 * Whether the workers of the bot's saved session `sessionId` owe its open at `nowMs`, and the next time they come due:
 	 * execution (`owesWorkerExecutionAt`), or an item to deliver the session did not hold when it last closed here
@@ -497,7 +470,6 @@ export class BotOwedWork {
 			dueAt: nextWorkerDueAt(facts, nowMs),
 		};
 	}
-
 	/**
 	 * Whether a bot no process hosts is owed its session's open beside its inbox, as the periodic listing asks: a usage wait
 	 * that ended, or its workers' work. A bundle that does not read asks once, so {@link openIfOwed} reports it, and again
@@ -510,7 +482,6 @@ export class BotOwedWork {
 		const owed = this.workerOwed(agentId, sessionId, this.ports.timers().now());
 		return owed.owed || ("unreadable" in owed && owed.fresh);
 	}
-
 	/**
 	 * Lists every bot's inbox every `OWED_INBOX_SWEEP_MS` until the host stops, whether the watch over the bot homes runs
 	 * or not (a watch that runs can still miss what another process writes): a message waiting for a bot this host runs is
@@ -540,7 +511,6 @@ export class BotOwedWork {
 				}
 		});
 	}
-
 	/**
 	 * The bot's inbox, owed work, home or host file did not read (`error`), here or in a callback of its host, which reads it
 	 * again as `again` says (`botReadAgain`): told once per cause, whichever reader met it first, until its listing reads
@@ -549,7 +519,6 @@ export class BotOwedWork {
 	tellAskFailed(agentId: string, error: unknown, again: string): void {
 		this.tellFailedOnce(agentId, error, (cause) => interfaceText().botTeam.botSweepFailed(agentId, cause, again));
 	}
-
 	/** The owner is told `words` of the bot's failure once per cause, until its files read clean. */
 	private tellFailedOnce(agentId: string, error: unknown, words: (cause: string) => string): void {
 		const cause = botFailureText(agentId, error);
@@ -559,7 +528,6 @@ export class BotOwedWork {
 		this.ports.warn(words(cause));
 		told.add(cause);
 	}
-
 	/**
 	 * One bot of the periodic listing ({@link sweepInboxes}); whether its inbox listed clean (false when it did not list and a
 	 * held stop's failed take told why). While another process hosts the bot, a stop held here is recorded for that host to
@@ -612,7 +580,6 @@ export class BotOwedWork {
 		this.refusals.delete(agentId);
 		this.armRetake(agentId, undefined);
 	}
-
 	/** Retake refused bot work at `clearsAt` or after `OWED_INBOX_SWEEP_MS`. */
 	private armRetake(agentId: string, refused: Pick<RecordedRefusal, "cause" | "clearsAt"> | undefined): void {
 		this.alarms.get(agentId)?.stop();
@@ -629,7 +596,6 @@ export class BotOwedWork {
 			}),
 		);
 	}
-
 	/** Whether the bot's session loaded here is still refused (`refusedNow`); a record that does not read is told once per cause. */
 	private stillRefusedHere(agentId: string): boolean {
 		try {
@@ -639,7 +605,6 @@ export class BotOwedWork {
 			return true;
 		}
 	}
-
 	/** True when the recorded refusal still matches the bot's definition and model refusal. */
 	private stillRefused(agentId: string, record: PersistentBotRecord, sender: BotSender, onlyWakes: boolean): boolean {
 		const recorded = this.refusals.get(agentId);
@@ -654,7 +619,6 @@ export class BotOwedWork {
 		}
 		return true;
 	}
-
 	/** Opens an unhosted bot session when owed work exists, coalescing concurrent asks into one follow-up pass. */
 	private openIfOwed(agentId: string, swept = false): void {
 		const running = this.asking.get(agentId);
@@ -682,7 +646,6 @@ export class BotOwedWork {
 				);
 		else this.finishAsk(agentId, pass);
 	}
-
 	/** The bot's running ask settled: the asks gathered meanwhile run as one more pass. */
 	private finishAsk(agentId: string, pass: AskPass): void {
 		this.asking.delete(agentId);
@@ -699,7 +662,6 @@ export class BotOwedWork {
 			this.waitsForOpen(agentId, error);
 		}
 	}
-
 	/** Count unhosted bots owed daemon-eligible work now or at a scheduled retry/usage reset. */
 	owedCount(goalsContinue: boolean): number {
 		const { ports } = this;
@@ -716,7 +678,6 @@ export class BotOwedWork {
 			}
 		return count;
 	}
-
 	/** Whether the daemon takes the bot up for work it is owed ({@link owedCount}); `places`: where roots host bots. */
 	private owesDaemon(agentId: string, places: ReadonlySet<string>, goalsContinue: boolean): boolean {
 		const { ports } = this;
@@ -739,7 +700,6 @@ export class BotOwedWork {
 			(cwd) => places.has(realPathIdentity(cwd)) || (!ports.stopped() && ports.senderIn(cwd) !== undefined),
 		);
 	}
-
 	/** Collect owed work across store, home, and saved session files. */
 	private owedTerms(
 		agentId: string,
@@ -794,7 +754,6 @@ export class BotOwedWork {
 		const workersDueAt = owed && "dueAt" in owed ? owed.dueAt : undefined;
 		return { watching, workers, workersDueAt, usage, goal, unrun, unread, waiting };
 	}
-
 	/** Reads the bot and opens its session when it is owed; the open it started, if any. */
 	private askOpen(agentId: string, swept: boolean): Promise<unknown> | undefined {
 		const { ports } = this;
@@ -914,7 +873,6 @@ export class BotOwedWork {
 			if (!(error instanceof BotModelRefusedError) && !later) this.failedOpens.set(agentId, { key, inbox });
 		});
 	}
-
 	/** Apply any waiting or unrecorded owner stop for an unhosted bot. */
 	applyOwnerStop(agentId: string, swept: boolean, inbox: readonly string[] | undefined): OwnerStopOutcome {
 		const none: OwnerStopOutcome = { waits: false, failed: false, retrying: false };
@@ -970,7 +928,6 @@ export class BotOwedWork {
 			return { waits, failed: true, retrying };
 		}
 	}
-
 	/** Record an owner stop for an unhosted bot (falling back to `unrecorded` if unwritable) and request open. */
 	ownerStopped(agentId: string, from: OwnerStopRequest["from"]): RemoteBotHost | undefined {
 		const agentDir = this.ports.agentDir();
@@ -998,7 +955,6 @@ export class BotOwedWork {
 			return undefined;
 		}
 	}
-
 	/** What the owner was told the bot's owed work waits on ({@link told}). */
 	private toldOf(agentId: string): Set<string> {
 		let told = this.told.get(agentId);
@@ -1008,7 +964,6 @@ export class BotOwedWork {
 		}
 		return told;
 	}
-
 	/**
 	 * The owner is told once each thing the bot's owed work waits on, however the asks that meet it interleave: every attach
 	 * and every other host's change asks again.

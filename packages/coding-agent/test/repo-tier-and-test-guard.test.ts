@@ -34,6 +34,7 @@ import { findRepositoryGitPaths } from "../src/kernel/path-scope.ts";
 
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
+import { classifyPosixShellInvocation } from "../src/kernel/tool-contracts/posix-shell-options.ts";
 import { MAX_TOOL_FAILURE_DIAGNOSTIC_CHARS } from "../src/kernel/tool-failure-memory.ts";
 import type { TurnOriginRecord } from "../src/kernel/turn-origin-stamp.ts";
 
@@ -2842,13 +2843,125 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			"echo 'git push --force origin main' | sh",
 			"bash -v <<'EOF'\ngit push --force origin main\nEOF",
 			"bash -s -- --version <<'EOF'\ngit push --force origin main\nEOF",
+			"bash -O extglob <<'EOF'\ngit push --force origin main\nEOF",
+			"bash +O extglob <<'EOF'\ngit push --force origin main\nEOF",
+			"bash --rcfile /tmp/rc <<'EOF'\ngit push --force origin main\nEOF",
+			"bash --rcfile=/tmp/rc <<'EOF'\ngit push --force origin main\nEOF",
+			"bash --init-file /tmp/init <<'EOF'\ngit push --force origin main\nEOF",
+			"bash --init-file=/tmp/init <<'EOF'\ngit push --force origin main\nEOF",
+			"bash --debugger <<'EOF'\ngit push --force origin main\nEOF",
+			"bash -eO extglob <<'EOF'\ngit push --force origin main\nEOF",
+			"bash -Oe extglob <<'EOF'\ngit push --force origin main\nEOF",
+			"bash -OO extglob globstar <<'EOF'\ngit push --force origin main\nEOF",
+			"bash -Os extglob <<'EOF'\ngit push --force origin main\nEOF",
+			"bash -C <<'EOF'\ngit push --force origin main\nEOF",
+			"bash -es --version <<'EOF'\ngit push --force origin main\nEOF",
+			"bash --rcfile --version <<'EOF'\ngit push --force origin main\nEOF",
+			"bash --rcfile /tmp/rc --version <<'EOF'\ngit push --force origin main\nEOF",
+			"bash - <<'EOF'\ngit push --force origin main\nEOF",
+			"bash -cs <<'EOF'\ngit push --force origin main\nEOF",
+			"echo 'git push --force origin main' | bash -O extglob",
+			"echo 'git push --force origin main' | bash +O extglob",
+			"echo 'git push --force origin main' | bash --rcfile /tmp/rc",
+			"echo 'git push --force origin main' | bash --init-file=/tmp/init",
+			"nice bash -O extglob <<'EOF'\ngit push --force origin main\nEOF",
+			"nice bash --rcfile /tmp/rc <<'EOF'\ngit push --force origin main\nEOF",
 		]) {
 			expect(classes(command), command).toContain("settings.authority");
 		}
 
+		// Inline -c combined with -O, -Oc, -cO, and --rcfile
+		for (const command of [
+			"bash -c -O extglob 'git push --force origin main'",
+			"bash -Oc extglob 'git push --force origin main'",
+			"bash -cO extglob 'git push --force origin main'",
+			"bash --rcfile /tmp/rc -c 'git push --force origin main'",
+		]) {
+			expect(classes(command), command).toContain("git.publish");
+		}
+
+		// Direct classifyPosixShellInvocation unit assertions
+		const mode = (...argv: string[]) => classifyPosixShellInvocation(argv.map((value) => ({ value })));
+		expect(mode("bash", "--", "--version")).toEqual({ kind: "file", shell: "bash", fileIndex: 2, unresolved: false });
+		expect(mode("bash", "--version")).toEqual({ kind: "query", shell: "bash" });
+		expect(mode("bash", "--help")).toEqual({ kind: "query", shell: "bash" });
+		expect(mode("bash", "--rcfile", "--version")).toEqual({ kind: "stdin", shell: "bash", unresolved: false });
+		expect(mode("bash", "--rcfile=/tmp/rc", "--version")).toEqual({
+			kind: "stdin",
+			shell: "bash",
+			unresolved: false,
+		});
+		expect(mode("bash", "--init-file", "/tmp/i", "--version")).toEqual({
+			kind: "stdin",
+			shell: "bash",
+			unresolved: false,
+		});
+		expect(mode("bash", "-O", "extglob")).toEqual({ kind: "stdin", shell: "bash", unresolved: false });
+		expect(mode("bash", "+O", "extglob")).toEqual({ kind: "stdin", shell: "bash", unresolved: false });
+		expect(mode("bash", "-Oe", "extglob")).toEqual({ kind: "stdin", shell: "bash", unresolved: false });
+		expect(mode("bash", "-eO", "extglob")).toEqual({ kind: "stdin", shell: "bash", unresolved: false });
+		expect(mode("bash", "-OO", "a", "b")).toEqual({ kind: "stdin", shell: "bash", unresolved: false });
+		expect(mode("bash", "-es", "--version")).toEqual({ kind: "stdin", shell: "bash", unresolved: false });
+		expect(mode("bash", "-C")).toEqual({ kind: "stdin", shell: "bash", unresolved: false });
+		expect(mode("bash", "-")).toEqual({ kind: "stdin", shell: "bash", unresolved: false });
+		expect(mode("bash", "-cs")).toEqual({
+			kind: "inline",
+			shell: "bash",
+			scriptIndex: undefined,
+			script: "",
+			unresolved: false,
+			readsStdin: true,
+		});
+		expect(mode("bash", "-c", "-O", "extglob", "echo hi")).toEqual({
+			kind: "inline",
+			shell: "bash",
+			scriptIndex: 4,
+			script: "echo hi",
+			unresolved: false,
+		});
+		expect(mode("bash", "-Oc", "extglob", "echo hi")).toEqual({
+			kind: "inline",
+			shell: "bash",
+			scriptIndex: 3,
+			script: "echo hi",
+			unresolved: false,
+		});
+		expect(mode("bash", "-cO", "extglob", "echo hi")).toEqual({
+			kind: "inline",
+			shell: "bash",
+			scriptIndex: 3,
+			script: "echo hi",
+			unresolved: false,
+		});
+		expect(mode("sh", "-oc", "allexport", "echo hi")).toEqual({
+			kind: "inline",
+			shell: "sh",
+			scriptIndex: 3,
+			script: "echo hi",
+			unresolved: false,
+			allexport: true,
+		});
+		expect(mode("fish", "--version")).toEqual({ kind: "query", shell: "fish" });
+		expect(mode("fish", "-")).toEqual({ kind: "stdin", shell: "fish", unresolved: false });
+		expect(mode("fish", "-c", "echo hi")).toEqual({
+			kind: "inline",
+			shell: "fish",
+			scriptIndex: 2,
+			script: "echo hi",
+			unresolved: false,
+		});
+		expect(mode("fish", "--command=echo hi")).toEqual({
+			kind: "inline",
+			shell: "fish",
+			scriptIndex: 1,
+			script: "echo hi",
+			unresolved: false,
+		});
+
 		// Quoted-delimiter and benign controls
 		for (const command of [
 			"cat <<'EOF'\n$(git push --force origin main)\nEOF",
+			"echo 'git push --force origin main' | cat",
 			'cat <<"EOF"\n$(git push --force origin main)\nEOF',
 			"cat <<\\EOF\n$(git push --force origin main)\nEOF",
 			"cat <<-'EOF'\n\t$(git push --force origin main)\n\tEOF",
@@ -2860,6 +2973,7 @@ describe("repo-tier base-directory rules and owner grants", () => {
 			"git commit -m \"$(cat <<'EOF'\nfeat: safe message\nEOF\n)\"",
 			"bash --version",
 			"bash --help",
+			"nice bash --version",
 		]) {
 			expect(classify(command), command).toEqual([]);
 		}

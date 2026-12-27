@@ -95,7 +95,6 @@ function createMutableAgentState(
 		errorMessage: undefined,
 	};
 }
-
 /** Options for constructing an {@link Agent}. */
 export interface AgentOptions {
 	initialState?: Partial<Omit<AgentState, "pendingToolCalls" | "isStreaming" | "streamingMessage" | "errorMessage">>;
@@ -228,7 +227,6 @@ class PendingMessageQueue {
 	hasItems(): boolean {
 		return this.messages.length > 0;
 	}
-
 	/** The message the next `drain()` returns first, left queued. */
 	peek(): AgentMessage | undefined {
 		return this.messages[0];
@@ -238,7 +236,6 @@ class PendingMessageQueue {
 		for (const message of drained) this.unstarted.push(message);
 		return drained;
 	}
-
 	/** Consume exactly one retained occurrence before listeners can fail or mutate its history. */
 	noteStarted(message: AgentMessage): boolean {
 		const index = this.unstarted.indexOf(message, this.unstartedHead);
@@ -253,7 +250,6 @@ class PendingMessageQueue {
 		}
 		return true;
 	}
-
 	/** Return only messages the ended run never started, ahead of anything queued since its drain. */
 	returnUnstarted(): void {
 		if (this.unstarted.length === 0) return;
@@ -266,12 +262,10 @@ class PendingMessageQueue {
 		this.unstarted = [];
 		this.unstartedHead = 0;
 	}
-
 	/** Clear waiting input only: a drained batch is still owned by its active run. */
 	clear(): void {
 		this.messages = [];
 	}
-
 	/** Remove one exact queued message; false when it is not queued (already consumed, or never queued). */
 	remove(message: AgentMessage): boolean {
 		const index = this.messages.indexOf(message);
@@ -419,7 +413,6 @@ export class Agent {
 		this.transport = options.transport ?? "auto";
 		this.toolExecution = options.toolExecution ?? "parallel";
 	}
-
 	/**
 	 * Subscribe to agent lifecycle events.
 	 *
@@ -445,7 +438,6 @@ export class Agent {
 			return true;
 		};
 	}
-
 	/** Install the host's eligibility check for isolated request history. */
 	useIsolatedRequestHistory(allowed: () => boolean): void {
 		const installed = this.historyCallbacks();
@@ -467,7 +459,6 @@ export class Agent {
 			this.streamFn,
 		];
 	}
-
 	/** The built-in lifecycle observer reads the source synchronously and retains only its boundary. */
 	allowBorrowedProviderSnapshotSource(): void {
 		this.borrowedProviderSnapshotCallback = this.onProviderRequestSnapshot;
@@ -482,7 +473,6 @@ export class Agent {
 		}
 		return this.requestHistory.project(messages, this.workingHistory.messages);
 	}
-
 	/**
 	 * Current agent state.
 	 *
@@ -493,7 +483,6 @@ export class Agent {
 	get state(): AgentState {
 		return this._state;
 	}
-
 	/** Mutations publish one revision for every derived message projection. */
 	appendMessage(message: AgentMessage): void {
 		this._state.messages.push(message);
@@ -504,7 +493,6 @@ export class Agent {
 		this._state.messages.splice(index, 1);
 		return true;
 	}
-
 	/** Preserve the identity shared by finalized events and persistence. */
 	replaceMessageContents(target: AgentMessage, replacement: AgentMessage): void {
 		if (target === replacement) return;
@@ -513,14 +501,12 @@ export class Agent {
 		Object.assign(record, replacement);
 		this.noteMessageContentsEdited(target);
 	}
-
 	/** Publish a tool normalizer or host edit before the next request reads the affected row. */
 	private noteMessageContentsEdited(target: AgentMessage): void {
 		advanceMessageContentRevision(target);
 		const messages = this._state.messages;
 		markMessageHistoryEdit(messages, target);
 	}
-
 	/** Controls how queued steering messages are drained. */
 	set steeringMode(mode: QueueMode) {
 		this.steeringQueue.mode = mode;
@@ -528,7 +514,6 @@ export class Agent {
 	get steeringMode(): QueueMode {
 		return this.steeringQueue.mode;
 	}
-
 	/** Controls how queued follow-up messages are drained. */
 	set followUpMode(mode: QueueMode) {
 		this.followUpQueue.mode = mode;
@@ -536,27 +521,22 @@ export class Agent {
 	get followUpMode(): QueueMode {
 		return this.followUpQueue.mode;
 	}
-
 	/** Queue a message to be injected after the current assistant turn finishes. */
 	steer(message: AgentMessage): void {
 		this.steeringQueue.enqueue(message);
 	}
-
 	/** Queue a message to run only after the agent would otherwise stop. */
 	followUp(message: AgentMessage): void {
 		this.followUpQueue.enqueue(message);
 	}
-
 	/** Remove all queued steering messages. */
 	clearSteeringQueue(): void {
 		this.steeringQueue.clear();
 	}
-
 	/** Remove all queued follow-up messages. */
 	clearFollowUpQueue(): void {
 		this.followUpQueue.clear();
 	}
-
 	/**
 	 * Withdraw one exact queued steering or follow-up message before any run consumes it. Every other
 	 * queued message keeps its place. False when the message is no longer queued.
@@ -564,28 +544,23 @@ export class Agent {
 	withdrawQueuedMessage(message: AgentMessage): boolean {
 		return this.steeringQueue.remove(message) || this.followUpQueue.remove(message);
 	}
-
 	/** Remove all queued steering and follow-up messages. */
 	clearAllQueues(): void {
 		this.clearSteeringQueue();
 		this.clearFollowUpQueue();
 	}
-
 	/** Returns true when either queue still contains pending messages. */
 	hasQueuedMessages(): boolean {
 		return this.steeringQueue.hasItems() || this.followUpQueue.hasItems();
 	}
-
 	/** Each drained occurrence advances once at start or refusal. Returning an unstarted batch does not. */
 	get queuedInputProgress(): number {
 		return this.consumedQueuedInputs;
 	}
-
 	/** Number of drained queued inputs terminally refused during admission instead of entering the transcript. */
 	refusedQueuedInputCount(): number {
 		return this.refusedQueuedInputs;
 	}
-
 	/**
 	 * The message a `continue()` from a transcript that ends in an assistant message, or holds none, starts its run from:
 	 * the first queued steering message, else the first queued follow-up; undefined when none is queued.
@@ -593,12 +568,10 @@ export class Agent {
 	peekQueuedStart(): AgentMessage | undefined {
 		return this.steeringQueue.peek() ?? this.followUpQueue.peek();
 	}
-
 	/** Active abort signal for the current run, if any. */
 	get signal(): AbortSignal | undefined {
 		return this.activeRun?.abortController.signal;
 	}
-
 	/**
 	 * Abort the current run, if one is active. The reason is required and names the abort in the
 	 * aborted assistant message and in the result of any tool the abort kills, so a transcript tells
@@ -608,7 +581,6 @@ export class Agent {
 	abort(reason: string): void {
 		this.activeRun?.abortController.abort(reason);
 	}
-
 	/**
 	 * Resolve when the current run and all awaited event listeners have finished.
 	 *
@@ -617,7 +589,6 @@ export class Agent {
 	waitForIdle(): Promise<void> {
 		return this.activeRun?.promise ?? Promise.resolve();
 	}
-
 	/** Clear transcript state, runtime state, and queued messages. */
 	reset(): void {
 		if (this.activeRun) {
@@ -633,7 +604,6 @@ export class Agent {
 		this.clearFollowUpQueue();
 		this.clearSteeringQueue();
 	}
-
 	/**
 	 * Drop the SESSION-scoped sanitizer mark back to zero (see `ProviderRequestPrefixState` in
 	 * types.ts and the field doc comment on `sanitizerSentPrefixCount`). `reset()` calls this
@@ -651,7 +621,6 @@ export class Agent {
 		this.sentPrefixCount = 0;
 		this.sanitizerMemory = createToolFailureContextMemory();
 	}
-
 	/** Start a new prompt from text, a single message, or a batch of messages. */
 	async prompt(message: AgentMessage | AgentMessage[]): Promise<void>;
 	async prompt(input: string, images?: ImageContent[]): Promise<void>;
@@ -664,7 +633,6 @@ export class Agent {
 		const messages = this.normalizePromptInput(input, images);
 		await this.runPromptMessages(messages);
 	}
-
 	/**
 	 * Continue from the current transcript. A transcript that ends in a user, tool-result or custom message continues
 	 * from it; one that ends in an assistant message, or holds none yet, starts from the queued messages (steering
@@ -692,7 +660,6 @@ export class Agent {
 		}
 		await this.runPromptMessages(undefined, {}, this.loopContinuationState);
 	}
-
 	/** Host-admitted follow-up to the same logical request, preserving its provider and repeated-tool limits. */
 	async continueWith(message: AgentMessage): Promise<void> {
 		if (this.activeRun || !this.loopContinuationState)
@@ -746,7 +713,6 @@ export class Agent {
 			}
 		});
 	}
-
 	/**
 	 * Copies the loop's own (possibly just-grown) sanitizer mark back onto this persistent field
 	 * after a run, whether that run finished normally, failed, or was aborted -
@@ -765,7 +731,6 @@ export class Agent {
 		const memory = continuationState.providerRequestPrefixState?.sanitizerMemory;
 		if (memory !== undefined) this.sanitizerMemory = memory;
 	}
-
 	/**
 	 * The system prompt a request made now, outside the loop (a compaction's summarizer), sends: the held prompt
 	 * (`state.systemPrompt`) through the host's `projectSystemPrompt`. The loop's own contexts hold the held prompt and the
@@ -775,12 +740,10 @@ export class Agent {
 		// Sealed like every provider request: a compaction summarizer built from this prompt shares the session's cached prefix.
 		return sealSystemPrompt(this.projectSystemPrompt?.(this._state.systemPrompt) ?? this._state.systemPrompt);
 	}
-
 	/** The system prompt, messages and tools the next request reads, copied out of the state so a caller cannot mutate it. */
 	createContextSnapshot(): AgentContext {
 		return this.contextWithMessages(this._state.messages.slice());
 	}
-
 	/** External snapshots own their copy. The loop refreshes its working history from the canonical rows. */
 	private contextWithMessages(messages: AgentMessage[]): AgentContext {
 		return {
@@ -835,7 +798,6 @@ export class Agent {
 		config.borrowProviderSnapshotSource = config.onProviderRequestSnapshot === this.borrowedProviderSnapshotCallback;
 		return config;
 	}
-
 	/** Whether the current run already delivered its `agent_end` (see {@link runWithLifecycle}). */
 	private agentEndDelivered = false;
 	private async runWithLifecycle(executor: (signal: AbortSignal) => Promise<void>): Promise<void> {
@@ -928,7 +890,6 @@ export class Agent {
 		this.consumedQueuedInputs++;
 		return true;
 	}
-
 	/**
 	 * Reduce internal state for a loop event, then await listeners.
 	 *

@@ -397,6 +397,9 @@ export class ExtensionRunner {
 	hasDeniedExtensions(): boolean {
 		return this.extensions.some((ext) => !this.isExtensionAdmitted(ext));
 	}
+	getDeniedExtensionOwners(): Set<object> {
+		return new Set(this.extensions.filter((ext) => !this.isExtensionAdmitted(ext)).map((ext) => ext.disposers));
+	}
 	private guardExtensionTool(ext: Extension, tool: RegisteredTool): RegisteredTool {
 		const def = tool.definition;
 		const wasLoaded = Boolean(ext.lazy?.loaded);

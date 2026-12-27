@@ -115,7 +115,6 @@ interface ToolProbeRun {
 	readonly id: string;
 	sample: number;
 }
-
 /** Owns model tool-protocol selection, probing, circuit breaking, and repair teaching. */
 export class ToolProtocolController {
 	private readonly repairModeSessionCounts = new Map<string, number>();
@@ -137,27 +136,22 @@ export class ToolProtocolController {
 		  }
 		| undefined;
 	private readonly deps: ToolProtocolControllerDeps;
-
 	constructor(deps: ToolProtocolControllerDeps) {
 		this.deps = deps;
 	}
-
 	applyRepairLayerSettings(): void {
 		this.deps.agent.toolArgumentTeachEnabled = this.getRepairSettings().teach;
 	}
-
 	resetTurnState(): void {
 		this.parseObservedThisTurn = false;
 		this.parsedTextProtocolThisTurn = false;
 		this.parseFailureKeysThisTurn.clear();
 	}
-
 	getAdaptationRulesForPrompt(): ModelAdaptationRule[] {
 		if (!this.getRepairSettings().teach || this.withheldRouteState) return [];
 		const modelKey = this.modelKey();
 		return modelKey ? this.deps.adaptationStore.get(modelKey).rules : [];
 	}
-
 	resolveModelToolProtocol(model: Model<Api>): ModelToolProtocolResolution {
 		return resolveModelToolProtocol({
 			model,
@@ -165,7 +159,6 @@ export class ToolProtocolController {
 			adaptation: this.deps.adaptationStore.get(formatModelRef(model)),
 		});
 	}
-
 	async ensureActiveModelProtocol(): Promise<void> {
 		const model = this.deps.agent.state.model;
 		const resolution = this.resolveModelToolProtocol(model);
@@ -192,7 +185,6 @@ export class ToolProtocolController {
 					: `Text tool protocol for ${modelKey} has no valid calibration on record; falling back to native tool calls this turn. Run /toolprobe ${modelKey} to calibrate.`,
 		);
 	}
-
 	/** Restore the normal active-tool surface after a bounded no-route run settles. */
 	restoreWithheldTools(): void {
 		if (!this.withheldRouteState) return;
@@ -204,17 +196,14 @@ export class ToolProtocolController {
 		}
 		this.withheldRouteState = undefined;
 	}
-
 	/** Measured prefill/decode speed for a model on this host, when it has served requests here. */
 	getPerfProfile(model: Model<Api>): ModelPerfProfile | undefined {
 		return this.deps.adaptationStore.get(formatModelRef(model)).perf;
 	}
-
 	/** The full persisted `/toolprobe` record (status, grade, time), for calibration evidence views. */
 	getToolProbe(model: Model<Api>): ModelToolProbe | undefined {
 		return this.deps.adaptationStore.get(formatModelRef(model)).toolProbe;
 	}
-
 	async probeToolCalling(target?: string): Promise<ToolProbeReport> {
 		const models = await this.resolveToolProbeModels(target);
 		if (models.length === 0) throw new Error("No available models to probe.");
@@ -222,7 +211,6 @@ export class ToolProtocolController {
 		for (const model of models) results.push(await this.probeToolCallingForModel(model));
 		return { results, table: this.formatToolProbeReport(results) };
 	}
-
 	async probeToolCallingForModel(model: Model<Api>): Promise<ToolProbeResult> {
 		const run: ToolProbeRun = { model, modelKey: formatModelRef(model), id: randomUUID(), sample: 0 };
 		this.activeProbes.set(run.modelKey, run);
@@ -232,12 +220,10 @@ export class ToolProtocolController {
 			if (this.activeProbes.get(run.modelKey) === run) this.activeProbes.delete(run.modelKey);
 		}
 	}
-
 	private assertCurrentProbe(run: ToolProbeRun): void {
 		if (this.deps.isDisposed()) throw new Error("Tool probe session disposed.");
 		if (this.activeProbes.get(run.modelKey) !== run) throw new Error("Tool probe superseded by a newer probe.");
 	}
-
 	private async runToolProbe(run: ToolProbeRun): Promise<ToolProbeResult> {
 		const model = run.modelKey;
 		let probedAt = new Date().toISOString();
@@ -276,7 +262,6 @@ export class ToolProtocolController {
 			};
 		}
 	}
-
 	handleTextProtocolParse(event: TextToolProtocolParseEvent & { failureClass?: string }): void {
 		this.parseObservedThisTurn = true;
 		const modelKey = formatModelRef({ provider: event.provider, id: event.model });
@@ -292,7 +277,6 @@ export class ToolProtocolController {
 		this.parseFailures.set(failureKey, { repeats });
 		this.trimParseFailureEpisodes();
 		if (repeats < TEXT_TOOL_PROTOCOL_PARSE_FAILURE_THRESHOLD) return;
-
 		const profile = this.deps.adaptationStore.get(modelKey);
 		if (profile.protocol?.version === MODEL_TOOL_PROTOCOL_VERSION && profile.protocol.status !== "failed") {
 			this.deps.adaptationStore.removeProtocol(modelKey);
@@ -315,7 +299,6 @@ export class ToolProtocolController {
 			`Text tool protocol for ${modelKey} stopped parsing after ${TEXT_TOOL_PROTOCOL_PARSE_FAILURE_THRESHOLD} failures within the current failure episode; demoted to the no-route fallback. Run /toolprobe ${modelKey} to recalibrate.`,
 		);
 	}
-
 	handleValidationOutcome(event: ToolArgumentValidationTelemetryEvent): void {
 		if (event.source !== "text-protocol" || event.outcome !== "bounced") return;
 		const protocol = this.deps.agent.textToolCallProtocol;
@@ -337,7 +320,6 @@ export class ToolProtocolController {
 			failureClass,
 		});
 	}
-
 	recordParseOutcomeFromLastAssistant(): void {
 		if (this.parseObservedThisTurn) {
 			this.completeParseFailureEpisode();
@@ -370,7 +352,6 @@ export class ToolProtocolController {
 		});
 		this.completeParseFailureEpisode();
 	}
-
 	tagAdaptationRuleTeaching(event: ToolArgumentValidationTelemetryEvent): ToolArgumentValidationTelemetryEvent {
 		if (!this.getRepairSettings().teach || event.taught !== "none") return event;
 		const modelKey = this.modelKey(event);
@@ -384,7 +365,6 @@ export class ToolProtocolController {
 		}
 		return event;
 	}
-
 	handleAdaptationTelemetry(event: ToolArgumentValidationTelemetryEvent): void {
 		if (!this.getRepairSettings().teach || (event.outcome !== "repaired" && event.outcome !== "bounced")) return;
 		const modelKey = this.modelKey(event);
@@ -403,7 +383,6 @@ export class ToolProtocolController {
 					});
 					continue;
 				}
-
 				const recurrenceBefore = stats.recurrenceBefore + 1;
 				this.deps.adaptationStore.setTeachStats(modelKey, mode, { ...stats, recurrenceBefore });
 				const sessionCount = this.repairSessionCount(modelKey, mode);
@@ -423,7 +402,6 @@ export class ToolProtocolController {
 			// Best-effort adaptation persistence.
 		}
 	}
-
 	maybeAutoProbe(model: Model<Api>): void {
 		const modelKey = formatModelRef(model);
 		if (this.autoProbedModels.has(modelKey) || this.hasFreshToolProbeVerdict(modelKey)) return;
@@ -450,31 +428,25 @@ export class ToolProtocolController {
 				);
 			});
 	}
-
 	formatRepairHealth(stats?: ToolRecoveryLoggerStats): string {
 		return formatToolRepairHealthReport(this.deps.adaptationStore, new Date(), stats);
 	}
-
 	removeRepairRule(model: string, mode: string): boolean {
 		return this.deps.adaptationStore.removeRule(model, mode);
 	}
-
 	resetProtocolCalibration(model: string): boolean {
 		const removed = this.deps.adaptationStore.removeProtocol(model);
 		this.clearParseFailuresForModel(model);
 		return removed;
 	}
-
 	getRepairSettings() {
 		return resolveToolRepairSettings(this.deps.settingsManager.settings);
 	}
-
 	private modelKey(event?: ToolArgumentValidationTelemetryEvent): string | undefined {
 		if (event?.provider && event.model) return formatModelRef({ provider: event.provider, id: event.model });
 		const model = this.deps.agent.state.model;
 		return model ? formatModelRef(model) : undefined;
 	}
-
 	/** All samples use the same provider request, usage accounting and completion fence. */
 	private async probeCall(
 		run: ToolProbeRun,
@@ -535,7 +507,6 @@ export class ToolProtocolController {
 					(call.source === "text-protocol") === Boolean(variant),
 			);
 	}
-
 	private async gradeNativeToolCallingForModel(run: ToolProbeRun, token: string): Promise<NativeToolProbeGrade> {
 		const path = join(
 			getProcessWorkRun(this.deps.agentDir, "probes", "native-tools").path,
@@ -561,7 +532,6 @@ export class ToolProtocolController {
 			rmSync(path, { force: true });
 		}
 	}
-
 	private async calibrateTextToolProtocolForModel(run: ToolProbeRun): Promise<TextToolProtocolVariant | undefined> {
 		const edit = TEXT_TOOL_PROTOCOL_TASK_EDIT_TOOL;
 		const echo = TEXT_TOOL_PROTOCOL_ECHO_TOOL;
@@ -592,7 +562,6 @@ export class ToolProtocolController {
 		}
 		return undefined;
 	}
-
 	private formatToolProbeReport(results: readonly ToolProbeResult[]): string {
 		const lines = [
 			"Tool probe results:",
@@ -612,7 +581,6 @@ export class ToolProtocolController {
 		}
 		return lines.join("\n");
 	}
-
 	private async resolveToolProbeModels(target?: string): Promise<Model<Api>[]> {
 		const trimmed = target?.trim();
 		if (!trimmed) return this.deps.getModelRegistry().getAvailable();
@@ -625,7 +593,6 @@ export class ToolProtocolController {
 		if (current?.provider === provider && current.id === modelId) return [current];
 		throw new Error(`Model not found: ${trimmed}`);
 	}
-
 	private maybeInjectCorrectiveSteer(variant: TextToolProtocolVariant): void {
 		this.correctiveSteerCount++;
 		if (this.correctiveSteerCount !== 1 && this.correctiveSteerCount % TEXT_TOOL_PROTOCOL_STEER_INTERVAL !== 0) {
@@ -636,7 +603,6 @@ export class ToolProtocolController {
 			// Best-effort steer.
 		});
 	}
-
 	private withholdToolsForNoRouteRun(): void {
 		if (this.withheldRouteState) return;
 		this.withheldRouteState = {
@@ -654,7 +620,6 @@ export class ToolProtocolController {
 		);
 		this.deps.agent.state.systemPrompt = this.withheldRouteState.withheldPrompt;
 	}
-
 	private completeParseFailureEpisode(): void {
 		// A fully parsed turn with no bounced calls is the explicit clean boundary for every
 		// in-memory episode. A parsed sibling alongside any bounce deliberately does not reset it.
@@ -662,14 +627,12 @@ export class ToolProtocolController {
 		const modelKey = this.modelKey();
 		if (modelKey) this.clearParseFailuresForModel(modelKey);
 	}
-
 	private clearParseFailuresForModel(modelKey: string): void {
 		const prefix = `${modelKey}\0`;
 		for (const key of this.parseFailures.keys()) {
 			if (key.startsWith(prefix)) this.parseFailures.delete(key);
 		}
 	}
-
 	private trimParseFailureEpisodes(): void {
 		while (this.parseFailures.size > MAX_PARSE_FAILURE_EPISODES) {
 			const oldest = this.parseFailures.keys().next().value;
@@ -677,18 +640,15 @@ export class ToolProtocolController {
 			this.parseFailures.delete(oldest);
 		}
 	}
-
 	private looksLikeTextProtocolAttempt(text: string): boolean {
 		return /<pi:call\b|<tool_call\b|```(?:tool|tool_call)[\s\S]*"name"\s*:/i.test(text);
 	}
-
 	private repairSessionCount(modelKey: string, mode: ToolRepairModeName): number {
 		const key = `${modelKey}\0${mode}`;
 		const count = (this.repairModeSessionCounts.get(key) ?? 0) + 1;
 		this.repairModeSessionCounts.set(key, count);
 		return count;
 	}
-
 	private hasFreshToolProbeVerdict(modelKey: string): boolean {
 		const probedAt = this.deps.adaptationStore.get(modelKey).toolProbe?.probedAt;
 		if (!probedAt) return false;

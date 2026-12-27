@@ -1,4 +1,5 @@
 /** POSIX env-prefix, inline-shell wrapper, and printf formatting helpers for repo-tier shell policy. */
+import { classifyPosixShellInvocation, type ShellOptFlag } from "../../kernel/tool-contracts/posix-shell-options.ts";
 import type { ShellToken, StrippedPosixHereDocuments } from "../../kernel/tool-contracts/shell-command-parser.ts";
 import { commandBasename, type EdgeOperation } from "./edge-policy.ts";
 import {
@@ -17,7 +18,7 @@ import {
 	unsetBinding,
 } from "./repo-tier-shell-vars.ts";
 
-export type OptFlag = boolean | "unknown";
+export type OptFlag = ShellOptFlag;
 
 export const GIT_GLOBAL_SKIP_OPTS = new Set(
 	"-C --git-dir --work-tree --namespace --exec-path --attr-source".split(" "),
@@ -139,57 +140,15 @@ export type InlineScriptResult =
 	| undefined;
 
 export function posixShellInlineScript(args: readonly ExpandedShellArg[]): InlineScriptResult {
-	const shell = commandBasename(args[0]?.value ?? "");
-	if (args[0]?.unresolved || !/^(?:sh|bash|dash|ash|zsh|ksh|mksh)$/.test(shell)) return undefined;
-	let [sawC, optUnresolved, i] = [false, false, 1];
-	let allexport: OptFlag | undefined;
-	let physical: OptFlag | undefined;
-	for (; i < args.length; i++) {
-		const a = args[i]!;
-		if (a.unresolved) {
-			optUnresolved = true;
-			if (sawC) break;
-			[allexport, physical] = ["unknown", "unknown"];
-			continue;
-		}
-		const v = a.value;
-		if (v === "--" || v === "-") {
-			i++;
-			break;
-		}
-		if (v === "--rcfile" || v === "--init-file") {
-			if (args[++i]?.unresolved) optUnresolved = true;
-		} else if (/^[-+][A-Za-z]+$/.test(v)) {
-			if (v === "-s" && !sawC) return optUnresolved ? { unresolved: true } : undefined;
-			const on = v[0] === "-";
-			for (let k = 1; k < v.length; k++) {
-				const ch = v[k]!;
-				if (on && ch === "c") sawC = true;
-				else if (ch === "a") allexport = on;
-				else if (ch === "P") physical = on;
-				else if (ch === "o" || ch === "O") {
-					const inline = v.slice(k + 1);
-					const optArg = inline ? undefined : args[++i];
-					if (optArg?.unresolved) {
-						optUnresolved = true;
-						if (ch === "o") [allexport, physical] = ["unknown", "unknown"];
-					} else if (ch === "o") {
-						const opt = inline || optArg?.value;
-						if (opt === "allexport") allexport = on;
-						else if (opt === "physical") physical = on;
-					}
-					break;
-				}
-			}
-		} else if (!v.startsWith("--")) break;
-	}
-	if (!sawC) return optUnresolved ? { unresolved: true } : undefined;
+	const mode = classifyPosixShellInvocation(args);
+	if (!mode || mode.shell === "fish") return undefined;
+	if (mode.kind !== "inline") return mode.kind !== "query" && mode.unresolved ? { unresolved: true } : undefined;
 	return {
-		script: args[i]?.value ?? "",
-		shell,
-		unresolved: optUnresolved || Boolean(args[i]?.unresolved),
-		...(allexport !== undefined ? { allexport } : {}),
-		...(physical !== undefined ? { physical } : {}),
+		script: mode.script,
+		shell: mode.shell,
+		unresolved: mode.unresolved || Boolean(mode.readsStdin),
+		...(mode.allexport !== undefined ? { allexport: mode.allexport } : {}),
+		...(mode.physical !== undefined ? { physical: mode.physical } : {}),
 	};
 }
 
@@ -373,7 +332,7 @@ export function classifyUnresolvedSecurityArgs(
 }
 
 const UNSAFE_UNJUDGED_RE =
-	/program named by an expansion|nests (?:wrappers|command lines) deeper|eval runs text|runs an encoded command/;
+	/program named by an expansion|nests (?:wrappers|command lines) deeper|eval runs text|runs an encoded command|runs commands from its input/;
 
 export function isGitWorktreeDiscard(subcommand: string, rest: readonly string[]): boolean {
 	const options = rest.filter((token) => token.startsWith("-")).map((token) => token.toLowerCase());
@@ -419,19 +378,6 @@ export function mapHereDocTargets(
 	return idx === bodies.length ? map : "mismatch";
 }
 
-function isShellQueryOnly(args: readonly ExpandedShellArg[]): boolean {
-	for (const a of args.slice(1)) {
-		if (a.unresolved || a.value === "-s" || a.value === "--") return false;
-		if (/^(?:--version|--help)$/u.test(a.value)) return true;
-	}
-	return false;
-}
-
-export function isUnsafeUnjudgedShellExecution(
-	unjudged: readonly string[],
-	args: readonly ExpandedShellArg[],
-): boolean {
-	return unjudged.some(
-		(u) => UNSAFE_UNJUDGED_RE.test(u) || (u.includes("runs commands from its input") && !isShellQueryOnly(args)),
-	);
+export function isUnsafeUnjudgedShellExecution(unjudged: readonly string[]): boolean {
+	return unjudged.some((u) => UNSAFE_UNJUDGED_RE.test(u));
 }

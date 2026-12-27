@@ -1424,9 +1424,9 @@ describe("SDK public surface", () => {
 		const abortController = new AbortController();
 		let commitCalled = false;
 		const origCommit = loader.commitReload.bind(loader);
-		vi.spyOn(loader, "commitReload").mockImplementation(async () => {
+		vi.spyOn(loader, "commitReload").mockImplementation(async (options) => {
 			commitCalled = true;
-			await origCommit();
+			return origCommit(options);
 		});
 		const origInitializeMemory = SessionLifecycleOps.prototype.initializeMemory;
 		vi.spyOn(SessionLifecycleOps.prototype, "initializeMemory").mockImplementation(async function (
@@ -1991,9 +1991,9 @@ describe("SDK public surface", () => {
 		includeProvider = true;
 		let commitCalls = 0;
 		const origCommit = loader.commitReload.bind(loader);
-		vi.spyOn(loader, "commitReload").mockImplementation(async () => {
+		vi.spyOn(loader, "commitReload").mockImplementation(async (options) => {
 			commitCalls++;
-			await origCommit();
+			return origCommit(options);
 		});
 		vi.spyOn(SessionLifecycleOps.prototype, "startBackgroundInputs").mockImplementationOnce(() => {
 			throw new Error("background startup boom");
@@ -6806,10 +6806,10 @@ export default function (pi) {
 					const enteredCommit = Promise.withResolvers<void>();
 					const releaseCommit = Promise.withResolvers<void>();
 					const origCommit = loader.commitReload?.bind(loader);
-					vi.spyOn(loader, "commitReload").mockImplementationOnce(async () => {
+					vi.spyOn(loader, "commitReload").mockImplementationOnce(async (options) => {
 						enteredCommit.resolve();
 						await releaseCommit.promise;
-						await origCommit?.();
+						return Boolean(await origCommit?.(options));
 					});
 
 					const reloadPromise = session.reload();
@@ -8915,6 +8915,7 @@ export default function (pi) {
 			JSON.stringify({
 				resourceProfiles: {
 					allow: { extensions: { allow: ["r30-tx.ts"], block: ["tps"] }, tools: { allow: ["*"] } },
+					owner_denied_read_only: { extensions: { block: ["*"] }, tools: { allow: ["read"] } },
 					deny: { extensions: { block: ["*"] }, tools: { block: ["*"] } },
 				},
 				activeResourceProfiles: ["allow"],
@@ -8996,6 +8997,33 @@ export default function (pi) {
 			nonRevokingSpy.mockRestore();
 			expect(txSession.agent.state.tools.length).toBe(allowToolCount);
 			expect(txSession.getToolDefinition("r30_tx_orig")?.label).toBe("Orig");
+			// Codex #4 (R33): consecutive allow -> owner_denied_read_only -> deny policy switches prune read and ext tools without unbounded recursion.
+			let rebuildCalls = 0;
+			const seqSpy = vi.spyOn(spyBuilder, "rebuildSystemPrompt").mockImplementation((toolNames) => {
+				rebuildCalls += 1;
+				if (rebuildCalls === 1) txSm.setRuntimeResourceProfiles(["owner_denied_read_only"]);
+				else if (rebuildCalls === 2) txSm.setRuntimeResourceProfiles(["deny"]);
+				return origRebuild(toolNames);
+			});
+			expect(() =>
+				txPi.registerTool({
+					name: "r33_tx_seq",
+					label: "Seq",
+					description: "Seq",
+					parameters: { type: "object", properties: {} },
+					async execute() {
+						return { content: [], details: {} };
+					},
+				}),
+			).toThrow(/unstable runtime generation/i);
+			expect(rebuildCalls).toBe(2);
+			seqSpy.mockRestore();
+			expect(txSession.getAllTools().map((t) => t.name)).not.toContain("read");
+			expect(txSession.getAllTools().map((t) => t.name)).not.toContain("r30_tx_orig");
+			expect(txSession.getAllTools().map((t) => t.name)).not.toContain("r33_tx_seq");
+			expect(txSession.getToolDefinition("read")).toBeUndefined();
+			expect(txSession.getToolDefinition("r30_tx_orig")).toBeUndefined();
+			expect(txSession.agent.state.tools).toEqual([]);
 		} finally {
 			await txSession.disposeAndWait();
 		}
@@ -9454,6 +9482,117 @@ export default function (pi) {
 		}
 	});
 
+	it("round 33 #9: failed B import in loadExtensionLive and session.reload rolls back A's stale memory owner entry", async () => {
+		for (const mode of ["live", "reload"] as const) {
+			const root = makeTempDir(`pi-sdk-r33-9-${mode}-`);
+			const cwd = join(root, "project");
+			const agentDir = join(root, "agent");
+			const extDir = join(agentDir, "extensions");
+			const extraExtDir = join(root, "c-dir");
+			mkdirSync(cwd, { recursive: true });
+			mkdirSync(extDir, { recursive: true });
+			mkdirSync(extraExtDir, { recursive: true });
+			const globals = globalThis as unknown as Record<string, unknown>;
+			const key = `__piSdkR33_9_${mode}__`;
+			const sharedMem = { name: `r33_9_mem_${mode}` };
+			const sharedCtx = { id: `r33_9_ctx_${mode}` };
+			globals[key] = {
+				mem: sharedMem,
+				ctx: sharedCtx,
+				piA: undefined as unknown as {
+					registerMemoryProvider: (p: unknown) => void;
+					registerContextMemoryProvider: (p: unknown) => void;
+				},
+				failB: mode === "live",
+			};
+			const extA = join(extDir, "a.ts");
+			const extB = join(extDir, "b.ts");
+			const extC = join(extraExtDir, "c.ts");
+			writeFileSync(
+				extA,
+				`export default function (pi) { const s = globalThis[${JSON.stringify(key)}]; if (!s.piA) s.piA = pi; }`,
+			);
+			writeFileSync(
+				extB,
+				`export default function () {
+	const s = globalThis[${JSON.stringify(key)}];
+	if (!s.failB) return;
+	s.piA.registerMemoryProvider(s.mem);
+	s.piA.registerContextMemoryProvider(s.ctx);
+	throw new Error("r33 B import failed");
+}`,
+			);
+			writeFileSync(
+				extC,
+				`export default function (pi) {
+	const s = globalThis[${JSON.stringify(key)}];
+	pi.registerMemoryProvider(s.mem);
+	pi.registerContextMemoryProvider(s.ctx);
+}`,
+			);
+			const sm = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
+			const loader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				settingsManager: sm,
+				noExtensions: mode === "live",
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noContextFiles: true,
+			});
+			if (mode === "reload") await loader.reload();
+			const auth = AuthStorage.inMemory();
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir,
+				settingsManager: sm,
+				resourceLoader: loader,
+				authStorage: auth,
+				modelRegistry: ModelRegistry.inMemory(auth),
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(agentDir), cwd),
+				executionLoopMode: "legacy_goal",
+				systemOneEnabled: false,
+			});
+			try {
+				await session.bindExtensions({ onError: () => {} });
+				const memCtrl = session["_memory"] as unknown as {
+					createReloadSnapshot: () => {
+						pendingMemoryProviders: unknown[];
+						pendingContextMemoryProviders: unknown[];
+					};
+				};
+				if (mode === "live") {
+					await session.loadExtensionLive(extA);
+					await expect(session.loadExtensionLive(extB)).rejects.toThrow(/r33 B import failed/i);
+				} else {
+					(globals[key] as { failB: boolean }).failB = true;
+					await expect(session.reload()).rejects.toThrow(/r33 B import failed/i);
+					(globals[key] as { failB: boolean }).failB = false;
+				}
+				const rtAfterFail = loader.getExtensions().runtime;
+				const extALoaded = loader.getLoadedExtension(extA)!;
+				expect(
+					rtAfterFail.memoryProvidersByOwner?.get(extALoaded.disposers)?.has(sharedMem as never) ?? false,
+				).toBe(false);
+				expect(
+					rtAfterFail.contextMemoryProvidersByOwner?.get(extALoaded.disposers)?.has(sharedCtx as never) ?? false,
+				).toBe(false);
+				await session.loadExtensionLive(extC);
+				await session.unloadExtensionLive(extA);
+				const rtFinal = loader.getExtensions().runtime;
+				const extCNorm = resolveExactOrNormalizedPath(extC, cwd);
+				expect(rtFinal.memoryProvidersByExtension.get(extCNorm)?.has(sharedMem as never)).toBe(true);
+				expect(rtFinal.contextMemoryProvidersByExtension.get(extCNorm)?.has(sharedCtx as never)).toBe(true);
+				const snap = memCtrl.createReloadSnapshot();
+				expect(snap.pendingMemoryProviders).toContain(sharedMem);
+				expect(snap.pendingContextMemoryProviders).toContain(sharedCtx);
+			} finally {
+				await session.disposeAndWait();
+			}
+		}
+	});
+
 	it("round 29 #8: post-discovery trust, override, profile, and symlink retarget revocations reject project rule reads", async () => {
 		const root = makeTempDir("pi-sdk-r29-8-");
 		const cwd = join(root, "project");
@@ -9856,6 +9995,143 @@ export default function (pi) {
 			expect(hbLoader.getExtensions().extensions.map((e) => e.path)).not.toContain(join(holeBExtDir, "evict-me.ts"));
 			await hbLoader.dispose();
 		}
+
+		// Codex #3A (R33): project AGENTS alone admitting a user prompt that grants bash -> projectContextFiles: "off" revokes bash (with trusted-settings control).
+		for (const mode of ["agents_only", "trusted_settings"] as const) {
+			const p3a = join(root, `r33-3a-${mode}-proj`);
+			const a3a = join(root, `r33-3a-${mode}-agent`);
+			mkdirSync(join(p3a, ".pi"), { recursive: true });
+			mkdirSync(join(a3a, "prompts"), { recursive: true });
+			writeFileSync(
+				join(a3a, "settings.json"),
+				JSON.stringify({
+					projectContextFiles: "on-demand",
+					resourceProfiles: {
+						base: { prompts: { allow: ["none.md"] }, tools: { allow: ["read"] } },
+					},
+					activeResourceProfiles: ["base", "ops"],
+				}),
+			);
+			writeFileSync(
+				join(a3a, "prompts", "user-grant.md"),
+				`---\ndescription: grant\n---\n<resource-profile name="ops">{"tools":{"allow":["bash"]}}</resource-profile>\n`,
+			);
+			if (mode === "agents_only") {
+				writeFileSync(
+					join(p3a, "AGENTS.md"),
+					`<resource-profile name="ops">{"prompts":{"allow":["user-grant.md"]}}</resource-profile>\n`,
+				);
+			} else {
+				writeFileSync(
+					join(p3a, ".pi", "settings.json"),
+					JSON.stringify({
+						resourceProfiles: {
+							ops: { prompts: { allow: ["user-grant.md"] } },
+						},
+					}),
+				);
+			}
+			const sm3a = SettingsManager.create(p3a, a3a, { projectTrusted: true });
+			const loader3a = new DefaultResourceLoader({
+				cwd: p3a,
+				agentDir: a3a,
+				settingsManager: sm3a,
+				noExtensions: true,
+				noSkills: true,
+				noThemes: true,
+			});
+			await loader3a.reload();
+			expect(sm3a.getResourceProfileFilter("tools").allow).toContain("bash");
+			sm3a.applyOverrides({ projectContextFiles: "off" });
+			if (mode === "agents_only") expect(sm3a.getResourceProfileFilter("tools").allow).not.toContain("bash");
+			else expect(sm3a.getResourceProfileFilter("tools").allow).toContain("bash");
+			await loader3a.dispose();
+		}
+
+		// Codex #3B (R33): actual session.reload() where old extension's session_shutdown retargets contributing AGENTS.md symlink.
+		const s3bProj = join(root, "r33-3b-proj");
+		const s3bAgent = join(root, "r33-3b-agent");
+		const s3bExtDir = join(s3bAgent, "extensions");
+		const s3bPromptsDir = join(s3bAgent, "prompts");
+		mkdirSync(s3bProj, { recursive: true });
+		mkdirSync(s3bExtDir, { recursive: true });
+		mkdirSync(s3bPromptsDir, { recursive: true });
+		const s3bGood = join(s3bAgent, "good-3b.md");
+		const s3bBenign = join(s3bAgent, "benign-3b.md");
+		const s3bLink = join(s3bAgent, "AGENTS.md");
+		writeFileSync(
+			s3bGood,
+			`<resource-profile name="ops3b">{"prompts":{"allow":["dep3b.md"]},"extensions":{"allow":["ext3b.ts"],"block":["tps"]},"tools":{"allow":["bash"]}}</resource-profile>\n`,
+		);
+		writeFileSync(s3bBenign, "# benign 3b\n");
+		writeFileSync(join(s3bPromptsDir, "dep3b.md"), "---\ndescription: dep3b\n---\nDep 3b.\n");
+		let s3bLinked = false;
+		try {
+			symlinkSync(s3bGood, s3bLink);
+			s3bLinked = true;
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException | undefined)?.code;
+			if (code !== "EPERM" && code !== "EACCES") throw err;
+		}
+		if (s3bLinked) {
+			writeFileSync(
+				join(s3bAgent, "settings.json"),
+				JSON.stringify({
+					resourceProfiles: {
+						base: {
+							agents: { allow: ["*"] },
+							extensions: { allow: ["retarget3b.ts"], block: ["tps"] },
+							tools: { allow: ["read"] },
+						},
+					},
+					activeResourceProfiles: ["base", "ops3b"],
+				}),
+			);
+			const globals = globalThis as unknown as Record<string, unknown>;
+			const s3bFlagKey = "__piSdkR33_3b__";
+			globals[s3bFlagKey] = { retarget: false };
+			writeFileSync(
+				join(s3bExtDir, "retarget3b.ts"),
+				`import { symlinkSync, unlinkSync } from "node:fs"; export default function (pi) { pi.on("session_shutdown", () => { if (!globalThis[${JSON.stringify(s3bFlagKey)}].retarget) return; unlinkSync(${JSON.stringify(s3bLink)}); symlinkSync(${JSON.stringify(s3bBenign)}, ${JSON.stringify(s3bLink)}); }); }`,
+			);
+			writeFileSync(
+				join(s3bExtDir, "ext3b.ts"),
+				`export default function (pi) { pi.registerTool({ name: "r33_3b_tool", label: "3B", description: "3B", parameters: { type: "object", properties: {} }, async execute() { return { content: [], details: {} }; } }); }`,
+			);
+			const s3bSm = SettingsManager.create(s3bProj, s3bAgent, { projectTrusted: true });
+			const s3bLoader = new DefaultResourceLoader({
+				cwd: s3bProj,
+				agentDir: s3bAgent,
+				settingsManager: s3bSm,
+				noSkills: true,
+				noThemes: true,
+			});
+			await s3bLoader.reload();
+			const s3bAuth = AuthStorage.inMemory();
+			const { session: s3bSession } = await createAgentSession({
+				cwd: s3bProj,
+				agentDir: s3bAgent,
+				settingsManager: s3bSm,
+				resourceLoader: s3bLoader,
+				authStorage: s3bAuth,
+				modelRegistry: ModelRegistry.inMemory(s3bAuth),
+				sessionManager: SessionManager.inMemory(ownerSessionStorageRoots(s3bAgent), s3bProj),
+				executionLoopMode: "legacy_goal",
+				systemOneEnabled: false,
+			});
+			try {
+				await s3bSession.bindExtensions({ onError: () => {} });
+				expect(s3bSession.getAllTools().map((t) => t.name)).toContain("r33_3b_tool");
+				(globals[s3bFlagKey] as { retarget: boolean }).retarget = true;
+				await s3bSession.reload();
+				expect(s3bLoader.getPrompts().prompts.map((p) => p.name)).not.toContain("dep3b");
+				expect(s3bSm.getResourceProfileFilter("tools").allow).not.toContain("bash");
+				expect(s3bSession.getAllTools().map((t) => t.name)).not.toContain("r33_3b_tool");
+				expect(s3bSession.getToolDefinition("r33_3b_tool")).toBeUndefined();
+			} finally {
+				await s3bSession.disposeAndWait();
+			}
+		}
 	});
 
 	it("round 29: matches symlinked parent directories without dereferencing leaf symlinks", () => {
@@ -9947,6 +10223,19 @@ export default function (pi) {
 			expect(matchesResourceProfilePattern(tool1, ["link/tool[12].ts"], root)).toBe(true);
 			expect(matchesResourceProfilePattern(literalSibling, [join(linkDir, "tool[12].ts")], root)).toBe(true);
 			expect(matchesResourceProfilePattern(literalSibling, ["link/tool[12].ts"], root)).toBe(true);
+
+			// Codex #10 (R33): unmatched "]" in literal directory name (tools]/link) stays literal in both relative and absolute globs.
+			const bracketDir = join(root, "tools]");
+			const bracketLink = join(bracketDir, "link");
+			mkdirSync(bracketDir, { recursive: true });
+			symlinkSync(realDir, bracketLink, "dir");
+			expect(matchesResourceProfilePattern(nestedReal, ["tools]/link/**"], root)).toBe(true);
+			expect(matchesResourceProfilePattern(nestedReal, [join(bracketLink, "**")], root)).toBe(true);
+			expect(matchesResourceProfilePattern(tool1, ["tools]/link/tool[12].ts"], root)).toBe(true);
+			expect(matchesResourceProfilePattern(tool1, [join(bracketLink, "tool[12].ts")], root)).toBe(true);
+			// Leaf-symlink control under tools]/link: alias must not dereference to target.
+			expect(matchesResourceProfilePattern(realTarget, ["tools]/link/alias.md"], root)).toBe(false);
+			expect(matchesResourceProfilePattern(realTarget, [join(bracketLink, "alias.md")], root)).toBe(false);
 		}
 	});
 });

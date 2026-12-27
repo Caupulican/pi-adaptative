@@ -1645,13 +1645,28 @@ it("sanitizes bracket/query-only scheme-relative URLs, caps >500 chars, preserve
 		"https://reg.invalid/@scope/pkg",
 	);
 
+	const punctRel = ["//", "user", ":", "alpha,beta:gamma", "@reg.invalid:8443/pkg"].join("");
+	const punctHttp = ["https://", "user", ":", "alpha,beta:gamma", "@reg.invalid:8443/pkg"].join("");
+	const punctScp = ["user", ":", "alpha,beta:gamma", "@host:repo"].join("");
+	const ambigList = [["//", "user", ":", "alpha"].join(""), ["//", "v", ":", "q", "@two.invalid/pkg"].join("")].join(
+		",",
+	);
+	expect(sanitizeDeliveryErrorText(punctRel)).toBe("//reg.invalid:8443/pkg");
+	expect(sanitizeDeliveryErrorText(punctHttp)).toBe("https://reg.invalid:8443/pkg");
+	expect(sanitizeDeliveryErrorText(punctScp)).toBe("host:repo");
+	const ambigSanitized = sanitizeDeliveryErrorText(ambigList);
+	expect(ambigSanitized).toBe("[REDACTED]");
+	expect(ambigSanitized).not.toContain("user:alpha");
+	expect(ambigSanitized).not.toContain(["v", ":", "q", "@"].join(""));
+
 	const customCred = ["https://", "u", ":", "p", "@env.invalid/app?tok=1"].join("");
+	const rawDecoratedId = `r32-pkg@1.0.0\u2028\u200b${customCred}`;
 	const projCase = makeController(
 		"r32-j27-proj",
 		{
-			publish: async () => ({ id: "r32-pkg@1.0.0", integrity: "sha512-ok" }),
+			publish: async () => ({ id: rawDecoratedId, integrity: "sha512-ok" }),
 			provePublish: async (publicationId) => ({
-				publicationId: `${publicationId}\u2028\u200b${customCred}`,
+				publicationId,
 				packageName: "r32\u2029pkg",
 				version: "1.0.0",
 				registry: "https://reg.invalid/pkg",
@@ -1667,6 +1682,114 @@ it("sanitizes bracket/query-only scheme-relative URLs, caps >500 chars, preserve
 	};
 	expect(projJ27.side_effects?.publish?.detail?.publicationId).toBe("r32-pkg@1.0.0 https://env.invalid/app");
 	expect(projJ27.side_effects?.publish?.detail?.packageName).toBe("r32 pkg");
+	expect(projRes!.deliveryBundle!.side_effects?.publish).toEqual({
+		state: "proven",
+		detail: {
+			publicationId: rawDecoratedId,
+			packageName: "r32\u2029pkg",
+			version: "1.0.0",
+			registry: "https://reg.invalid/pkg",
+			integrity: "sha512-ok",
+		},
+	});
+	const mismatchPublish = provePublishReceipt({
+		reportedId: "r32-pkg@1.0.0",
+		expectedIntegrity: "sha512-ok",
+		observation: {
+			publicationId: rawDecoratedId,
+			packageName: "r32-pkg",
+			version: "1.0.0",
+			registry: "https://reg.invalid/pkg",
+			integrity: "sha512-ok",
+		},
+	});
+	expect(mismatchPublish.state).toBe("failed");
+	expect(mismatchPublish.state === "failed" ? mismatchPublish.error : "").toBe("publish_id_mismatch");
+
+	let prepIntegrityReads = 0;
+	const getterPrepCase = makeController(
+		"r33-getter-prep",
+		{
+			preparePublish: async () => ({
+				id: "r33-pkg@1.0.0",
+				packageName: "r33-pkg",
+				version: "1.0.0",
+				registry: "https://reg.invalid/pkg",
+				get integrity() {
+					return ++prepIntegrityReads === 1 ? "sha512-reviewed" : "sha512-swapped";
+				},
+				shasum: "0".repeat(40),
+			}),
+			publish: async () => ({ id: "r33-pkg@1.0.0", integrity: "sha512-reviewed" }),
+			provePublish: async (publicationId) => ({
+				publicationId,
+				packageName: "r33-pkg",
+				version: "1.0.0",
+				registry: "https://reg.invalid/pkg",
+				integrity: "sha512-swapped",
+			}),
+		},
+		true,
+	);
+	const getterPrepRes = await getterPrepCase.controller.runCycles("r33-getter-prep", 1, new AbortController().signal);
+	expect(prepIntegrityReads).toBe(1);
+	const getterJ28 = getterPrepCase.requireCert.mock.calls.find(([id]) => id === "JEV-028")![1] as {
+		packageArtifact?: { integrity?: string };
+	};
+	expect(getterJ28.packageArtifact?.integrity).toBe("sha512-reviewed");
+	expect(getterPrepRes!.status).not.toBe("complete");
+	expect(getterPrepRes!.deliveryBundle?.side_effects?.publish?.state).toBe("failed");
+	expect(
+		getterPrepRes!.deliveryBundle?.side_effects?.publish?.state === "failed"
+			? getterPrepRes!.deliveryBundle.side_effects.publish.error
+			: "",
+	).toBe("publish_integrity_mismatch");
+
+	let pubIdReads = 0;
+	let pubIntegrityReads = 0;
+	let obsIdReads = 0;
+	let obsIntegrityReads = 0;
+	const getterExecRes = await executeDelivery({
+		charter: compileExecutionCharter({
+			objectiveId: "r33-getter-exec",
+			initialGrants: {
+				release: {
+					package_publish: true,
+					package_name: "r33-pkg",
+					package_version: "1.0.0",
+					package_registry: "https://reg.invalid/pkg",
+				},
+			},
+		}),
+		release: {
+			publish: async () => ({
+				get id() {
+					return ++pubIdReads === 1 ? "r33-pkg@1.0.0" : "r33-pkg@9.9.9";
+				},
+				get integrity() {
+					return ++pubIntegrityReads === 1 ? "sha512-ok" : "sha512-bad";
+				},
+			}),
+			provePublish: async () => ({
+				get publicationId() {
+					return ++obsIdReads === 1 ? "r33-pkg@1.0.0" : "r33-pkg@9.9.9";
+				},
+				get integrity() {
+					return ++obsIntegrityReads === 1 ? "sha512-ok" : "sha512-bad";
+				},
+			}),
+		},
+		candidateUntrackedPaths: [],
+		attributedPaths: [],
+	});
+	expect(pubIdReads).toBe(1);
+	expect(pubIntegrityReads).toBe(1);
+	expect(obsIdReads).toBe(1);
+	expect(obsIntegrityReads).toBe(1);
+	expect(getterExecRes.publish).toEqual({
+		state: "proven",
+		detail: { publicationId: "r33-pkg@1.0.0", integrity: "sha512-ok" },
+	});
 
 	const blankReported = await executeDelivery({
 		charter: compileExecutionCharter({

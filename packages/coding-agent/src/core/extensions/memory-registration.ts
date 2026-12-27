@@ -147,3 +147,69 @@ export function rollbackTrackedMemoryProviders<T>(extension: Extension, spec: Tr
 	}
 	return errors;
 }
+export interface RuntimeMemoryOwnershipSnapshot {
+	runtime: ExtensionRuntime;
+	owners: Set<object>;
+	byPath: Map<string, Set<MemoryProviderEntry>>;
+	ctxByPath: Map<string, Set<ContextMemoryProviderEntry>>;
+	byOwner: Map<object, Set<MemoryProviderEntry> | undefined>;
+	ctxByOwner: Map<object, Set<ContextMemoryProviderEntry> | undefined>;
+}
+const clonePathMap = <T>(m: Map<string, Set<T>>) => new Map(Array.from(m, ([k, v]) => [k, new Set(v)]));
+const restorePathMap = <T>(target: Map<string, Set<T>>, snap: Map<string, Set<T>>) => {
+	target.clear();
+	for (const [k, v] of snap) target.set(k, new Set(v));
+};
+/** Capture both path-indexed and owner-indexed memory ownership for every pre-existing generation. */
+export function snapshotRuntimeMemoryOwnership(
+	runtime: ExtensionRuntime,
+	extensions: readonly Extension[],
+): RuntimeMemoryOwnershipSnapshot {
+	const owners = new Set<object>([...extensions.map((e) => e.disposers), ...(runtime.activeGenerationOwners ?? [])]);
+	const byOwner = new Map<object, Set<MemoryProviderEntry> | undefined>();
+	const ctxByOwner = new Map<object, Set<ContextMemoryProviderEntry> | undefined>();
+	for (const owner of owners) {
+		const mem = runtime.memoryProvidersByOwner?.get(owner);
+		const ctx = runtime.contextMemoryProvidersByOwner?.get(owner);
+		byOwner.set(owner, mem ? new Set(mem) : undefined);
+		ctxByOwner.set(owner, ctx ? new Set(ctx) : undefined);
+	}
+	return {
+		runtime,
+		owners,
+		byPath: clonePathMap(runtime.memoryProvidersByExtension),
+		ctxByPath: clonePathMap(runtime.contextMemoryProvidersByExtension),
+		byOwner,
+		ctxByOwner,
+	};
+}
+/** Idempotently restore snapshotted memory ownership and drop any owners introduced by a failed load. */
+export function restoreRuntimeMemoryOwnership(
+	snapshot: RuntimeMemoryOwnershipSnapshot,
+	discardOwners: readonly object[] = [],
+): void {
+	const { runtime, owners, byPath, ctxByPath, byOwner, ctxByOwner } = snapshot;
+	restorePathMap(runtime.memoryProvidersByExtension, byPath);
+	restorePathMap(runtime.contextMemoryProvidersByExtension, ctxByPath);
+	const restoreOwner = <T>(map: WeakMap<object, Set<T>> | undefined, saved: Map<object, Set<T> | undefined>) => {
+		if (!map) return;
+		for (const owner of owners) {
+			const set = saved.get(owner);
+			if (set) map.set(owner, new Set(set));
+			else map.delete(owner);
+		}
+		for (const owner of discardOwners) if (!owners.has(owner)) map.delete(owner);
+	};
+	restoreOwner(runtime.memoryProvidersByOwner, byOwner);
+	restoreOwner(runtime.contextMemoryProvidersByOwner, ctxByOwner);
+}
+/** Filter pending memory/context providers owned by evicted or unloaded extensions out of a snapshot. */
+export function prunePendingMemoryProviders<
+	S extends { pendingMemoryProviders: unknown[]; pendingContextMemoryProviders: unknown[] },
+>(snapshot: S, ownedMemory: ReadonlySet<unknown>, ownedContextMemory: ReadonlySet<unknown>): S {
+	return {
+		...snapshot,
+		pendingMemoryProviders: snapshot.pendingMemoryProviders.filter((p) => !ownedMemory.has(p)),
+		pendingContextMemoryProviders: snapshot.pendingContextMemoryProviders.filter((p) => !ownedContextMemory.has(p)),
+	};
+}

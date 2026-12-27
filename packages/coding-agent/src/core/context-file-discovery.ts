@@ -14,7 +14,8 @@ import {
 	normalizeBoundaryPath,
 } from "./project-instruction-boundary.ts";
 import { scanContextFileThreats, stripInvisibleUnicode } from "./security/context-threat-scanner.ts";
-import { stripResourceProfileBlocks } from "./settings/resource-profile-blocks.ts";
+import { collectResourceProfileBlocks, stripResourceProfileBlocks } from "./settings/resource-profile-blocks.ts";
+import type { ResourceProfileSettings } from "./settings/settings-schema.ts";
 
 export interface ResolvedPromptInput {
 	content: string | undefined;
@@ -182,4 +183,38 @@ export function loadProjectContextFiles(options: {
 			? { path: file.path, content: sanitizeContextFileContent(file.path, file.rawContent) }
 			: { path: file.path },
 	);
+}
+
+/** Partition embedded `<resource-profile>` blocks from already-read context files by admission tier. */
+export function collectAgentsEmbeddedProfiles(
+	files: readonly RawContextFile[],
+	activeProfileNames?: readonly string[],
+	isGlobalAdmitted?: (file: RawContextFile) => boolean,
+) {
+	const agentEmbeddedProfiles: Record<string, ResourceProfileSettings> = {};
+	const projectTrustAgentEmbeddedProfiles: Record<string, ResourceProfileSettings> = {};
+	const projectAgentEmbeddedProfiles: Record<string, ResourceProfileSettings> = {};
+	const names = activeProfileNames?.length ? [...activeProfileNames] : undefined;
+	for (const file of files) {
+		const target = !file.isGlobal
+			? projectAgentEmbeddedProfiles
+			: !isGlobalAdmitted || isGlobalAdmitted(file)
+				? agentEmbeddedProfiles
+				: projectTrustAgentEmbeddedProfiles;
+		try {
+			collectResourceProfileBlocks(file.rawContent, names, target);
+		} catch {}
+	}
+	return { agentEmbeddedProfiles, projectTrustAgentEmbeddedProfiles, projectAgentEmbeddedProfiles };
+}
+
+/** Warning diagnostic emitted when the active profile withholds discovered AGENTS/CLAUDE context files. */
+export function withheldAgentsDiagnostics(count: number): Array<{ type: "warning"; message: string }> {
+	if (count <= 0) return [];
+	return [
+		{
+			type: "warning",
+			message: `${count} context file(s) (AGENTS.md/CLAUDE.md) withheld by the active resource profile — grant the "agents" kind to restore them`,
+		},
+	];
 }

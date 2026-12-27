@@ -3,6 +3,7 @@ import { type Dirent, existsSync, readdirSync, statSync } from "node:fs";
 import * as nodePath from "node:path";
 import { globIterateSync } from "glob";
 import { findRepositoryGitPaths, isPathWithinScope, physicalPathSync, safeRealpathSync } from "../path-scope.ts";
+import { classifyPosixShellInvocation } from "./posix-shell-options.ts";
 import { gitSubcommandViolation, isLocalBinCheck, limitedShellCommand } from "./read-only-shell-commands.ts";
 import {
 	afterWrapperOptions as afterOptions,
@@ -2983,21 +2984,14 @@ function wrappedInvocation(args: readonly string[], depth: number, out: ShellExe
 		default:
 			break;
 	}
-	if (SHELL_WRAPPERS.has(name) || name === "ksh" || name === "fish") {
-		for (let index = 1; index < args.length; index++) {
-			const arg = args[index]!;
-			if (arg === "-o" || arg === "+o") {
-				index++;
-				continue;
-			}
-			if (/^-[a-z]*c[a-z]*$/iu.test(arg)) {
-				collectLine(args[index + 1] ?? "", "posix", depth + 1, out);
-				return undefined;
-			}
-			if (arg === "-s" || arg === "--") break;
-			if (!arg.startsWith("-") && !arg.startsWith("+")) return undefined;
+	const shellMode = classifyPosixShellInvocation(args.map((value) => ({ value })));
+	if (shellMode) {
+		if (shellMode.kind === "inline") {
+			collectLine(shellMode.script, "posix", depth + 1, out);
+			if (shellMode.readsStdin) out.unjudged.push(`${shellMode.shell} runs commands from its input`);
+		} else if (shellMode.kind === "stdin") {
+			out.unjudged.push(`${shellMode.shell} runs commands from its input`);
 		}
-		out.unjudged.push(`${name} runs commands from its input`);
 		return undefined;
 	}
 	const inline = INLINE_CODE_OPTIONS.get(name);

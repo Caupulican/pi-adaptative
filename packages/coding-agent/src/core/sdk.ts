@@ -1076,7 +1076,8 @@ export async function openAgentSession(
 			activationCommitted = true;
 			if (didDeferredReload) {
 				try {
-					await resourceLoader.commitReload?.();
+					const drifted = await resourceLoader.commitReload?.();
+					if (drifted) await session.reconcileLoadedExtensions();
 				} catch (commitErr) {
 					diagnostics.push({
 						type: "warning",

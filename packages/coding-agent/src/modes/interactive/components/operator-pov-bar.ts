@@ -124,7 +124,6 @@ export const OPERATOR_POV_SEPARATOR = "   ";
 function formatCost(value: number): string {
 	return `$${interfaceText().reports.formats.amount(value, 3)}`;
 }
-
 /**
  * System One in words, only when it is doing or needing something: judging (accent), degraded with the reason,
  * configured with no decision engine, or holding uncertain judgments. A healthy, idle or off System One says nothing;
@@ -143,13 +142,11 @@ function systemOneStyled(health: SemanticPlaneHealth): string | undefined {
 	if (doubts) return theme.fg("warning", `${operator.systemOneName} · ${operator.systemOneUncertain(doubts)}`);
 	return undefined;
 }
-
 /** CI that needs attention, in words: a passing or unknown run says nothing and is not drawn. */
 function ciStyled(state: "running" | "red"): string {
 	const operator = interfaceText().frame.operator;
 	return state === "red" ? theme.fg("error", operator.ciFailed) : theme.fg("warning", operator.ciRunning);
 }
-
 export interface OperatorPovCacheClockReading {
 	readonly hitPercent?: number;
 	readonly remainingMs?: number;
@@ -199,19 +196,16 @@ export function buildOperatorPovSegments(
 	const health = source.getSemanticPlaneHealth();
 	const cost = source.getCostSummary();
 	const segments: OperatorPovSegment[] = [];
-
 	const control = projection.control;
 	const workState = source.getSessionWorkState?.();
 	const livenessFault = Boolean(workState?.livenessFault);
 	const needsInput = control.owner === "user" || workState?.phase === "waiting_user";
 	const idle = workState ? workState.phase === "idle" : isIdleProjection(projection);
-
 	let duringActivity: OperatorPovSegment["duringActivity"];
 	let phaseLabel = operator.working;
 	let phaseTone: "accent" | "warning" | "error" | "success" | undefined;
 	let phaseValue = projection.current_action;
 	let phaseBare = false;
-
 	if (livenessFault) {
 		duringActivity = "alert";
 		phaseLabel = operator.livenessFault;
@@ -274,7 +268,6 @@ export function buildOperatorPovSegments(
 		phaseBare = true;
 		phaseValue = projection.current_action || interfaceText().frame.activity.working;
 	}
-
 	segments.push({
 		id: "working",
 		label: phaseLabel,
@@ -284,11 +277,9 @@ export function buildOperatorPovSegments(
 		duringActivity,
 		...(phaseBare ? { bare: true } : {}),
 	});
-
 	if (projection.next_action) {
 		segments.push({ id: "next", label: operator.next, value: projection.next_action, dropOrder: 40 });
 	}
-
 	// Only a turn someone other than the session's own choice is routing is worth a word; the default is silence.
 	if (route.source !== "direct") {
 		const routeValue = formatRouteValue(route);
@@ -302,7 +293,6 @@ export function buildOperatorPovSegments(
 			bare: true,
 		});
 	}
-
 	const badge = source.getAdvisorBadge?.();
 	if (badge) segments.push({ id: "advisor", label: "", ...badge, bare: true, dropOrder: 5 });
 	const findings = source.getVerificationFindings?.() ?? [];
@@ -317,7 +307,6 @@ export function buildOperatorPovSegments(
 			bare: true,
 		});
 	}
-
 	const workerCounts = source.getWorkerCounts?.();
 	const runningWorkers = workerCounts?.running ?? 0;
 	const queuedWorkers = workerCounts?.queued ?? 0;
@@ -344,7 +333,6 @@ export function buildOperatorPovSegments(
 			bare: true,
 		});
 	}
-
 	const runningBgTools = source.getRunningBackgroundToolCount?.() ?? 0;
 	if (runningBgTools > 0) {
 		segments.push({
@@ -357,7 +345,6 @@ export function buildOperatorPovSegments(
 			bare: true,
 		});
 	}
-
 	const systemOne = systemOneStyled(health);
 	if (systemOne) {
 		segments.push({
@@ -369,7 +356,6 @@ export function buildOperatorPovSegments(
 			styled: systemOne,
 		});
 	}
-
 	const ci = source.getCiStatus?.();
 	if (ci && (ci.state === "red" || ci.state === "running")) {
 		segments.push({
@@ -382,7 +368,6 @@ export function buildOperatorPovSegments(
 			styled: ciStyled(ci.state),
 		});
 	}
-
 	const goal = unfinishedGoalProgress(source.getGoalState?.());
 	if (goal) {
 		const mark = goalProgressMark(goal);
@@ -397,7 +382,6 @@ export function buildOperatorPovSegments(
 			bare: true,
 		});
 	}
-
 	const watchCount = source.getWatchCount?.() ?? 0;
 	if (watchCount > 0) {
 		// Passive state, drawn quiet and dropped early. A bare mark said nothing on its own: the label says what is counted.
@@ -410,7 +394,6 @@ export function buildOperatorPovSegments(
 			styled: theme.fg("muted", count),
 		});
 	}
-
 	const tokensPerSecond = source.getTokensPerSecond?.();
 	if (tokensPerSecond !== undefined) {
 		const rate = `${tokensPerSecond.toFixed(tokensPerSecond < 10 ? 1 : 0)} tok/s`;
@@ -423,7 +406,6 @@ export function buildOperatorPovSegments(
 			styled: theme.fg("muted", rate),
 		});
 	}
-
 	const taskMetrics = source.getTaskMetrics?.();
 	if (taskMetrics && (taskMetrics.rounds > 0 || taskMetrics.activeMs > 0)) {
 		const duration = `${taskMetrics.timingEstimated ? "~" : ""}${formatCompactTaskDuration(taskMetrics.activeMs)}`;
@@ -439,7 +421,6 @@ export function buildOperatorPovSegments(
 			styled: theme.fg(isTaskExecutionActive(taskMetrics.status) ? "accent" : "muted", fullTask),
 		});
 	}
-
 	const sessionTokens = cost.sessionTokens;
 	if (
 		sessionTokens &&
@@ -462,7 +443,6 @@ export function buildOperatorPovSegments(
 			});
 		}
 	}
-
 	if (!options?.omitCache) {
 		const cacheSegment = buildCachePovSegment({
 			hitPercent: source.getCacheHitPercent?.(),
@@ -470,7 +450,6 @@ export function buildOperatorPovSegments(
 		});
 		if (cacheSegment) segments.push(cacheSegment);
 	}
-
 	const { agentCost, icmCost, icmReports } = backgroundCostBreakdown(cost);
 	const prefix = cost.costEstimate ? "~" : "";
 	const fullBreakdown = [
@@ -491,11 +470,9 @@ export function buildOperatorPovSegments(
 		dropOrder: 0,
 		bare: true,
 	});
-
 	if (control.blocker) {
 		segments.push({ id: "block", label: operator.block, value: control.blocker, dropOrder: 35 });
 	}
-
 	if (projection.proof.total > 0) {
 		segments.push({
 			id: "proof",
@@ -504,7 +481,6 @@ export function buildOperatorPovSegments(
 			dropOrder: 15,
 		});
 	}
-
 	const rawAutonomy = source.getAutonomyStatus?.();
 	const autonomy = rawAutonomy ? stripVTControlCharacters(sanitizeStatusText(rawAutonomy)).trim() : "";
 	if (autonomy) {
@@ -517,7 +493,6 @@ export function buildOperatorPovSegments(
 			styled: theme.fg("muted", autonomy),
 		});
 	}
-
 	const extensionStatuses = source.getExtensionStatuses?.();
 	const extensionChips = extensionStatuses?.size ? formatExtensionStatuses(extensionStatuses) : [];
 	if (extensionChips.length) {
@@ -532,7 +507,6 @@ export function buildOperatorPovSegments(
 				.join(theme.fg("dim", " · ")),
 		});
 	}
-
 	if (!options?.omitContext) {
 		const view = source.getSelfCompactionView?.();
 		const gauge = view ? selfCompactionGauge(view) : null;
@@ -554,7 +528,6 @@ export function buildOperatorPovSegments(
 			segments.push({ id: "ctx", label: operator.context, value: reading, dropOrder: 10, bare: true });
 		}
 	}
-
 	return segments;
 }
 
@@ -565,7 +538,6 @@ function renderPhase(segment: OperatorPovSegment, plain: boolean): string {
 		? `${theme.fg("muted", "●")} ${styled}`
 		: `${theme.bold(theme.fg(segment.tone ?? "accent", segment.label))} ${styled}`;
 }
-
 function renderSegment(segment: OperatorPovSegment, withExtension: boolean, plain: boolean, compact: boolean): string {
 	const base = compact && segment.compact ? segment.compact : segment.value;
 	const extension = withExtension && segment.extension ? ` ${segment.extension}` : "";
@@ -576,10 +548,8 @@ function renderSegment(segment: OperatorPovSegment, withExtension: boolean, plai
 			: theme.fg(segment.tone ?? "text", `${base}${extension}`);
 	return segment.bare ? styled : `${theme.fg("dim", segment.label.toLowerCase())} ${styled}`;
 }
-
 const MIN_WORKING_WIDTH = 40;
 const MIN_LIVE_WIDTH = 20;
-
 /** Live activity (or the phase when idle) leads. Contextual facts share the row and yield to the live subject. */
 export function layoutOperatorPovSegments(
 	segments: readonly OperatorPovSegment[],
@@ -606,7 +576,6 @@ export function layoutOperatorPovSegments(
 	const renderBlock = (block: readonly OperatorPovSegment[]): string =>
 		block.map((segment) => renderSegment(segment, extensions, plain, compact)).join(OPERATOR_POV_SEPARATOR);
 	const separator = visibleWidth(OPERATOR_POV_SEPARATOR);
-
 	const leftRoom = (): number => width - (kept.length ? visibleWidth(renderBlock(kept)) + separator : 0);
 	while (leftRoom() < preferredWidth) {
 		const lowPriority = kept
@@ -633,7 +602,6 @@ export function layoutOperatorPovSegments(
 		}
 		break;
 	}
-
 	const renderLead = (room: number, live: ActivityStatusRow | undefined): string => {
 		const line = live?.render(room);
 		if (line) return plain ? stripVTControlCharacters(line) : line;
@@ -674,7 +642,6 @@ export class OperatorPovBarComponent implements Component {
 		activityKey: string;
 		rows: string[];
 	};
-
 	constructor(
 		readSegments: () => readonly OperatorPovSegment[] | undefined,
 		invalidateSegments: () => void,
@@ -686,20 +653,17 @@ export class OperatorPovBarComponent implements Component {
 		this.readActivity = readActivity;
 		this.readCacheClock = readCacheClock;
 	}
-
 	/** Advance the clock revision when only the formatted cache countdown changed. */
 	bumpClock(): void {
 		this.clockRevision++;
 		this.renderCache = undefined;
 	}
-
 	private resolveCacheSegment(): { segment?: OperatorPovSegment; key: string } {
 		if (!this.readCacheClock) return { key: "" };
 		const segment = buildCachePovSegment(this.readCacheClock());
 		if (!segment) return { key: "" };
 		return { segment, key: `${segment.styled ?? segment.value}\0${segment.tone ?? ""}` };
 	}
-
 	private mergeCacheSegment(
 		base: readonly OperatorPovSegment[],
 		cacheSegment: OperatorPovSegment | undefined,
@@ -711,7 +675,6 @@ export class OperatorPovBarComponent implements Component {
 		if (costIndex < 0) return [...filtered, cacheSegment];
 		return [...filtered.slice(0, costIndex), cacheSegment, ...filtered.slice(costIndex)];
 	}
-
 	get renderRevision(): number | undefined {
 		const activity = this.readActivity();
 		if (activity !== undefined) return undefined;
@@ -719,7 +682,6 @@ export class OperatorPovBarComponent implements Component {
 		const { key } = this.resolveCacheSegment();
 		return this.revisionTracker.read([segments, this.clockRevision, key]);
 	}
-
 	render(width: number): string[] {
 		const safeWidth = Math.max(0, width);
 		const segments = this.readSegments();
@@ -745,7 +707,6 @@ export class OperatorPovBarComponent implements Component {
 		this.renderCache = { width: safeWidth, segments, cacheClockKey, activityKey, rows };
 		return rows;
 	}
-
 	invalidate(): void {
 		this.renderCache = undefined;
 		this.clockRevision++;

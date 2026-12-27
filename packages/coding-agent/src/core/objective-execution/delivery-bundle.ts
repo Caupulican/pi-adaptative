@@ -452,19 +452,46 @@ export function sanitizeDeliveryFailureText(error: unknown): string {
 	return cleanText(causeHeadline(error), 500);
 }
 
+function formatPreparedPackageArtifact(snap: {
+	readonly packageName: string;
+	readonly version: string;
+	readonly registry?: string;
+	readonly integrity: string;
+}): { packageName: string; version: string; registry?: string; integrity: string } {
+	const registry = snap.registry !== undefined ? formatDeliveryReceiptRegistry(snap.registry) : "";
+	return {
+		packageName: cleanText(snap.packageName),
+		version: cleanText(snap.version),
+		...(registry ? { registry: capText(collapseCtrl(registry)) } : {}),
+		integrity: cleanText(snap.integrity),
+	};
+}
+
+function readPreparedFields(prepared: unknown) {
+	const rec = prepared && typeof prepared === "object" ? (prepared as Record<string, unknown>) : undefined;
+	if (!rec) return undefined;
+	const { packageName, version, registry, integrity } = rec;
+	return {
+		packageName: typeof packageName === "string" ? packageName : "",
+		version: typeof version === "string" ? version : "",
+		...(typeof registry === "string" ? { registry } : {}),
+		integrity,
+	};
+}
+
 export function projectPreparedPackageArtifact(prepared: {
 	readonly packageName: string;
 	readonly version: string;
 	readonly registry?: string;
 	readonly integrity: string;
 }): { packageName: string; version: string; registry?: string; integrity: string } {
-	const registry = prepared.registry !== undefined ? formatDeliveryReceiptRegistry(prepared.registry) : "";
-	return {
-		packageName: cleanText(prepared.packageName),
-		version: cleanText(prepared.version),
-		...(registry ? { registry: capText(collapseCtrl(registry)) } : {}),
-		integrity: cleanText(prepared.integrity),
-	};
+	const snap = readPreparedFields(prepared);
+	return formatPreparedPackageArtifact({
+		packageName: snap?.packageName ?? "",
+		version: snap?.version ?? "",
+		...(snap?.registry !== undefined ? { registry: snap.registry } : {}),
+		integrity: typeof snap?.integrity === "string" ? snap.integrity : "",
+	});
 }
 
 export function preparePreparedPackageArtifact(prepared: {
@@ -476,13 +503,10 @@ export function preparePreparedPackageArtifact(prepared: {
 	readonly display: { packageName: string; version: string; registry?: string; integrity: string };
 	readonly expectedIntegrity: string;
 } {
-	if (!isValidPackageIntegrity(prepared.integrity)) {
-		throw new Error("package_integrity_unavailable");
-	}
-	return {
-		display: projectPreparedPackageArtifact(prepared),
-		expectedIntegrity: prepared.integrity.trim(),
-	};
+	const snap = readPreparedFields(prepared);
+	if (!snap || !isValidPackageIntegrity(snap.integrity)) throw new Error("package_integrity_unavailable");
+	const expectedIntegrity = snap.integrity.trim();
+	return { display: formatPreparedPackageArtifact({ ...snap, integrity: expectedIntegrity }), expectedIntegrity };
 }
 
 export function formatDeliveryRecoveryWarning(goalId: string, sideEffects: DeliverySideEffects): string {
@@ -586,14 +610,15 @@ export function proveCommitReceipt(
 	sha: string,
 	observation: DeliveryProofObservation,
 ): SideEffectReceipt<CommitReceipt> {
-	if (!approved.tree || !approved.parent || !approved.digest)
+	const { tree: approvedTree, parent: approvedParent, digest: approvedDigest } = approved;
+	const { tree: obsTree, parent: obsParent, head: obsHead, attributableResidue } = observation;
+	if (!approvedTree || !approvedParent || !approvedDigest)
 		return { state: "failed", error: "candidate_tree_unavailable" };
-	if (observation.tree !== approved.tree) return { state: "failed", error: "candidate_tree_mismatch" };
-	if (observation.parent !== approved.parent) return { state: "failed", error: "commit_parent_mismatch" };
-	if (approved.digest !== candidateTreeDigest(observation.tree))
-		return { state: "failed", error: "candidate_digest_mismatch" };
-	if (observation.head !== sha) return { state: "failed", error: "commit_sha_not_head" };
-	if (observation.attributableResidue.length) return { state: "failed", error: "candidate_residue_remains" };
+	if (obsTree !== approvedTree) return { state: "failed", error: "candidate_tree_mismatch" };
+	if (obsParent !== approvedParent) return { state: "failed", error: "commit_parent_mismatch" };
+	if (approvedDigest !== candidateTreeDigest(obsTree)) return { state: "failed", error: "candidate_digest_mismatch" };
+	if (obsHead !== sha) return { state: "failed", error: "commit_sha_not_head" };
+	if (attributableResidue.length) return { state: "failed", error: "candidate_residue_remains" };
 	return { state: "proven", detail: { sha } };
 }
 
@@ -601,30 +626,44 @@ export function provePushReceipt(
 	target: BranchPushTarget,
 	observation: DeliveryProofObservation,
 ): SideEffectReceipt<PushReceipt> {
-	if (!isValidBranchPushRef(target.ref)) return { state: "failed", error: "push_upstream_unavailable" };
-	const remote = observation.push;
-	const rawEndpoint = remote?.endpoint ?? target.endpoint;
+	const { remote: targetRemote, ref: targetRef, expectedSha: targetExpectedSha, endpoint: targetEndpoint } = target;
+	const { head: obsHead, attributableResidue, push: rawRemote } = observation;
+	const remoteSnap =
+		rawRemote && typeof rawRemote === "object"
+			? (({ remote, ref, endpoint, expectedSha, observedSha, publicationIndeterminate }) => ({
+					remote,
+					ref,
+					...(endpoint !== undefined ? { endpoint } : {}),
+					...(expectedSha !== undefined ? { expectedSha } : {}),
+					observedSha,
+					...(publicationIndeterminate !== undefined ? { publicationIndeterminate } : {}),
+				}))(rawRemote)
+			: undefined;
+	if (!isValidBranchPushRef(targetRef)) return { state: "failed", error: "push_upstream_unavailable" };
+	const rawEndpoint = remoteSnap?.endpoint ?? targetEndpoint;
 	const failDetail: PushReceipt = {
-		remote: target.remote,
-		ref: target.ref,
+		remote: targetRemote,
+		ref: targetRef,
 		...(rawEndpoint !== undefined ? { endpoint: formatDeliveryReceiptEndpoint(rawEndpoint) } : {}),
-		expectedSha: target.expectedSha,
-		observedSha: remote?.observedSha ?? "",
+		expectedSha: targetExpectedSha,
+		observedSha: remoteSnap?.observedSha ?? "",
 	};
-	if (!remote || remote.remote !== target.remote)
+	if (!remoteSnap || remoteSnap.remote !== targetRemote)
 		return { state: "failed", error: "push_remote_mismatch", detail: failDetail };
-	if (target.endpoint !== undefined && !endpointMatchesPinned(remote.endpoint, target.endpoint))
+	if (targetEndpoint !== undefined && !endpointMatchesPinned(remoteSnap.endpoint, targetEndpoint))
 		return { state: "failed", error: "push_remote_mismatch", detail: failDetail };
-	if (remote.ref !== target.ref || remote.observedSha !== target.expectedSha)
+	if (remoteSnap.ref !== targetRef || remoteSnap.observedSha !== targetExpectedSha)
 		return { state: "failed", error: "push_sha_mismatch", detail: failDetail };
 	const detail: PushReceipt =
-		remote.endpoint !== undefined ? { ...remote, endpoint: formatDeliveryReceiptEndpoint(remote.endpoint) } : remote;
+		remoteSnap.endpoint !== undefined
+			? { ...remoteSnap, endpoint: formatDeliveryReceiptEndpoint(remoteSnap.endpoint) }
+			: remoteSnap;
 	// A remote update already happened. Drift here cannot be retried as an undispatched candidate.
-	if (observation.head !== target.expectedSha || observation.attributableResidue.length)
+	if (obsHead !== targetExpectedSha || attributableResidue.length)
 		return {
 			state: "failed",
 			error: "checkout_changed_after_push",
-			detail: { ...detail, expectedSha: target.expectedSha },
+			detail: { ...detail, expectedSha: targetExpectedSha },
 		};
 	return { state: "proven", detail };
 }
@@ -636,28 +675,23 @@ export function proveTagReceipt(input: {
 	readonly expectedObjectSha?: string;
 	readonly observation?: TagProofObservation;
 }): SideEffectReceipt<{ tag: string; targetSha: string; objectSha: string }> {
-	if (input.tagError) return { state: "failed", error: input.tagError };
-	if (!input.reportedTag) return { state: "failed", error: "Missing tag" };
-	if (!input.expectedTargetSha) return { state: "failed", error: "tag_target_unspecified" };
-	if (!input.observation) return { state: "failed", error: "tag_proof_unavailable" };
-	if (input.observation.tag !== input.reportedTag) return { state: "failed", error: "tag_name_mismatch" };
-	if (
-		!input.expectedObjectSha ||
-		!input.observation.objectSha ||
-		input.observation.objectSha !== input.expectedObjectSha
-	) {
+	const { tagError, reportedTag, expectedTargetSha, expectedObjectSha, observation: rawObs } = input;
+	const obsSnap =
+		rawObs && typeof rawObs === "object"
+			? (({ tag, commitSha, objectSha }) => ({ tag, commitSha, objectSha }))(rawObs)
+			: undefined;
+	if (tagError) return { state: "failed", error: tagError };
+	if (!reportedTag) return { state: "failed", error: "Missing tag" };
+	if (!expectedTargetSha) return { state: "failed", error: "tag_target_unspecified" };
+	if (!obsSnap) return { state: "failed", error: "tag_proof_unavailable" };
+	if (obsSnap.tag !== reportedTag) return { state: "failed", error: "tag_name_mismatch" };
+	if (!expectedObjectSha || !obsSnap.objectSha || obsSnap.objectSha !== expectedObjectSha)
 		return { state: "failed", error: "tag_object_mismatch" };
-	}
-	if (!input.observation.commitSha || input.observation.commitSha !== input.expectedTargetSha) {
+	if (!obsSnap.commitSha || obsSnap.commitSha !== expectedTargetSha)
 		return { state: "failed", error: "tag_commit_mismatch" };
-	}
 	return {
 		state: "proven",
-		detail: {
-			tag: input.observation.tag,
-			targetSha: input.observation.commitSha,
-			objectSha: input.observation.objectSha,
-		},
+		detail: { tag: obsSnap.tag, targetSha: obsSnap.commitSha, objectSha: obsSnap.objectSha },
 	};
 }
 
@@ -668,35 +702,49 @@ export function provePublishReceipt(input: {
 	readonly reportedMetadata?: Pick<PublishReceipt, "packageName" | "version" | "registry" | "integrity">;
 	readonly observation?: PublishProofObservation;
 }): SideEffectReceipt<PublishReceipt> {
-	const cleanMeta = input.reportedMetadata
-		? (() => {
-				const { registry, ...rest } = input.reportedMetadata;
-				const cleanReg = registry !== undefined ? formatDeliveryReceiptRegistry(registry) : "";
-				return { ...rest, ...(cleanReg ? { registry: cleanReg } : {}) };
-			})()
-		: undefined;
-	const failDetail = input.reportedId ? { detail: { publicationId: input.reportedId, ...cleanMeta } } : {};
-	if (input.error) return { state: "failed", error: input.error, ...failDetail };
-	if (!input.reportedId) return { state: "failed", error: "Missing id" };
-	if (!input.observation) return { state: "failed", error: "publish_proof_unavailable", ...failDetail };
-	if (input.observation.publicationId !== input.reportedId)
-		return { state: "failed", error: "publish_id_mismatch", ...failDetail };
+	const { reportedId, error, expectedIntegrity, reportedMetadata: rawMeta, observation: rawObs } = input;
+	const metaSnap =
+		rawMeta && typeof rawMeta === "object"
+			? (({ packageName, version, registry, integrity }) => {
+					const cleanReg = registry !== undefined ? formatDeliveryReceiptRegistry(registry) : "";
+					return {
+						...(packageName !== undefined ? { packageName } : {}),
+						...(version !== undefined ? { version } : {}),
+						...(cleanReg ? { registry: cleanReg } : {}),
+						...(integrity !== undefined ? { integrity } : {}),
+					};
+				})(rawMeta)
+			: undefined;
+	const obsSnap =
+		rawObs && typeof rawObs === "object"
+			? (({ publicationId, packageName, version, registry, integrity }) => ({
+					publicationId,
+					packageName,
+					version,
+					registry,
+					integrity,
+				}))(rawObs)
+			: undefined;
+	const failDetail = reportedId ? { detail: { publicationId: reportedId, ...metaSnap } } : {};
+	if (error) return { state: "failed", error, ...failDetail };
+	if (!reportedId) return { state: "failed", error: "Missing id" };
+	if (!obsSnap) return { state: "failed", error: "publish_proof_unavailable", ...failDetail };
+	if (obsSnap.publicationId !== reportedId) return { state: "failed", error: "publish_id_mismatch", ...failDetail };
 	if (
-		(input.expectedIntegrity !== undefined &&
-			(!isValidPackageIntegrity(input.expectedIntegrity) ||
-				input.observation.integrity !== input.expectedIntegrity)) ||
-		(input.observation.integrity !== undefined && !isValidPackageIntegrity(input.observation.integrity))
+		(expectedIntegrity !== undefined &&
+			(!isValidPackageIntegrity(expectedIntegrity) || obsSnap.integrity !== expectedIntegrity)) ||
+		(obsSnap.integrity !== undefined && !isValidPackageIntegrity(obsSnap.integrity))
 	)
 		return { state: "failed", error: "publish_integrity_mismatch", ...failDetail };
-	const obsReg = input.observation.registry ? formatDeliveryReceiptRegistry(input.observation.registry) : "";
+	const obsReg = obsSnap.registry ? formatDeliveryReceiptRegistry(obsSnap.registry) : "";
 	return {
 		state: "proven",
 		detail: {
-			publicationId: input.observation.publicationId,
-			...(input.observation.packageName ? { packageName: input.observation.packageName } : {}),
-			...(input.observation.version ? { version: input.observation.version } : {}),
+			publicationId: obsSnap.publicationId,
+			...(obsSnap.packageName ? { packageName: obsSnap.packageName } : {}),
+			...(obsSnap.version ? { version: obsSnap.version } : {}),
 			...(obsReg ? { registry: obsReg } : {}),
-			...(input.observation.integrity ? { integrity: input.observation.integrity } : {}),
+			...(obsSnap.integrity ? { integrity: obsSnap.integrity } : {}),
 		},
 	};
 }
@@ -709,28 +757,33 @@ export function proveDeployReceipt(input: {
 	readonly expectedArtifactDigest?: string;
 	readonly observation?: DeployProofObservation;
 }): SideEffectReceipt<{ target: string; deploymentId?: string }> {
-	const detail = input.reportedId
-		? { target: input.target, deploymentId: input.reportedId }
-		: { target: input.target };
-	if (input.error) return { state: "failed", error: input.error, detail };
-	if (!input.reportedId) return { state: "failed", error: "Missing id", detail };
-	if (!input.observation) return { state: "failed", error: "deploy_proof_unavailable", detail };
-	if (input.observation.target !== input.target || input.observation.deploymentId !== input.reportedId)
+	const { target, reportedId, error, expectedRevision, expectedArtifactDigest, observation: rawObs } = input;
+	const obsSnap =
+		rawObs && typeof rawObs === "object"
+			? (({ target: obsTarget, deploymentId, deployedRevision, artifactDigest }) => ({
+					target: obsTarget,
+					deploymentId,
+					deployedRevision,
+					artifactDigest,
+				}))(rawObs)
+			: undefined;
+	const detail = reportedId ? { target, deploymentId: reportedId } : { target };
+	if (error) return { state: "failed", error, detail };
+	if (!reportedId) return { state: "failed", error: "Missing id", detail };
+	if (!obsSnap) return { state: "failed", error: "deploy_proof_unavailable", detail };
+	if (obsSnap.target !== target || obsSnap.deploymentId !== reportedId)
 		return { state: "failed", error: "deploy_id_mismatch", detail };
 	if (
-		input.observation.deployedRevision !== undefined &&
-		input.expectedRevision !== undefined &&
-		input.observation.deployedRevision !== input.expectedRevision
+		obsSnap.deployedRevision !== undefined &&
+		expectedRevision !== undefined &&
+		obsSnap.deployedRevision !== expectedRevision
 	)
 		return { state: "failed", error: "deploy_revision_mismatch", detail };
 	if (
-		input.observation.artifactDigest !== undefined &&
-		input.expectedArtifactDigest !== undefined &&
-		input.observation.artifactDigest !== input.expectedArtifactDigest
+		obsSnap.artifactDigest !== undefined &&
+		expectedArtifactDigest !== undefined &&
+		obsSnap.artifactDigest !== expectedArtifactDigest
 	)
 		return { state: "failed", error: "deploy_artifact_mismatch", detail };
-	return {
-		state: "proven",
-		detail: { target: input.observation.target, deploymentId: input.observation.deploymentId },
-	};
+	return { state: "proven", detail: { target: obsSnap.target, deploymentId: obsSnap.deploymentId } };
 }

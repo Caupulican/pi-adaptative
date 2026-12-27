@@ -1,5 +1,8 @@
+import { basename, dirname } from "node:path";
+import type { SourceInfo } from "../../kernel/source-info.ts";
 import { runSettlesWithin } from "../../kernel/timer-port.ts";
-import type { Extension, LoadExtensionsResult } from "./types.ts";
+import { canonicalizePath, resolvePath } from "../../utils/paths.ts";
+import type { Extension, ExtensionRuntime, LoadExtensionsResult } from "./types.ts";
 
 /** Both reload phases reject the same bounded extension-load diagnostic. */
 export function assertNoExtensionReloadErrors(
@@ -65,4 +68,117 @@ export async function disposeExtensionEventSubscriptions(
 		}
 		extension.disposers.length = 0;
 	}
+}
+
+/** Remove evicted extension ownership records from the shared runtime after shutdown/disposal. */
+export function purgeEvictedExtensionsFromRuntime(rt: ExtensionRuntime, evicted: readonly Extension[]): void {
+	const prune = <T>(
+		byPath: Map<string, Set<T>>,
+		byOwner: WeakMap<object, Set<T>> | undefined,
+		owner: object,
+		p: string,
+	) => {
+		const owned = byOwner?.get(owner);
+		const set = byPath.get(p);
+		if (owned && set) {
+			for (const item of owned) set.delete(item);
+			if (set.size === 0) byPath.delete(p);
+		} else if (!byOwner) byPath.delete(p);
+		byOwner?.delete(owner);
+	};
+	for (const ext of evicted) {
+		prune(rt.memoryProvidersByExtension, rt.memoryProvidersByOwner, ext.disposers, ext.path);
+		prune(rt.contextMemoryProvidersByExtension, rt.contextMemoryProvidersByOwner, ext.disposers, ext.path);
+		(rt.activeGenerationOwners as Set<object> | undefined)?.delete(ext.disposers);
+		rt.loadingGenerationOwners?.delete(ext.disposers);
+		rt.pendingProviderRegistrations = rt.pendingProviderRegistrations.filter(
+			(e) => e.owner !== ext.disposers && e.extensionPath !== ext.path,
+		);
+		for (const [name, reg] of rt.providerRegistrations)
+			if (reg.owner === ext.disposers || reg.extensionPath === ext.path) rt.providerRegistrations.delete(name);
+		for (const [ns, owner] of rt.extensionStorageOwners) if (owner === ext) rt.extensionStorageOwners.delete(ns);
+	}
+}
+
+/** Drop `resources_discover`-contributed entries owned by evicted extensions unless also enabled elsewhere. */
+export function stripEvictedExtensionResources(
+	cwd: string,
+	evicted: readonly Extension[],
+	target: {
+		extensionSkillSourceInfos: Map<string, SourceInfo>;
+		extensionPromptSourceInfos: Map<string, SourceInfo>;
+		extensionThemeSourceInfos: Map<string, SourceInfo>;
+		lastSkillPaths: string[];
+		lastPromptPaths: string[];
+		lastThemePaths: string[];
+	},
+	resolved: {
+		skills: Array<{ path: string; enabled: boolean }>;
+		prompts: Array<{ path: string; enabled: boolean }>;
+		themes: Array<{ path: string; enabled: boolean }>;
+	},
+): { lastSkillPaths: string[]; lastPromptPaths: string[]; lastThemePaths: string[] } {
+	const lbl = (p: string) =>
+		`extension:${p.startsWith("<") ? p.replace(/[<>]/g, "") : basename(p).replace(/\.(ts|js)$/, "")}`;
+	const owns = (info: SourceInfo) =>
+		evicted.some((ext) => {
+			if (info.source !== lbl(ext.path) && info.source !== lbl(ext.resolvedPath)) return false;
+			if (ext.path.startsWith("<")) return info.baseDir === undefined;
+			if (!info.baseDir) return false;
+			const base = canonicalizePath(resolvePath(info.baseDir, cwd));
+			return base === canonicalizePath(dirname(ext.path)) || base === canonicalizePath(dirname(ext.resolvedPath));
+		});
+	const next = {
+		lastSkillPaths: target.lastSkillPaths,
+		lastPromptPaths: target.lastPromptPaths,
+		lastThemePaths: target.lastThemePaths,
+	};
+	for (const [sk, pk, keep] of [
+		["extensionSkillSourceInfos", "lastSkillPaths", resolved.skills],
+		["extensionPromptSourceInfos", "lastPromptPaths", resolved.prompts],
+		["extensionThemeSourceInfos", "lastThemePaths", resolved.themes],
+	] as const) {
+		const store = target[sk];
+		const kept = new Set(keep.filter((r) => r.enabled).map((r) => canonicalizePath(r.path)));
+		const dropped = new Set<string>();
+		for (const [p, info] of store) {
+			if (!owns(info)) continue;
+			store.delete(p);
+			const c = canonicalizePath(p);
+			if (!kept.has(c)) dropped.add(c);
+		}
+		if (dropped.size > 0) next[pk] = next[pk].filter((p) => !dropped.has(canonicalizePath(p)));
+	}
+	return next;
+}
+
+/** Drop revoked tools from cached maps and active agent state after a policy drift error. */
+export function pruneToolSurfaceAfterPolicyDrift<D extends { sourceInfo?: SourceInfo }, T extends { name: string }>(
+	defs: Map<string, D>,
+	registry: Map<string, T>,
+	snippets: Map<string, string>,
+	guidelines: Map<string, string[]>,
+	tools: T[],
+	prevDefs: Map<string, D>,
+	postDenied: boolean,
+	isAllowed: (name: string) => boolean,
+	hasExtTool: (name: string) => boolean,
+): {
+	_toolDefinitions: Map<string, D>;
+	_toolRegistry: Map<string, T>;
+	_toolPromptSnippets: Map<string, string>;
+	_toolPromptGuidelines: Map<string, string[]>;
+	tools: T[];
+} {
+	const isExt = (s?: SourceInfo) =>
+		Boolean(s && s.source !== "builtin" && !(s.source === "sdk" && /^<(?:sdk|memory):/.test(s.path)));
+	const keep = (n: string) => isAllowed(n) && (!postDenied || !isExt(prevDefs.get(n)?.sourceInfo) || hasExtTool(n));
+	const prune = <V>(m: Map<string, V>) => new Map([...m].filter(([n]) => keep(n)));
+	return {
+		_toolDefinitions: prune(defs),
+		_toolRegistry: prune(registry),
+		_toolPromptSnippets: prune(snippets),
+		_toolPromptGuidelines: prune(guidelines),
+		tools: tools.filter((t) => keep(t.name)),
+	};
 }

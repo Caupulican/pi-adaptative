@@ -394,11 +394,15 @@ const CLAUSE_CONJUNCTIONS = new Set(
 		" ",
 	),
 );
-const RELATIVE_STOP_WORDS = new Set([
-	...SUPPRESSION_VERBS,
-	...CLAUSE_CONJUNCTIONS,
-	..."vs via with from for in on at to by of as not no that which into onto a an the".split(" "),
-]);
+const NON_CLAUSE_END_WORDS = new Set(
+	"vs via with from for in on at to by of as not no that which into onto a an the".split(" "),
+);
+const CLAUSE_SUBJECT_MODIFIERS = new Set(
+	"will would can could may might must shall should only also still already intentionally explicitly deliberately safely directly".split(
+		" ",
+	),
+);
+const RELATIVE_STOP_WORDS = new Set([...SUPPRESSION_VERBS, ...CLAUSE_CONJUNCTIONS, ...NON_CLAUSE_END_WORDS]);
 const RELATIVE_SEGMENT = /^(?:\.\.?|[A-Za-z0-9_.-]+)$/;
 
 function normalizeRelativeMention(mention: string, byNormalized: ReadonlyMap<string, string[]>): string | null {
@@ -492,44 +496,88 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 		re.lastIndex = pos;
 		return re.exec(target);
 	};
-	const findExtEndBeforeSuppressionVerb = (
-		start: number,
-		cursor: number,
-		requireClausePredicate = false,
-	): number | undefined => {
-		let pos = cursor;
-		let prevKnownEnd: number | undefined;
-		let prevKnownExact = false;
-		let provisionalEnd: number | undefined;
-		let provisionalExact = false;
-		while (true) {
-			const wsMatch = matchAt(HORIZONTAL_WS, pos);
-			if (!wsMatch) return provisionalEnd;
-			const tokStart = pos + wsMatch[0].length;
-			const tokMatch = matchAt(UNQUOTED_PATH_TOKEN, tokStart);
-			if (!tokMatch) return provisionalEnd;
-			const raw = tokMatch[0];
-			if (raw.startsWith("./") || raw.startsWith("../")) return provisionalEnd;
-			const trimmed = raw.replace(TRAILING_SENTENCE_PUNCT, "");
-			if (!trimmed) return provisionalEnd;
-			const lower = trimmed.toLowerCase();
-			if (SUPPRESSION_VERBS.has(lower) && prevKnownEnd !== undefined) {
-				if (
-					(!requireClausePredicate || prevKnownExact || CLAUSE_PREDICATE_VERBS.has(lower)) &&
-					(!provisionalExact || prevKnownExact || CLAUSE_PREDICATE_VERBS.has(lower))
-				) {
-					provisionalEnd = prevKnownEnd;
-					provisionalExact = prevKnownExact;
-				}
-			}
-			if (CLAUSE_PREDICATE_VERBS.has(lower) || CLAUSE_CONJUNCTIONS.has(lower)) return provisionalEnd;
-			if (trimmed.length < raw.length) return provisionalEnd;
-			const tokEnd = tokStart + trimmed.length;
-			const exact = normalizeRelativeMention(target.slice(start, tokEnd), byNormalized) !== null;
-			prevKnownEnd = exact || HAS_FILE_EXTENSION.test(trimmed) || suffixOwners.has(trimmed) ? tokEnd : undefined;
-			prevKnownExact = exact;
-			pos = tokStart + raw.length;
+	const readTok = (from: number) => {
+		const ws = matchAt(HORIZONTAL_WS, from);
+		const start = ws ? from + ws[0].length : -1;
+		const m = start >= 0 ? matchAt(UNQUOTED_PATH_TOKEN, start) : null;
+		const raw = m?.[0] ?? "";
+		const t = raw.replace(TRAILING_SENTENCE_PUNCT, "");
+		if (!t) return null;
+		const [end, tokEnd, lower, p] = [start + raw.length, start + t.length, t.toLowerCase(), t.length < raw.length];
+		return [end, tokEnd, t, lower, p, raw.startsWith("./") || raw.startsWith("../")] as const;
+	};
+	type Tok = NonNullable<ReturnType<typeof readTok>>;
+	const isPath = (k: Tok) => k[5] || HAS_FILE_EXTENSION.test(k[2]) || k[2].includes("/") || suffixOwners.has(k[2]);
+	const atP = (k: Tok) => k[4] || /^[,;:]/.test(target[k[0]] ?? "");
+	const hasLaterPred = (from: number) => {
+		for (let i = 0, pos = from, saw = false; i < 6; i++) {
+			const k = readTok(pos);
+			if (!k || atP(k) || CLAUSE_CONJUNCTIONS.has(k[3])) return false;
+			if (CLAUSE_PREDICATE_VERBS.has(k[3])) return saw;
+			[saw, pos] = [saw || isPath(k), k[0]];
 		}
+		return false;
+	};
+	const startsPathLedClause = (afterPos: number): boolean => {
+		const f = readTok(afterPos);
+		if (!f) return false;
+		let [pos, punct, multi] = [f[0], atP(f), false];
+		if (!punct) {
+			for (let len = 2, cur = f[0], parts = [f[2]]; len <= 6; len++) {
+				const k = readTok(cur);
+				if (!k) break;
+				parts.push(k[2]);
+				if (suffixOwners.has(parts.join(" "))) [pos, punct, multi] = [k[0], atP(k), true];
+				if (atP(k)) break;
+				cur = k[0];
+			}
+		}
+		if (!multi && !isPath(f)) {
+			const n = f[3] === "the" || f[3] === "a" || f[3] === "an" ? readTok(f[0]) : null;
+			if (!n || !isPath(n)) return false;
+			[pos, punct] = [n[0], atP(n)];
+		}
+		if (punct) return true;
+		for (let sawMod = false; ; ) {
+			const k = readTok(pos);
+			if (!k) return false;
+			if (CLAUSE_PREDICATE_VERBS.has(k[3])) return true;
+			if (SUPPRESSION_VERBS.has(k[3])) return !hasLaterPred(k[0]);
+			if ((k[3] === "and" || k[3] === "or") && !sawMod) {
+				const n = readTok(k[0]);
+				if (!n || !isPath(n)) return false;
+				if (atP(n)) return true;
+				pos = n[0];
+			} else if (!sawMod && CLAUSE_SUBJECT_MODIFIERS.has(k[3])) [sawMod, pos] = [true, k[0]];
+			else return false;
+		}
+	};
+	const findExtEndBeforeSuppressionVerb = (start: number, cursor: number, reqPred = false): number | undefined => {
+		let [pos, prevEx, provEx, sawPost, lastNonEnd] = [cursor, false, false, false, false];
+		let [prevEnd, provEnd]: [number | undefined, number | undefined] = [undefined, undefined];
+		for (let k = readTok(pos); k && !k[5]; k = readTok(pos)) {
+			const isPred = CLAUSE_PREDICATE_VERBS.has(k[3]);
+			if (
+				SUPPRESSION_VERBS.has(k[3]) &&
+				prevEnd !== undefined &&
+				(!reqPred || prevEx || isPred) &&
+				(!provEx || prevEx || isPred)
+			) {
+				[provEnd, provEx] = [prevEnd, prevEx];
+			}
+			if (isPred) return provEnd;
+			if (CLAUSE_CONJUNCTIONS.has(k[3])) {
+				if (k[4] || (sawPost && !lastNonEnd && startsPathLedClause(k[1]))) return provEnd;
+				[prevEnd, prevEx, pos] = [undefined, false, k[0]];
+				continue;
+			}
+			if (k[4]) return provEnd;
+			const exact = normalizeRelativeMention(target.slice(start, k[1]), byNormalized) !== null;
+			const known = exact || HAS_FILE_EXTENSION.test(k[2]) || suffixOwners.has(k[2]);
+			[prevEnd, prevEx] = [known ? k[1] : undefined, exact];
+			[sawPost, lastNonEnd, pos] = [true, NON_CLAUSE_END_WORDS.has(k[3]), k[0]];
+		}
+		return provEnd;
 	};
 	const candidates: Array<{ start: number; end: number; normalized: string | null }> = [];
 	const quotedSpans: Array<{ start: number; end: number }> = [];
@@ -562,58 +610,32 @@ export function resolveClaimedPaths(claim: string, allPaths: readonly string[]):
 			let sawVerb = false;
 			let sawNonVerbAfterVerb = false;
 			let sawExt = HAS_FILE_EXTENSION.test(initialTrimmed);
-			while (true) {
-				const wsMatch = matchAt(HORIZONTAL_WS, cursor);
-				if (!wsMatch) break;
-				const nextStart = cursor + wsMatch[0].length;
-				const nextMatch = matchAt(UNQUOTED_PATH_TOKEN, nextStart);
-				if (!nextMatch) break;
-				const nextRaw = nextMatch[0];
-				if (nextRaw.startsWith("./") || nextRaw.startsWith("../")) break;
-				const nextTrimmed = nextRaw.replace(TRAILING_SENTENCE_PUNCT, "");
-				if (!nextTrimmed) break;
-				const nextLower = nextTrimmed.toLowerCase();
-				if (RELATIVE_STOP_WORDS.has(nextLower)) {
-					if (SUPPRESSION_VERBS.has(nextLower)) {
-						if (pendingEnd !== undefined && (!sawVerb || sawNonVerbAfterVerb)) {
-							end = pendingEnd;
-						}
-						if (nextTrimmed.length === nextRaw.length) {
-							if (CLAUSE_PREDICATE_VERBS.has(nextLower)) {
-								const prefixMention = target.slice(start, end);
-								const lastTok = (prefixMention.split(/[^\S\r\n\u2028\u2029]+/).at(-1) ?? "")
-									.replace(/^(?:\.\.?\/)+/, "")
-									.replace(/\/+$/, "");
-								const knownPrefix = normalizeRelativeMention(prefixMention, byNormalized) !== null;
-								const requireClausePredicate =
-									lastTok.length > 0 && (HAS_FILE_EXTENSION.test(lastTok) || suffixOwners.has(lastTok));
-								const lookaheadEnd = knownPrefix
-									? undefined
-									: findExtEndBeforeSuppressionVerb(start, nextStart + nextRaw.length, requireClausePredicate);
-								if (lookaheadEnd !== undefined) end = lookaheadEnd;
+			const lookaheadAfter = (fromPos: number) => {
+				const prefix = target.slice(start, end);
+				const last = (prefix.split(/[^\S\r\n\u2028\u2029]+/).at(-1) ?? "").replace(/^(?:\.\.?\/)+|\/+$/g, "");
+				if (normalizeRelativeMention(prefix, byNormalized) !== null) return;
+				const req = last.length > 0 && (HAS_FILE_EXTENSION.test(last) || suffixOwners.has(last));
+				end = findExtEndBeforeSuppressionVerb(start, fromPos, req) ?? end;
+			};
+			for (let k = readTok(cursor); k && !k[5]; k = readTok(cursor)) {
+				if (RELATIVE_STOP_WORDS.has(k[3])) {
+					if (SUPPRESSION_VERBS.has(k[3])) {
+						if (pendingEnd !== undefined && (!sawVerb || sawNonVerbAfterVerb)) end = pendingEnd;
+						if (!k[4]) {
+							if (CLAUSE_PREDICATE_VERBS.has(k[3])) {
+								lookaheadAfter(k[0]);
 								break;
 							}
-							sawVerb = true;
-							sawNonVerbAfterVerb = false;
-							cursor = nextStart + nextRaw.length;
+							[sawVerb, sawNonVerbAfterVerb, cursor] = [true, false, k[0]];
 							continue;
 						}
-					}
+					} else if (CLAUSE_CONJUNCTIONS.has(k[3]) && !k[4] && !startsPathLedClause(k[0])) lookaheadAfter(k[0]);
 					break;
 				}
-				const tokEnd = nextStart + nextTrimmed.length;
-				if (HAS_FILE_EXTENSION.test(nextTrimmed) && !sawVerb && !sawExt) {
-					end = tokEnd;
-					sawExt = true;
-					if (nextTrimmed.length < nextRaw.length) break;
-					pendingEnd = tokEnd;
-					cursor = nextStart + nextRaw.length;
-					continue;
-				}
-				if (nextTrimmed.length < nextRaw.length) break;
-				if (sawVerb) sawNonVerbAfterVerb = true;
-				pendingEnd = tokEnd;
-				cursor = nextStart + nextRaw.length;
+				if (HAS_FILE_EXTENSION.test(k[2]) && !sawVerb && !sawExt) [end, sawExt] = [k[1], true];
+				else if (sawVerb) sawNonVerbAfterVerb = true;
+				if (k[4]) break;
+				[pendingEnd, cursor] = [k[1], k[0]];
 			}
 		}
 		candidates.push({

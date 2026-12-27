@@ -663,7 +663,7 @@ function classifyEffectiveCommand(
 		const invs = execRes.invocations;
 		if (
 			(tool === "xargs" && invs.length === 1 && execRes.unjudged.length > 0) ||
-			isUnsafeUnjudgedShellExecution(execRes.unjudged, cur)
+			isUnsafeUnjudgedShellExecution(execRes.unjudged)
 		) {
 			failUnclassified(execRes.unjudged[0] ?? "unclassified wrapper invocation");
 			break;

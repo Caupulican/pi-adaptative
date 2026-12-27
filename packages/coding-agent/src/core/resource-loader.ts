@@ -34,12 +34,14 @@ import {
 	SkillFrontmatterCache,
 } from "./context/skills.ts";
 import {
+	collectAgentsEmbeddedProfiles,
 	isGlobalAgentsFile,
 	loadProjectContextFiles,
 	loadRawProjectContextFiles,
 	type RawContextFile,
 	resolvePromptInput,
 	sanitizeContextFileContent,
+	withheldAgentsDiagnostics,
 } from "./context-file-discovery.ts";
 import { readWorkerExtensionToolGrants } from "./execution/worker-extension-grants.ts";
 import {
@@ -60,7 +62,12 @@ import {
 
 export { extensionDenial };
 
-import { assertNoExtensionReloadErrors, disposeExtensionEventSubscriptions } from "./extensions/lifecycle.ts";
+import {
+	assertNoExtensionReloadErrors,
+	disposeExtensionEventSubscriptions,
+	purgeEvictedExtensionsFromRuntime,
+	stripEvictedExtensionResources,
+} from "./extensions/lifecycle.ts";
 import {
 	createExtensionRuntime,
 	type ExtensionLoadSpec,
@@ -74,7 +81,6 @@ import { DefaultPackageManager } from "./package-manager.ts";
 import { collectProjectInstructionRoots, isProjectInstructionDenied } from "./project-instruction-boundary.ts";
 import type { PromptTemplate } from "./prompt-templates.ts";
 import { loadPromptTemplates } from "./prompt-templates.ts";
-import { collectResourceProfileBlocks } from "./settings/resource-profile-blocks.ts";
 import type {
 	PackageSource,
 	ResourceProfileFilterSettings,
@@ -155,6 +161,11 @@ export interface ReconcilableExtensionCandidate {
 	metadata?: PathMetadata;
 }
 
+export interface ResourceReloadCommitOptions {
+	skipPostCommitDrift?: boolean;
+	onEvictExtensions?: (evicted: Extension[]) => void | Promise<void>;
+}
+type OnEvict = ResourceReloadCommitOptions["onEvictExtensions"];
 export interface ResourceLoader {
 	getExtensions(): LoadExtensionsResult;
 	getSkills(): LoadSkillsResult;
@@ -203,7 +214,9 @@ export interface ResourceLoader {
 	reload(options?: ResourceReloadOptions): Promise<void>;
 	/** Re-scan skill files so a just-written or archived skill is selectable without full `/reload`. */
 	refreshSkills?(onBlocked?: ReportBlockedSkillAlias): void;
-	commitReload?(): void | Promise<void>;
+	// biome-ignore lint/suspicious/noConfusingVoidType: keeps void-returning mock commitReload handlers assignable
+	commitReload?(options?: ResourceReloadCommitOptions): boolean | void | Promise<boolean | undefined>;
+	reconcilePostCommitDrift?(options?: Pick<ResourceReloadCommitOptions, "onEvictExtensions">): Promise<boolean>;
 	rollbackReload?(): void | Promise<void>;
 	/** Release the current (and any deferred) extension generation. Session dispose must call this. */
 	dispose?(): void | Promise<void>;
@@ -330,6 +343,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 	private projectInstructionRoots: string[];
 	private readonly alwaysTrustedInstructionRoots: string[];
 	private pendingReloadSnapshot: ResourceLoaderSnapshot | undefined;
+	private pendingPostCommitDrift: ((onEvict?: OnEvict) => Promise<boolean>) | undefined;
 	private reloadCanonicalPaths: Map<string, string> | undefined;
 
 	constructor(options: DefaultResourceLoaderOptions) {
@@ -1016,18 +1030,27 @@ export class DefaultResourceLoader implements ResourceLoader {
 	private restoreSnapshot(snapshot: ResourceLoaderSnapshot): void {
 		Object.assign(this, snapshot);
 	}
-	async commitReload(): Promise<void> {
-		if (!this.pendingReloadSnapshot) return;
+	async commitReload(options?: ResourceReloadCommitOptions): Promise<boolean> {
+		if (!this.pendingReloadSnapshot) return false;
 		await disposeExtensionEventSubscriptions(this.pendingReloadSnapshot.extensionsResult.extensions);
 		this.pendingReloadSnapshot = undefined;
+		if (options?.skipPostCommitDrift) return false;
+		return await this.reconcilePostCommitDrift(options);
+	}
+	async reconcilePostCommitDrift(options?: Pick<ResourceReloadCommitOptions, "onEvictExtensions">): Promise<boolean> {
+		const run = this.pendingPostCommitDrift;
+		this.pendingPostCommitDrift = undefined;
+		return run ? await run(options?.onEvictExtensions) : false;
 	}
 	async rollbackReload(): Promise<void> {
+		this.pendingPostCommitDrift = undefined;
 		if (!this.pendingReloadSnapshot) return;
 		await disposeExtensionEventSubscriptions(this.extensionsResult.extensions);
 		this.restoreSnapshot(this.pendingReloadSnapshot);
 		this.pendingReloadSnapshot = undefined;
 	}
 	async dispose(): Promise<void> {
+		this.pendingPostCommitDrift = undefined;
 		if (this.pendingReloadSnapshot) {
 			await disposeExtensionEventSubscriptions(this.pendingReloadSnapshot.extensionsResult.extensions);
 			this.pendingReloadSnapshot = undefined;
@@ -1038,6 +1061,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 	async reload(options: ResourceReloadOptions = {}): Promise<void> {
 		const snapshot = this.createSnapshot();
 		this.pendingReloadSnapshot = undefined;
+		this.pendingPostCommitDrift = undefined;
 		this.projectInstructionRoots = collectProjectInstructionRoots(this.cwd);
 		const reloadCanonicalPaths = new Map<string, string>();
 		this.reloadCanonicalPaths = reloadCanonicalPaths;
@@ -1143,33 +1167,43 @@ export class DefaultResourceLoader implements ResourceLoader {
 			const isStable = (f: RawContextFile) => canonicalizePath(resolvePath(f.path, this.cwd)) === f.canonicalPath;
 			const hasProfiles = (d: ReturnType<typeof collectAgentsEmbeddedProfiles>) =>
 				Object.values(d).some((m) => Object.keys(m).length > 0);
-			const reconcileStable = async (files: RawContextFile[], target = extensionsResult) => {
+			const reconcileStable = async (files: RawContextFile[], target = extensionsResult, onEvict?: OnEvict) => {
 				const names = this.settingsManager.getActiveResourceProfileNames();
 				const s = collectAgentsEmbeddedProfiles(files, names, (f) => this.isGloballyAdmittedAgentsFile(f));
 				const resolved = await this.resolveWithProfiles(s, deny);
 				const evicted: Extension[] = [];
 				target.extensions = target.extensions.filter((ext) => {
-					const denied = (checkByPath.get(ext.path) ?? checkByPath.get(ext.resolvedPath))?.() !== undefined;
+					const fb = () =>
+						deny(ext.path, ext.sourceInfo.scope) ??
+						this.policyDenial(ext.path, "explicit", ext.sourceInfo, this.cwd);
+					const direct = checkByPath.get(ext.path) ?? checkByPath.get(ext.resolvedPath);
+					const check = direct ?? (ext.path.startsWith("<") ? undefined : fb);
+					const denied = check?.() !== undefined;
 					if (denied) evicted.push(ext);
 					return !denied;
 				});
 				if (evicted.length > 0) {
-					await disposeExtensionEventSubscriptions(evicted);
+					if (onEvict) await onEvict(evicted);
+					else await disposeExtensionEventSubscriptions(evicted);
 					purgeEvictedExtensionsFromRuntime(target.runtime, evicted);
+					const stores = this._extensionResourceStores();
+					Object.assign(this, stripEvictedExtensionResources(this.cwd, evicted, stores, resolved));
 				}
 				return resolved;
 			};
-			const runDriftLoop = async (postCommit: boolean) => {
+			const runDriftLoop = async (postCommit: boolean, onEvict?: OnEvict) => {
+				let drifted = false;
 				for (let pass = 0, max = stableRawAgentsFiles.length; pass <= max; pass++) {
 					const nextStable = stableRawAgentsFiles.filter(isStable);
 					if (nextStable.length === stableRawAgentsFiles.length) break;
+					drifted = true;
 					const nextSet = new Set(nextStable);
 					const droppedFiles = stableRawAgentsFiles.filter((f) => !nextSet.has(f));
 					stableRawAgentsFiles = nextStable;
 					reloadCanonicalPaths.clear();
 					if (hasProfiles(collectAgentsEmbeddedProfiles(droppedFiles))) {
-						const target = postCommit ? candidate : extensionsResult;
-						const resolved = await reconcileStable(stableRawAgentsFiles, target);
+						const target = postCommit ? this.extensionsResult : extensionsResult;
+						const resolved = await reconcileStable(stableRawAgentsFiles, target, onEvict);
 						if (!postCommit) activeResolvedPaths = resolved;
 						else {
 							this.updateSkillsFromPaths(this.lastSkillPaths, metadataByPath);
@@ -1184,8 +1218,11 @@ export class DefaultResourceLoader implements ResourceLoader {
 							(f) => !droppedPaths.has(f.path) && this.allowResource("agents", f.path),
 						);
 						this.admittedAgentsCanonical = new Map(this.agentsFiles.map(toPair));
+						const w = stableRawAgentsFiles.filter((f) => !this.allowResource("agents", f.path)).length;
+						this.agentsDiagnostics = withheldAgentsDiagnostics(w);
 					}
 				}
+				return drifted;
 			};
 			await runDriftLoop(false);
 			const enabledSkillResources = getEnabledResources(activeResolvedPaths.skills).filter(admitted);
@@ -1297,9 +1334,8 @@ export class DefaultResourceLoader implements ResourceLoader {
 				),
 			};
 			// Surface strict-profile suppression loudly rather than silently dropping AGENTS.md/CLAUDE.md.
-			const withheldAgentsCount = stableRawAgentsFiles.length - agentsFiles.agentsFiles.length;
-			const diagMsg = `${withheldAgentsCount} context file(s) (AGENTS.md/CLAUDE.md) withheld by the active resource profile — grant the "agents" kind to restore them`;
-			this.agentsDiagnostics = withheldAgentsCount > 0 ? [{ type: "warning", message: diagMsg }] : [];
+			const withheld = stableRawAgentsFiles.length - agentsFiles.agentsFiles.length;
+			this.agentsDiagnostics = withheldAgentsDiagnostics(withheld);
 			const resolvedAgentsFiles = this.agentsFilesOverride ? this.agentsFilesOverride(agentsFiles) : agentsFiles;
 			const agents = resolvedAgentsFiles.agentsFiles.filter(
 				(f) => f.content !== undefined || this.isInstructionPathAdmitted(f.path),
@@ -1320,11 +1356,13 @@ export class DefaultResourceLoader implements ResourceLoader {
 			this.appendSystemPrompt = this.appendSystemPromptOverride ? this.appendSystemPromptOverride(base) : base;
 			if (options.deferExtensionDispose) {
 				this.pendingReloadSnapshot = snapshot;
+				this.pendingPostCommitDrift = (onEvict) => runDriftLoop(true, onEvict);
 			} else {
 				await disposeExtensionEventSubscriptions(snapshot.extensionsResult.extensions);
 				await runDriftLoop(true);
 			}
 		} catch (error) {
+			this.pendingPostCommitDrift = undefined;
 			const discarded = new Set([...loaded, ...(candidate?.extensions ?? [])]);
 			for (const extension of snapshot.extensionsResult.extensions) discarded.delete(extension);
 			if (discarded.size) await disposeExtensionEventSubscriptions([...discarded]);
@@ -1586,6 +1624,16 @@ export class DefaultResourceLoader implements ResourceLoader {
 			if (!existsSync(p)) emit(p);
 		}
 	}
+	private _extensionResourceStores() {
+		return {
+			extensionSkillSourceInfos: this.extensionSkillSourceInfos,
+			extensionPromptSourceInfos: this.extensionPromptSourceInfos,
+			extensionThemeSourceInfos: this.extensionThemeSourceInfos,
+			lastSkillPaths: this.lastSkillPaths,
+			lastPromptPaths: this.lastPromptPaths,
+			lastThemePaths: this.lastThemePaths,
+		};
+	}
 	private reportExtensionConflicts({ extensions, errors }: LoadExtensionsResult): void {
 		const owners = new Map<string, string>();
 		const check = (ext: Extension, label: string) => {
@@ -1595,54 +1643,5 @@ export class DefaultResourceLoader implements ResourceLoader {
 		};
 		for (const ext of extensions) for (const n of ext.tools.keys()) check(ext, `Tool "${n}"`);
 		for (const ext of extensions) for (const n of ext.flags.keys()) check(ext, `Flag "--${n}"`);
-	}
-}
-function collectAgentsEmbeddedProfiles(
-	files: readonly RawContextFile[],
-	activeProfileNames?: readonly string[],
-	isGlobalAdmitted?: (file: RawContextFile) => boolean,
-) {
-	const agentEmbeddedProfiles: Record<string, ResourceProfileSettings> = {};
-	const projectTrustAgentEmbeddedProfiles: Record<string, ResourceProfileSettings> = {};
-	const projectAgentEmbeddedProfiles: Record<string, ResourceProfileSettings> = {};
-	const names = activeProfileNames?.length ? [...activeProfileNames] : undefined;
-	for (const file of files) {
-		const target = !file.isGlobal
-			? projectAgentEmbeddedProfiles
-			: !isGlobalAdmitted || isGlobalAdmitted(file)
-				? agentEmbeddedProfiles
-				: projectTrustAgentEmbeddedProfiles;
-		try {
-			collectResourceProfileBlocks(file.rawContent, names, target);
-		} catch {}
-	}
-	return { agentEmbeddedProfiles, projectTrustAgentEmbeddedProfiles, projectAgentEmbeddedProfiles };
-}
-function purgeEvictedExtensionsFromRuntime(rt: ExtensionRuntime, evicted: readonly Extension[]): void {
-	const prune = <T>(
-		byPath: Map<string, Set<T>>,
-		byOwner: WeakMap<object, Set<T>> | undefined,
-		owner: object,
-		p: string,
-	) => {
-		const owned = byOwner?.get(owner);
-		const set = byPath.get(p);
-		if (owned && set) {
-			for (const item of owned) set.delete(item);
-			if (set.size === 0) byPath.delete(p);
-		} else if (!byOwner) byPath.delete(p);
-		byOwner?.delete(owner);
-	};
-	for (const ext of evicted) {
-		prune(rt.memoryProvidersByExtension, rt.memoryProvidersByOwner, ext.disposers, ext.path);
-		prune(rt.contextMemoryProvidersByExtension, rt.contextMemoryProvidersByOwner, ext.disposers, ext.path);
-		(rt.activeGenerationOwners as Set<object> | undefined)?.delete(ext.disposers);
-		rt.loadingGenerationOwners?.delete(ext.disposers);
-		rt.pendingProviderRegistrations = rt.pendingProviderRegistrations.filter(
-			(e) => e.owner !== ext.disposers && e.extensionPath !== ext.path,
-		);
-		for (const [name, reg] of rt.providerRegistrations)
-			if (reg.owner === ext.disposers || reg.extensionPath === ext.path) rt.providerRegistrations.delete(name);
-		for (const [ns, owner] of rt.extensionStorageOwners) if (owner === ext) rt.extensionStorageOwners.delete(ns);
 	}
 }

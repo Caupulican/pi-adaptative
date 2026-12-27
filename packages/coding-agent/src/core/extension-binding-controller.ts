@@ -54,6 +54,8 @@ import {
 	type ManagedLaneHostFacts,
 	NO_MANAGED_LANE_HOST_FACTS,
 } from "./extensions/managed-lane-records.ts";
+import { restoreRuntimeMemoryOwnership, snapshotRuntimeMemoryOwnership } from "./extensions/memory-registration.ts";
+import { emitSessionShutdownEvent } from "./extensions/runner.ts";
 import type { Extension, MemoryProvider } from "./extensions/types.ts";
 import { blockedKnowledgeHandoff, type HandoffKnowledgePort } from "./memory/knowledge-projection.ts";
 import type { ModelRegistry } from "./models/model-registry.ts";
@@ -313,6 +315,102 @@ export class ExtensionBindingController {
 		runtime.contextMemoryProvidersByOwner?.delete(ext.disposers);
 	}
 
+	/** Shut down previous runner, commit deferred reload, reconcile post-commit drift, and rebuild if drifted. */
+	async commitDeferredReload(
+		previousRunner: ExtensionRunner,
+		candidateRunner: ExtensionRunner,
+		writer: RuntimeMutationLease,
+		opts: {
+			reloadTx: symbol;
+			isClosing(): boolean;
+			onCommitStart(): void;
+			pruneMemory(
+				ownedMemory: ReadonlySet<MemoryProvider>,
+				ownedContextMemory: ReadonlySet<ContextMemoryProvider>,
+			): void;
+			rebuildAfterDrift(): Promise<ExtensionRunner>;
+		},
+	): Promise<ExtensionRunner> {
+		const loader = this.deps.getResourceLoader();
+		this.setRetiringProviderRunner(previousRunner);
+		try {
+			await writer.runCandidateCallback(previousRunner, () =>
+				emitSessionShutdownEvent(previousRunner, { type: "session_shutdown", reason: "reload" }),
+			);
+			if (opts.isClosing()) throw new Error(ABORT_ON_DISPOSAL);
+			opts.onCommitStart();
+			await writer.runCandidateCallback(previousRunner, async () =>
+				loader.commitReload?.({ skipPostCommitDrift: true }),
+			);
+		} finally {
+			this.setRetiringProviderRunner(undefined);
+		}
+		const runtime = loader.getExtensions().runtime;
+		const drifted = await loader.reconcilePostCommitDrift?.({
+			onEvictExtensions: async (evicted) => {
+				for (const ext of evicted) {
+					await this.retireLoadedExtension(candidateRunner, runtime, ext, writer, {
+						tx: opts.reloadTx,
+						pruneMemory: opts.pruneMemory,
+					});
+				}
+			},
+		});
+		if (opts.isClosing()) throw new Error(ABORT_ON_DISPOSAL);
+		if (!drifted) return candidateRunner;
+		candidateRunner.retire();
+		this.setReloadProviderTransaction(opts.reloadTx);
+		try {
+			return await opts.rebuildAfterDrift();
+		} finally {
+			this.setReloadProviderTransaction(undefined);
+		}
+	}
+
+	/** Roll back a failed deferred reload and restart shutdown observers only when old owners remain live. */
+	async rollbackDeferredReload(
+		previousRunner: ExtensionRunner,
+		newRunner: ExtensionRunner | undefined,
+		writer: RuntimeMutationLease,
+		opts: {
+			reloadTx: symbol;
+			reloadCommitted: boolean;
+			previousShutdownStarted: boolean;
+			isClosing(): boolean;
+			restoreSnapshot(): void;
+		},
+	): Promise<void> {
+		this.setReloadProviderTransaction(undefined);
+		this.deps.getModelRegistry().rollbackProviderTransaction(opts.reloadTx);
+		if (opts.reloadCommitted) {
+			previousRunner.invalidate();
+			return;
+		}
+		if (newRunner && newRunner !== previousRunner)
+			newRunner.invalidate(
+				"This extension ctx was discarded because reload failed; Pi restored the previous valid runtime.",
+			);
+		const loader = this.deps.getResourceLoader();
+		const cleanupAttempt = writer.beginCandidateAttempt();
+		try {
+			await writer.runCandidateCallback(newRunner ?? previousRunner, async () => loader.rollbackReload?.());
+		} finally {
+			cleanupAttempt.discard();
+		}
+		opts.restoreSnapshot();
+		if (opts.previousShutdownStarted && !opts.isClosing()) {
+			const restoredAttempt = writer.beginCandidateAttempt();
+			try {
+				await writer.runCandidateCallback(previousRunner, () =>
+					previousRunner.emit({ type: "session_start", reason: "reload" }),
+				);
+				restoredAttempt.commit();
+			} finally {
+				restoredAttempt.discard();
+			}
+		}
+	}
+
 	/** Load/replace one extension in a provider tx, retiring displaced generations only after validation. */
 	async runLiveExtensionLoad(
 		previousRunner: ExtensionRunner,
@@ -331,14 +429,9 @@ export class ExtensionBindingController {
 	): Promise<void> {
 		const registry = this.deps.getModelRegistry();
 		const loader = this.deps.getResourceLoader();
+		const prevExtensions = [...loader.getExtensions().extensions];
 		const savedProviders = new Map(runtime.providerRegistrations);
-		const copySets = <T>(map: Map<string, Set<T>>) => new Map(Array.from(map, ([k, v]) => [k, new Set(v)]));
-		const restoreSets = <T>(target: Map<string, Set<T>>, snap: Map<string, Set<T>>) => {
-			target.clear();
-			for (const [k, v] of snap) target.set(k, v);
-		};
-		const savedMem = copySets(runtime.memoryProvidersByExtension);
-		const savedCtxMem = copySets(runtime.contextMemoryProvidersByExtension);
+		const savedMemory = snapshotRuntimeMemoryOwnership(runtime, prevExtensions);
 		const tx = registry.beginProviderTransaction();
 		const errors: string[] = [];
 		const onError: ExtensionErrorListener = (e) => errors.push(`${e.extensionPath} ${e.event}: ${e.error}`);
@@ -348,7 +441,6 @@ export class ExtensionBindingController {
 		let committed = false;
 		let retiringDisplaced = false;
 		let disposedDisplaced = false;
-		const prevExtensions = [...loader.getExtensions().extensions];
 		const assertCandidateAdmitted = (runner: ExtensionRunner, ext: Extension) => {
 			if (this.sessionRetiring) throw new Error(ABORT_ON_DISPOSAL);
 			if (
@@ -382,11 +474,11 @@ export class ExtensionBindingController {
 				assertCandidateAdmitted(candidateRunner, loadedExt);
 				retiringDisplaced = true;
 				const priorMem = new Set([
-					...(savedMem.get(oldExt.path) ?? []),
+					...(savedMemory.byPath.get(oldExt.path) ?? []),
 					...(runtime.memoryProvidersByOwner?.get(oldExt.disposers) ?? []),
 				]);
 				const priorCtx = new Set([
-					...(savedCtxMem.get(oldExt.path) ?? []),
+					...(savedMemory.ctxByPath.get(oldExt.path) ?? []),
 					...(runtime.contextMemoryProvidersByOwner?.get(oldExt.disposers) ?? []),
 				]);
 				const candidateMem = runtime.memoryProvidersByOwner?.get(loadedExt.disposers);
@@ -422,11 +514,11 @@ export class ExtensionBindingController {
 					if (loaded) {
 						const newMem = new Set<MemoryProvider>();
 						for (const p of runtime.memoryProvidersByExtension.get(loaded.extension.path) ?? []) {
-							if (!savedMem.get(loaded.extension.path)?.has(p)) newMem.add(p);
+							if (!savedMemory.byPath.get(loaded.extension.path)?.has(p)) newMem.add(p);
 						}
 						const newCtxMem = new Set<ContextMemoryProvider>();
 						for (const p of runtime.contextMemoryProvidersByExtension.get(loaded.extension.path) ?? []) {
-							if (!savedCtxMem.get(loaded.extension.path)?.has(p)) newCtxMem.add(p);
+							if (!savedMemory.ctxByPath.get(loaded.extension.path)?.has(p)) newCtxMem.add(p);
 						}
 						this.setRetiringProviderRunner(activeRunner ?? previousRunner);
 						try {
@@ -459,12 +551,7 @@ export class ExtensionBindingController {
 				if (!committed) registry.rollbackProviderTransaction(tx);
 				runtime.providerRegistrations.clear();
 				for (const [k, v] of savedProviders) runtime.providerRegistrations.set(k, v);
-				restoreSets(runtime.memoryProvidersByExtension, savedMem);
-				restoreSets(runtime.contextMemoryProvidersByExtension, savedCtxMem);
-				if (loaded) {
-					runtime.memoryProvidersByOwner?.delete(loaded.extension.disposers);
-					runtime.contextMemoryProvidersByOwner?.delete(loaded.extension.disposers);
-				}
+				restoreRuntimeMemoryOwnership(savedMemory, loaded ? [loaded.extension.disposers] : []);
 				const activeRunner = newRunner ?? this.deps.getExtensionRunner();
 				if (activeRunner && activeRunner !== previousRunner) activeRunner.retire();
 				if (loaded) {
@@ -855,3 +942,15 @@ export function headlessCommandActions(
 		},
 	};
 }
+export type RuntimeExtensionBinding = Pick<
+	ExtensionBindingController,
+	| "bindExtensionCore"
+	| "applyExtensionBindings"
+	| "extendResourcesFromExtensions"
+	| "setReloadProviderTransaction"
+	| "setRetiringProviderRunner"
+	| "retireLoadedExtension"
+	| "runLiveExtensionLoad"
+	| "commitDeferredReload"
+	| "rollbackDeferredReload"
+>;

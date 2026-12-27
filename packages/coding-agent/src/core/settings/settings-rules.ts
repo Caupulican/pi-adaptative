@@ -339,7 +339,6 @@ export function getDirectoryResourceProfileInfo(
 		path: join(directoryProfilesDir(resolvePath(agentDir)), hash, "settings.json"),
 	};
 }
-const GLOB_MAGIC_RE = /^[!#]|[*?[\]{}]|[+@!]\(/;
 const escapeGlobLiteral = (value: string): string => value.replace(/[?*()[\]\\{}]/g, "\\$&").replace(/^[!#]/, "\\$&");
 function isExistingEntry(filePath: string): boolean {
 	try {
@@ -372,27 +371,45 @@ function expandGlobPatternCandidates(pattern: string, baseDirs: readonly string[
 	const add = (value: string | undefined) => {
 		if (value) results.add(value);
 	};
-	const match = GLOB_MAGIC_RE.exec(pattern);
-	const addMagicPrefix = (dir?: string) => {
-		if (!match) return;
-		const prefix = pattern.slice(0, match.index);
-		const sepIndex = Math.max(prefix.lastIndexOf("/"), prefix.lastIndexOf("\\"));
-		if (sepIndex < 0) return;
-		const base = dir === undefined && sepIndex === 0 ? pattern.slice(0, 1) : pattern.slice(0, sepIndex);
-		add(canonicalizeGlobPrefix(base, pattern.slice(sepIndex + 1), dir));
-	};
 	if (isAbsolute(pattern)) {
 		if (isExistingEntry(pattern)) add(escapeGlobLiteral(toPosixPath(canonicalizePathWithoutLeafSymlink(pattern))));
-		else if (!match) add(escapeGlobLiteral(toPosixPath(canonicalizeParentPath(pattern))));
-		addMagicPrefix();
+	} else {
+		for (const dir of baseDirs) {
+			const resolved = resolvePath(pattern, dir);
+			if (isExistingEntry(resolved))
+				add(escapeGlobLiteral(toPosixPath(canonicalizePathWithoutLeafSymlink(resolved))));
+		}
+	}
+	let parsed: Minimatch;
+	try {
+		parsed = new Minimatch(normalized, { optimizationLevel: 0 });
+	} catch {
 		return [...results];
 	}
-	const hasSep = pattern.includes("/") || pattern.includes("\\");
-	for (const dir of baseDirs) {
-		const resolved = resolvePath(pattern, dir);
-		if (isExistingEntry(resolved)) add(escapeGlobLiteral(toPosixPath(canonicalizePathWithoutLeafSymlink(resolved))));
-		else if (!match && hasSep) add(escapeGlobLiteral(toPosixPath(canonicalizeParentPath(resolved))));
-		addMagicPrefix(dir);
+	if (parsed.negate || parsed.comment || parsed.empty) return [...results];
+	const limit = Math.min(parsed.set.length, 64);
+	for (let i = 0; i < limit; i++) {
+		const row = parsed.set[i]!;
+		const rawParts = parsed.globParts[i];
+		if (!rawParts || rawParts.length !== row.length) continue;
+		const magicIndex = row.findIndex((part) => typeof part !== "string");
+		if (magicIndex === 0) continue;
+		let prefixParts: typeof row;
+		let suffix: string;
+		if (magicIndex > 0) {
+			prefixParts = row.slice(0, magicIndex);
+			suffix = rawParts.slice(magicIndex).join("/");
+		} else {
+			const last = row[row.length - 1];
+			if (row.length <= 1 || typeof last !== "string") continue;
+			prefixParts = row.slice(0, -1);
+			suffix = escapeGlobLiteral(last);
+		}
+		const prefix = prefixParts.filter((part): part is string => typeof part === "string");
+		if (prefix.length !== prefixParts.length) continue;
+		const dirPrefix = prefix.length === 1 && prefix[0] === "" ? "/" : prefix.join("/");
+		if (isAbsolute(dirPrefix)) add(canonicalizeGlobPrefix(dirPrefix, suffix));
+		else for (const dir of baseDirs) add(canonicalizeGlobPrefix(dirPrefix, suffix, dir));
 	}
 	return [...results];
 }

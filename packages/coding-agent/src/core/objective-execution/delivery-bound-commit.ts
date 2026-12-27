@@ -27,6 +27,7 @@ import {
 	hasExpectedLockBytesSync,
 	hasReliableFileIdentity,
 	inspectExecutableHookSync,
+	inspectVerifiedHookSync,
 	installOwnedLockSync,
 	isOwnedLockPathSync,
 	matchesDirIdentitySync,
@@ -80,11 +81,16 @@ function verifyAdmittedHookSync(
 		}
 		const info = inspectExecutableHookSync(liveDirId, hookName);
 		if (!info || info.hookPath !== admitted.hookPath || info.mode !== admitted.mode) return false;
+		if (info.dev !== admitted.dev || info.ino !== admitted.ino) return false;
 		const live = sha256HookFileSync(info.hookPath);
 		return (
 			live.resolvedPath === admitted.resolvedPath &&
+			live.dev === info.dev &&
+			live.ino === info.ino &&
+			live.mode === info.mode &&
 			live.dev === admitted.dev &&
 			live.ino === admitted.ino &&
+			live.mode === admitted.mode &&
 			live.sha256 === admitted.sha256
 		);
 	} catch {
@@ -467,7 +473,10 @@ export function verifyTagDispatchSync(input: {
 		if (r.status !== 0) throw new Error(formatIndexGitError(r.stderr || r.stdout));
 		return r.stdout;
 	};
-	if (mustOk(["status", "--porcelain=v1", "-z", "--untracked-files=all"]).length > 0)
+	if (
+		mustOk(["--no-pager", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--untracked-files=all"])
+			.length > 0
+	)
 		throw candidateChanged("commit_required_for_dirty_candidate");
 	if (
 		mustOk(["rev-parse", "HEAD"])
@@ -637,15 +646,16 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 	const initialHooksSnap = [
 		initialDirSnap,
 		...BOUND_HOOK_NAMES.map((hookName) => {
-			const info = inspectExecutableHookSync(initialHooksDirId, hookName);
-			if (!info) return `${hookName}:absent`;
-			const { resolvedPath, dev, ino, sha256 } = sha256HookFileSync(info.hookPath);
+			const verified = inspectVerifiedHookSync(initialHooksDirId, hookName);
+			if (!verified) return `${hookName}:absent`;
+			const { info, live } = verified;
+			const { resolvedPath, dev, ino, mode, sha256 } = live;
 			if (hookName === "reference-transaction" || hookName === "post-commit") {
 				const snap: AdmittedHookSnapshot = {
 					dirId: initialHooksDirId!,
 					hookPath: info.hookPath,
 					resolvedPath,
-					mode: info.mode,
+					mode,
 					dev,
 					ino,
 					sha256,
@@ -659,7 +669,7 @@ export async function writeBoundCommit(input: WriteBoundCommitInput): Promise<st
 			} else {
 				writeHookShimSync(scratchHooksDir, hookName, info.hookPath);
 			}
-			return `${hookName}:${resolvedPath}:${dev}:${ino}:${info.mode}:${sha256}`;
+			return `${hookName}:${resolvedPath}:${dev}:${ino}:${mode}:${sha256}`;
 		}),
 	].join("\0");
 	if (captureBoundHooksSnapSync(configuredHooksPath, BOUND_HOOK_NAMES) !== initialHooksSnap) {

@@ -90,7 +90,7 @@ import {
 import { isWorkerProcessToolAllowed } from "./execution/worker-tool-ceiling.ts";
 import { PeerReviewController } from "./expert-routing/peer-review.ts";
 import { createPeerReviewRuntime, filterAdditionalVerificationScopes } from "./expert-routing/peer-review-context.ts";
-import type { ExtensionBindingController } from "./extension-binding-controller.ts";
+import type { RuntimeExtensionBinding } from "./extension-binding-controller.ts";
 import { assertExtensionAdmitted, type ExtensionImportAuthority } from "./extension-import-authority.ts";
 import { type ContinuousChatAudit, createCoreDiagnosticsToolDefinitions } from "./extensions/builtin.ts";
 import {
@@ -105,8 +105,13 @@ import {
 	type ToolInfo,
 	wrapRegisteredTools,
 } from "./extensions/index.ts";
-import { assertNoExtensionReloadErrors } from "./extensions/lifecycle.ts";
-import { emitSessionShutdownEvent } from "./extensions/runner.ts";
+import { assertNoExtensionReloadErrors, pruneToolSurfaceAfterPolicyDrift } from "./extensions/lifecycle.ts";
+import {
+	prunePendingMemoryProviders,
+	type RuntimeMemoryOwnershipSnapshot,
+	restoreRuntimeMemoryOwnership,
+	snapshotRuntimeMemoryOwnership,
+} from "./extensions/memory-registration.ts";
 import { sessionClarificationWriter } from "./goals/goal-clarification-log.ts";
 import type { GoalCompletionSources } from "./goals/goal-completion-admission.ts";
 import { type GoalEvidenceRef, type GoalState, isGoalExecutionActive } from "./goals/goal-state.ts";
@@ -320,6 +325,7 @@ interface ReloadRuntimeSnapshot {
 	toolProfileFilter: Required<ResourceProfileFilterSettings> | undefined;
 	requestedActiveToolNames: string[] | undefined;
 	memory: MemoryControllerReloadSnapshot;
+	runtimeMemory: RuntimeMemoryOwnershipSnapshot;
 	profileFilter: ProfileFilterReloadSnapshot;
 	unboundToolGrantWarnings: string[];
 	baseToolDefinitions: Map<string, ToolDefinition>;
@@ -418,16 +424,7 @@ export interface RuntimeBuilderDeps
 	normalizePromptSnippet(text: string | undefined): string | undefined;
 	normalizePromptGuidelines(guidelines: string[] | undefined): string[];
 	/** Lazy because the binding owner is constructed after this builder. */
-	extensionBinding(): Pick<
-		ExtensionBindingController,
-		| "bindExtensionCore"
-		| "applyExtensionBindings"
-		| "extendResourcesFromExtensions"
-		| "setReloadProviderTransaction"
-		| "setRetiringProviderRunner"
-		| "retireLoadedExtension"
-		| "runLiveExtensionLoad"
-	>;
+	extensionBinding(): RuntimeExtensionBinding;
 	/** Notify extensions-changed listeners after a single-extension live op. */
 	notifyExtensionsChanged(): void;
 	/** Session-scoped tool-output artifact store for artifact-producing tools and artifact_retrieve (gated on the profile). */
@@ -1061,7 +1058,8 @@ export class RuntimeBuilder {
 		const derivedFilter = profileFilter.deriveToolProfileFilter();
 		const filterChanged = !profileFilter.areToolProfileFiltersEqual(currentFilter, derivedFilter);
 		const runner = this.deps.getExtensionRunner();
-		if (options?.reconcileIfChanged && !filterChanged && !runner.hasDeniedExtensions()) return;
+		const preDeniedOwners = runner.getDeniedExtensionOwners();
+		if (options?.reconcileIfChanged && !filterChanged && preDeniedOwners.size === 0) return;
 		if (filterChanged) {
 			this.deps.setToolProfileFilter(derivedFilter);
 			this._toolSurfaceNeedsRebuild = true;
@@ -1229,10 +1227,15 @@ export class RuntimeBuilder {
 			this.deps.setActiveToolsByName([...new Set(nextActiveToolNames)], assertCurrent);
 			this.deps.setRequestedActiveToolNames([...new Set([...requestedBase, ...persistentAutoActivated])]);
 			options?.assertCommitted?.();
-			if (!options?.reconcileIfChanged) {
-				const postFilter = profileFilter.deriveToolProfileFilter();
-				if (!profileFilter.areToolProfileFiltersEqual(derivedFilter, postFilter) || runner.hasDeniedExtensions())
-					this.refreshToolRegistry({ assertCurrent, reconcileIfChanged: true });
+			const postFilter = profileFilter.deriveToolProfileFilter();
+			const postDenied = runner.getDeniedExtensionOwners();
+			const drifted =
+				!profileFilter.areToolProfileFiltersEqual(derivedFilter, postFilter) ||
+				[...postDenied].some((owner) => !preDeniedOwners.has(owner));
+			if (drifted) {
+				if (options?.reconcileIfChanged)
+					throw new Error("Tool policy changed during corrective refresh; unstable runtime generation.");
+				this.refreshToolRegistry({ assertCurrent, reconcileIfChanged: true });
 			}
 		} catch (error) {
 			this._baseToolDefinitions = prev.baseDefs;
@@ -1253,19 +1256,22 @@ export class RuntimeBuilder {
 			const [postFilter, postDenied] = [profileFilter.deriveToolProfileFilter(), runner.hasDeniedExtensions()];
 			const postChanged = !profileFilter.areToolProfileFiltersEqual(currentFilter, postFilter);
 			if (postChanged || postDenied) {
-				if (postChanged) this.deps.setToolProfileFilter(postFilter);
+				if (postChanged || !profileFilter.areToolProfileFiltersEqual(derivedFilter, postFilter))
+					this.deps.setToolProfileFilter(postFilter);
 				this._toolSurfaceNeedsRebuild = true;
-				const isExt = (s?: ToolDefinitionEntry["sourceInfo"]) =>
-					Boolean(s && s.source !== "builtin" && !(s.source === "sdk" && /^<(?:sdk|memory):/.test(s.path)));
-				const keep = (n: string) =>
-					this._isToolAllowedAtRuntime(n) &&
-					(!postDenied || !isExt(prev.defs.get(n)?.sourceInfo) || runner.getToolDefinition(n) !== undefined);
-				const prune = <V>(m: Map<string, V>) => new Map([...m].filter(([n]) => keep(n)));
-				this._toolDefinitions = prune(this._toolDefinitions);
-				this._toolRegistry = prune(this._toolRegistry);
-				this._toolPromptSnippets = prune(this._toolPromptSnippets);
-				this._toolPromptGuidelines = prune(this._toolPromptGuidelines);
-				agent.state.tools = agent.state.tools.filter((t) => keep(t.name));
+				const { tools, ...maps } = pruneToolSurfaceAfterPolicyDrift(
+					this._toolDefinitions,
+					this._toolRegistry,
+					this._toolPromptSnippets,
+					this._toolPromptGuidelines,
+					agent.state.tools,
+					prev.defs,
+					postDenied,
+					(n) => this._isToolAllowedAtRuntime(n),
+					(n) => runner.getToolDefinition(n) !== undefined,
+				);
+				Object.assign(this, maps);
+				agent.state.tools = tools;
 			} else if (filterChanged) this.deps.setToolProfileFilter(currentFilter);
 			throw error;
 		}
@@ -1274,6 +1280,7 @@ export class RuntimeBuilder {
 		const agent = this.deps.getAgent();
 		const toolProfileFilter = this.deps.getToolProfileFilter();
 		const requestedActiveToolNames = this.deps.getRequestedActiveToolNames();
+		const { extensions, runtime } = this.deps.getResourceLoader().getExtensions();
 		return {
 			extensionRunner: this.deps.getExtensionRunner(),
 			settings: this.deps.getSettingsManager().createReloadSnapshot(),
@@ -1286,6 +1293,7 @@ export class RuntimeBuilder {
 				: undefined,
 			requestedActiveToolNames: requestedActiveToolNames ? [...requestedActiveToolNames] : undefined,
 			memory: this.deps.memory.createReloadSnapshot(),
+			runtimeMemory: snapshotRuntimeMemoryOwnership(runtime, extensions),
 			profileFilter: this.deps.profileFilter().createReloadSnapshot(),
 			unboundToolGrantWarnings: [...this.deps.getUnboundToolGrantWarnings()],
 			baseToolDefinitions: this._baseToolDefinitions,
@@ -1320,6 +1328,7 @@ export class RuntimeBuilder {
 			snapshot.requestedActiveToolNames ? [...snapshot.requestedActiveToolNames] : undefined,
 		);
 		this.deps.memory.restoreReloadSnapshot(snapshot.memory);
+		restoreRuntimeMemoryOwnership(snapshot.runtimeMemory);
 		this.deps.setUnboundToolGrantWarnings([...snapshot.unboundToolGrantWarnings]);
 		// setExtensionRunner restores both _extensionRunner and _extensionRunnerRef.current together
 		// (the same field-then-ref pair the host wrote at every assignment site); nothing reads the
@@ -2245,6 +2254,10 @@ export class RuntimeBuilder {
 	private _assertReloadQuiescent(action: string): void {
 		assertReloadQuiescent(this.deps.getAgentDir(), this.deps.isStreaming(), this.deps.isCompacting(), action);
 	}
+	private readonly _prunePendingMemory = (ownedMem: ReadonlySet<unknown>, ownedCtxMem: ReadonlySet<unknown>) =>
+		this.deps.memory.restoreReloadSnapshot(
+			prunePendingMemoryProviders(this.deps.memory.createReloadSnapshot(), ownedMem, ownedCtxMem),
+		);
 	private async _reloadOnce(writer: RuntimeMutationLease, requiredExtensionPath?: string): Promise<void> {
 		writer.assertCurrent();
 		if (this._mutationAdmissionClosed) throw new Error("Runtime mutation aborted: session disposal began.");
@@ -2268,13 +2281,14 @@ export class RuntimeBuilder {
 				await deps.getSettingsManager().reload();
 				// Reuse the reloaded settings generation; derive tool filter after embedded profiles are discovered.
 				const getExtensionAdmissionDenial = (p: string, s?: PathMetadata["scope"]) => extensionDenial(loader, p, s);
-				const reloadOpts = {
-					failOnExtensionErrors: true,
-					deferExtensionDispose: true,
-					skipSettingsReload: true,
-					getExtensionAdmissionDenial,
-				};
-				await writer.runCandidateCallback(previousRunner, () => loader.reload(reloadOpts));
+				await writer.runCandidateCallback(previousRunner, () =>
+					loader.reload({
+						failOnExtensionErrors: true,
+						deferExtensionDispose: true,
+						skipSettingsReload: true,
+						getExtensionAdmissionDenial,
+					}),
+				);
 				if (this._mutationAdmissionClosed) throw new Error("Runtime mutation aborted: session disposal began.");
 				deps.setToolProfileFilter(deps.profileFilter().deriveToolProfileFilter());
 				// Restore approved live-load paths into the new generation before binding it.
@@ -2301,21 +2315,22 @@ export class RuntimeBuilder {
 				});
 				const candidateRunner = deps.getExtensionRunner();
 				newRunner = candidateRunner;
-				if (requiredExtensionPath !== undefined) {
-					const req = loader.getLoadedExtension(requiredExtensionPath);
-					if (!req || !candidateRunner.ownsExtension(req)) {
-						this._assertExtensionLoadAllowed(requiredExtensionPath, "explicit", deps.getCwd());
-						throw new Error(`Extension reload was denied for: ${requiredExtensionPath}`);
-					}
-				}
-				// Reapply profile model settings after new extension providers/models are registered.
-				await deps.profileFilter().reapplyActiveProfileModelSettings(writer.assertCurrent);
-				const { activeToolNames, includeAllExtensionTools } = rebuild;
-				this.refreshToolRegistry({
-					activeToolNames,
-					includeAllExtensionTools,
-					assertCurrent: writer.assertCurrent,
-				});
+				const assertRequired = (r: ExtensionRunner) => {
+					const req = requiredExtensionPath ? loader.getLoadedExtension(requiredExtensionPath) : undefined;
+					if (requiredExtensionPath === undefined || (req && r.ownsExtension(req))) return;
+					this._assertExtensionLoadAllowed(requiredExtensionPath, "explicit", deps.getCwd());
+					throw new Error(`Extension reload was denied for: ${requiredExtensionPath}`);
+				};
+				assertRequired(candidateRunner);
+				const reapplyAndRefresh = async () => {
+					await deps.profileFilter().reapplyActiveProfileModelSettings(writer.assertCurrent);
+					this.refreshToolRegistry({
+						activeToolNames: rebuild.activeToolNames,
+						includeAllExtensionTools: rebuild.includeAllExtensionTools,
+						assertCurrent: writer.assertCurrent,
+					});
+				};
+				await reapplyAndRefresh();
 				try {
 					this._doctorReloadRuntime();
 					deps.memory.clearPendingProviders();
@@ -2339,51 +2354,35 @@ export class RuntimeBuilder {
 					throw new Error(`Extension reload failed doctor: ${reloadErrors.slice(0, 6).join("; ")}`);
 				binding.setReloadProviderTransaction(undefined);
 				previousShutdownStarted = previousRunner.hasHandlers("session_shutdown");
-				binding.setRetiringProviderRunner(previousRunner);
-				try {
-					await writer.runCandidateCallback(previousRunner, () =>
-						emitSessionShutdownEvent(previousRunner, { type: "session_shutdown", reason: "reload" }),
-					);
-					if (this._mutationAdmissionClosed) throw new Error("Runtime mutation aborted: session disposal began.");
-					await writer.runCandidateCallback(previousRunner, async () => loader.commitReload?.());
-					reloadCommitted = Boolean(loader.commitReload);
-				} finally {
-					binding.setRetiringProviderRunner(undefined);
-				}
+				newRunner = await binding.commitDeferredReload(previousRunner, candidateRunner, writer, {
+					reloadTx,
+					isClosing: () => this._mutationAdmissionClosed,
+					onCommitStart: () => {
+						reloadCommitted = Boolean(loader.commitReload);
+					},
+					pruneMemory: this._prunePendingMemory,
+					rebuildAfterDrift: async () => {
+						deps.setToolProfileFilter(deps.profileFilter().deriveToolProfileFilter());
+						this.buildRuntime(rebuild);
+						const rebuilt = deps.getExtensionRunner();
+						assertRequired(rebuilt);
+						await reapplyAndRefresh();
+						return rebuilt;
+					},
+				});
 				if (this._mutationAdmissionClosed) throw new Error("Runtime mutation aborted: session disposal began.");
 				registry.commitProviderTransaction(reloadTx);
 			} catch (error) {
 				candidateAttempt.discard();
 				offReloadErrors?.();
-				binding.setReloadProviderTransaction(undefined);
-				registry.rollbackProviderTransaction(reloadTx);
-				if (reloadCommitted) {
-					previousRunner.invalidate();
-					throw error;
-				}
-				if (newRunner && newRunner !== previousRunner)
-					newRunner.invalidate(
-						"This extension ctx was discarded because reload failed; Pi restored the previous valid runtime.",
-					);
-				const cleanupAttempt = writer.beginCandidateAttempt();
-				try {
-					await writer.runCandidateCallback(newRunner ?? previousRunner, async () => loader.rollbackReload?.());
-				} finally {
-					cleanupAttempt.discard();
-				}
-				this._restoreReloadRuntimeSnapshot(snapshot, { skipProviders: true, assertCurrent: writer.assertCurrent });
-				// Restart session-owned observers only if shutdown already started and session is not disposing.
-				if (previousShutdownStarted && !this._mutationAdmissionClosed) {
-					const restoredAttempt = writer.beginCandidateAttempt();
-					try {
-						await writer.runCandidateCallback(previousRunner, () =>
-							previousRunner.emit({ type: "session_start", reason: "reload" }),
-						);
-						restoredAttempt.commit();
-					} finally {
-						restoredAttempt.discard();
-					}
-				}
+				const restoreOpts = { skipProviders: true, assertCurrent: writer.assertCurrent };
+				await binding.rollbackDeferredReload(previousRunner, newRunner, writer, {
+					reloadTx,
+					reloadCommitted,
+					previousShutdownStarted,
+					isClosing: () => this._mutationAdmissionClosed,
+					restoreSnapshot: () => this._restoreReloadRuntimeSnapshot(snapshot, restoreOpts),
+				});
 				throw error;
 			}
 			// Accepted resource disposal is the commit boundary.
@@ -2392,7 +2391,7 @@ export class RuntimeBuilder {
 			// Retain the new generation on post-commit failures so repair never uses disposed resources.
 			const acceptedMemoryAttempt = writer.beginCandidateAttempt();
 			try {
-				await writer.runCandidateCallback(newRunner, () => this.deps.memory.initialize());
+				await writer.runCandidateCallback(newRunner!, () => this.deps.memory.initialize());
 				this.deps.reconcileLocalRuntimes?.();
 			} finally {
 				acceptedMemoryAttempt.commit();
@@ -2504,16 +2503,10 @@ export class RuntimeBuilder {
 		try {
 			const binding = this.deps.extensionBinding();
 			const runtime = this.deps.getResourceLoader().getExtensions().runtime;
-			const pruneMemory = (ownedMem: ReadonlySet<unknown>, ownedCtxMem: ReadonlySet<unknown>) => {
-				const mem = this.deps.memory.createReloadSnapshot();
-				this.deps.memory.restoreReloadSnapshot({
-					...mem,
-					pendingMemoryProviders: mem.pendingMemoryProviders.filter((p) => !ownedMem.has(p)),
-					pendingContextMemoryProviders: mem.pendingContextMemoryProviders.filter((p) => !ownedCtxMem.has(p)),
-				});
-			};
 			if (ext) {
-				await binding.retireLoadedExtension(previousRunner, runtime, ext, writer, { pruneMemory });
+				await binding.retireLoadedExtension(previousRunner, runtime, ext, writer, {
+					pruneMemory: this._prunePendingMemory,
+				});
 				this.deps.getResourceLoader().removeLoadedExtension(extensionPath);
 				if (this._mutationAdmissionClosed) throw new Error("Runtime mutation aborted: session disposal began.");
 				this.buildRuntime(this._extensionRebuildOptions(previousRunner, writer));
@@ -2538,7 +2531,7 @@ export class RuntimeBuilder {
 							skipSettings: true,
 							assertCurrent: writer.assertCurrent,
 						}),
-					pruneMemory,
+					pruneMemory: this._prunePendingMemory,
 					onRollbackComplete,
 				});
 			}

@@ -90,7 +90,6 @@ const MAX_ANNOUNCE_ATTEMPTS = 3;
 const MIN_QUOTE_WORDS = 2;
 /** Ignore stale one-shot event proposals whose active-turn window has already elapsed. */
 const MAX_ONE_SHOT_EVENT_INTAKE_AGE_MS = 3 * 60_000;
-
 const GATE_PROGRAM = createDecisionProgram({
 	id: "routine.intake.gate",
 	decisions: [
@@ -102,7 +101,6 @@ const GATE_PROGRAM = createDecisionProgram({
 		},
 	],
 });
-
 /** Why automatic intake starts no requests. The explicit routine tool remains separately available. */
 export type RoutineIntakeInactiveReason =
 	| "disabled"
@@ -129,7 +127,6 @@ function isNoticedInactive(
 		reason === "no_model" || reason === "model_unpriced" || reason === "no_engine" || reason === "budget_exhausted"
 	);
 }
-
 /** The one line the owner reads for an intake state they can act on. */
 export function routineIntakeHarnessNotice(reason: RoutineIntakeNoticeReason): WordedNotice {
 	return wordedNotice(reason, ({ notices: { routineIntake: words } }) => {
@@ -209,10 +206,8 @@ interface Configuration {
 	readonly model?: Model<Api>;
 	readonly engine?: SemanticDecisionEngine;
 }
-
 type IntakeRequestOptions = Required<Pick<DecisionOptions, "budget" | "origin">>;
 type PassCounts = { sources: number; created: number; refused: number };
-
 /** No timer or listener survives stop, and stop joins the pass and the announcement in flight. The pass in flight and every notice not yet accepted are retained in the routine store and resume after restart. */
 export class RoutineIntake {
 	private readonly deps: RoutineIntakeDeps;
@@ -230,11 +225,9 @@ export class RoutineIntake {
 	/** A notice could not be saved: only an outside change (owner words, activity, spending) tries again. */
 	private announceBlocked = false;
 	private announceFailure: string | undefined;
-
 	constructor(deps: RoutineIntakeDeps) {
 		this.deps = deps;
 	}
-
 	/** A persisted session first met by intake starts after its newest owner source, so earlier words are never read as new requests; a session persisted later starts from its first source. */
 	start(): void {
 		if (this.active) return;
@@ -256,7 +249,6 @@ export class RoutineIntake {
 		);
 		this.schedule();
 	}
-
 	/** Resolves once the pass and the announcement in flight joined; both are retained for the next start. */
 	stop(): Promise<void> {
 		this.active = false;
@@ -266,12 +258,10 @@ export class RoutineIntake {
 		this.lifetime?.abort(new Error("Routine intake stopped."));
 		return this.running ?? Promise.resolve();
 	}
-
 	/** Resolves once the pass in flight ended; stops nothing and starts nothing, so it joins a pass `stop()` already aborted. */
 	settled(): Promise<void> {
 		return this.running ?? Promise.resolve();
 	}
-
 	/** Reads configuration and session spending only; never starts or schedules work. */
 	status(): RoutineIntakeStatus {
 		const config = this.configuration();
@@ -284,7 +274,6 @@ export class RoutineIntake {
 			...(this.last ? { last: this.last } : {}),
 		};
 	}
-
 	/** The model's clock tool call supplies a proposal directly. It needs the owner's current request and the same independent intent check as automatic intake, without rerunning the extractor or asking again on each wake. */
 	async admitSessionClock(
 		command: SessionClockCommand,
@@ -338,7 +327,6 @@ export class RoutineIntake {
 			throw new Error("The owner's current request did not confirm this session check and its exact schedule.");
 		return { sourceId: source.sourceId, guard: evidence.guard };
 	}
-
 	/** Only a direct owner request can name a schedule target. Quoted examples and pasted names confer no authority. */
 	namedRecipientFromSources(sourceIds: readonly string[]): { kind: "bot" | "team"; name: string } | undefined {
 		const names = new Map<string, { kind: "bot" | "team"; name: string }>();
@@ -351,7 +339,6 @@ export class RoutineIntake {
 		if (names.size > 1) throw new Error("A schedule must name exactly one recipient.");
 		return names.values().next().value;
 	}
-
 	private readableSource(id: string): OwnerEvidenceRecord | undefined {
 		const source = this.deps.evidence.findSource(id);
 		if (
@@ -364,7 +351,6 @@ export class RoutineIntake {
 			return undefined;
 		return source;
 	}
-
 	/** Navigation alone misses a cancellation or replacement typed on the same branch while a judge is waiting. */
 	private requestEvidence(source: OwnerEvidenceRecord, currentTurn: readonly string[] = []) {
 		const { evidence } = this.deps;
@@ -411,7 +397,6 @@ export class RoutineIntake {
 			},
 		};
 	}
-
 	private configuration(mode: "automatic" | "tool" = "automatic"): Configuration {
 		try {
 			const host = mode === "automatic" ? this.deps.hostInactiveReason() : undefined;
@@ -442,7 +427,6 @@ export class RoutineIntake {
 			return { reason: "no_engine" };
 		}
 	}
-
 	/** The session's intake spending under `operationId`, as its dollar limits count it: metered spend only with `billing`. */
 	private spending(operationId: string) {
 		const billing = this.deps.billing;
@@ -454,7 +438,6 @@ export class RoutineIntake {
 				billing && ((spend) => receiptCountsAgainstDollars(spend, billing)),
 			);
 	}
-
 	/** Whether the intake's requests spend metered dollars: extraction on its model, or the engine's judgments. */
 	private spendsMetered(model: Model<Api>, engine: SemanticDecisionEngine): boolean {
 		return (
@@ -462,7 +445,6 @@ export class RoutineIntake {
 			referenceCountsAgainstDollars(engine.model, this.deps.billing)
 		);
 	}
-
 	private requestOptions(
 		operationId: string,
 		sources: number,
@@ -482,38 +464,31 @@ export class RoutineIntake {
 			origin: { ...this.deps.usageOwner().captureOrigin(), operationId },
 		};
 	}
-
 	private state(): RoutineIntakeSession | undefined {
 		return this.deps.store.getRoutineIntakeSession(this.deps.parentSessionId);
 	}
-
 	/** The newest owner source intake finished with: the stored progress, never below what this runtime reached. */
 	private through(state: RoutineIntakeSession | undefined): number | undefined {
 		if (state?.through === undefined) return this.floor;
 		return this.floor === undefined ? state.through : Math.max(state.through, this.floor);
 	}
-
 	private record(change: RoutineIntakeChange): void {
 		this.deps.store.recordRoutineIntake(this.deps.parentSessionId, this.deps.time.now(), change);
 		if (change.through !== undefined && (this.floor === undefined || change.through > this.floor))
 			this.floor = change.through;
 	}
-
 	private newestSourceAt(): number | undefined {
 		const newest = this.deps.evidence.listOwnerEvidence().at(-1);
 		return newest ? Date.parse(newest.createdAt) : undefined;
 	}
-
 	private notice(observation: () => HarnessNoticeObservation | undefined): void {
 		this.deps.observeHarnessNotice?.("routine-intake", observation);
 	}
-
 	/** An outside change: a notice that could not be saved is tried again, and a pass starts when there is work. */
 	private wake(): void {
 		this.announceBlocked = false;
 		this.schedule();
 	}
-
 	private schedule(): void {
 		if (!this.active || this.running || this.alarm !== undefined) return;
 		try {
@@ -556,7 +531,6 @@ export class RoutineIntake {
 			this.warn("Routine intake could not read its state", error);
 		}
 	}
-
 	/** One pass under its deadline, then every notice still owed under the runtime's lifetime only. */
 	private async run(): Promise<void> {
 		const lifetime = this.lifetime!;
@@ -607,7 +581,6 @@ export class RoutineIntake {
 		}
 		await this.announce(lifetime.signal);
 	}
-
 	/** After repeated failures the pass ends: its undecided requests are refused with a notice, unread sources noticed. */
 	private giveUpAfterRepeatedFailure(batch: RoutineIntakeBatch | undefined): void {
 		if (!batch) return;
@@ -626,7 +599,6 @@ export class RoutineIntake {
 			this.warn("Routine intake could not end a failing pass", error);
 		}
 	}
-
 	/** Opens the next pass over the owner's unread sources, oldest first: at most four complete, secret-free sources of this session within one character bound. Sources that were in the model's context when it saved a routine with the tool, copies from another session, secret-bearing or oversized sources, and sources whose stated words carry no timing the host grammar reads (no request could compile from them) are passed over unread; the owner is told once when a source that states timing is skipped for a secret or its size. The batch is retained before any request starts. */
 	private open(): RoutineIntakeBatch | undefined {
 		const state = this.state();
@@ -681,7 +653,6 @@ export class RoutineIntake {
 		this.record({ batch });
 		return batch;
 	}
-
 	/** Extracts once per pass (retained), then decides each request at most once, each decision in its own write. A request whose branch moved while it was judged stays undecided for the next pass. Once every request is decided, or the pass's allowance is spent, the pass ends in one write that also keeps every notice it owes. */
 	private async decide(
 		opened: RoutineIntakeBatch,
@@ -723,7 +694,6 @@ export class RoutineIntake {
 		}
 		if (batch.requests?.every((intake) => intake.outcome)) this.close(batch);
 	}
-
 	/** Ends a pass in one write: its sources are finished, any undecided request is refused for `undecided` (a pass that cannot finish), and the notices it owes are kept until the transcript accepts them. A pass that ends before its extraction tells the owner once that its sources were not read. */
 	private close(batch: RoutineIntakeBatch, undecided?: string, unread?: RoutineIntakeNoticeReason): void {
 		const requests = batch.requests?.map((intake) =>
@@ -741,7 +711,6 @@ export class RoutineIntake {
 		this.record({ through: batch.through, batch: null, ...(announce.length > 0 ? { announce } : {}) });
 		if (!requests && unread !== undefined) this.notice(() => routineIntakeHarnessNotice(unread));
 	}
-
 	/** With System One bound, each source passes its pre-gate first; one extraction request covers every remaining source. A proposal survives only when both excerpts are the owner's stated (not shown) words of at least two words each and the instruction is more than the timing words; the host grammar, reading the whole stated message, must then derive exactly the proposed timing from the timing excerpt, or the request is dropped and the owner told. Pasted ranges reach neither the gate nor the extraction. The routine prompt is the owner's original instruction span, and its identity is the grounded spans' offsets. At most two requests per source are kept or dropped. */
 	private async extract(
 		batch: RoutineIntakeBatch,
@@ -871,7 +840,6 @@ export class RoutineIntake {
 		}
 		return { requests, dropped };
 	}
-
 	/** Decides one request. Undefined when the owner's branch moved while it was judged: the next pass decides it again, and a source no longer on the branch passes. A consumed origin is never judged again: its live routine is the decision, a deleted one passes. A request that is not explicit passes silently; an explicit one the host could not schedule faithfully or within its bounds is refused with a notice. */
 	private async decideRequest(
 		intake: RoutineIntakeRequest,
@@ -985,7 +953,6 @@ export class RoutineIntake {
 		}
 		return decision;
 	}
-
 	private existing(intake: RoutineIntakeRequest): RoutineIntakeDecision {
 		const routine = this.deps.store.getRoutine(
 			routineIntakeRoutineId({ key: intake.key, sourceId: intake.sourceId }),
@@ -994,7 +961,6 @@ export class RoutineIntake {
 			? { kind: "created", routineId: routine.routineId }
 			: { kind: "passed" };
 	}
-
 	/** Tells the owner every recorded decision still owed, oldest first, with their next turn: one notice per decision, whose identity and payload derive from the record, at the branch the session is on now. A notice the transcript already holds is only marked; one whose branch moved while it waited is tried again at once, a bounded number of times; any other failure waits for the owner's next activity. */
 	private async announce(signal: AbortSignal): Promise<void> {
 		let attempts = 0;
@@ -1040,7 +1006,6 @@ export class RoutineIntake {
 			}
 		}
 	}
-
 	private warn(message: string, error: unknown): void {
 		const detail = boundedRedactedDiagnosticText(error instanceof Error ? error.message : String(error));
 		try {
@@ -1103,18 +1068,15 @@ function noticeRecords(
 		});
 	return records;
 }
-
 /** The owner's words as a notice shows them: whole up to the display bound, otherwise cut with an ellipsis. */
 function displayed(words: string): string {
 	return words.length <= MAX_ROUTINE_INTAKE_NOTICE_PROMPT_CHARS
 		? words
 		: `${words.slice(0, MAX_ROUTINE_INTAKE_NOTICE_PROMPT_CHARS - 1).trimEnd()}…`;
 }
-
 function substantial(text: string): boolean {
 	return (text.match(/[\p{L}\p{N}]+/gu)?.length ?? 0) >= MIN_QUOTE_WORDS;
 }
-
 /** The owner's message as the paid pre-gate and extraction read it: every pasted range is replaced by a marker, so pasted text, which can never ground a request, is neither paid for nor read as the owner's words. */
 function typedWords(owner: OwnerWords): string {
 	let text = "";
@@ -1125,5 +1087,4 @@ function typedWords(owner: OwnerWords): string {
 	}
 	return text + owner.text.slice(from);
 }
-
 const PASTED_MARKER = "[pasted text omitted]";

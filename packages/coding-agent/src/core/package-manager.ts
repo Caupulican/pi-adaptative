@@ -1573,16 +1573,12 @@ export class DefaultPackageManager implements PackageManager {
 		const projectProfiles: Record<string, ResourceProfileSettings> = {};
 		const merge = (a: Record<string, ResourceProfileSettings>, b?: Record<string, ResourceProfileSettings>) =>
 			b ? mergeResourceProfileMap(a, b) : a;
-		let mergedAdditional = additionalDiscoveredProfiles ?? {};
-		if (projectTrusted && additionalProjectTrustDiscoveredProfiles)
-			mergedAdditional = merge(mergedAdditional, additionalProjectTrustDiscoveredProfiles);
-		if (allowProjectContent && additionalProjectDiscoveredProfiles)
-			mergedAdditional = merge(mergedAdditional, additionalProjectDiscoveredProfiles);
-		const scanOptions: ResourceProfileLookupOptions = { discoveredDefinitions: mergedAdditional };
-		const globalScanOptions: ResourceProfileLookupOptions = {
-			discoveredDefinitions: additionalDiscoveredProfiles ?? {},
-			ignoreProject: true,
-		};
+		const globalAdd = additionalDiscoveredProfiles ?? {};
+		const trustAdd = projectTrusted ? merge(globalAdd, additionalProjectTrustDiscoveredProfiles) : globalAdd;
+		const mergedAdd = allowProjectContent ? merge(trustAdd, additionalProjectDiscoveredProfiles) : trustAdd;
+		const scanOptions: ResourceProfileLookupOptions = { discoveredDefinitions: mergedAdd };
+		const trustOnlyScanOptions: ResourceProfileLookupOptions = { discoveredDefinitions: trustAdd };
+		const globalScanOptions: ResourceProfileLookupOptions = { discoveredDefinitions: globalAdd, ignoreProject: true };
 		const extAuthority = hasProfileExtensionImportAuthority(this.settingsManager);
 		const globalExtAuthority = this.settingsManager.getActiveResourceProfileNames({ ignoreProject: true }).length > 0;
 		for (const resourceType of activeTypes) {
@@ -1614,7 +1610,18 @@ export class DefaultPackageManager implements PackageManager {
 					entry.metadata.scope === "project" ||
 					isProjectInstructionDenied(path, projectBoundary) ||
 					isProjectInstructionDenied(scanPath, projectBoundary);
-				const bucket = isProjectFile ? projectProfiles : globalAllowed ? globalProfiles : projectTrustProfiles;
+				const trustOnlyAllowed =
+					!isProjectFile &&
+					!globalAllowed &&
+					projectTrusted &&
+					isAllowed(trustOnlyScanOptions, extAuthority) &&
+					(scanPath === path || isAllowed(trustOnlyScanOptions, extAuthority, scanPath));
+				const bucket =
+					isProjectFile || (!globalAllowed && !trustOnlyAllowed)
+						? projectProfiles
+						: globalAllowed
+							? globalProfiles
+							: projectTrustProfiles;
 				try {
 					if (statSync(scanPath).size > MAX_RESOURCE_PROFILE_SCAN_BYTES) continue;
 					collectResourceProfileBlocks(readFileSync(scanPath, "utf-8"), profileNames, bucket);

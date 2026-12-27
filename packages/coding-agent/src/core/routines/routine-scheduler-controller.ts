@@ -55,7 +55,6 @@ import {
 const CLAIM_LEASE_MS = 120_000;
 const RETRY_DELAY_MS = 5_000;
 const CLAIM_BATCH_SIZE = 8;
-
 /** Read-only view of the session's host events; the scheduler never writes event custody. */
 export interface RoutineHostEventPort {
 	feed(): RoutineHostEventFeed;
@@ -129,7 +128,6 @@ interface RoutineSchedulerDeps {
 	dispatchMessage(occurrence: RoutineOccurrence): Promise<RoutineMessageResult>;
 	warn(message: string): void;
 }
-
 export interface RoutineTickResult {
 	dispatched: string[];
 	failed: string[];
@@ -173,7 +171,6 @@ export class RoutineSchedulerController {
 	private previousSlots = new Map<string, number | undefined>();
 	/** The owner notices of this session's routine states, read from the store at the end of every pass. */
 	private readonly notices = new RoutineStateNotices();
-
 	constructor(deps: RoutineSchedulerDeps) {
 		this.deps = deps;
 		this.holder = { sessionId: deps.parentSessionId, scope: deps.scope };
@@ -184,14 +181,12 @@ export class RoutineSchedulerController {
 			deps.subscribeContext(() => this.wake()),
 		];
 	}
-
 	start(): void {
 		if (this.disposed || this.started) return;
 		this.sessionOpenedAt = this.deps.timers.now();
 		this.started = true;
 		this.wake();
 	}
-
 	wake(): void {
 		if (!this.active) return;
 		this.dirty = true;
@@ -202,7 +197,6 @@ export class RoutineSchedulerController {
 			if (this.active) void this.tick().catch(() => {});
 		});
 	}
-
 	tick(): Promise<RoutineTickResult> {
 		if (this.pass) return this.pass;
 		if (!this.active) return Promise.resolve({ dispatched: [], failed: [] });
@@ -222,7 +216,6 @@ export class RoutineSchedulerController {
 		);
 		return pass;
 	}
-
 	/**
 	 * Away only: whether the last claim left due runs for lack of room under the away spend bound, and the earliest
 	 * instant a charge ends by time (absent when room returns only with a store change).
@@ -230,11 +223,9 @@ export class RoutineSchedulerController {
 	awaySpendWait(): { readonly retryAt?: number } | undefined {
 		return this.awayWait && (this.awayWait.retryAt === undefined ? {} : { retryAt: this.awayWait.retryAt });
 	}
-
 	getSessionOpenedAt(): number | undefined {
 		return this.sessionOpenedAt;
 	}
-
 	run(routineId: string, expectedRevision: number | undefined, commandId: string): string {
 		if (!this.active) throw new Error("Routine scheduler is disposed.");
 		const definition = this.deps.store.getRoutine(routineId);
@@ -261,7 +252,6 @@ export class RoutineSchedulerController {
 		this.wake();
 		return occurrence.occurrenceId;
 	}
-
 	/** Durable occurrence custody is independent of current branch or delivery eligibility. */
 	ownsNotification(record: WorkerTerminalHandoffRecord): boolean {
 		if (!record.attemptId) return false;
@@ -277,7 +267,6 @@ export class RoutineSchedulerController {
 		}
 		return false;
 	}
-
 	dispose(): void {
 		if (this.disposed) return;
 		this.disposed = true;
@@ -291,7 +280,6 @@ export class RoutineSchedulerController {
 			}
 		}
 	}
-
 	/**
 	 * Disposes, then joins the in-flight pass and parent deliveries. A settled pass or delivery observed the disposal
 	 * before its next store write, so nothing this owner started writes after the join.
@@ -300,26 +288,21 @@ export class RoutineSchedulerController {
 		this.dispose();
 		await Promise.allSettled([this.pass, ...this.deliveries.values()]);
 	}
-
 	private get active(): boolean {
 		return this.started && !this.disposed && !this.deps.isDisposed();
 	}
-
 	private occurrences(phases?: readonly RoutineOccurrence["phase"][]): readonly RoutineOccurrence[] {
 		return this.deps.store.listRoutineOccurrences({ parentSessionId: this.deps.parentSessionId, phases });
 	}
-
 	/** Every session's unfinished runs: one of them holds its routine's `readyBy` window shut, as the claim reads it. */
 	private unfinishedOccurrences(): readonly RoutineOccurrence[] {
 		return this.deps.store.listRoutineOccurrences({ phases: ROUTINE_UNFINISHED_PHASES });
 	}
-
 	private request(occurrence: RoutineOccurrence): RoutineWorkerRequest {
 		const snapshot = occurrence.definition.executionSnapshot;
 		if (!snapshot || !occurrence.dispatchKey) throw new Error("Routine occurrence has no saved execution identity.");
 		return routineWorkerRequest(occurrence, snapshot.savedIntent, occurrence.dispatchKey);
 	}
-
 	private assertClaim(occurrence: RoutineOccurrence): void {
 		if (!this.active) throw new Error("Routine execution owner is no longer active.");
 		this.deps.store.reload(true);
@@ -332,7 +315,6 @@ export class RoutineSchedulerController {
 		)
 			throw new Error("Routine execution claim changed before worker admission.");
 	}
-
 	/**
 	 * One scheduling pass. Results are delivered first, so their acknowledgement frees journal room for the claim. Each
 	 * step (a delivery read, one occurrence's reconciliation or dispatch, the claim) is isolated: a failing step is
@@ -420,14 +402,12 @@ export class RoutineSchedulerController {
 			);
 		return result;
 	}
-
 	private eligibleRoutines(): RoutineDefinitionView[] {
 		return this.deps.store.listRoutines(this.holder).filter((routine) => {
 			const origin = routineReceiptOrigin(routine);
 			return origin === undefined || this.deps.canUseOrigin(origin);
 		});
 	}
-
 	/**
 	 * Hands this session's ended routines whose runs are all delivered, and its routines whose saved origin can never pass
 	 * here (`lostOriginRoutines`), to the store for removal. A routine still waiting on a run or a delivery is left: that
@@ -466,7 +446,6 @@ export class RoutineSchedulerController {
 			);
 		else this.faults.delete("retire-journal");
 	}
-
 	/** Deletes the watches of this session that a worker runtime armed and that runtime can no longer be woken for (retired, cancelled, gone). */
 	private dropWatchesOfEndedWorkers(): void {
 		const live = this.deps.workerRuntimeLive;
@@ -481,7 +460,6 @@ export class RoutineSchedulerController {
 				});
 		}
 	}
-
 	/** Claims what is due for this session: clock slots, recoverable occurrences and event attempts. */
 	private claim(): void {
 		const nowMs = this.deps.timers.now();
@@ -603,7 +581,6 @@ export class RoutineSchedulerController {
 			);
 		else this.faults.delete("journal");
 	}
-
 	/**
 	 * Whether a claim would move an event routine: its cursor advances or a current matching attempt has no
 	 * occurrence yet. Every ledger commit wakes a pass; this keeps passes with nothing to decide off the store's
@@ -615,7 +592,6 @@ export class RoutineSchedulerController {
 		// The locked store rechecks the shared decision with the full journal and its replay tombstones.
 		return routines.some((routine) => decideRoutineEvents(routine, feed, journal) !== undefined);
 	}
-
 	private reconcile(occurrence: RoutineOccurrence): void {
 		if (namedBotClockClaim(occurrence)) return;
 		if (occurrence.target.kind === "session") {
@@ -645,7 +621,6 @@ export class RoutineSchedulerController {
 			});
 		}
 	}
-
 	private recordExecution(occurrence: RoutineOccurrence, execution: RoutineWorkerState): void {
 		const claimToken = occurrence.claim?.token;
 		if (!claimToken) throw new Error("Routine execution has no durable claim.");
@@ -715,12 +690,10 @@ export class RoutineSchedulerController {
 			outcome: outcome.outcome,
 		}));
 	}
-
 	/** Away, a run claimed away is this host's to dispatch or release, whatever its origin reads now. */
 	private claimedAway(occurrence: RoutineOccurrence): boolean {
 		return this.deps.away !== undefined && occurrence.executor === "away";
 	}
-
 	/**
 	 * Returns a claim no executor took to pending, for whichever host may run it (the parent's own once it opens).
 	 * Away, a run that can no longer run away is released the same way, with its reason recorded on its routine.
@@ -734,7 +707,6 @@ export class RoutineSchedulerController {
 		if (this.deps.away)
 			this.report(`away|${occurrence.routineId}`, `Routine ${occurrence.routineId} was not run away: ${reason}`);
 	}
-
 	/**
 	 * After the host's guard refused a dispatch: with no execution of the run, nothing was handed to an executor and the
 	 * claim is released; an execution that exists is recorded (exactly once). False when no execution can be
@@ -751,7 +723,6 @@ export class RoutineSchedulerController {
 		else this.release(occurrence, claimToken, refused.message);
 		return true;
 	}
-
 	private async dispatch(claimed: RoutineOccurrence, result: RoutineTickResult): Promise<void> {
 		const nowMs = this.deps.timers.now();
 		if (!botScheduleWindowOpen(claimed, nowMs)) {
@@ -922,7 +893,6 @@ export class RoutineSchedulerController {
 			result.failed.push(`${occurrence.routineId}: ${detail}`);
 		}
 	}
-
 	/** Settles each pending result whose origin can never pass here (`routine-origin-settlement.ts`). */
 	private settleUndeliverable(): void {
 		const parent = this.deps.delivery;
@@ -934,7 +904,6 @@ export class RoutineSchedulerController {
 			(unit, step) => this.attempt(unit, step),
 		);
 	}
-
 	private deliverPending(): void {
 		const parent = this.deps.delivery;
 		if (!parent || !this.active || this.deliveries.size > 0) return;
@@ -973,7 +942,6 @@ export class RoutineSchedulerController {
 			},
 		);
 	}
-
 	private settled(pass: Promise<RoutineTickResult>, retry = false): void {
 		if (this.pass !== pass) return;
 		this.pass = undefined;
@@ -1008,7 +976,6 @@ export class RoutineSchedulerController {
 			this.arm(this.deps.timers.now() + RETRY_DELAY_MS);
 		}
 	}
-
 	/**
 	 * The earliest instant a routine of this session can be claimed: its next slot after a backward clock step is undone
 	 * (`rebasedRoutineCursor`, as the claim persists it), or the opening of that slot's `readyBy` window
@@ -1056,7 +1023,6 @@ export class RoutineSchedulerController {
 		this.previousSlots = previousSlots;
 		return next;
 	}
-
 	/**
 	 * Whether this host schedules the routine: a pinned routine only while its origin is usable here, and away only a
 	 * pinned session clock routine.
@@ -1075,14 +1041,12 @@ export class RoutineSchedulerController {
 				away.refusal(routine.executionSnapshot.savedIntent) === undefined)
 		);
 	}
-
 	/** Direct prompts need the open root session; all other claims need the dispatch capability. */
 	private canClaim(
 		routine: Pick<RoutineDefinitionView, "schedule" | "target" | "teamProjectCwd" | "botProjectCwd">,
 	): boolean {
 		return canClaimRoutine(routine, this.deps, this.sessionOpenedAt);
 	}
-
 	/**
 	 * Away only: why an enabled clock routine of this parent cannot run here, so it is reported instead of held
 	 * silently. Event routines need the open session's sealed sources and are not this host's to report.
@@ -1105,7 +1069,6 @@ export class RoutineSchedulerController {
 		if (!this.deps.canUseOrigin(snapshot.savedIntent.receiptOrigin)) return AWAY_OFF_BRANCH_REASON;
 		return away.refusal(snapshot.savedIntent);
 	}
-
 	private routineDueAt(
 		routine: RoutineDefinitionView,
 		nowMs: number,
@@ -1130,7 +1093,6 @@ export class RoutineSchedulerController {
 		const window = routineStartWindow(routine, cursor, unfinished);
 		return window === undefined ? undefined : Math.max(window.opensAt, editedAt);
 	}
-
 	private clearAlarm(): void {
 		const alarm = this.alarm;
 		this.alarm = undefined;
@@ -1142,7 +1104,6 @@ export class RoutineSchedulerController {
 			}
 		}
 	}
-
 	/** Wakes a pass once this session's routine clock reads `atMs`, rechecking it so a suspend or clock step cannot hold it back. */
 	private arm(atMs: number): void {
 		if (!this.active) return;
@@ -1159,7 +1120,6 @@ export class RoutineSchedulerController {
 			this.report("alarm", error);
 		}
 	}
-
 	/** Runs one isolated step of a pass; its failure is reported once and makes the pass end with a retry. */
 	private attempt(unit: string, step: () => void): void {
 		try {
@@ -1169,12 +1129,10 @@ export class RoutineSchedulerController {
 			this.fail(unit, error);
 		}
 	}
-
 	private fail(unit: string, error: unknown): void {
 		this.stepFailed = true;
 		this.report(unit, error);
 	}
-
 	/** Warns once per failing unit and reason; the same reason again stays quiet until the unit recovers. */
 	private report(unit: string, error: unknown): void {
 		const reason = causeHeadline(error);
@@ -1186,7 +1144,6 @@ export class RoutineSchedulerController {
 		}));
 		this.warn(error);
 	}
-
 	private warn(error: unknown): void {
 		try {
 			const detail = boundedRedactedDiagnosticText(causeHeadline(error));

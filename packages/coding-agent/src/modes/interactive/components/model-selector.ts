@@ -43,29 +43,22 @@ interface ModelItem {
 	displayName?: string;
 	variants?: Model<any>[];
 }
-
 interface ScopedModelItem {
 	model: Model<any>;
 	thinkingLevel?: string;
 }
-
 type ModelScope = "all" | "favorites" | "subscriptions" | "api" | "scoped";
-
 /** How a provider's models are paid for: a logged-in subscription or OAuth account, an API credential, or a model that runs locally. */
 type AuthCategory = "subscription" | "api" | "local";
-
 const AUTH_CATEGORY_ORDER: Record<AuthCategory, number> = { subscription: 0, api: 1, local: 2 };
-
 /** The Tab order of scopes; "scoped" joins it only when the session has scoped models. */
 const SCOPE_ORDER: readonly ModelScope[] = ["all", "favorites", "subscriptions", "api", "scoped"];
-
 interface ProviderAuthInfo {
 	category: AuthCategory;
 	/** Short label for the credential behind the provider, shown on its group header and searchable. */
 	badge: string;
 	label: string;
 }
-
 /** One provider's models under a header that expands and retracts. */
 interface ModelGroup extends ProviderAuthInfo {
 	key: string;
@@ -73,10 +66,8 @@ interface ModelGroup extends ProviderAuthInfo {
 	current?: ModelItem;
 	favorite: boolean;
 }
-
 type ModelRow = { kind: "model"; item: ModelItem; favorite: boolean; searchText?: string };
 type SelectorRow = { kind: "group"; group: ModelGroup; expanded: boolean } | ModelRow;
-
 function apiBadge(status: AuthStatus): string {
 	const text = interfaceText().selectors.model;
 	switch (status.source) {
@@ -91,7 +82,6 @@ function apiBadge(status: AuthStatus): string {
 			return text.badgeApi;
 	}
 }
-
 /** The word the owner reads for a scope; the scope's own id stays what the code switches on. */
 function scopeLabel(scope: ModelScope): string {
 	const text = interfaceText().selectors.model;
@@ -108,7 +98,6 @@ function scopeLabel(scope: ModelScope): string {
 			return text.scopeScoped;
 	}
 }
-
 function groupAntigravityModels(models: Model<Api>[], currentModel?: Model<any>): ModelItem[] {
 	const grouped = new Map<string, ModelItem[]>();
 	const result: ModelItem[] = [];
@@ -154,7 +143,6 @@ function groupAntigravityModels(models: Model<Api>[], currentModel?: Model<any>)
 	}
 	return result;
 }
-
 /**
  * Browse one provider at a time. When several providers are open, show their models together
  * by version with each provider and account label beside its model.
@@ -191,7 +179,6 @@ export class ModelSelectorComponent extends SearchableListSurface {
 	private loadRevision = 0;
 	private disposed = false;
 	private unsubscribeRefresh?: () => void;
-
 	constructor(
 		tui: TUI,
 		currentModel: Model<any> | undefined,
@@ -205,7 +192,6 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		discovery?: Promise<void>,
 	) {
 		super();
-
 		this.currentModel = currentModel;
 		this.settingsManager = settingsManager;
 		this.modelRegistry = modelRegistry;
@@ -215,11 +201,9 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		this.onSelectCallback = onSelect;
 		this.onSelectAsDefaultCallback = onSelectAsDefault;
 		this.onCancelCallback = onCancel;
-
 		// Add top border
 		this.addChild(new DynamicBorder());
 		this.addChild(new Spacer(1));
-
 		// Add hint about model filtering
 		const text = interfaceText().selectors.model;
 		if (scopedModels.length === 0) {
@@ -231,7 +215,6 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		this.addChild(this.scopeHintText);
 		this.mountSearch(initialSearchInput);
 		this.searchInput.onSubmit = () => this.confirmSelected();
-
 		this.addChild(new Spacer(1));
 		this.addChild(
 			new Text(
@@ -239,10 +222,8 @@ export class ModelSelectorComponent extends SearchableListSurface {
 				1,
 			),
 		);
-
 		// Add bottom border
 		this.addChild(new DynamicBorder());
-
 		const redraw = (initial = false, pending?: Promise<void>) => {
 			void this.loadModels(pending).then((revision) => {
 				if (revision !== this.loadRevision || this.disposed) return;
@@ -256,14 +237,12 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		});
 		redraw(true, discovery ?? modelRegistry.refreshForDiscovery());
 	}
-
 	dispose(): void {
 		if (this.disposed) return;
 		this.disposed = true;
 		this.unsubscribeRefresh?.();
 		this.unsubscribeRefresh = undefined;
 	}
-
 	private async loadModels(discovery?: Promise<void>): Promise<number | undefined> {
 		const revision = ++this.loadRevision;
 		const current = () => !this.disposed && revision === this.loadRevision;
@@ -283,7 +262,6 @@ export class ModelSelectorComponent extends SearchableListSurface {
 			this.errorMessage = interfaceText().selectors.model.listFailed;
 			return revision;
 		}
-
 		this.allModels = groupAntigravityModels(models, this.currentModel);
 		this.scopedModelItems = groupAntigravityModels(
 			this.scopedModels.flatMap(({ model }) => {
@@ -295,7 +273,6 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		);
 		return revision;
 	}
-
 	private refreshFavoriteKeys(): void {
 		this.favoriteKeys = new Set(
 			this.settingsManager
@@ -303,17 +280,14 @@ export class ModelSelectorComponent extends SearchableListSurface {
 				.map((favorite) => modelIdentityKey(favorite.provider, favorite.modelId)),
 		);
 	}
-
 	private isCurrent(item: ModelItem): boolean {
 		return (item.variants ?? [item.model]).some((model) => modelsAreEqual(this.currentModel, model));
 	}
-
 	private isFavorite(item: ModelItem): boolean {
 		return (item.variants ?? [item.model]).some((model) =>
 			this.favoriteKeys.has(modelIdentityKey(item.provider, model.id)),
 		);
 	}
-
 	/** The credential behind a provider's models; auth is keyed per provider and locality so mixed endpoints cache accurately. */
 	private authInfo(item: ModelItem): ProviderAuthInfo {
 		const text = interfaceText().selectors.model;
@@ -340,7 +314,6 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		this.providerAuth.set(cacheKey, info);
 		return info;
 	}
-
 	private getActiveModels(): ModelItem[] {
 		if (this.scope === "scoped") return this.scopedModelItems;
 		if (this.scope === "subscriptions")
@@ -358,11 +331,9 @@ export class ModelSelectorComponent extends SearchableListSurface {
 			});
 		return this.allModels;
 	}
-
 	private availableScopes(): ModelScope[] {
 		return SCOPE_ORDER.filter((scope) => scope !== "scoped" || this.scopedModels.length > 0);
 	}
-
 	private getScopeText(): string {
 		const text = interfaceText().selectors.model;
 		const parts = this.availableScopes().map((scope) =>
@@ -370,7 +341,6 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		);
 		return `${theme.fg("muted", text.scopesLabel)}${parts.join(theme.fg("muted", text.scopeSeparator))}`;
 	}
-
 	private getScopeHintText(): string {
 		const offlineBadge = isOfflineModeEnabled() ? `  ${theme.fg("warning", interfaceText().common.offline)}` : "";
 		return (
@@ -384,7 +354,6 @@ export class ModelSelectorComponent extends SearchableListSurface {
 			offlineBadge
 		);
 	}
-
 	private refreshScope(scope = this.scope, initial = false): void {
 		const selected = this.listState.selected;
 		const scopeChanged = scope !== this.scope;
@@ -410,7 +379,6 @@ export class ModelSelectorComponent extends SearchableListSurface {
 			this.scopeHintText.setText(this.getScopeHintText());
 		}
 	}
-
 	private searchText(row: ModelRow): string {
 		if (row.searchText !== undefined) return row.searchText;
 		const { item } = row;
@@ -421,7 +389,6 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		row.searchText = `${id} ${provider} ${provider}/${id} ${displayName ?? ""} ${variants?.map((model) => model.id).join(" ") ?? ""} ${auth.label} ${auth.badge} ${accountWords} ${catalogSearchTerms(item.model)}`;
 		return row.searchText;
 	}
-
 	private filterModels(preferredKey?: string, scopeChanged = false): void {
 		const query = this.searchInput.getValue();
 		// If a scope lost its open header, open its first group unless the user explicitly retracted it.
@@ -439,7 +406,6 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		this.lastQuery = query;
 		this.rebuildRows(preferredKey ? { modelKey: preferredKey } : { firstModel: queryChanged && query !== "" });
 	}
-
 	/** The providers of these models as headers: subscriptions first, then API, then local; the open and favorite ones lead their category. */
 	private groupsOf(items: ModelItem[]): ModelGroup[] {
 		const groups = new Map<string, ModelGroup>();
@@ -462,7 +428,6 @@ export class ModelSelectorComponent extends SearchableListSurface {
 				a.label.localeCompare(b.label),
 		);
 	}
-
 	/** A search, the favorites and scoped views, and the expand-all key reveal all matching providers. */
 	private allOpen(): boolean {
 		return (
@@ -472,7 +437,6 @@ export class ModelSelectorComponent extends SearchableListSurface {
 			this.scope === "scoped"
 		);
 	}
-
 	private visibleRows(): SelectorRow[] {
 		if (this.allOpen()) {
 			return fuzzyFilter(this.catalog, this.lastQuery, (row) => this.searchText(row), this.order);
@@ -485,7 +449,6 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		}
 		return rows;
 	}
-
 	private rebuildRows(target?: { modelKey?: string; groupKey?: string; firstModel?: boolean }): void {
 		this.listState.refresh(this.visibleRows(), (row) => {
 			if (target?.modelKey !== undefined) {
@@ -496,14 +459,12 @@ export class ModelSelectorComponent extends SearchableListSurface {
 			return !!target?.firstModel && row.kind === "model";
 		});
 	}
-
 	/** Opens one header (closing the others) and moves onto its current or first model. */
 	private expandGroup(group: ModelGroup): void {
 		this.expandedGroupKey = group.key;
 		const current = group.current;
 		this.rebuildRows(current ? { modelKey: modelIdentityKey(current.provider, current.id) } : { firstModel: true });
 	}
-
 	/** Closes the open header and keeps the selection on it. Does nothing while every header is held open. */
 	private retractGroup(key: string): boolean {
 		if (this.allOpen()) return false;
@@ -511,7 +472,6 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		this.rebuildRows({ groupKey: key });
 		return true;
 	}
-
 	private confirmSelected(): void {
 		const row = this.listState.selected;
 		if (!row) return;
@@ -522,11 +482,9 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		if (row.expanded) this.retractGroup(row.group.key);
 		else this.expandGroup(row.group);
 	}
-
 	protected updateList(): void {
 		const { listContainer } = this;
 		listContainer.clear();
-
 		this.renderChoices(this.listState, 10, (row, _index, isSelected) => {
 			const prefix = isSelected ? theme.fg("accent", "→ ") : " ".repeat(visibleWidth("→ "));
 			let line: string;
@@ -548,10 +506,8 @@ export class ModelSelectorComponent extends SearchableListSurface {
 				line = `${prefix}  ${favoriteMark}${modelText}${checkmark}${provider}${visibility ? theme.fg("muted", ` [${visibility}]`) : ""}`;
 			}
 			const rowText = isSelected && theme.hasBg("selectedBg") ? theme.bg("selectedBg", `${line} `) : line;
-
 			listContainer.addChild(new Text(rowText, 0, 0));
 		});
-
 		// Show loading skeleton, error message, or "no results" if empty
 		if (this.loading && this.listState.items.length === 0) {
 			listContainer.addChild(new Text(theme.fg("dim", "  ░░░░░░░░░░░░░░░░░░░░░░░░  ···"), 0, 0));
@@ -590,7 +546,6 @@ export class ModelSelectorComponent extends SearchableListSurface {
 			this.appendDetail(plan ? `${detail} · ${text.catalogPlan(plan)}` : detail);
 		}
 	}
-
 	private emptyText(): string {
 		const text = interfaceText().selectors.model;
 		if (this.searchInput.getValue()) return text.emptyMatching;
@@ -600,7 +555,6 @@ export class ModelSelectorComponent extends SearchableListSurface {
 		if (this.scope === "api") return text.emptyApi;
 		return text.emptyMatching;
 	}
-
 	handleInput(keyData: string): void {
 		const kb = getKeybindings();
 		if (kb.matches(keyData, "app.models.toggleFavoritesTab")) {

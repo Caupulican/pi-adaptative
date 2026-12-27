@@ -253,6 +253,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/tool-contracts/output-reduction-types.ts` | How hard a reducer may cut. |
 | `kernel/tool-contracts/persisted-output-mask.ts` | Shared persisted output mask module relocated into its owning architectural layer. |
 | `kernel/tool-contracts/plan-tool-name.ts` | A directing session's one call that turns a goal into a running graph of steps. |
+| `kernel/tool-contracts/posix-shell-options.ts` | Shared POSIX and fish shell invocation option classifier (pure L0). |
 | `kernel/tool-contracts/read-line-window.ts` | Pure Layer 0 character-window continuation helpers for the `read` tool. |
 | `kernel/tool-contracts/read-only-shell-commands.ts` | Shell builtin and verification command rules used by the read-only policy walk. |
 | `kernel/tool-contracts/read-only-shell-policy.ts` | Pure read-only shell command policy and filesystem-effect classifier. |
@@ -308,7 +309,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/worker-control-stamp.ts` | The typed identity of a message the host wrote into a worker's transcript: a mailbox control message (`steer`, `follow_up`) or the attempt's task prompt (`task`). |
 | `kernel/worker-outcome-contract.ts` | The Outcome contract: one bounded, versioned record of how a unit of delegated work ended, computed by host code from durable facts and never from model prose. |
 
-271 kernel modules, 210 with a header comment.
+272 kernel modules, 211 with a header comment.
 
 ## Controller and session modules (packages/coding-agent/src/core)
 

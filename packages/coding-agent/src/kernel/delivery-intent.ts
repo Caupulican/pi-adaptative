@@ -185,10 +185,26 @@ const SCHEME_URL_TOKEN_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s'"`<>]+/g;
 const SCHEME_REL_SENSITIVE_TOKEN_RE =
 	/(^|[^\w/:\\])(\/\/(?:[^\s/?#'"`<>\\@]+@[^\s'"`<>]+|[^\s/?#'"`<>\\]+(?:\/[^\s?#'"`<>]*)?[?#][^\s'"`<>]*))/g;
 const SCHEME_USERINFO_RE = /^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/?#]*@/;
-const SCP_USERINFO_RE = /(^|[\s'"`<>([={,;]|::)[^\s:@/\\'"`<>]+:[^\s@/\\'"`<>]+@([^\s:/\\'"`<>]+:[^\s'"`<>]+)/g;
-const URL_LIST_SPLIT_RE =
-	/([,;)}\]])(?=[[({]*(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|\/\/|[^\s:@/\\'"`<>[\](),;{}]+:[^\s@/\\'"`<>]+@[^\s:/\\'"`<>]+:))/g;
+const SCP_USERINFO_RE = /(^|[\s'"`<>([={,;]|::)[^\s:@/\\'"`<>]+:[^\s/\\'"`<>]+@([^\s:/\\'"`<>]+:[^\s'"`<>]+)/g;
 const REGISTRY_FORBIDDEN_CHAR_RE = /[\s\\\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u;
+const SIMPLE_HOST_PORT_RE = /^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)(?::\d{1,5})?$/;
+const LIST_SEP_CHAR_RE = /[,;)}\]]/;
+const NEXT_SCHEME_Y = /[[({]*(?:[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|\/\/)/y;
+const NEXT_SCP_Y = /[[({]*[^\s:@/\\'"`<>[\](),;{}]+:[^\s/\\'"`<>[\](),;{}]+@[^\s:/\\'"`<>[\](),;{}]+:/y;
+const TOKEN_SCHEME_RE = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/|(?<=^|[^\w/:\\])\/\//g;
+const SCP_TOKEN_PREFIX_RE = /(?:^|[\s'"`<>([={,;]|::)([^'"`<>([={,;\s]*)$/;
+const COMPLETE_SCP_RE = /^[^\s:@/\\'"`<>]+:[^\s/\\'"`<>]+@[^\s:/\\'"`<>]+:[^\s'"`<>]*$/;
+const SCP_USER_PASS_PREFIX_RE = /^[^\s:@/\\'"`<>]+:[^\s/\\'"`<>]+$/;
+
+function isValidRawHostPort(authority: string): boolean {
+	if (!authority || authority.includes("@") || !SIMPLE_HOST_PORT_RE.test(authority)) return false;
+	const portMatch = /:(\d{1,5})$/.exec(authority);
+	if (portMatch) {
+		const port = Number.parseInt(portMatch[1]!, 10);
+		if (port < 1 || port > 65535) return false;
+	}
+	return true;
+}
 
 export function sanitizeDeliveryRegistry(registry: string): string {
 	const trimmed = registry.trim();
@@ -245,6 +261,7 @@ export function isLocalGitEndpoint(endpoint: string, platform: NodeJS.Platform =
 function sanitizeSchemeUrl(endpoint: string): string {
 	const hadTrailingSlash = /\/$/.test(endpoint.replace(/[?#].*$/, ""));
 	let cleaned = endpoint;
+	let parsedOk = false;
 	try {
 		const url = new URL(endpoint);
 		url.username = "";
@@ -252,10 +269,21 @@ function sanitizeSchemeUrl(endpoint: string): string {
 		url.search = "";
 		url.hash = "";
 		cleaned = url.toString();
+		parsedOk = true;
 	} catch {
 		cleaned = endpoint;
 	}
-	cleaned = cleaned.replace(/[?#].*$/, "").replace(SCHEME_USERINFO_RE, "$1");
+	const noQueryHash = cleaned.replace(/[?#].*$/, "");
+	if (!parsedOk && !SCHEME_USERINFO_RE.test(noQueryHash)) {
+		const schemeIdx = noQueryHash.indexOf("://");
+		if (schemeIdx >= 0) {
+			const rest = noQueryHash.slice(schemeIdx + 3);
+			const slashIdx = rest.indexOf("/");
+			const rawAuth = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
+			if (!isValidRawHostPort(rawAuth)) return "[REDACTED]";
+		}
+	}
+	cleaned = noQueryHash.replace(SCHEME_USERINFO_RE, "$1");
 	const schemeEnd = cleaned.indexOf("://");
 	const authorityEnd = schemeEnd >= 0 ? cleaned.indexOf("/", schemeEnd + 3) : -1;
 	if (authorityEnd >= 0) {
@@ -316,6 +344,70 @@ export function sanitizeDeliveryEndpoint(endpoint: string): string {
 	return endpoint.replace(/[?#].*$/, "").replace(/^[^@/?#\s]+@/, "");
 }
 
+function sanitizeUrlListText(text: string): string {
+	let result = "";
+	let segStart = 0;
+	let tokenStart = 0;
+	for (let i = 0; i < text.length; i++) {
+		const ch = text[i]!;
+		if (/\s/.test(ch)) {
+			tokenStart = i + 1;
+			continue;
+		}
+		if (!LIST_SEP_CHAR_RE.test(ch)) continue;
+		NEXT_SCHEME_Y.lastIndex = i + 1;
+		const nextIsScheme = NEXT_SCHEME_Y.test(text);
+		NEXT_SCP_Y.lastIndex = i + 1;
+		const nextIsScp = NEXT_SCP_Y.test(text);
+		if (!nextIsScheme && !nextIsScp) continue;
+
+		const token = text.slice(tokenStart, i);
+		TOKEN_SCHEME_RE.lastIndex = 0;
+		let lastScheme: { start: number; authStart: number } | undefined;
+		for (let m = TOKEN_SCHEME_RE.exec(token); m !== null; m = TOKEN_SCHEME_RE.exec(token)) {
+			lastScheme = { start: tokenStart + m.index, authStart: m.index + m[0].length };
+		}
+
+		let shouldSplit = false;
+		if (lastScheme) {
+			const auth = token.slice(lastScheme.authStart);
+			if (/[/?#]/.test(auth)) {
+				shouldSplit = true;
+			} else if (nextIsScheme) {
+				if (auth.includes("@") || isValidRawHostPort(auth)) {
+					shouldSplit = true;
+				} else {
+					let tokenEnd = i + 1;
+					while (tokenEnd < text.length && !/\s/.test(text[tokenEnd]!)) tokenEnd++;
+					const [, trailing] = stripTrailingDelimiters(text.slice(lastScheme.start, tokenEnd));
+					result += `${sanitizeErrorFragment(text.slice(segStart, lastScheme.start))}[REDACTED]${trailing}`;
+					segStart = tokenEnd;
+					tokenStart = tokenEnd;
+					i = tokenEnd - 1;
+					continue;
+				}
+			}
+		} else if (nextIsScheme) {
+			shouldSplit = true;
+		} else if (nextIsScp) {
+			const scpMatch = SCP_TOKEN_PREFIX_RE.exec(token);
+			const scpCandidate = scpMatch ? scpMatch[1]! : token;
+			if (scpCandidate.includes("@")) {
+				shouldSplit = COMPLETE_SCP_RE.test(scpCandidate);
+			} else if (!SCP_USER_PASS_PREFIX_RE.test(scpCandidate)) {
+				shouldSplit = true;
+			}
+		}
+
+		if (shouldSplit) {
+			result += `${sanitizeErrorFragment(text.slice(segStart, i))}${ch}`;
+			segStart = i + 1;
+			tokenStart = i + 1;
+		}
+	}
+	return `${result}${sanitizeErrorFragment(text.slice(segStart))}`;
+}
+
 export function sanitizeDeliveryErrorText(text: string, rawEndpoints?: readonly string[]): string {
 	let out = text;
 	if (rawEndpoints?.length) {
@@ -330,8 +422,5 @@ export function sanitizeDeliveryErrorText(text: string, rawEndpoints?: readonly 
 			}
 		}
 	}
-	return out
-		.split(URL_LIST_SPLIT_RE)
-		.map((part, idx) => (idx % 2 === 0 ? sanitizeErrorFragment(part) : part))
-		.join("");
+	return sanitizeUrlListText(out);
 }

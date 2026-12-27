@@ -66,7 +66,6 @@ export { PEER_REVIEW_EVIDENCE_SOURCE };
  */
 const EVIDENCE_GAP_CLOSES_MIN_PROBABILITY = 0.65;
 const EVIDENCE_GAP_RESOLUTION_MIN_NOUL = 0.6;
-
 const VERIFICATION_HARD_EDGES: ReadonlySet<EdgeClass> = new Set([
 	"git.publish",
 	"package.publish",
@@ -74,7 +73,6 @@ const VERIFICATION_HARD_EDGES: ReadonlySet<EdgeClass> = new Set([
 	"destructive.fs",
 	"settings.authority",
 ]);
-
 function safeRealpath(targetPath: string): string {
 	try {
 		return safeRealpathSync(targetPath);
@@ -82,7 +80,6 @@ function safeRealpath(targetPath: string): string {
 		return targetPath;
 	}
 }
-
 function extractOperationPaths(tool: string, args: unknown, cwd: string): { paths: string[]; explicitCwd?: string } {
 	if (!args || typeof args !== "object") return { paths: [] };
 	const record = args as Record<string, unknown>;
@@ -131,7 +128,6 @@ function extractOperationPaths(tool: string, args: unknown, cwd: string): { path
 	}
 	return { paths: [...new Set(paths)], explicitCwd };
 }
-
 function matchObligationsByPaths(
 	paths: readonly string[],
 	active: readonly SemanticVerificationObligationView[],
@@ -142,7 +138,6 @@ function matchObligationsByPaths(
 				paths.some((path) => path === item.scope || matchesReviewScope(path, item.scope, safeRealpath)),
 			);
 }
-
 /** Classification sees both checkout and path findings. Evidence belongs to the specific paths first. */
 function operationTargets(
 	input: VerificationOperation,
@@ -163,7 +158,6 @@ function operationTargets(
 	const receiptScopes = !paths.length && scopes.size > 1 && input.cwd ? new Set([checkout, ...scopes]) : scopes;
 	return { active, candidateCwd, targetScope, relevantObligations, receiptScopes };
 }
-
 /** Provisional work needs structural proof of local effects, independent of the model's answer. */
 export function isBoundedLocalShellRecovery(tool: string, args: unknown, admitVerificationChecks = false): boolean {
 	if (
@@ -201,7 +195,6 @@ interface VerificationOperation<Args = unknown> {
 	readOnly?: boolean;
 	nativeTool?: boolean;
 }
-
 interface OperationJudgment {
 	candidate: VerificationCandidate;
 	local: VerificationLocalEffects;
@@ -212,7 +205,6 @@ interface OperationJudgment {
 export type VerificationResolutionRequest = Parameters<SemanticVerificationObligationTracker["prepareResolution"]>[0];
 
 type VerificationCandidate = { id: string; scope: string; kind: "repository" | "outcome" };
-
 export interface VerificationHost extends SessionMutationQueueTarget {
 	readonly storage: StoragePort;
 	getReceiverId(): string;
@@ -281,7 +273,6 @@ const GOAL_RECOVERY_ACTIONS = new Set([
 	"block_goal",
 ]);
 const toolAction = (args: unknown) => (args && typeof args === "object" && "action" in args ? args.action : undefined);
-
 function isVerificationRecoveryOperation(input: VerificationOperation, boundedRead: boolean): boolean {
 	if (NON_PROGRESSING_TOOLS.has(input.tool)) return true;
 	if (input.tool === "bash" || input.tool === "shell" || input.tool === "powershell") return boundedRead;
@@ -299,7 +290,6 @@ function isVerificationRecoveryOperation(input: VerificationOperation, boundedRe
 	if (input.tool === "edit" || input.tool === "write" || input.tool === "delegate") return true;
 	return isProvablyObservationalToolCall(input.tool, input.args, input.readOnly);
 }
-
 /**
  * Re-running completion is how a completion finding is answered: it judges the same questions on the evidence now recorded
  * and replaces the findings it opened. Holding it behind the finding it re-judges would make the finding unanswerable.
@@ -310,11 +300,9 @@ function isCompletionReevaluation(input: { tool: string; args: unknown }): boole
 	if (input.tool === GOAL_LIFECYCLE_TOOL_NAMES[2]) return "status" in input.args && input.args.status === "complete";
 	return false;
 }
-
 const NOT_RECOVERY_WORK = "not_recovery_work";
 const NOT_RECOVERY_WORK_CRITERION =
 	"The receipt directly shows an operation that neither helps investigate, repair or recheck the finding, nor serves a demonstrated independent local task. A relevant operation with inconclusive or contrary results is not this option.";
-
 function verificationResolutionQuestions(
 	disposition: VerificationResolutionRequest["disposition"],
 	evidenceGap = false,
@@ -397,7 +385,6 @@ function verificationResolutionQuestions(
 	}
 	return questions;
 }
-
 const RESOLUTION_CHECKS: Record<string, { role: string; choice: string }> = {
 	evidence_closes_gap: { role: "reproduction", choice: "closes_gap" },
 	reproduction_addresses_finding: { role: "reproduction", choice: "addresses" },
@@ -405,7 +392,6 @@ const RESOLUTION_CHECKS: Record<string, { role: string; choice: string }> = {
 	repair_addresses_cause: { role: "repair", choice: "addresses_cause" },
 	recheck_covers_required_behavior: { role: "recheck", choice: "covers_required_behavior" },
 };
-
 function missingResolutionProof(
 	answers: Record<string, unknown>,
 	obligation: { reason: string; source?: string },
@@ -445,14 +431,11 @@ function missingResolutionProof(
 			}));
 	});
 }
-
 const MAX_HELD_REFUSAL_CACHE = 64;
-
 interface HeldRefusalEntry {
 	readonly message: string;
 	readonly correction?: string;
 }
-
 /** One mandatory semantic lifecycle. Permissions, routing and tool success cannot discharge it. */
 export class VerificationCoordinator {
 	private host: VerificationHost;
@@ -463,10 +446,8 @@ export class VerificationCoordinator {
 	private pendingReceipts = 0;
 	private readonly heldRefusals = new Map<string, HeldRefusalEntry>();
 	private readonly lastRefusalCandidate = new Map<string, string>();
-
 	private readonly operationWeights?: VerificationOperationWeights;
 	private calibrationPort?: VerificationCalibrationPort;
-
 	constructor(
 		host: VerificationHost,
 		judge: VerificationJudge,
@@ -479,13 +460,11 @@ export class VerificationCoordinator {
 		if (options?.operationWeights)
 			this.operationWeights = captureVerificationOperationWeights(options.operationWeights);
 	}
-
 	setCalibrationPort(port: VerificationCalibrationPort | undefined): void {
 		this.calibrationPort = port;
 		this.heldRefusals.clear();
 		this.lastRefusalCandidate.clear();
 	}
-
 	private refusalKey(
 		obligations: readonly SemanticVerificationObligationView[],
 		candidateId: string,
@@ -496,7 +475,6 @@ export class VerificationCoordinator {
 		const calibrationId = this.calibrationPort?.getActiveCalibration()?.id ?? "";
 		return `${obligationIdsDigest}:${candidateId}:${tool}:${sha256Json(args)}:${calibrationId}`;
 	}
-
 	private rememberHeldRefusal(targetScope: string, candidateId: string, key: string, entry: HeldRefusalEntry): void {
 		this.heldRefusals.delete(key);
 		this.heldRefusals.set(key, entry);
@@ -505,7 +483,6 @@ export class VerificationCoordinator {
 		}
 		this.lastRefusalCandidate.set(targetScope, candidateId);
 	}
-
 	bindHost(host: VerificationHost): void {
 		const outstanding = this.bound ? [] : this.status().obligations;
 		this.bound = true;
@@ -518,18 +495,15 @@ export class VerificationCoordinator {
 		for (const obligation of outstanding) this.require(obligation.source, [obligation.reason]);
 		this.pendingReceipts = 0;
 	}
-
 	private findingTarget(cwd?: string) {
 		const { id: candidateId, scope, kind: candidateKind } = this.host.getCandidate(cwd);
 		return { receiverId: this.host.getReceiverId(), candidateId, scope, candidateKind };
 	}
-
 	require(source: string, reasons: readonly string[]): void {
 		if (!reasons.length) return;
 		const target = this.findingTarget();
 		for (const reason of reasons) this.tracker.open({ source, reason, ...target });
 	}
-
 	requireReport(
 		reportId: string,
 		groups: readonly { source: string; reasons: readonly string[] }[],
@@ -541,7 +515,6 @@ export class VerificationCoordinator {
 		);
 		this.tracker.openReport(reportId, target.receiverId, findings);
 	}
-
 	/** Backfill `reportId` on historical peer obligations before acknowledgement or completion reconciliation. */
 	adoptLegacyPeerReportIds(
 		owners: readonly {
@@ -558,12 +531,10 @@ export class VerificationCoordinator {
 			})),
 		);
 	}
-
 	/** Only release after the peer report journal durably records verification registration. */
 	releaseReport(reportId: string): void {
 		this.tracker.releaseReport(reportId, this.host.getReceiverId());
 	}
-
 	reconcileReports(
 		prefix: string,
 		retainedReportIds: readonly string[],
@@ -571,7 +542,6 @@ export class VerificationCoordinator {
 	): void {
 		this.tracker.reconcileReports(prefix, this.host.getReceiverId(), retainedReportIds, inconsistentReportIds);
 	}
-
 	/**
 	 * Makes the open completion findings exactly `reasons`: findings no longer raised are closed as superseded by `reference`
 	 * (only when `closeStale`, which a caller sets only after every question was actually judged), and new ones are opened.
@@ -604,7 +574,6 @@ export class VerificationCoordinator {
 			for (const reason of additions) tracker.open({ source, reason, ...target });
 		});
 	}
-
 	/** The owner's decision to close findings (`ids`, or every active one) without proof. Reaches the model through no tool. */
 	waive(ids: readonly string[] | "all", note: string): readonly SemanticVerificationObligationView[] {
 		const wanted = ids === "all" ? undefined : new Set(ids);
@@ -616,7 +585,6 @@ export class VerificationCoordinator {
 			select: (item) => wanted === undefined || wanted.has(item.id),
 		});
 	}
-
 	/** One report belongs to one checkout in the receiving lane, even after the active directory changes. */
 	openPeerReports(): ReadonlyMap<string, string> {
 		const receiverId = this.host.getReceiverId();
@@ -631,7 +599,6 @@ export class VerificationCoordinator {
 		}
 		return open;
 	}
-
 	/** A lead disposition closes only findings registered by its acknowledged review on this receiving lane. */
 	acknowledgePeerFindings(key: string, note: string): readonly SemanticVerificationObligationView[] {
 		const receiverId = this.host.getReceiverId();
@@ -648,7 +615,6 @@ export class VerificationCoordinator {
 			select: (item) => item.receiverId === receiverId && peerReviewId(item) === key,
 		});
 	}
-
 	directive(): SystemOneControlDirective | undefined {
 		const active = this.status().obligations;
 		if (!active.length) {
@@ -662,11 +628,9 @@ export class VerificationCoordinator {
 			};
 		return this.directiveCache.value;
 	}
-
 	status() {
 		return this.tracker.status();
 	}
-
 	async captureReviewFence(): Promise<() => Promise<void>> {
 		const candidate = await this.host.captureCandidate();
 		const fence = this.host.captureFence();
@@ -676,11 +640,9 @@ export class VerificationCoordinator {
 				throw new Error("Peer review candidate or branch changed; review is stale and grants no validation.");
 		};
 	}
-
 	assertResolved(): void {
 		assertVerificationResolved(this.directive());
 	}
-
 	/** One invocation owns its authorization, dispatch and receipt. Nothing can settle another call by ID. */
 	async executeOperation<Args, Details>(
 		operation: VerificationOperation<Args>,
@@ -716,7 +678,6 @@ export class VerificationCoordinator {
 		assertCurrent();
 		const record = targets.receiptScopes.size > 0 && this.pendingReceipts < 64;
 		if (!judgment && !record) return execute(args);
-
 		if (record) this.pendingReceipts++;
 		try {
 			const scopes = record ? [...targets.receiptScopes] : [];
@@ -785,7 +746,6 @@ export class VerificationCoordinator {
 			if (record && this.tracker === tracker) this.pendingReceipts--;
 		}
 	}
-
 	private async classifyOperation(
 		input: VerificationOperation,
 		{ active, candidateCwd, targetScope, relevantObligations }: ReturnType<typeof operationTargets>,
@@ -877,7 +837,6 @@ export class VerificationCoordinator {
 		}
 		return { candidate, local, answers: verdict.answers, targetScope, relevantObligations };
 	}
-
 	private admitOperation(
 		input: VerificationOperation,
 		{ candidate, local, answers, targetScope, relevantObligations }: OperationJudgment,
@@ -922,9 +881,7 @@ export class VerificationCoordinator {
 		}
 		return port && observationId ? { observationId, port } : undefined;
 	}
-
 	private resolveChain: Promise<unknown> = Promise.resolve();
-
 	async resolve(
 		request: Omit<VerificationResolutionRequest, "receiverId" | "candidateId">,
 		receiverId?: string,
@@ -941,7 +898,6 @@ export class VerificationCoordinator {
 		);
 		return next;
 	}
-
 	private async resolveSerial(
 		request: Omit<VerificationResolutionRequest, "receiverId" | "candidateId">,
 		fence: () => boolean,

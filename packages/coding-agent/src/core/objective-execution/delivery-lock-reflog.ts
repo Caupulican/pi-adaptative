@@ -1,6 +1,7 @@
 /** Owned lockfile custody, regular-file I/O, and safe worktree HEAD reflog append. */
 import { createHash } from "node:crypto";
 import {
+	type BigIntStats,
 	chmodSync,
 	closeSync,
 	constants,
@@ -535,17 +536,17 @@ function isAbsentFsError(error: unknown): boolean {
 	return code === "ENOENT" || code === "ENOTDIR";
 }
 
-function statResolvedSync(path: string): Stats | undefined {
-	let lst: Stats;
+function statResolvedSync(path: string): BigIntStats | undefined {
+	let lst: BigIntStats;
 	try {
-		lst = lstatSync(path);
+		lst = lstatSync(path, { bigint: true });
 	} catch (error) {
 		if (isAbsentFsError(error)) return undefined;
 		throw new Error("hook_resolution_unsafe", { cause: error });
 	}
 	if (!lst.isSymbolicLink()) return lst;
 	try {
-		return statSync(path);
+		return statSync(path, { bigint: true });
 	} catch (error) {
 		throw new Error("hook_resolution_unsafe", { cause: error });
 	}
@@ -583,6 +584,7 @@ export function captureHooksDirIdentitySync(
 			throw new Error("hook_resolution_unsafe");
 		}
 		if (!st.isDirectory()) return undefined;
+		if (!hasReliableFileIdentity(st)) throw new Error("hook_resolution_unsafe");
 		return { resolvedPath, dev: st.dev, ino: st.ino };
 	} catch (error) {
 		if (error instanceof Error && error.message === "hook_resolution_unsafe") throw error;
@@ -593,28 +595,62 @@ export function captureHooksDirIdentitySync(
 export function inspectExecutableHookSync(
 	dirId: PinnedHooksDirIdentity | undefined,
 	hookName: string,
-): { readonly hookPath: string; readonly mode: number } | undefined {
+): { readonly hookPath: string; readonly mode: number; readonly dev: bigint; readonly ino: bigint } | undefined {
 	if (!dirId) return undefined;
 	const hookPath = join(dirId.resolvedPath, hookName);
 	const st = statResolvedSync(hookPath);
 	if (!st) return undefined;
-	if (!st.isFile()) throw new Error("hook_resolution_unsafe");
-	return process.platform === "win32" || (st.mode & 0o111) !== 0 ? { hookPath, mode: st.mode } : undefined;
+	if (!st.isFile() || !hasReliableFileIdentity(st)) throw new Error("hook_resolution_unsafe");
+	const mode = Number(st.mode);
+	return process.platform === "win32" || (mode & 0o111) !== 0
+		? { hookPath, mode, dev: st.dev, ino: st.ino }
+		: undefined;
 }
 
 export function sha256HookFileSync(hookPath: string): {
 	readonly resolvedPath: string;
 	readonly dev: bigint;
 	readonly ino: bigint;
+	readonly mode: number;
 	readonly sha256: string;
 } {
 	let fd: number | undefined;
 	try {
-		const resolvedPath = realpathSync(hookPath);
+		const preSt = statSync(hookPath, { bigint: true });
+		if (!preSt.isFile() || !hasReliableFileIdentity(preSt)) throw new Error("hook_resolution_unsafe");
+		const resolvedPath = realpathSync.native(hookPath);
 		fd = openSync(resolvedPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
 		const fst = fstatSync(fd, { bigint: true });
-		if (!fst.isFile()) throw new Error("hook_resolution_unsafe");
-		return { resolvedPath, dev: fst.dev, ino: fst.ino, sha256: sha256FdSync(fd) };
+		if (
+			!fst.isFile() ||
+			!hasReliableFileIdentity(fst) ||
+			fst.dev !== preSt.dev ||
+			fst.ino !== preSt.ino ||
+			fst.mode !== preSt.mode
+		) {
+			throw new Error("hook_resolution_unsafe");
+		}
+		const sha256 = sha256FdSync(fd);
+		const postFst = fstatSync(fd, { bigint: true });
+		const postSt = statSync(hookPath, { bigint: true });
+		const postResolvedPath = realpathSync.native(hookPath);
+		if (
+			postResolvedPath !== resolvedPath ||
+			!postFst.isFile() ||
+			postFst.dev !== fst.dev ||
+			postFst.ino !== fst.ino ||
+			postFst.mode !== fst.mode ||
+			postFst.size !== fst.size ||
+			postFst.mtimeNs !== fst.mtimeNs ||
+			postFst.ctimeNs !== fst.ctimeNs ||
+			!postSt.isFile() ||
+			postSt.dev !== fst.dev ||
+			postSt.ino !== fst.ino ||
+			postSt.mode !== fst.mode
+		) {
+			throw new Error("hook_resolution_unsafe");
+		}
+		return { resolvedPath, dev: fst.dev, ino: fst.ino, mode: Number(fst.mode), sha256 };
 	} catch (error) {
 		if (error instanceof Error && error.message === "hook_resolution_unsafe") throw error;
 		throw new Error("hook_resolution_unsafe", { cause: error });
@@ -630,6 +666,16 @@ export function writeHookShimSync(dir: string, hookName: string, targetPath: str
 	if (process.platform !== "win32") chmodSync(shimPath, 0o755);
 }
 
+export function inspectVerifiedHookSync(dirId: PinnedHooksDirIdentity | undefined, hookName: string) {
+	const info = inspectExecutableHookSync(dirId, hookName);
+	if (!info) return undefined;
+	const live = sha256HookFileSync(info.hookPath);
+	if (live.dev !== info.dev || live.ino !== info.ino || live.mode !== info.mode) {
+		throw new Error("hook_resolution_unsafe");
+	}
+	return { info, live };
+}
+
 export function captureBoundHooksSnapSync(
 	configuredHooksPath: string | undefined,
 	hookNames: readonly string[],
@@ -638,10 +684,10 @@ export function captureBoundHooksSnapSync(
 	const dirSnap = dirId ? `dir:${dirId.resolvedPath}:${dirId.dev}:${dirId.ino}` : "dir:absent";
 	const hooksSnap = hookNames
 		.map((hookName) => {
-			const info = inspectExecutableHookSync(dirId, hookName);
-			if (!info) return `${hookName}:absent`;
-			const { resolvedPath, dev, ino, sha256 } = sha256HookFileSync(info.hookPath);
-			return `${hookName}:${resolvedPath}:${dev}:${ino}:${info.mode}:${sha256}`;
+			const verified = inspectVerifiedHookSync(dirId, hookName);
+			if (!verified) return `${hookName}:absent`;
+			const { live } = verified;
+			return `${hookName}:${live.resolvedPath}:${live.dev}:${live.ino}:${live.mode}:${live.sha256}`;
 		})
 		.join("\0");
 	return `${dirSnap}\0${hooksSnap}`;

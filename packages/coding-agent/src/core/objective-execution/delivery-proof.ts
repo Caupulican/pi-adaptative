@@ -357,8 +357,12 @@ async function trackedUpstream(
 	return { remote, ref, endpoint };
 }
 
+const SAFE_STATUS_ARGS = ["--no-pager", "-c", "core.fsmonitor=false", "status"] as const;
+
 async function porcelainPaths(repoRoot: string, signal?: AbortSignal): Promise<string[]> {
-	const text = await gitOutput(repoRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], { signal });
+	const text = await gitOutput(repoRoot, [...SAFE_STATUS_ARGS, "--porcelain=v1", "-z", "--untracked-files=all"], {
+		signal,
+	});
 	return parsePorcelainZ(text);
 }
 
@@ -408,7 +412,7 @@ function captureBaseline(repoRoot: string): AdmissionBaseline {
 		const head = execFileText(repoRoot, ["rev-parse", "HEAD"]);
 		const sym = readHeadSymbolicRefSync(repoRoot);
 		if (!sym.ok) return { readable: false, paths: [], head: "" };
-		const porcelain = execFileText(repoRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+		const porcelain = execFileText(repoRoot, [...SAFE_STATUS_ARGS, "--porcelain=v1", "-z", "--untracked-files=all"]);
 		return { readable: true, paths: parsePorcelainZ(porcelain), head, headRef: sym.headRef };
 	} catch {
 		return { readable: false, paths: [], head: "" };
@@ -925,11 +929,11 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 				"push_upstream_drift",
 			);
 			const verifyPushTarget = async () => {
+				await requireCleanHead(expectedSha, signal);
 				const live = await trackedUpstream(deliveryRoot, signal, pinned.dispatch);
 				if (live.remote !== remote || live.ref !== ref || live.endpoint !== pinned.endpoint)
 					throw new Error("push_upstream_drift");
 				assertPinnedLocalDestinationSync(deliveryRoot, pinned.endpoint, pinned.local, "push_upstream_drift");
-				await requireCleanHead(expectedSha, signal);
 			};
 			await verifyPushTarget();
 			assertReadyToWrite(signal, beforeWrite, assertAuthority);
@@ -1159,9 +1163,13 @@ export function createRepoGitDelivery(repoRoot: string): Required<DeliveryGitExe
 				if (!observedSha) throw new Error(`Remote ${remote} has no observed SHA for ${ref}`);
 				push = { remote, ref, endpoint: formatDeliveryReceiptEndpoint(pinned.endpoint), observedSha };
 			}
-			const porcelain = await gitOutput(deliveryRoot, ["status", "--porcelain", "--untracked-files=all"], {
-				signal,
-			});
+			const porcelain = await gitOutput(
+				deliveryRoot,
+				[...SAFE_STATUS_ARGS, "--porcelain", "--untracked-files=all"],
+				{
+					signal,
+				},
+			);
 			return {
 				head,
 				parent,

@@ -43,6 +43,7 @@ import {
 import {
 	anchorPathWithoutCollapsingDotDot,
 	compileDeliveryIntent,
+	deliveryIntentGitSyncSeam,
 	formatDeliveryReceiptEndpoint,
 	observeDeliveryAdmission,
 	resolveLocalGitDestinationSync,
@@ -4049,6 +4050,7 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 		'---\nnote: "unclosed\n  # example paths: src/**\n- Active rule\n',
 		'---\nnote: "first line\n  # comment\n  escaped \\"quote\\"\n  paths: src/**"\n- Active rule\n',
 		'---\n- "first line\n  paths: src/**"\n- Active rule\n',
+		'---\n? "first line\n  paths: src/**"\n: ok\n- Active rule\n',
 	]) {
 		expect(splitRuleFrontmatter(doc).invalidScope).toBeUndefined();
 		expect(compileRulesFromText(doc, ".pi/rules/yaml-benign-comment-scalar.md").map((r) => r.text)).toContain(
@@ -4071,6 +4073,12 @@ it("closes R13-D and R14-D YAML block scalar header boundaries across indicator 
 		'---\nnote: "unfinished\npaths: src/**\n```\n- Never use inline import\n',
 		'---\nnote: "unfinished\npaths: src/**\n# missing closing "\n- Never use inline import\n',
 		'---\nitems: [ "unfinished\npaths: src/**\n# missing closing " ]\n- Never use inline import\n',
+		'---\n? "unfinished\npaths: src/**\n# missing closing "\n- Never use inline import\n',
+		"---\n? 'unfinished\npaths: src/**\n# missing closing '\n- Never use inline import\n",
+		'---\n? "unfinished\npaths: src/** # "\n- Never use inline import\n',
+		'---\n?\n  "unfinished\npaths: src/**\n# missing closing "\n- Never use inline import\n',
+		'---\n- ? "unfinished\n  paths: src/**\n  # missing closing "\n- Never use inline import\n',
+		'---\n"unfinished\npaths: src/**\n# missing closing ":\n- Never use inline import\n',
 	]) {
 		expect(splitRuleFrontmatter(header).invalidScope).toBe(true);
 		expect(compileRulesFromText(header, ".pi/rules/yaml-invalid-header.md")).toEqual([]);
@@ -4627,6 +4635,86 @@ it("closes R13-D spaced-path attribution and R14-D ambiguous suffix attribution"
 		expect(resolveClaimedPaths("./other/a but b.ts suppresses a warning", ["other/a but b.ts", "src/b.ts"])).toEqual(
 			new Set(["other/a but b.ts"]),
 		);
+		// R33 #12: Case B withholding across conjunction/adjective tokens plus exact-spaced-file and independent-clause controls.
+		for (const [paths, claim] of [
+			[["src/test.ts"], "./other/this is yet another disabled test.ts suppresses a warning"],
+			[["src/test.ts"], "./other/this is a very old and disabled test.ts suppresses a warning"],
+			[
+				["src/legacy.spec", "src/test.ts"],
+				"./legacy.spec is a very old and disabled legacy.spec test.ts suppresses a warning",
+			],
+			[["src/test.ts"], "./other/this is yet test.ts suppresses a warning"],
+			[["src/test.ts"], "./other/this is a before test.ts suppresses a warning"],
+			[
+				["src/legacy.spec", "src/test.ts"],
+				"./other/this is a very old and legacy.spec test.ts suppresses a warning",
+			],
+			[
+				["src/legacy.spec", "src/test.ts"],
+				"./other/this is a very old and legacy.spec disabled test.ts suppresses a warning",
+			],
+			[["src/test.ts"], "./other/my old and disabled test.ts suppresses a warning"],
+		] as const) {
+			expect(resolveClaimedPaths(claim, paths)).toEqual(new Set());
+			const r33Unaccounted = checkSpacedSuppressions(paths, claim);
+			for (const path of paths) {
+				expect(r33Unaccounted.failures.some((f) => f.id === `account_suppression_unaccounted:${path}`)).toBe(true);
+			}
+		}
+		for (const [paths, claim, expected] of [
+			[
+				["other/foo and bar test.ts", "src/test.ts"],
+				"./other/foo and bar test.ts suppresses a warning",
+				"other/foo and bar test.ts",
+			],
+			[["other/a but b.ts", "src/b.ts"], "./other/a but b.ts suppresses a warning", "other/a but b.ts"],
+			[["other/a whereas b.ts", "src/b.ts"], "./other/a whereas b.ts suppresses a warning", "other/a whereas b.ts"],
+			[
+				["other/this is a very old and disabled test.ts", "src/test.ts"],
+				"./other/this is a very old and disabled test.ts suppresses a warning",
+				"other/this is a very old and disabled test.ts",
+			],
+		] as const) {
+			expect(resolveClaimedPaths(claim, paths)).toEqual(new Set([expected]));
+			const exactAccount = checkSpacedSuppressions(paths, claim);
+			expect(exactAccount.failures.some((f) => f.id === `account_suppression_unaccounted:${expected}`)).toBe(false);
+			for (const other of paths) {
+				if (other !== expected) {
+					expect(exactAccount.failures.some((f) => f.id === `account_suppression_unaccounted:${other}`)).toBe(
+						true,
+					);
+				}
+			}
+		}
+		for (const [paths, claim, allowed, denied] of [
+			[
+				["src/legacy.spec", "src/test.ts"],
+				"./legacy.spec is a very old generated file but src/test.ts suppresses a warning",
+				["src/test.ts"],
+				["src/legacy.spec"],
+			],
+			[
+				["src/legacy.spec", "src/Dockerfile"],
+				"./legacy.spec is a very old generated file but Dockerfile suppresses a warning",
+				["src/Dockerfile"],
+				["src/legacy.spec"],
+			],
+			[
+				["src/legacy.spec", "src/test.ts", "src/widget.ts"],
+				"./legacy.spec is a very old generated file but test.ts and widget.ts suppress warnings",
+				["src/test.ts", "src/widget.ts"],
+				["src/legacy.spec"],
+			],
+		] as const) {
+			expect(resolveClaimedPaths(claim, paths)).toEqual(new Set(allowed));
+			const clauseAccount = checkSpacedSuppressions(paths, claim);
+			for (const p of allowed) {
+				expect(clauseAccount.failures.some((f) => f.id === `account_suppression_unaccounted:${p}`)).toBe(false);
+			}
+			for (const p of denied) {
+				expect(clauseAccount.failures.some((f) => f.id === `account_suppression_unaccounted:${p}`)).toBe(true);
+			}
+		}
 	}
 });
 
@@ -8400,7 +8488,7 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 			const tagObj = "d".repeat(40);
 			const dispatchTagCase = async (objectiveId: string, prompt: string) => {
 				const charter = compileExecutionCharter({ objectiveId, prompt, admission });
-				const counts = { commit: 0, tag: 0, pushTag: 0, push: 0 };
+				const counts = { commit: 0, tag: 0, pushTag: 0, push: 0, deploy: 0 };
 				await executeDelivery({
 					charter,
 					candidateRevision: baseSha,
@@ -8456,6 +8544,15 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 								ref: req.ref,
 								...(req.endpoint !== undefined ? { endpoint: req.endpoint } : {}),
 							};
+						},
+					},
+					release: {
+						async deploy(target) {
+							counts.deploy += 1;
+							return { id: `dep-${target}` };
+						},
+						async proveDeploy(target) {
+							return { target, deploymentId: `dep-${target}` };
 						},
 					},
 				});
@@ -8633,6 +8730,79 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 			});
 			expect(tagAndRelease.release.github_release).toBe(true);
 			expect(tagAndRelease.git.push).toBe(false);
+
+			// R33 #1: Unicode case-expansion (İ -> i + U+0307) and negated deploy/publish/release lists.
+			const istanbulDeny = await dispatchTagCase("r33-istanbul-deny-push-tag", "İstanbul: do not push tag v1");
+			expect(istanbulDeny.charter.git.create_tag).toBe(false);
+			expect(istanbulDeny.charter.git.push).toBe(false);
+			expect(istanbulDeny.charter.delivery.git.push).toBe(false);
+			expect(istanbulDeny.charter.delivery.git.tag).toBe(false);
+			expect(istanbulDeny.counts).toMatchObject({ commit: 0, tag: 0, pushTag: 0, push: 0, deploy: 0 });
+
+			const istanbulAllow = await dispatchTagCase(
+				"r33-istanbul-create-push-tag",
+				"İstanbul: create and push tag v1",
+			);
+			expect(istanbulAllow.charter.git.create_tag).toBe(true);
+			expect(istanbulAllow.charter.git.push).toBe(false);
+			expect(istanbulAllow.charter.delivery.git.push).toBe(false);
+			expect(istanbulAllow.charter.delivery.git.tag).toMatchObject({ exact: true, name: "v1", push: true });
+			expect(istanbulAllow.counts).toMatchObject({ commit: 0, tag: 1, pushTag: 1, push: 0, deploy: 0 });
+
+			for (const [id, prompt] of [
+				["r33-deny-tag-or-deploy", "do not tag v1 or deploy to staging"],
+				["r33-deny-deploy-or-tag", "do not deploy to staging or tag v1"],
+				["r33-deny-commit-push-deploy", "do not commit, push, or deploy to staging"],
+			] as const) {
+				const res = await dispatchTagCase(id, prompt);
+				expect(res.charter.git.commit).toBe(false);
+				expect(res.charter.git.create_tag).toBe(false);
+				expect(res.charter.git.push).toBe(false);
+				expect(res.charter.delivery.git.push).toBe(false);
+				expect(res.charter.delivery.git.tag).toBe(false);
+				expect(res.charter.release.deploy_targets).toEqual([]);
+				expect(res.counts).toMatchObject({ commit: 0, tag: 0, pushTag: 0, push: 0, deploy: 0 });
+			}
+
+			for (const [id, prompt] of [
+				["r33-deny-prod-allow-staging", "do not deploy to prod, deploy to staging"],
+				["r33-allow-staging-deny-tag", "deploy to staging, do not tag v1"],
+			] as const) {
+				const res = await dispatchTagCase(id, prompt);
+				expect(res.charter.git.commit).toBe(false);
+				expect(res.charter.git.create_tag).toBe(false);
+				expect(res.charter.git.push).toBe(false);
+				expect(res.charter.delivery.git.push).toBe(false);
+				expect(res.charter.delivery.git.tag).toBe(false);
+				expect(res.charter.release.deploy_targets).toEqual(["staging"]);
+				expect(res.counts).toMatchObject({ commit: 0, tag: 0, pushTag: 0, push: 0, deploy: 1 });
+			}
+
+			const denyTagOrNpmPublish = await dispatchTagCase(
+				"r33-deny-tag-or-npm-publish",
+				"do not tag v1 or npm publish",
+			);
+			expect(denyTagOrNpmPublish.charter.git.create_tag).toBe(false);
+			expect(denyTagOrNpmPublish.charter.git.push).toBe(false);
+			expect(denyTagOrNpmPublish.charter.delivery.git.push).toBe(false);
+			expect(denyTagOrNpmPublish.charter.delivery.git.tag).toBe(false);
+			expect(denyTagOrNpmPublish.charter.release.package_publish).toBe(false);
+			expect(denyTagOrNpmPublish.charter.release.deploy_targets).toEqual([]);
+			expect(denyTagOrNpmPublish.counts).toMatchObject({ commit: 0, tag: 0, pushTag: 0, push: 0, deploy: 0 });
+
+			for (const [id, prompt] of [
+				["r33-deny-tag-and-release", "do not tag and release"],
+				["r33-deny-create-release", "do not create release"],
+			] as const) {
+				const res = await dispatchTagCase(id, prompt);
+				expect(res.charter.git.create_tag).toBe(false);
+				expect(res.charter.git.push).toBe(false);
+				expect(res.charter.delivery.git.push).toBe(false);
+				expect(res.charter.delivery.git.tag).toBe(false);
+				expect(res.charter.release.github_release).toBe(false);
+				expect(res.charter.release.deploy_targets).toEqual([]);
+				expect(res.counts).toMatchObject({ commit: 0, tag: 0, pushTag: 0, push: 0, deploy: 0 });
+			}
 		}
 
 		// #5: write failure after truncation with concurrent external overwrite preserves uncertain bytes on releaseOwnedLockSync.
@@ -9630,6 +9800,100 @@ it("closes R32 #5 post-commit added or mutated during reference-transaction comm
 	}
 }, 30_000);
 
+it("closes R33 #5 symlinked post-commit dot-dot target replaced during reference-transaction committed", async () => {
+	if (process.platform === "win32") return;
+	const dir = mkdtempSync(join(tmpdir(), "pi-r33-post-commit-sym-"));
+	try {
+		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
+			const replaceScript = join(dir, "r33-replace-external-run.mjs");
+			writeFileSync(
+				replaceScript,
+				[
+					'import { chmodSync, renameSync, writeFileSync } from "node:fs";',
+					"const [targetPath, markerPath] = process.argv.slice(2);",
+					'const tmp = targetPath + ".tmp-r33";',
+					// biome-ignore lint/suspicious/noTemplateCurlyInString: embedded Node hook template literal
+					'writeFileSync(tmp, `#!/bin/sh\\necho replaced > "${markerPath}"\\nexit 0\\n`, "utf-8");',
+					"chmodSync(tmp, 0o755);",
+					"renameSync(tmp, targetPath);",
+					"",
+				].join("\n"),
+				"utf-8",
+			);
+
+			for (const mode of ["replace", "control"] as const) {
+				const { commitRepo } = createIsolatedCommitRepo(dir, runGit, configureRepoLocalGit, `r33-post-sym-${mode}`);
+				const hooksDir = join(dir, `r33-hooks-${mode}`);
+				const externalDir = join(dir, `r33-external-${mode}`);
+				const externalSub = join(externalDir, "sub");
+				const decoyRun = join(hooksDir, "run");
+				const externalRun = join(externalDir, "run");
+				const postHook = join(hooksDir, "post-commit");
+				const refTxHook = join(hooksDir, "reference-transaction");
+				const txLog = join(dir, `r33-tx-${mode}.log`);
+				const decoyMarker = join(dir, `r33-decoy-${mode}.marker`);
+				const origLog = join(dir, `r33-orig-${mode}.log`);
+				const unadmittedMarker = join(dir, `r33-replaced-${mode}.marker`);
+				mkdirSync(hooksDir, { recursive: true });
+				mkdirSync(externalSub, { recursive: true });
+				try {
+					symlinkSync(externalSub, join(hooksDir, "link"), "dir");
+					writeFileSync(decoyRun, `#!/bin/sh\necho decoy > "${decoyMarker}"\nexit 0\n`, "utf-8");
+					chmodSync(decoyRun, 0o755);
+					writeFileSync(externalRun, `#!/bin/sh\necho "$0" >> "${origLog}"\nexit 0\n`, "utf-8");
+					chmodSync(externalRun, 0o755);
+					symlinkSync("link/../run", postHook);
+					writeFileSync(
+						refTxHook,
+						mode === "replace"
+							? [
+									"#!/bin/sh",
+									`echo "$1" >> "${txLog}"`,
+									'if [ "$1" = "committed" ]; then',
+									`  "${process.execPath}" "${replaceScript}" "${externalRun}" "${unadmittedMarker}"`,
+									"fi",
+									"exit 0",
+									"",
+								].join("\n")
+							: `#!/bin/sh\necho "$1" >> "${txLog}"\nexit 0\n`,
+						"utf-8",
+					);
+					chmodSync(refTxHook, 0o755);
+					runGit(commitRepo, "config", "--local", "core.hooksPath", hooksDir);
+					const testAdapter = createRepoGitDelivery(commitRepo);
+					writeFileSync(join(commitRepo, "owned.txt"), `certified-sym-${mode}\n`, "utf-8");
+					const approved = await testAdapter.certifyOwnedCandidate(["owned.txt"]);
+					const committed = await testAdapter.commit({
+						paths: ["owned.txt"],
+						approvedParent: approved.parent,
+						approvedTreeOid: approved.tree,
+						approvalBinding: approved.approvalBinding,
+					});
+					expect(committed?.sha).toBeTruthy();
+					expect(runGit(commitRepo, "rev-parse", "HEAD").trim()).toBe(committed?.sha);
+					const txPhases = readFileSync(txLog, "utf-8").trim().split(/\r?\n/u);
+					expect(txPhases).toContain("committed");
+					expect(existsSync(decoyMarker)).toBe(false);
+					if (mode === "replace") {
+						expect(existsSync(unadmittedMarker)).toBe(false);
+						expect(existsSync(origLog)).toBe(false);
+					} else {
+						expect(existsSync(origLog)).toBe(true);
+						const argvLines = readFileSync(origLog, "utf-8").trim().split(/\r?\n/u);
+						expect(argvLines.some((line) => line.endsWith("/post-commit"))).toBe(true);
+						expect(argvLines.some((line) => line.includes("/external"))).toBe(false);
+					}
+				} finally {
+					rmSync(hooksDir, { recursive: true, force: true });
+					rmSync(externalDir, { recursive: true, force: true });
+				}
+			}
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}, 30_000);
+
 it("closes R20 #1 and R22 #1 pushInsteadOf, chained rewrites, file:// collisions, and redacted URL rejection (5B-2)", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-r20-delivery-5b2-"));
 	try {
@@ -9851,6 +10115,160 @@ it("closes R32 #2 final assertAuthority remote-name collision and URL rewrite dr
 				} finally {
 					restore();
 				}
+			}
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}, 30_000);
+
+it("closes R33 #2 core.fsmonitor disabled during push status checks", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r33-fsmonitor-"));
+	try {
+		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
+			const { bareA, bareB, repo, nextSha, unsetConfig, repoDelivery } = initR20DeliveryDriftFixture(
+				dir,
+				runGit,
+				configureRepoLocalGit,
+			);
+			const pinnedDispatch = resolveLocalGitDestinationSync(repo, bareA)?.canonicalPath;
+			expect(pinnedDispatch).toBeTruthy();
+
+			const marker = join(dir, "r33-fsmonitor.marker");
+			const scriptPath = join(dir, "r33-fsmonitor.mjs");
+			writeFileSync(
+				scriptPath,
+				[
+					'import { execFileSync } from "node:child_process";',
+					'import { writeFileSync } from "node:fs";',
+					`writeFileSync(${JSON.stringify(marker)}, "ran\\n", "utf-8");`,
+					"const cleanEnv = { ...process.env };",
+					'for (const k of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX"]) delete cleanEnv[k];',
+					`execFileSync("git", ["config", "--local", ${JSON.stringify(`remote.${pinnedDispatch!}.url`)}, ${JSON.stringify(bareB)}], { cwd: ${JSON.stringify(repo)}, env: cleanEnv });`,
+					'process.stdout.write("\\0");',
+					"",
+				].join("\n"),
+				"utf-8",
+			);
+			const wrapperPath = join(dir, "r33-fsmonitor.sh");
+			const nodeExePosix = process.execPath.replaceAll("\\", "/");
+			const scriptPosix = scriptPath.replaceAll("\\", "/");
+			writeFileSync(wrapperPath, `#!/bin/sh\nexec "${nodeExePosix}" "${scriptPosix}" "$@"\n`, "utf-8");
+			chmodSync(wrapperPath, 0o755);
+
+			try {
+				runGit(repo, "config", "--local", "core.fsmonitor", wrapperPath.replaceAll("\\", "/"));
+				await repoDelivery.push({
+					remote: "origin",
+					ref: "refs/heads/main",
+					expectedSha: nextSha,
+					endpoint: bareA,
+				});
+				expect(existsSync(marker)).toBe(false);
+				expect(() => runGit(repo, "config", "--local", "--get", `remote.${pinnedDispatch!}.url`)).toThrow();
+				expect(runGit(bareA, "rev-parse", "refs/heads/main").trim()).toBe(nextSha);
+				expect(() => runGit(bareB, "rev-parse", "--verify", "refs/heads/main")).toThrow();
+			} finally {
+				unsetConfig("core.fsmonitor");
+				unsetConfig(`remote.${pinnedDispatch!}.url`);
+			}
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}, 30_000);
+
+it("closes R33 #2 final status runs with core.fsmonitor=false before remote and local drift checks", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-r33-status-drift-order-"));
+	try {
+		await withIsolatedGitEnv(dir, async ({ runGit, configureRepoLocalGit }) => {
+			const { bareA, bareB, repo, baseSha, nextSha, unsetConfig, repoDelivery } = initR20DeliveryDriftFixture(
+				dir,
+				runGit,
+				configureRepoLocalGit,
+			);
+			const pinnedDispatch = resolveLocalGitDestinationSync(repo, bareA)?.canonicalPath;
+			expect(pinnedDispatch).toBeTruthy();
+
+			const realSpawnProcessSync = deliveryIntentGitSyncSeam.spawnProcessSync;
+
+			// Subcase 1: remote-name collision injected during final status check.
+			{
+				let statusCalls = 0;
+				const spy = vi
+					.spyOn(deliveryIntentGitSyncSeam, "spawnProcessSync")
+					.mockImplementation((cmd, args, opts) => {
+						const res = realSpawnProcessSync(cmd, args, opts);
+						if (args.includes("status")) {
+							statusCalls += 1;
+							expect(args).toContain("-c");
+							expect(args).toContain("core.fsmonitor=false");
+							expect(args.some((arg, i) => arg === "-c" && args[i + 1] === "core.fsmonitor=false")).toBe(true);
+							if (statusCalls === 1) {
+								runGit(repo, "config", "--local", `remote.${pinnedDispatch!}.url`, bareB);
+							}
+						}
+						return res;
+					});
+				try {
+					await expect(
+						repoDelivery.push({
+							remote: "origin",
+							ref: "refs/heads/main",
+							expectedSha: nextSha,
+							endpoint: bareA,
+						}),
+					).rejects.toThrow("push_upstream_drift");
+					expect(statusCalls).toBe(1);
+					expect(runGit(bareA, "rev-parse", "refs/heads/main").trim()).toBe(baseSha);
+					expect(() => runGit(bareB, "rev-parse", "--verify", "refs/heads/main")).toThrow();
+				} finally {
+					spy.mockRestore();
+					unsetConfig(`remote.${pinnedDispatch!}.url`);
+				}
+			}
+
+			// Subcase 2: local bare-repo destination swap injected during final status check.
+			{
+				const bareAOld = join(dir, "bare-a-r33-old.git").replaceAll("\\", "/");
+				let statusCalls = 0;
+				let swapped = false;
+				const spy = vi
+					.spyOn(deliveryIntentGitSyncSeam, "spawnProcessSync")
+					.mockImplementation((cmd, args, opts) => {
+						const res = realSpawnProcessSync(cmd, args, opts);
+						if (args.includes("status")) {
+							statusCalls += 1;
+							expect(args).toContain("-c");
+							expect(args).toContain("core.fsmonitor=false");
+							expect(args.some((arg, i) => arg === "-c" && args[i + 1] === "core.fsmonitor=false")).toBe(true);
+							if (statusCalls === 1) {
+								renameSync(bareA, bareAOld);
+								renameSync(bareB, bareA);
+								swapped = true;
+							}
+						}
+						return res;
+					});
+				try {
+					await expect(
+						repoDelivery.push({
+							remote: "origin",
+							ref: "refs/heads/main",
+							expectedSha: nextSha,
+							endpoint: bareA,
+						}),
+					).rejects.toThrow("push_upstream_drift");
+					expect(statusCalls).toBe(1);
+				} finally {
+					spy.mockRestore();
+					if (swapped) {
+						renameSync(bareA, bareB);
+						renameSync(bareAOld, bareA);
+					}
+				}
+				expect(runGit(bareA, "rev-parse", "refs/heads/main").trim()).toBe(baseSha);
+				expect(() => runGit(bareB, "rev-parse", "--verify", "refs/heads/main")).toThrow();
 			}
 		});
 	} finally {

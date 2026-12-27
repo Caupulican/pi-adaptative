@@ -317,15 +317,23 @@ export function isPushEndpointFixedPoint(endpoint: string, configNullStdout: str
 	return !rules.insteadof.rewrites && !rules.pushinsteadof.rewrites;
 }
 
-function gitSync(repoRoot: string, args: readonly string[]) {
-	return spawnProcessSync("git", [...args], {
+const SAFE_GIT_READ_ARGS = ["--no-pager", "-c", "core.fsmonitor=false"] as const;
+export const deliveryIntentGitSyncSeam = { spawnProcessSync };
+
+function gitReadOpts(repoRoot: string) {
+	return {
 		cwd: repoRoot,
-		encoding: "utf8",
+		encoding: "utf8" as const,
 		timeout: 15_000,
 		maxBuffer: 1_048_576,
-		stdio: ["ignore", "pipe", "pipe"],
+		// A failure carries git's stderr in the thrown error instead of printing it to the host terminal.
+		stdio: ["ignore", "pipe", "pipe"] as ["ignore", "pipe", "pipe"],
 		env: { ...withoutInheritedGitLocation(), GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" },
-	});
+	};
+}
+
+function gitSync(repoRoot: string, args: readonly string[]) {
+	return deliveryIntentGitSyncSeam.spawnProcessSync("git", [...SAFE_GIT_READ_ARGS, ...args], gitReadOpts(repoRoot));
 }
 
 export function isDirectPushEndpointSafeSync(
@@ -388,6 +396,12 @@ export function verifyBranchPushDispatchSync(input: {
 	readonly candidateChanged: (reason: string) => Error;
 }): void {
 	const { repoRoot, remote, ref, expectedSha, pinned, candidateChanged } = input;
+	const statusRes = gitSync(repoRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+	if (statusRes.error || statusRes.status !== 0) throw new Error("push_upstream_drift");
+	if (statusRes.stdout.length > 0) throw candidateChanged("commit_required_for_dirty_candidate");
+	const revRes = gitSync(repoRoot, ["rev-parse", "HEAD"]);
+	if (revRes.error || revRes.status !== 0) throw new Error("push_upstream_drift");
+	if (revRes.stdout.trim() !== expectedSha) throw candidateChanged("stale_candidate");
 	const head = readHeadSymbolicRefSync(repoRoot);
 	if (!head.ok) throw new Error("push_upstream_drift");
 	if (!head.branch) throw new Error("Detached HEAD cannot be pushed");
@@ -414,12 +428,6 @@ export function verifyBranchPushDispatchSync(input: {
 	)
 		throw new Error("push_upstream_drift");
 	assertPinnedLocalDestinationSync(repoRoot, pinned.endpoint, pinned.local, "push_upstream_drift");
-	const statusRes = gitSync(repoRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
-	if (statusRes.error || statusRes.status !== 0) throw new Error("push_upstream_drift");
-	if (statusRes.stdout.length > 0) throw candidateChanged("commit_required_for_dirty_candidate");
-	const revRes = gitSync(repoRoot, ["rev-parse", "HEAD"]);
-	if (revRes.error || revRes.status !== 0) throw new Error("push_upstream_drift");
-	if (revRes.stdout.trim() !== expectedSha) throw candidateChanged("stale_candidate");
 }
 
 export function verifyTagPushDispatchSync(input: {
@@ -744,15 +752,7 @@ function readDefaultNpmRegistry(repoRoot: string, npmCommand?: readonly string[]
 }
 
 function gitText(repoRoot: string, args: readonly string[]): string {
-	return execFileSync("git", args, {
-		cwd: repoRoot,
-		encoding: "utf8",
-		timeout: 15_000,
-		maxBuffer: 1_048_576,
-		// A failure carries git's stderr in the thrown error instead of printing it to the host terminal.
-		stdio: ["ignore", "pipe", "pipe"],
-		env: { ...withoutInheritedGitLocation(), GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never" },
-	}).trim();
+	return execFileSync("git", [...SAFE_GIT_READ_ARGS, ...args], gitReadOpts(repoRoot)).trim();
 }
 
 export function readPackageIdentity(

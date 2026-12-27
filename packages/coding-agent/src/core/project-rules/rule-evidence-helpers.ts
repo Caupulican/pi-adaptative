@@ -794,7 +794,7 @@ function unterminatedHeaderSlice(body: string): { hasScope: boolean; exhausted: 
 		const [line, isBlank, leadingSpaces] = [lines[idx]!, !lines[idx]!.trim(), /^ */.exec(lines[idx]!)![0].length];
 		const clipped = charTruncated && idx === lines.length - 1;
 		if (q) {
-			const dedented = !isBlank && !q.mode && leadingSpaces <= q.indent;
+			const dedented = !isBlank && leadingSpaces <= q.indent;
 			const close = dedented ? -1 : scanYamlQuoted(line, 0, q.ch);
 			if (dedented || close !== -1) {
 				const prev = q;

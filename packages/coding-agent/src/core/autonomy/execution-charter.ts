@@ -143,7 +143,14 @@ const UNNAMED_TAG_PUSH_RE = new RegExp(
 	"gi",
 );
 const TAG_ACTION_PLACEHOLDER = "__pi_tag_action__";
-const NEG_ITEM_SRC = `(?:(?:(?:create|creating|push|pushing)\\s+)?${TAG_MOD_SRC}tags?|${ACTION_VERB_SRC}|${TAG_ACTION_PLACEHOLDER})`;
+const DEPLOY_TARGET_WORD_SRC = "(?!(?:when|after|if|only|and|or|to)\\b)[a-z0-9_-]+";
+const DEPLOY_ACTION_SRC = `deploy(?:ing)?(?:\\s+(?:to\\s+)?${DEPLOY_TARGET_WORD_SRC})?`;
+const PUBLISH_ACTION_SRC = "(?:(?:npm|package)\\s+)?publish(?:ing)?(?:\\s+(?:(?:the|a|an|this|that)\\s+)?package)?";
+const RELEASE_ACTION_SRC =
+	"(?:(?:create|creating)\\s+)?(?:(?:the|a|an|this|that|new)\\s+)?(?:github\\s+)?releas(?:e|ing)";
+const BRANCH_ACTION_SRC = "(?:(?:create|creating)\\s+)?(?:(?:the|a|an|this|that|new)\\s+)?branch(?:es|ing)?";
+const DEPLOY_TARGET_RE = new RegExp(`\\bdeploy(?:ing)?\\s+(?:to\\s+)?(${DEPLOY_TARGET_WORD_SRC})\\b`, "gi");
+const NEG_ITEM_SRC = `(?:(?:(?:create|creating|push|pushing)\\s+)?${TAG_MOD_SRC}tags?|${DEPLOY_ACTION_SRC}|${PUBLISH_ACTION_SRC}|${RELEASE_ACTION_SRC}|${BRANCH_ACTION_SRC}|${ACTION_VERB_SRC}|${TAG_ACTION_PLACEHOLDER})`;
 const NEG_LIST_SPAN_RE = new RegExp(
 	`\\b(${NEG_PREFIX_SRC}\\s+)(${NEG_ITEM_SRC}(?:(?:\\s*,\\s*${NEG_ITEM_SRC})*\\s*,?\\s+(?:and|or|&)\\s+${NEG_ITEM_SRC})*)`,
 	"gi",
@@ -213,7 +220,6 @@ function normalizePromptTagToken(
  */
 export function compileExecutionCharter(input: CompileExecutionCharterInput): ExecutionCharter {
 	const rawPrompt = input.prompt ?? "";
-	const prompt = rawPrompt.toLowerCase();
 
 	// Pass 1: collect non-stopword tag directive spans without swallowing trailing punctuation or negation prefixes.
 	const directives: {
@@ -263,9 +269,8 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 	}
 	negScopePrompt += rawPrompt.slice(cursor);
 
-	// Pass 2: compute maximal negated-list spans, then classify each directive inside/outside negation.
-	const maskedLower = negScopePrompt.toLowerCase();
-	const negSpans = collectNegatedSpans(maskedLower);
+	// Pass 2: compute maximal negated-list spans on the original-length text (avoiding length-changing lowercasing).
+	const negSpans = collectNegatedSpans(negScopePrompt);
 	for (const d of directives) {
 		const isNegated = negSpans.some((s) => d.mappedStart >= s.bodyStart && d.mappedEnd <= s.end);
 		if (isNegated) {
@@ -285,11 +290,13 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 			/\btag(?:ging)?\s+(and|or|&)\s+push(?:ing)?\b/gi,
 			`${TAG_ACTION_PLACEHOLDER} $1 ${TAG_ACTION_PLACEHOLDER}`,
 		);
-	const branchNegSpans = collectNegatedSpans(branchPushPrompt.toLowerCase());
+	const branchNegSpans = collectNegatedSpans(branchPushPrompt);
 
 	// Check explicit denials on maximal negated spans; strip unnamed tag pushes before testing tag creation.
 	const denyCommit = denyInSpans(negSpans, "commit(?:ting)?");
 	const denyPublish = denyInSpans(negSpans, "publish(?:ing)?");
+	const denyGithubRelease = denyInSpans(negSpans, "(?:github\\s+)?releas(?:e|ing)");
+	const denyCreateBranch = denyInSpans(negSpans, "branch(?:es|ing)?");
 	const tagCreateRe = new RegExp(`\\b(?:(?:create|creating)\\s+)?${TAG_MOD_SRC}tags?\\b`, "i");
 	denyTagCreate ||=
 		denyInSpans(negSpans, `(?:create|creating)\\s+(?:and|or|&)\\s+push(?:ing)?\\s+${TAG_MOD_SRC}tags?`) ||
@@ -301,14 +308,15 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 
 	// Check authorizations. Work verbs do not grant commit: fix, implement, repair, refactor, build.
 	const grantPush = !denyPush && (/\bpush\b/i.test(branchPushPrompt) || Boolean(input.initialGrants?.git?.push));
-	const grantCommit = !denyCommit && (/\bcommit\b/i.test(maskedLower) || Boolean(input.initialGrants?.git?.commit));
+	const grantCommit = !denyCommit && (/\bcommit\b/i.test(negScopePrompt) || Boolean(input.initialGrants?.git?.commit));
 	const grantPublish =
 		!denyPublish &&
-		(/\b(publish|npm\s+publish|package\s+publish)\b/i.test(maskedLower) ||
+		(/\b(publish|npm\s+publish|package\s+publish)\b/i.test(negScopePrompt) ||
 			Boolean(input.initialGrants?.release?.package_publish));
 	const grantGithubRelease =
-		/\b(github\s+release|create\s+release|tag\s+and\s+release)\b/i.test(maskedLower) ||
-		Boolean(input.initialGrants?.release?.github_release);
+		!denyGithubRelease &&
+		(/\b(github\s+release|create\s+release|tag\s+and\s+release)\b/i.test(negScopePrompt) ||
+			Boolean(input.initialGrants?.release?.github_release));
 	const structuredTagName = input.initialGrants?.git?.tag_name;
 	const structuredTagPush = input.initialGrants?.git?.tag_push;
 	let tagConflict = false;
@@ -348,39 +356,55 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 			(structuredTagName === undefined && hasPromptTagDirective) ||
 			Boolean(input.initialGrants?.git?.create_tag));
 	const grantCreateBranch =
-		/\b(branch|create\s+branch)\b/i.test(maskedLower) || Boolean(input.initialGrants?.git?.create_branch);
+		!denyCreateBranch &&
+		(/\b(branch|create\s+branch)\b/i.test(negScopePrompt) || Boolean(input.initialGrants?.git?.create_branch));
 	const grantForcePush = Boolean(input.initialGrants?.git?.force_push); // force push is never granted from bare prompt text
 
 	// External acquisition: granted only by trusted start text or an explicit initial grant.
 	const denyAcquisition = /\b(?:do\s+not|don'?t|never|no)\s+(?:install|download|fetch|add\s+(?:a\s+)?dependenc)/i.test(
-		prompt,
+		rawPrompt,
 	);
 	const grantFullAuthorization =
-		!/\b(?:do\s+not|don'?t|never|no|not|without)\s+full\s*authorization\b/i.test(prompt) &&
-		/\bfull\s*authorization\b/i.test(maskedLower);
+		!/\b(?:do\s+not|don'?t|never|no|not|without)\s+full\s*authorization\b/i.test(rawPrompt) &&
+		/\bfull\s*authorization\b/i.test(negScopePrompt);
 	const grantPackageInstalls =
 		!denyAcquisition &&
 		(grantFullAuthorization ||
 			/\b(?:install|npm\s+i(?:nstall)?|pip\s+install|add\s+(?:a\s+)?dependenc|set\s*up\s+dependenc)\b/i.test(
-				maskedLower,
+				negScopePrompt,
 			) ||
 			Boolean(input.initialGrants?.acquisition?.package_installs));
 	const grantNetworkDownloads =
 		!denyAcquisition &&
 		(grantFullAuthorization ||
-			/\b(?:download|fetch|curl|wget|pull\s+(?:the\s+)?(?:image|binary|archive))\b/i.test(maskedLower) ||
+			/\b(?:download|fetch|curl|wget|pull\s+(?:the\s+)?(?:image|binary|archive))\b/i.test(negScopePrompt) ||
 			grantPackageInstalls ||
 			Boolean(input.initialGrants?.acquisition?.network_downloads));
 	const grantShellExecution =
 		grantFullAuthorization ||
-		/\b(?:run|execute|build|test|compile|script)\b/i.test(maskedLower) ||
+		/\b(?:run|execute|build|test|compile|script)\b/i.test(negScopePrompt) ||
 		Boolean(input.initialGrants?.acquisition?.shell_execution);
 
-	// Detect deploy targets
+	// Detect deploy targets and remove any explicitly negated targets.
 	const deployTargets = new Set<string>(input.initialGrants?.release?.deploy_targets ?? []);
-	const deployMatch = maskedLower.match(/\bdeploy\s+(?:to\s+)?([a-z0-9_-]+)\b/i);
-	if (deployMatch?.[1] && !["when", "after", "if", "only"].includes(deployMatch[1])) {
-		deployTargets.add(deployMatch[1]);
+	const deniedDeployTargets = new Set<string>();
+	const denyAllDeploy = negSpans.some((s) => /\bdeploy(?:ing)?\b/i.test(s.body.replace(DEPLOY_TARGET_RE, "")));
+	DEPLOY_TARGET_RE.lastIndex = 0;
+	for (let m = DEPLOY_TARGET_RE.exec(negScopePrompt); m !== null; m = DEPLOY_TARGET_RE.exec(negScopePrompt)) {
+		const target = m[1]!.toLowerCase();
+		const mEnd = m.index + m[0].length;
+		if (negSpans.some((s) => m.index >= s.bodyStart && mEnd <= s.end)) {
+			deniedDeployTargets.add(target);
+		} else {
+			deployTargets.add(target);
+		}
+	}
+	if (denyAllDeploy) {
+		deployTargets.clear();
+	} else {
+		for (const existing of [...deployTargets]) {
+			if (deniedDeployTargets.has(existing.toLowerCase())) deployTargets.delete(existing);
+		}
 	}
 	const delivery = getL2bRuntimePort().compileDeliveryIntent({
 		grantCommit,

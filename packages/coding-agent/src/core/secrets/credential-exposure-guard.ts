@@ -15,6 +15,7 @@ import {
 	type ExecutionPathAuthority,
 } from "../../kernel/index.ts";
 import { runWithPersistedOutputMask } from "../../kernel/tool-contracts/persisted-output-mask.ts";
+import { classifyPosixShellInvocation } from "../../kernel/tool-contracts/posix-shell-options.ts";
 import {
 	MAX_TRACKED_DIRECTORIES,
 	redirectTakesTarget,
@@ -517,17 +518,13 @@ function workingDirectoriesAfter(
 	}
 	return next.length > MAX_TRACKED_DIRECTORIES ? undefined : next;
 }
-const POSIX_SHELL_PROGRAMS = new Set(["bash", "dash", "sh", "zsh"]);
 /** The command line a shell program runs from its arguments (`bash -c '...'`, `pwsh -Command ...`), judged like its caller's. */
 function nestedShellScript(
 	toolName: string,
 	args: readonly string[],
 ): { line: string; dialect: ShellCommandDialect } | undefined {
-	if (POSIX_SHELL_PROGRAMS.has(toolName)) {
-		const option = args.findIndex((arg) => /^-[A-Za-z]*c[A-Za-z]*$/u.test(arg));
-		const line = option < 0 ? undefined : args[option + 1];
-		return line === undefined ? undefined : { line, dialect: "posix" };
-	}
+	const mode = classifyPosixShellInvocation([toolName, ...args].map((value) => ({ value })));
+	if (mode?.kind === "inline" && mode.scriptIndex !== undefined) return { line: mode.script, dialect: "posix" };
 	if (toolName !== "powershell" && toolName !== "pwsh") return undefined;
 	const option = args.findIndex((arg) => /^-(?:c|command)$/iu.test(arg));
 	return option < 0 || option + 1 >= args.length

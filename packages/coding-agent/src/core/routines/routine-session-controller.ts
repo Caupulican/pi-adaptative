@@ -96,10 +96,8 @@ interface RoutineSessionDeps extends WatchCheckAdmitter {
 	now(): number;
 	isDisposed(): boolean;
 }
-
 /** What a save records of where it was made: a routine that runs workers, the worker authority captured for its runs (which carries the position); a watch or session prompt, the position alone (`routine-save-origin.ts`). */
 type RoutineSave = { readonly intent: WorkerSavedIntent } | { readonly watchOrigin: WorkerReceiptOrigin };
-
 /** Select one mode before either capability admission or saving; older worker routines keep their mode on update. */
 function authoredMode(
 	input: RoutineToolInput,
@@ -144,15 +142,12 @@ function authoredMode(
 		},
 	};
 }
-
 function routineMode(schedule: RoutineSchedule): RoutineToolRetired["mode"] {
 	return isSessionPromptSchedule(schedule) ? "session_prompt" : isWatchSchedule(schedule) ? "watch" : "worker";
 }
-
 function routineStatus(schedule: RoutineSchedule, status: string): string {
 	return isSessionPromptSchedule(schedule) && status === "succeeded" ? "scheduled" : status;
 }
-
 /** A host intake creation: the routine, or why the routine owner refused it. Other failures are thrown. */
 export type RoutineIntakeCreation =
 	| { readonly created: RoutineToolView }
@@ -217,7 +212,6 @@ function summary(
 		...(routine.conditionMet ? { endReportedMet: true as const } : {}),
 	};
 }
-
 function view(routine: RoutineDefinitionView, store: RoutineStorePort, host: RoutineAwayHostFacts): RoutineToolView {
 	const progress = describeRoutineProgress(routineProgressLine(routine.progress), englishText().chat.routineProgress);
 	const occurrences = store.listRoutineOccurrences({ routineId: routine.routineId });
@@ -240,10 +234,8 @@ function view(routine: RoutineDefinitionView, store: RoutineStorePort, host: Rou
 		knowledge: preferences?.savedIntent.knowledgeReferences ?? [],
 	};
 }
-
 /** The most retired records `list` names after the live routines. */
 const LISTED_RETIRED_ROUTINES = 5;
-
 function retiredView(record: RetiredRoutineRecord): RoutineToolRetired {
 	return {
 		routineId: record.routineId,
@@ -263,7 +255,6 @@ function retiredView(record: RetiredRoutineRecord): RoutineToolRetired {
 			: { lastSummary: wrapUntrustedText(record.lastSummary, `routine-last-summary:${record.routineId}`) }),
 	};
 }
-
 function retiredSummary(record: RetiredRoutineRecord): RoutineToolRetiredSummary {
 	return {
 		routineId: record.routineId,
@@ -274,16 +265,13 @@ function retiredSummary(record: RetiredRoutineRecord): RoutineToolRetiredSummary
 		...(record.lastStatus === undefined ? {} : { lastStatus: routineStatus(record.schedule, record.lastStatus) }),
 	};
 }
-
 /** Model-facing commands are scoped here; target identity and compiled authority never come from model arguments. */
 export class RoutineSessionController implements RoutineToolPort {
 	private readonly deps: RoutineSessionDeps;
 	readonly tool = createRoutineToolDefinition(() => this);
-
 	constructor(deps: RoutineSessionDeps) {
 		this.deps = deps;
 	}
-
 	async list(after: string | undefined, limit: number, signal?: AbortSignal) {
 		this.check(signal);
 		const entries = this.deps.store
@@ -308,7 +296,6 @@ export class RoutineSessionController implements RoutineToolPort {
 			...(last ? {} : { next: page.at(-1)!.routineId }),
 		};
 	}
-
 	async get(routineId: string, signal?: AbortSignal): Promise<RoutineToolView | RoutineToolRetired | undefined> {
 		this.check(signal);
 		const routine = this.deps.store.getRoutine(routineId);
@@ -318,7 +305,6 @@ export class RoutineSessionController implements RoutineToolPort {
 			.find((record) => record.routineId === routineId.trim());
 		return retired ? retiredView(retired) : undefined;
 	}
-
 	create(input: RoutineToolInput, invocationId: string, signal?: AbortSignal): Promise<RoutineToolView> {
 		return this.save(input, undefined, invocationId, signal);
 	}
@@ -334,7 +320,6 @@ export class RoutineSessionController implements RoutineToolPort {
 	createForHost(input: RoutineToolInput, signal?: AbortSignal): Promise<RoutineToolView> {
 		return this.save(input, undefined, undefined, signal);
 	}
-
 	/** Cancels a routine watch an earlier build armed for the session's own wait with its `task_watch` tool (a bot's own session): one of its own session's watches that no worker armed, armed at the cancelling turn's `authority` or below (`routineWatchAuthority`). A worker's watch is the worker's own (`cancelForWorker`). */
 	async cancelForSession(routineId: string, authority: TurnAuthority, signal?: AbortSignal): Promise<void> {
 		this.cancelWatch(
@@ -343,7 +328,6 @@ export class RoutineSessionController implements RoutineToolPort {
 			signal,
 		);
 	}
-
 	/** Cancels a watch worker runtime `worker` armed for its own wait; one any other runtime or the session armed is absent to it. */
 	async cancelForWorker(worker: WorkerWatchAuthority, routineId: string, signal?: AbortSignal): Promise<void> {
 		this.cancelWatch(
@@ -352,7 +336,6 @@ export class RoutineSessionController implements RoutineToolPort {
 			signal,
 		);
 	}
-
 	/** Deletes the session's watch `routineId` when `armedByCaller` says its caller armed it; absent to the caller otherwise. */
 	private cancelWatch(
 		routineId: string,
@@ -367,7 +350,6 @@ export class RoutineSessionController implements RoutineToolPort {
 			throw new Error("Watch changed before it was cancelled.");
 		harnessLog.info("routines", "a watch was cancelled by its armer", { routineId });
 	}
-
 	async setEnabled(
 		routineId: string,
 		expectedRevision: number,
@@ -423,7 +405,6 @@ export class RoutineSessionController implements RoutineToolPort {
 		}));
 		return view(saved, this.deps.store, this.deps.awayHost());
 	}
-
 	async delete(routineId: string, expectedRevision: number, signal?: AbortSignal): Promise<void> {
 		this.check(signal);
 		this.require(routineId, expectedRevision);
@@ -431,7 +412,6 @@ export class RoutineSessionController implements RoutineToolPort {
 			throw new Error("Routine changed before deletion.");
 		harnessLog.info("routines", "a routine was deleted", { routineId });
 	}
-
 	async run(routineId: string, expectedRevision: number, invocationId: string, signal?: AbortSignal) {
 		this.check(signal);
 		// A watch starts no run: when its condition becomes true it wakes whoever armed it, so there is nothing for a worker to run.
@@ -462,7 +442,6 @@ export class RoutineSessionController implements RoutineToolPort {
 			? { occurrenceId, status: "scheduled" as const }
 			: { occurrenceId };
 	}
-
 	async note(routineId: string, text: string, signal?: AbortSignal): Promise<RoutineToolView> {
 		this.check(signal);
 		// Every later run reads the note: only the owner's words write it, never a turn a run's own result opened.
@@ -472,7 +451,6 @@ export class RoutineSessionController implements RoutineToolPort {
 		harnessLog.info("routines", "the owner noted where a routine's task stands", { routineId });
 		return view(saved, this.deps.store, this.deps.awayHost());
 	}
-
 	async resetProgress(routineId: string, signal?: AbortSignal): Promise<RoutineToolView> {
 		this.check(signal);
 		this.requireOwnerTurn();
@@ -481,7 +459,6 @@ export class RoutineSessionController implements RoutineToolPort {
 		harnessLog.info("routines", "a routine's progress was reset", { routineId });
 		return view(saved, this.deps.store, this.deps.awayHost());
 	}
-
 	/** What a routine command can start, read before any gate (`ToolCallFacts`): only the store knows whether an existing routine runs workers. Only this session's routine at the revision the call expects may read as one that does not, since the call's write fails on any other revision; a missing, foreign, changed, malformed or unreadable routine reads as running workers. Total on raw arguments; undefined for actions that cannot start standing work. */
 	callFacts(args: unknown): RoutineCallFacts | undefined {
 		const call = args && typeof args === "object" ? (args as Record<string, unknown>) : undefined;
@@ -515,7 +492,6 @@ export class RoutineSessionController implements RoutineToolPort {
 			return { tool: ROUTINE_TOOL_NAME, targetRunsWorkers: true };
 		}
 	}
-
 	private targetRunsWorkers(routineId: string, expectedRevision: number): boolean {
 		try {
 			if (this.deps.isDisposed()) return true;
@@ -527,22 +503,18 @@ export class RoutineSessionController implements RoutineToolPort {
 			return true;
 		}
 	}
-
 	/** Resolve before the intent check and keep this same binding through the locked save. */
 	bindNamedBot(name: string): RoutineBotBinding {
 		if (!this.deps.resolveNamedBot) throw new Error("Named bot schedules are unavailable.");
 		return this.deps.resolveNamedBot(name);
 	}
-
 	bindNamedTeam(name: string): RoutineTeamBinding {
 		if (!this.deps.resolveNamedTeam) throw new Error("Named team schedules are unavailable.");
 		return this.deps.resolveNamedTeam(name);
 	}
-
 	private bindStoredBot(routine: RoutineDefinitionView | undefined): RoutineBotBinding | undefined {
 		return routine?.target.kind === "bot" ? this.bindNamedBot(`@${routine.target.agentId}`) : undefined;
 	}
-
 	private bindStoredTeam(routine: RoutineDefinitionView | undefined): RoutineTeamBinding | undefined {
 		if (routine?.target.kind !== "team") return undefined;
 		const team = this.bindNamedTeam(`@${routine.target.teamId}`);
@@ -550,7 +522,6 @@ export class RoutineSessionController implements RoutineToolPort {
 			throw new Error("The saved team was replaced; create a new schedule for its current generation.");
 		return team;
 	}
-
 	private assertTeamTask(prompt: string, team: RoutineTeamBinding): void {
 		const recipient = routineTeamTaskRecipient(prompt);
 		if (recipient && this.bindNamedTeam(recipient).target.teamId === team.target.teamId)
@@ -558,7 +529,6 @@ export class RoutineSessionController implements RoutineToolPort {
 				"The task repeats its own team assignment. Use the owner's exact task words without that assignment.",
 			);
 	}
-
 	/** Creates a routine the host derived from the owner's own words: the same parent check, zone default, event anchor and store write as a tool save. A direct check retains its session position. A worker is read-only. `guard` throws {@link RoutineIntakeBranchChanged} once the owner's branch changed since the request was judged; it is checked after admission and again under the store lock, so a request navigated away from creates nothing. Widening its authority is a later routine tool update, never intake. */
 	async createFromIntake(
 		spec: {
@@ -623,7 +593,6 @@ export class RoutineSessionController implements RoutineToolPort {
 			throw error;
 		}
 	}
-
 	/** `toolCallId` names the routine tool call that saves; the host's own save has none. */
 	private async save(
 		input: RoutineToolInput,
@@ -748,7 +717,6 @@ export class RoutineSessionController implements RoutineToolPort {
 		);
 		return approvalUnrecorded ? { ...persisted, approvalUnrecorded } : persisted;
 	}
-
 	/** The worker authority a routine's runs use: the saved one when nothing it was captured from changed, else captured now. */
 	private async captureIntent(
 		input: RoutineToolInput,
@@ -776,7 +744,6 @@ export class RoutineSessionController implements RoutineToolPort {
 			signal,
 		);
 	}
-
 	/** The one write of a saved routine for every creation path: the parent check, the calendar zone default, the event anchor and the store upsert. A create is `createOnly`; an update names the revision it replaces. A calendar rule without a zone takes the host's zone. Edits already carry their saved zone. A tool save records the owner sources its model's context held; an intake creation carries the origin it consumes and its branch guard. */
 	private persist(
 		input: RoutineToolInput,
@@ -858,7 +825,6 @@ export class RoutineSessionController implements RoutineToolPort {
 		}));
 		return view(saved, this.deps.store, this.deps.awayHost());
 	}
-
 	/** What a tool save may do in the current run. Standing work is created, changed, restarted or run only on the owner's own words: a run a routine result, CI event or other host input opened cannot extend or re-trigger the automation that woke it. A wait the model arms for its own work is not a routine: the `watch` tool arms it in any turn (`core/watches/`). A watch saved here is the owner's, stamped with the owner sources it answers. */
 	private async authorizeToolAction(
 		action: SessionClockCommand["action"],
@@ -939,7 +905,6 @@ export class RoutineSessionController implements RoutineToolPort {
 			...(!prior && !targetBot && !targetTeam ? { armedBy: { kind: "owner" as const, sourceIds: [sourceId] } } : {}),
 		};
 	}
-
 	/** The owner sources the current run answers; the owner's own words are what standing work waits for. */
 	private requireOwnerTurn(): readonly string[] {
 		const sources = this.deps.ownerTurnSources();
@@ -951,7 +916,6 @@ export class RoutineSessionController implements RoutineToolPort {
 		}
 		return sources;
 	}
-
 	private owns(routine: RoutineDefinitionView): boolean {
 		return (
 			(routine.target.kind === "session" && routine.target.parentSessionId === this.deps.parentSessionId) ||
@@ -964,19 +928,16 @@ export class RoutineSessionController implements RoutineToolPort {
 				(!routine.teamProjectCwd || this.deps.servesProject?.(routine.teamProjectCwd) === true))
 		);
 	}
-
 	private require(routineId: string, revision: number): RoutineDefinitionView {
 		const routine = this.requireOwned(routineId);
 		if (routine.revision !== revision) throw new Error("Routine revision changed; read it before editing.");
 		return routine;
 	}
-
 	private requireOwned(routineId: string): RoutineDefinitionView {
 		const routine = this.deps.store.getRoutine(routineId);
 		if (!routine || !this.owns(routine)) throw new Error("Routine is absent from this session.");
 		return routine;
 	}
-
 	private check(signal?: AbortSignal): void {
 		signal?.throwIfAborted();
 		if (this.deps.isDisposed()) throw new Error("Routine session is disposed.");

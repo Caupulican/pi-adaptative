@@ -353,7 +353,6 @@ export class BotSessionHost {
 			this.holder,
 		);
 	}
-
 	/** Takes the owner's stops waiting for the bot this host runs: false when its session is not loaded here or they failed. */
 	private takeStops(agentId: string): boolean {
 		const entry = this.entries.get(agentId);
@@ -366,7 +365,6 @@ export class BotSessionHost {
 				this.ports.warn(interfaceText().botTeam.botInboxNotTaken(agentId, errorText(error))),
 			);
 	}
-
 	/**
 	 * What waits in the bot's inbox for the host of its session, and what that session refused of it, oldest first: every
 	 * session's chat shows both.
@@ -386,13 +384,11 @@ export class BotSessionHost {
 			refused: readBotInboxRefusals(agentDir, agentId, unreadable),
 		};
 	}
-
 	/** What the bot's own session told the owner, oldest first (the newest few): every session's chat shows it. */
 	readNotices(agentId: string): readonly BotNotice[] {
 		const unreadable = tellUnreadableHomeRecord(agentId, "notice", (message) => this.ports.warn(message));
 		return readBotNotices(this.ports.agentDir(), agentId, unreadable).map(({ message }) => message);
 	}
-
 	/** Tells the owner what the bot's own session raised, routing to its supervising lead when one exists. */
 	private notify(agentId: string, text: string, mark = true, deliveryId?: string): boolean | "retry" {
 		return routeBotNoticeForOwnerLine(
@@ -408,12 +404,10 @@ export class BotSessionHost {
 			deliveryId,
 		);
 	}
-
 	/** The bot's earlier worker conversations, whichever session ran them (see `BotHistory`). */
 	readHistory(agentId: string): BotHistoryRead {
 		return this.history.read(agentId);
 	}
-
 	/** A worker-path start of the bot's direct conversation was bound: its run joins the bot's history. */
 	noteHistoryRun(agentId: string, parentSessionId: string, runtime: string): void {
 		try {
@@ -426,7 +420,6 @@ export class BotSessionHost {
 	private idleTimers(): TimerPort {
 		return this.ports.timers().port("bot-sessions");
 	}
-
 	/** Observe a bot whose session state changed (the roster and an open chat follow it). Returns the unsubscribe. */
 	subscribe(listener: (change: readonly string[]) => void): () => void {
 		this.listeners.add(listener);
@@ -442,7 +435,6 @@ export class BotSessionHost {
 		if (this.isRunning(entry)) return "running";
 		return entry.session.deliverablePendingMessageCount > 0 ? "queued" : "idle";
 	}
-
 	/** Tells the other processes what the bot's session is doing now. */
 	private publishState(entry: BotSessionEntry): void {
 		try {
@@ -457,7 +449,6 @@ export class BotSessionHost {
 	private isBusy(entry: BotSessionEntry, ownInFlight = 0): boolean {
 		return this.isRunning(entry, ownInFlight) || entry.session.deliverablePendingMessageCount > 0;
 	}
-
 	/**
 	 * The state of the bot's session: this process's own, from memory, else what the process hosting it says; undefined when
 	 * no loaded session exists anywhere.
@@ -467,18 +458,15 @@ export class BotSessionHost {
 		if (entry) return this.localState(entry);
 		return this.view.hostOf(agentId)?.state;
 	}
-
 	/** A worker of this session mails the bot `to` (`BotMail.fromWorker`); `from` names the worker as the refusal reads it. */
 	mailFromWorker(from: string, to: string, mail: ReturnedMail): Promise<BotMailSent> {
 		return this.mail.fromWorker(from, to, mail, this.ports.sender());
 	}
-
 	/** Whether the bot's session, here or in the process hosting it, is running a turn or holds queued input. */
 	isActive(agentId: string): boolean {
 		const entry = this.entries.get(agentId);
 		return entry === undefined ? remoteHostActive(this.view.hostOf(agentId)) : this.isBusy(entry);
 	}
-
 	/**
 	 * Gives words to the bot's own session, building it first when it is not loaded: the owner's, or words under the origin
 	 * the sender recorded (`origin`: an agent's mail, a routine's prompt). An idle session starts a turn ("started" on a new
@@ -569,7 +557,6 @@ export class BotSessionHost {
 		if (returned && !behindStop) await this.inbox.drain(agentId);
 		return result;
 	}
-
 	/** Replay durable mail before giving fresh input. Only an idle session may take a recorded origin. */
 	private async giveRecord(agentId: string, message: BotInboxMessage): Promise<BotInboxGiven> {
 		const entry = this.entries.get(agentId);
@@ -598,13 +585,11 @@ export class BotSessionHost {
 		await this.give(entry, message.text, message.mode, origin ?? "owner", message.expiresAt);
 		return origin === undefined ? "take" : "given";
 	}
-
 	/** Admits the session's model for words given now (`BotSessionAdmission.admit`); throws its refusal. */
 	private admitNow(entry: BotSessionEntry): void {
 		const { profileKey: key, spendBudget } = entry;
 		this.admission.admit(entry.agentId, entry.session.model, { key, spendBudget }, entry.builtFor);
 	}
-
 	/**
 	 * Gives the words to the bot's loaded session: an idle one starts a turn, a running one takes them as a steer, or behind
 	 * the turn when `mode` is `queue`. The owner's words are given as written; words under a recorded origin as no
@@ -664,7 +649,6 @@ export class BotSessionHost {
 		const replyMode = mode === "queue" ? "queued" : wasRunning ? "steered" : continued ? "followed_up" : "started";
 		return { agentId, mode: replyMode, messageId: `bot-msg-${Date.now()}`, modelRef: entry.modelRef };
 	}
-
 	/**
 	 * Whether the bot answers in a session of its own: never a leader or a bot a leader made (`botMayRunAsSession`), and a
 	 * bot made from a profile unless its profile, compiled for the root its session is defined for (`senderFor`), needs what
@@ -681,12 +665,10 @@ export class BotSessionHost {
 		const compiled = root.compileProfile({ ...record, profileId });
 		return !compiled.ok || profileBotSession(compiled).route === "session";
 	}
-
 	/** Release and recovery need a live record. Routing by profile alone also serves historical views. */
 	private readonly lookupSessionBot = (agentId: string) => this.sessionBot(this.ports.store().getBot(agentId));
 	private readonly sessionBot = (record: PersistentBotRecord | undefined) =>
 		record && !record.retired && this.runsAsSession(record) ? record : undefined;
-
 	/**
 	 * The root a bot's session is defined for: the one its loaded session was built for, else `sender` (a message's), else
 	 * the root attached last.
@@ -694,7 +676,6 @@ export class BotSessionHost {
 	private senderFor(agentId: string, sender?: BotSender): BotSender {
 		return this.entries.get(agentId)?.builtFor ?? sender ?? this.ports.sender();
 	}
-
 	/** The bot's loaded session, built or continued as the record defines it. */
 	private async open(agentId: string, sender: BotSender): Promise<BotSessionEntry> {
 		const stopped = () => new BotOwnerError((text) => text.botTeam.botSessionsClosing(agentId));
@@ -725,7 +706,6 @@ export class BotSessionHost {
 		this.loading.set(agentId, built);
 		return built;
 	}
-
 	/**
 	 * Puts a bot's session just built (`BotSessionLoader`) to work here: kept, its state published, its saved note handed
 	 * off, its idle bound armed, and the home watch and the inbox timer on.
@@ -751,7 +731,6 @@ export class BotSessionHost {
 		this.view.watch();
 		this.inbox.arm();
 	}
-
 	/** After an event: a busy session is not idle, an idle one starts its bound. */
 	private settle(entry: BotSessionEntry): void {
 		if (this.entries.get(entry.agentId) !== entry) return;
@@ -763,7 +742,6 @@ export class BotSessionHost {
 		this.changed(entry.agentId);
 		this.recheckIfIdle(entry);
 	}
-
 	/**
 	 * Applies a record change, or a refusal off the session path, that came while the session worked, once it is idle: by
 	 * the idleness its idle close reads ({@link holdsLoaded}), so a change never waits on work that does not hold it open.
@@ -774,7 +752,6 @@ export class BotSessionHost {
 		this.applyRecordChange(entry.agentId);
 		return true;
 	}
-
 	/**
 	 * Whether the session's work keeps it loaded past its idle bound: a turn or input, a worker running, or a worker retry
 	 * due within the bound. A retry due later opens it again at its time (`BotOwedWork`), so it does not hold it. The one
@@ -808,7 +785,6 @@ export class BotSessionHost {
 			}
 		}, BOT_SESSION_IDLE_BOUND_MS);
 	}
-
 	/** The idle bound ended: the session closes unless its work, its inbox, a record change or what it is owed keeps it. */
 	private closeIfIdle(entry: BotSessionEntry, projectHandoff = false): void {
 		if (this.entries.get(entry.agentId) !== entry || this.holdsLoaded(entry)) return;
@@ -851,7 +827,6 @@ export class BotSessionHost {
 		}
 		this.closeInBackground(entry.agentId);
 	}
-
 	/**
 	 * The live watches the bot's own session holds, as the store and the session's watch ledger (`core/watches/`) say now: the loaded session's here, else the one its home
 	 * saved last, which another process may be hosting. The bot is announced again when the first of them expires.
@@ -879,13 +854,11 @@ export class BotSessionHost {
 		if (ends.length > 0) this.watchExpiry.note(agentId, Math.min(...ends));
 		return live.count + (own?.live ?? 0);
 	}
-
 	/** The bot's unfinished goal: its loaded session's here, else the one its home saved last, which another process may run. */
 	goalOf(agentId: string): GoalProgress | undefined {
 		const entry = this.entries.get(agentId);
 		return unfinishedGoalProgress(entry ? entry.session.getGoalStateSnapshot() : this.view.savedGoalOf(agentId));
 	}
-
 	/**
 	 * Takes up the releases a process left owed when it ended (`BotRelease.recoverOwed`), opens every bot whose own session
 	 * is owed work that no process takes (see `BotOwedWork.openIfOwed`), and from then on lists the bots' inboxes on a slow
@@ -896,12 +869,10 @@ export class BotSessionHost {
 		this.releases.recoverOwed();
 		this.askOwed();
 	}
-
 	/** How many bots no process hosts are owed work the bot daemon takes up (`BotOwedWork.owedCount`). */
 	botsOwed(goalsContinue: boolean): number {
 		return this.owed.owedCount(goalsContinue);
 	}
-
 	/** Asks every bot whether its session is owed work that no process takes (`BotOwedWork.unhosted`). */
 	askOwed(): void {
 		let bots: readonly { readonly agentId: string }[];
@@ -916,7 +887,6 @@ export class BotSessionHost {
 		this.view.watch();
 		for (const bot of bots) this.owed.unhosted(bot.agentId);
 	}
-
 	/**
 	 * Closes each loaded bot a root session now takes (`BotSessionHostPorts.leavesTo` its directory) once nothing holds it
 	 * here: no turn or input, no worker running, and nothing waiting in its inbox. What it is still owed opens it there.
@@ -929,7 +899,6 @@ export class BotSessionHost {
 			this.closeInBackground(entry.agentId);
 		}
 	}
-
 	/**
 	 * Whether a message or stop may wait in the bot's inbox: one that does not list may hold either, so the bot stays here
 	 * (the periodic listing tells the owner why it does not list).
@@ -941,7 +910,6 @@ export class BotSessionHost {
 			return true;
 		}
 	}
-
 	/**
 	 * The loaded sessions working now (a turn, input or a worker), with their metered runs: whose spend may still grow. A
 	 * run counts from its submission on (`isPreparingSubmission`, taken before its admission), whatever phase the work
@@ -955,7 +923,6 @@ export class BotSessionHost {
 				: [],
 		);
 	}
-
 	/**
 	 * Whether the bot's loaded session is refused its model now under its record (`BotSessionAdmission.modelRefusal`): a
 	 * retake armed for a cause with no known end leaves it loaded while it is. False for a bot not loaded here, which is
@@ -970,7 +937,6 @@ export class BotSessionHost {
 			this.admission.modelRefusal(record, this.admission.define(record, entry.builtFor)) !== undefined
 		);
 	}
-
 	/** A turn ended with words: they are the bot's summary in the roster, and its time marks the chat as unread. */
 	private recordOutcome(agentId: string, summary: string, replyId?: string): void {
 		if (this.stopped) return;
@@ -985,7 +951,6 @@ export class BotSessionHost {
 			this.ports.warn(interfaceText().botTeam.botSessionCloseFailed(agentId, errorText(error))),
 		);
 	}
-
 	/**
 	 * Closes the bot's session and gives its lock back; the next message builds a new one. Every step runs whatever an
 	 * earlier one threw, in order: the lock is given back only once the session's disposal settled, so no other host
@@ -1025,7 +990,6 @@ export class BotSessionHost {
 		this.closing.set(agentId, closing);
 		return closing;
 	}
-
 	/**
 	 * The owner's stop of the bot's session (`bot-stop.ts`), written to its home dated now (`requestBotStop`) and taken by
 	 * whichever process can: here when this host runs it (its turn and workers stopped; `stopped` says whether it ended a
@@ -1065,7 +1029,6 @@ export class BotSessionHost {
 		this.takeInbox(agentId);
 		return { stopped: turn || (taken?.outcome.stopped ?? 0) + (rest?.stopped ?? 0) > 0 };
 	}
-
 	/**
 	 * The bot's record changed: its profile follows it, and an idle session is closed so the next message builds one on the
 	 * new record. A change while the session works is applied when it is idle; meanwhile a run on what no longer defines it
@@ -1090,7 +1053,6 @@ export class BotSessionHost {
 		// A closed session owed work the old record could not run (a wake refused at its start) is taken up on the new one.
 		else if (!entry) this.owed.unhosted(record.agentId);
 	}
-
 	/**
 	 * {@link recordChanged} for a change the host noticed itself (a run refused on an outdated or off-path definition, a
 	 * change that came while the session worked), with no caller to throw to. A failure for a bot whose record read as off
@@ -1113,7 +1075,6 @@ export class BotSessionHost {
 			this.ports.warn(interfaceText().botTeam.botRecordChangeNotApplied(agentId, botFailureText(agentId, error)));
 		}
 	}
-
 	/**
 	 * The cause a run of the bot was refused for may have cleared (its model's quota reset): a closed session is opened
 	 * again, and an idle one closed first, for its reopening's recovery runs the wakes it holds. A busy one ran since.
@@ -1126,7 +1087,6 @@ export class BotSessionHost {
 	private hasHome(agentId: string): boolean {
 		return existsSync(botHomeOf(this.ports.agentDir(), agentId).profileFile);
 	}
-
 	/**
 	 * Ends the bot's workers and closes its idle session (the bot was retired, or left the session path), and drops the
 	 * watches its session armed: it is never woken there again, as a worker's watches go with the runtime that armed them.
@@ -1136,12 +1096,10 @@ export class BotSessionHost {
 	release(agentId: string): void {
 		this.releases.release(agentId);
 	}
-
 	/** {@link release} in two steps (`BotRelease.prepare`): the returned step runs once the caller's own change is made. */
 	prepareRelease(agentId: string): () => void {
 		return this.releases.prepare(agentId);
 	}
-
 	/**
 	 * The bot's own conversation: its loaded session's messages (a running turn included), else the newest session file of
 	 * its home read without opening it for writing. Undefined when the bot has no session of its own yet.
@@ -1150,7 +1108,6 @@ export class BotSessionHost {
 		const entry = this.entries.get(agentId);
 		return entry ? liveBotTranscript(entry.session.messages) : this.view.readMessages(agentId);
 	}
-
 	/**
 	 * Closes every session and gives the locks back, all of them whichever fails, then ends the home watch and the history
 	 * scan. After it no session is built.

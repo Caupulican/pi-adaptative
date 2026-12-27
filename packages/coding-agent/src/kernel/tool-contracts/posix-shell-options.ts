@@ -1,0 +1,185 @@
+/** Shared POSIX and fish shell invocation option classifier (pure L0). */
+export type ShellOptFlag = boolean | "unknown";
+export interface ShellInvocationArg {
+	readonly value: string;
+	readonly unresolved?: boolean;
+}
+export type ShellInvocationMode =
+	| {
+			readonly kind: "inline";
+			readonly shell: string;
+			readonly scriptIndex: number | undefined;
+			readonly script: string;
+			readonly unresolved: boolean;
+			readonly allexport?: ShellOptFlag;
+			readonly physical?: ShellOptFlag;
+			readonly readsStdin?: true;
+	  }
+	| { readonly kind: "file"; readonly shell: string; readonly fileIndex: number; readonly unresolved: boolean }
+	| { readonly kind: "stdin"; readonly shell: string; readonly unresolved: boolean }
+	| { readonly kind: "query"; readonly shell: string };
+
+const POSIX_SHELLS = new Set(["sh", "bash", "dash", "ash", "zsh", "ksh", "mksh"]);
+const POSIX_O_OPTS = new Set(
+	"allexport errexit ignoreeof monitor noclobber noglob noexec nolog notify nounset verbose vi xtrace emacs physical pipefail posix".split(
+		" ",
+	),
+);
+const FISH_LONG = new Map([
+	["--command", "c"],
+	["--init-command", "C"],
+	["--debug", "d"],
+	["--debug-output", "o"],
+	["--features", "f"],
+	["--profile", "p"],
+	["--profile-startup", "P"],
+]);
+const FISH_SHORT = new Set(["c", "C", "d", "o", "f", "p", "P"]);
+const baseName = (t: string): string =>
+	(t.replace(/\\/gu, "/").split("/").at(-1) ?? t).toLowerCase().replace(/\.(?:exe|cmd|bat|ps1)$/u, "");
+
+function finish(
+	shell: string,
+	i: number,
+	len: number,
+	sawS: boolean,
+	bad: boolean,
+	query: boolean,
+): ShellInvocationMode {
+	if (query) return { kind: "query", shell };
+	return !sawS && i < len
+		? { kind: "file", shell, fileIndex: i, unresolved: bad }
+		: { kind: "stdin", shell, unresolved: bad };
+}
+
+function classifyFish(args: readonly ShellInvocationArg[]): ShellInvocationMode {
+	let [sawC, sawInit, sawOther, sawQuery, sawEnd, bad, i] = [false, false, false, false, false, false, 1];
+	let scriptIndex: number | undefined;
+	const scripts: string[] = [];
+	const take = (kind: string, val: string | ShellInvocationArg | undefined, idx: number | undefined) => {
+		if (typeof val === "object" && val.unresolved) bad = true;
+		if (kind !== "c" && kind !== "C") {
+			sawOther = true;
+			return;
+		}
+		if (kind === "c") sawC = true;
+		else sawInit = true;
+		if (idx !== undefined) scriptIndex ??= idx;
+		scripts.push(typeof val === "string" ? val : (val?.value ?? ""));
+	};
+	for (; i < args.length; i++) {
+		const a = args[i]!;
+		if (a.unresolved) [bad, sawOther] = [true, true];
+		else if (a.value === "--" || a.value === "-") {
+			[sawEnd, i] = [true, i + 1];
+			if (a.value === "-" && !sawC && !sawInit) return { kind: "stdin", shell: "fish", unresolved: bad };
+			break;
+		} else if (a.value === "--version" || a.value === "--help") sawQuery = true;
+		else if (a.value.startsWith("--")) {
+			const eq = a.value.indexOf("=");
+			const kind = FISH_LONG.get(eq > 0 ? a.value.slice(0, eq) : a.value);
+			if (kind) take(kind, eq > 0 ? a.value.slice(eq + 1) : args[++i], eq > 0 || i < args.length ? i : undefined);
+			else sawOther = true;
+		} else if (a.value.startsWith("-") && a.value.length > 1) {
+			for (let k = 1; k < a.value.length; k++) {
+				const ch = a.value[k]!;
+				if (FISH_SHORT.has(ch)) {
+					const tail = a.value.slice(k + 1);
+					take(ch, tail || args[++i], tail || i < args.length ? i : undefined);
+					break;
+				}
+				if (ch === "v" || ch === "h") sawQuery = true;
+				else sawOther = true;
+			}
+		} else break;
+	}
+	if (sawC || sawInit) {
+		const extra = !sawC ? { readsStdin: true as const } : {};
+		return { kind: "inline", shell: "fish", scriptIndex, script: scripts.join("\n"), unresolved: bad, ...extra };
+	}
+	return finish("fish", i, args.length, false, bad, sawQuery && !sawOther && !sawEnd && !bad && i >= args.length);
+}
+
+export function classifyPosixShellInvocation(args: readonly ShellInvocationArg[]): ShellInvocationMode | undefined {
+	if (!args[0] || args[0].unresolved) return undefined;
+	const shell = baseName(args[0].value);
+	if (shell === "fish") return classifyFish(args);
+	if (!POSIX_SHELLS.has(shell)) return undefined;
+	let [sawC, sawS, sawShort, sawStart, sawQuery, sawEnd, bad, i] = [
+		false,
+		false,
+		false,
+		false,
+		false,
+		false,
+		false,
+		1,
+	];
+	let [allexport, physical] = [undefined as ShellOptFlag | undefined, undefined as ShellOptFlag | undefined];
+	for (; i < args.length; i++) {
+		const a = args[i]!;
+		if (a.unresolved) {
+			bad = true;
+			if (sawC) break;
+			[allexport, physical] = ["unknown", "unknown"];
+		} else if (a.value === "--" || a.value === "-") {
+			[sawEnd, i] = [true, i + 1];
+			break;
+		} else if (a.value === "--rcfile" || a.value === "--init-file") {
+			sawStart = true;
+			if (args[++i]?.unresolved) bad = true;
+		} else if (/^--(?:rcfile=|init-file=|debugger$)/u.test(a.value)) sawStart = true;
+		else if (a.value === "--version" || a.value === "--help") sawQuery ||= !sawShort && !sawC && !sawS && !sawStart;
+		else if ((a.value[0] === "-" || a.value[0] === "+") && a.value.length > 1 && !a.value.startsWith("--")) {
+			sawShort = true;
+			const on = a.value[0] === "-";
+			for (let k = 1; k < a.value.length; k++) {
+				const ch = a.value[k]!;
+				if (on && ch === "c") sawC = true;
+				else if (on && ch === "s") sawS = true;
+				else if (ch === "a") allexport = on;
+				else if (ch === "P") physical = on;
+				else if (ch === "o" || (ch === "O" && (shell === "bash" || shell === "sh"))) {
+					const tail = a.value.slice(k + 1);
+					const att =
+						ch === "o" && tail.length > 0 && shell !== "bash" && (shell !== "sh" || POSIX_O_OPTS.has(tail));
+					const arg = att ? undefined : args[++i];
+					if (arg?.unresolved) {
+						bad = true;
+						if (ch === "o") [allexport, physical] = ["unknown", "unknown"];
+					} else if (ch === "o") {
+						const opt = att ? tail : arg?.value;
+						if (opt === "allexport") allexport = on;
+						else if (opt === "physical") physical = on;
+					}
+					if (att) break;
+				} else if (shell === "mksh" && ch === "T") {
+					if (!a.value.slice(k + 1) && args[++i]?.unresolved) bad = true;
+					break;
+				}
+			}
+		} else if (!a.value.startsWith("--")) break;
+	}
+	if (!sawC)
+		return finish(
+			shell,
+			i,
+			args.length,
+			sawS,
+			bad,
+			sawQuery && !sawS && !sawShort && !sawStart && !sawEnd && !bad && i >= args.length,
+		);
+	const idx = i < args.length ? i : undefined;
+	const unresolved = bad || (idx !== undefined && Boolean(args[idx]!.unresolved));
+	const opts = { ...(allexport !== undefined ? { allexport } : {}), ...(physical !== undefined ? { physical } : {}) };
+	const extra = sawS && idx === undefined ? { readsStdin: true as const } : {};
+	return {
+		kind: "inline",
+		shell,
+		scriptIndex: idx,
+		script: idx !== undefined ? args[idx]!.value : "",
+		unresolved,
+		...opts,
+		...extra,
+	};
+}

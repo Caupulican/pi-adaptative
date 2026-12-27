@@ -7,23 +7,19 @@ interface Position {
 	start: string;
 	stopBefore?: string;
 }
-
 interface Page {
 	position: Position;
 	older: string | null;
 	container: Container;
 }
-
 interface HistoryBranch {
 	readonly session: HistorySession;
 	assertCurrent(): void;
 }
-
 type PageEdge = { readonly branch: HistoryBranch } & (
 	| { readonly direction: -1; readonly adjacent?: Position; readonly start: string }
 	| { readonly direction: 1; readonly adjacent: Position; readonly liveOlder: string | null }
 );
-
 interface PageRequest {
 	readonly kind: "loading";
 	readonly edge: PageEdge;
@@ -31,7 +27,6 @@ interface PageRequest {
 	residual: number;
 	readonly seekStart: boolean;
 }
-
 type PageRead =
 	| { readonly kind: "idle" }
 	| {
@@ -42,19 +37,15 @@ type PageRead =
 	  }
 	| PageRequest
 	| { readonly kind: "failed" | "exhausted"; readonly edge: PageEdge };
-
 function sameEdge(a: PageEdge, b: PageEdge): boolean {
 	if (a.branch !== b.branch || a.adjacent !== b.adjacent) return false;
 	return a.direction === -1
 		? b.direction === -1 && a.start === b.start
 		: b.direction === 1 && a.liveOlder === b.liveOlder;
 }
-
 const MAX_SEAMS = 128;
 const PAGES_PER_TICK = 8;
-
 type HistorySession = Pick<SessionManager, "captureBranchContext" | "readHistoryPage">;
-
 export interface HistoryViewport {
 	readonly pageHeight: number;
 	readonly following: boolean;
@@ -73,7 +64,6 @@ interface WorkbenchHistoryPort {
 	repaint(): void;
 	report(error: unknown): void;
 }
-
 export class WorkbenchHistoryPager {
 	private readonly port: WorkbenchHistoryPort;
 	private pages: readonly Page[] = [];
@@ -87,12 +77,10 @@ export class WorkbenchHistoryPager {
 	private transcript?: WorkbenchHistoryPager;
 	private onDispose?: () => void;
 	private mounted: readonly Container[];
-
 	constructor(port: WorkbenchHistoryPort) {
 		this.port = port;
 		this.mounted = [port.root];
 	}
-
 	reset(older: string | null = null): void {
 		const session = this.port.session();
 		this.bound = { session, assertCurrent: session.captureBranchContext() };
@@ -101,13 +89,11 @@ export class WorkbenchHistoryPager {
 		this.transcript?.reset(older);
 		this.close();
 	}
-
 	private close(): void {
 		this.resetRead();
 		this.newer.clear();
 		this.mount([], true);
 	}
-
 	/** Re-apply a compaction only once the operator has finished reading this branch. */
 	deferRefresh(refresh: () => void): boolean {
 		if (!this.hasCurrentBranch() || (!this.transcript && !this.port.conversation()?.isReading?.(this.port.root)))
@@ -115,14 +101,12 @@ export class WorkbenchHistoryPager {
 		this.refresh = refresh;
 		return true;
 	}
-
 	private resumeRefresh(): void {
 		const refresh = this.refresh;
 		if (!refresh || this.deferRefresh(refresh)) return;
 		this.refresh = undefined;
 		if (this.hasCurrentBranch()) refresh();
 	}
-
 	/** Prefix eviction changes the seam between the saved pages and the live transcript. */
 	setLiveBoundary(older: string, evicted: readonly Component[]): boolean {
 		if (!this.hasCurrentBranch()) return false;
@@ -156,24 +140,19 @@ export class WorkbenchHistoryPager {
 		}
 		return true;
 	}
-
 	segments(): readonly Container[] {
 		return this.mounted;
 	}
-
 	get loading(): boolean {
 		return this.readState.kind === "loading" && this.port.isRootActive() && this.hasCurrentBranch();
 	}
-
 	showHeader(): boolean {
 		return this.liveOlder === null && this.pages.length === 0;
 	}
-
 	*visibleArchive(): Iterable<Container> {
 		for (const page of this.pages) yield page.container;
 		if (this.transcript) yield* this.transcript.visibleArchive();
 	}
-
 	/** Expanded actions and conversation prose project different pages from the same branch. */
 	openTranscript(viewport: HistoryViewport): WorkbenchHistoryPager | undefined {
 		if (!this.port.isRootActive() || !this.hasCurrentBranch()) return undefined;
@@ -187,7 +166,6 @@ export class WorkbenchHistoryPager {
 		};
 		return cursor;
 	}
-
 	dispose(): void {
 		this.refresh = undefined;
 		this.transcript?.dispose();
@@ -196,7 +174,6 @@ export class WorkbenchHistoryPager {
 		this.onDispose?.();
 		this.onDispose = undefined;
 	}
-
 	follow(): void {
 		if (!this.port.isRootActive()) return;
 		this.cancel();
@@ -204,7 +181,6 @@ export class WorkbenchHistoryPager {
 		else this.close();
 		this.resumeRefresh();
 	}
-
 	private keepTail(): void {
 		const view = this.port.conversation();
 		if (!view || !this.pages.length) return;
@@ -213,7 +189,6 @@ export class WorkbenchHistoryPager {
 		while (need > 0 && index > 0) need -= view.pageRows(this.pages[--index]!.container, need);
 		this.mount(this.pages.slice(index), true);
 	}
-
 	private hasCurrentBranch(): boolean {
 		if (this.bound?.session !== this.port.session()) return false;
 		try {
@@ -223,7 +198,6 @@ export class WorkbenchHistoryPager {
 			return false;
 		}
 	}
-
 	private async read(
 		branch: HistoryBranch,
 		start: string,
@@ -238,17 +212,14 @@ export class WorkbenchHistoryPager {
 		branch.assertCurrent();
 		return branch.session.readHistoryPage(start, options);
 	}
-
 	private resetRead(): void {
 		const previous = this.readState;
 		this.readState = { kind: "idle" };
 		if (previous.kind === "loading" || previous.kind === "prefetch") previous.controller.abort();
 	}
-
 	cancel(): void {
 		if (this.readState.kind === "loading" || this.readState.kind === "prefetch") this.resetRead();
 	}
-
 	projectionChanged(): void {
 		this.resetRead();
 		this.transcript?.projectionChanged();
@@ -263,7 +234,6 @@ export class WorkbenchHistoryPager {
 		const anchor = this.pages.find((page) => page.container.children.some((child) => reading.has(child)));
 		this.mount(anchor ? [anchor] : [], !anchor);
 	}
-
 	scrolling(delta: number): void {
 		const active = this.readState;
 		if (
@@ -272,7 +242,6 @@ export class WorkbenchHistoryPager {
 		)
 			this.cancel();
 	}
-
 	prepareOlder(): void {
 		const state = this.readState;
 		if (state.kind === "loading") return;
@@ -283,12 +252,10 @@ export class WorkbenchHistoryPager {
 		const page = this.read(edge.branch, edge.start, { signal: controller.signal }).catch(() => undefined);
 		this.readState = { kind: "prefetch", edge, controller, page };
 	}
-
 	move(direction: -1 | 1, residual: number): boolean {
 		if (direction > 0 && residual === 0) return this.edge(1) !== undefined;
 		return this.start(direction, residual);
 	}
-
 	private edge(direction: -1 | 1): PageEdge | undefined {
 		const branch = this.bound;
 		if (!branch || !this.port.isRootActive() || !this.hasCurrentBranch()) return undefined;
@@ -300,16 +267,13 @@ export class WorkbenchHistoryPager {
 		const start = first ? first.older : this.liveOlder;
 		return start === null ? undefined : { branch, direction, adjacent: first?.position, start };
 	}
-
 	fillNewer(): boolean {
 		return this.start(1, 0);
 	}
-
 	top(): void {
 		this.cancel();
 		this.start(-1, 0, true);
 	}
-
 	private start(direction: -1 | 1, residual: number, seekStart = false): boolean {
 		const edge = this.edge(direction);
 		if (!edge) return false;
@@ -338,13 +302,11 @@ export class WorkbenchHistoryPager {
 		void this.load(request, warm?.page);
 		return true;
 	}
-
 	private owns(request: PageRequest): boolean {
 		if (this.readState !== request) return false;
 		const edge = this.edge(request.edge.direction);
 		return edge !== undefined && sameEdge(request.edge, edge);
 	}
-
 	/** Retain the old edge until an entire viewport of its rows is covered, plus the incoming page. */
 	private extend(request: PageRequest, next: Page | undefined, view: HistoryViewport): boolean {
 		const { direction } = request.edge;
@@ -364,7 +326,6 @@ export class WorkbenchHistoryPager {
 		}
 		return true;
 	}
-
 	private async load(request: PageRequest, warm?: Promise<SessionHistoryPage | undefined>): Promise<void> {
 		const { edge } = request;
 		const signal = request.controller.signal;
@@ -430,12 +391,10 @@ export class WorkbenchHistoryPager {
 			if (this.bound === edge.branch && this.port.isRootActive() && this.hasCurrentBranch()) this.port.report(error);
 		}
 	}
-
 	private remember(start: string, next: Position): void {
 		if (this.newer.size >= MAX_SEAMS) this.newer.delete(this.newer.keys().next().value!);
 		this.newer.set(start, next);
 	}
-
 	/** Walk addresses only. Home seeks the oldest page. Forward travel rebuilds the seam at stopBefore. */
 	private async walkPositions(
 		start: string,
@@ -460,7 +419,6 @@ export class WorkbenchHistoryPager {
 			start = page.older;
 		}
 	}
-
 	/** Reconstruct discarded addresses or a seam moved by live eviction without buffering a second branch. */
 	private async nextNewer(position: Position, request: PageRequest): Promise<Position | undefined> {
 		const known = this.newer.get(position.start);
@@ -469,7 +427,6 @@ export class WorkbenchHistoryPager {
 		if (start === position.start || start === null) return undefined;
 		return this.walkPositions(start, request, position.start);
 	}
-
 	private mount(pages: readonly Page[], liveVisible: boolean): void {
 		this.pages = pages;
 		this.liveVisible = liveVisible;

@@ -44,7 +44,7 @@ const WINDOWS_DRIVE_RE = /^[A-Za-z]:(?:[\\/]|$)/;
 const OUTPUT_CMD_HEAD_RE = /\s*(?:echo|printf)\b/y;
 const SHELL_RECEIVER_RE = /^(?:sh|bash|zsh|dash|pwsh|powershell)(?:\.exe)?$/i;
 const EXEC_SHELL_CMD_RE = /^(?:sh|bash|zsh|dash|ksh|ash|mksh|pwsh|powershell)(?:\.exe)?$/i;
-const EXEC_SHELL_OPT_ARG_RE = /^(?:-[oO]|\+[oO]|--rcfile|--init-file)$/;
+const EXEC_SHELL_LONG_OPT_ARG_RE = /^--(?:rcfile|init-file)$/;
 const SHELL_RECEIVER_WRAPPER_RE = /^(?:env|command|exec)$/;
 const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const PRODUCER_CURL_RE = /\b(?:curl|wget)\b/i;
@@ -1231,18 +1231,19 @@ function isCasePatternPipe(ch, next, state) {
 
 function createNonRedirWordReader(words) {
 	let idx = 0;
-	return () => {
+	const readNextArg = () => {
 		while (idx < words.length) {
 			const w = words[idx++];
 			if (!w.isRedirTarget) return w;
 		}
 		return null;
 	};
+	return { readNextArg, getIndex: () => idx };
 }
 
 function classifyProducerWords(words, depth = 0, budget = null) {
 	const state = { activeWrapper: null, wrapperOptionsDone: false };
-	const readNextArg = createNonRedirWordReader(words);
+	const { readNextArg, getIndex } = createNonRedirWordReader(words);
 	const inspectSubsts = (list) => {
 		if (depth < MAX_EXEC_SUBST_DEPTH) return classifySubstList(list, depth + 1, budget);
 		if (budget) budget.incomplete = true;
@@ -1264,7 +1265,7 @@ function classifyProducerWords(words, depth = 0, budget = null) {
 		}
 		const base = t.replace(/^.*[/\\]/, "").toLowerCase();
 		if (OUTPUT_CMD_NAME_RE.test(base)) {
-			for (let j = idx - 1; j < words.length; j++) {
+			for (let j = getIndex() - 1; j < words.length; j++) {
 				if (words[j].hasSubst && words[j].substs) {
 					const found = inspectSubsts(words[j].substs);
 					if (found) return found;
@@ -2160,7 +2161,7 @@ function extractExecPayloads(command, segStart, segEnd, insideDouble, execDepth,
 		}
 	}
 	const state = { activeWrapper: null, wrapperOptionsDone: false };
-	const readNextArg = createNonRedirWordReader(words);
+	const { readNextArg } = createNonRedirWordReader(words);
 	const asExecPayload = (payload) =>
 		payload?.hasQuoteOrEscape && payload.text.length > 0
 			? [{ text: payload.text, map: payload.map, spanStart: payload.start, spanEnd: payload.end }]
@@ -2174,8 +2175,8 @@ function extractExecPayloads(command, segStart, segEnd, insideDouble, execDepth,
 		const base = w.text.replace(/^.*[/\\]/, "").toLowerCase();
 		if (EXEC_SHELL_CMD_RE.test(base)) {
 			const isPowerShell = /^(?:pwsh|powershell)(?:\.exe)?$/i.test(base);
-			for (let arg = readNextArg(); arg; arg = readNextArg()) {
-				if (isPowerShell) {
+			if (isPowerShell) {
+				for (let arg = readNextArg(); arg; arg = readNextArg()) {
 					if (/^-(?:c|command)$/i.test(arg.text)) return asExecPayload(readNextArg());
 					if (/^-(?:file|f|encodedcommand|enc|e)$/i.test(arg.text)) return [];
 					if (/^-(?:executionpolicy|ep|windowstyle|w|outputformat|of|inputformat|if|configurationname)$/i.test(arg.text)) {
@@ -2185,24 +2186,40 @@ function extractExecPayloads(command, segStart, segEnd, insideDouble, execDepth,
 					if (arg.text.startsWith("-")) continue;
 					return [];
 				}
-				if (arg.text === "--") return [];
-				if (EXEC_SHELL_OPT_ARG_RE.test(arg.text)) {
+				return [];
+			}
+			let sawC = false;
+			let operand = null;
+			for (let arg = readNextArg(); arg; arg = readNextArg()) {
+				const t = arg.text;
+				if (t === "--" || t === "-") {
+					operand = readNextArg();
+					break;
+				}
+				if (EXEC_SHELL_LONG_OPT_ARG_RE.test(t)) {
 					readNextArg();
 					continue;
 				}
-				if (arg.text.startsWith("--")) continue;
-				if (arg.text.startsWith("-") && arg.text.length > 1) {
-					if (/^-[A-Za-z]*c[A-Za-z]*$/.test(arg.text)) return asExecPayload(readNextArg());
-					if (/^-[A-Za-z]*[oO]$/.test(arg.text)) readNextArg();
+				if (t.startsWith("--")) continue;
+				if ((t.startsWith("-") || t.startsWith("+")) && t.length > 1) {
+					const on = t[0] === "-";
+					for (let k = 1; k < t.length; k++) {
+						const ch = t[k];
+						if (on && ch === "c") sawC = true;
+						else if (ch === "o" || ch === "O") {
+							if (ch === "O" || base === "bash") readNextArg();
+							else {
+								if (k + 1 === t.length) readNextArg();
+								break;
+							}
+						}
+					}
 					continue;
 				}
-				if (arg.text.startsWith("+") && arg.text.length > 1) {
-					if (/^\+[A-Za-z]*[oO]$/.test(arg.text)) readNextArg();
-					continue;
-				}
-				return [];
+				operand = arg;
+				break;
 			}
-			return [];
+			return sawC ? asExecPayload(operand) : [];
 		}
 		if (base === "eval") {
 			const args = [];

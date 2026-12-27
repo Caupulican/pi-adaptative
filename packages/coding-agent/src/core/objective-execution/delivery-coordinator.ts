@@ -115,8 +115,8 @@ async function commitCandidate(
 			...(input.beforeEffect ? { assertAuthority: input.beforeEffect } : {}),
 			signal,
 		});
-		if (!result?.sha) return { state: "failed", error: "Missing sha" };
-		const committedSha = result.sha;
+		const committedSha = result && typeof result === "object" ? result.sha : undefined;
+		if (!committedSha) return { state: "failed", error: "Missing sha" };
 		try {
 			const observation = await git.proveDelivery(
 				{ candidateUntrackedPaths: input.candidateUntrackedPaths },
@@ -176,13 +176,18 @@ async function pushCandidate(
 		const pushed = input.beforeEffect
 			? await git.push(target, signal, undefined, input.beforeEffect)
 			: await git.push(target, signal);
-		if (!pushed?.ref) return { state: "failed", error: "Missing ref" };
+		const {
+			ref: pushedRef,
+			remote: pushedRemote,
+			endpoint: pushedEndpoint,
+		} = pushed && typeof pushed === "object" ? pushed : ({} as Partial<NonNullable<typeof pushed>>);
+		if (!pushedRef) return { state: "failed", error: "Missing ref" };
 		if (
-			pushed.ref !== frozen.ref ||
-			(pushed.remote !== undefined && pushed.remote !== frozen.remote) ||
-			(frozen.endpoint !== undefined && !endpointMatchesPinned(pushed.endpoint, frozen.endpoint))
+			pushedRef !== frozen.ref ||
+			(pushedRemote !== undefined && pushedRemote !== frozen.remote) ||
+			(frozen.endpoint !== undefined && !endpointMatchesPinned(pushedEndpoint, frozen.endpoint))
 		) {
-			const driftEndpoint = pushed.endpoint ?? frozen.endpoint;
+			const driftEndpoint = pushedEndpoint ?? frozen.endpoint;
 			return {
 				state: "failed",
 				error: "push_upstream_drift",
@@ -196,8 +201,8 @@ async function pushCandidate(
 			};
 		}
 		const receiptTarget =
-			target.endpoint === undefined && pushed.endpoint !== undefined
-				? { ...target, endpoint: pushed.endpoint }
+			target.endpoint === undefined && pushedEndpoint !== undefined
+				? { ...target, endpoint: pushedEndpoint }
 				: target;
 		try {
 			const observation = await git.proveDelivery(
@@ -289,18 +294,23 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 			const tagged = input.beforeEffect
 				? await input.git.tag(tag.name, input.signal, targetSha, undefined, input.beforeEffect)
 				: await input.git.tag(tag.name, input.signal, targetSha);
-			if (tagged?.tag !== tag.name) throw new Error("tag_name_mismatch");
-			if (!tagged.objectSha) throw new Error("tag_object_missing");
+			const {
+				tag: taggedTag,
+				objectSha: taggedObjectSha,
+				targetSha: taggedTargetSha,
+			} = tagged && typeof tagged === "object" ? tagged : ({} as Partial<NonNullable<typeof tagged>>);
+			if (taggedTag !== tag.name) throw new Error("tag_name_mismatch");
+			if (!taggedObjectSha) throw new Error("tag_object_missing");
 			const createdDetail = {
-				tag: tagged.tag,
-				targetSha: tagged.targetSha ?? targetSha,
-				objectSha: tagged.objectSha,
+				tag: taggedTag,
+				targetSha: taggedTargetSha ?? targetSha,
+				objectSha: taggedObjectSha,
 			};
 			try {
 				const receipt = proveTagReceipt({
 					reportedTag: tag.name,
 					expectedTargetSha: targetSha,
-					expectedObjectSha: tagged.objectSha,
+					expectedObjectSha: taggedObjectSha,
 					observation: await input.git.proveTag(tag.name, input.signal),
 				});
 				sideEffects.tag =
@@ -355,7 +365,14 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 				const pushed = input.beforeEffect
 					? await input.git.pushTag(pushTagRequest, input.signal, undefined, input.beforeEffect)
 					: await input.git.pushTag(pushTagRequest, input.signal);
-				const tagEndpoint = pushed?.endpoint ?? tag.endpoint;
+				const {
+					remote: pushedRemote,
+					endpoint: pushedEndpoint,
+					tag: pushedTag,
+					observedSha: pushedObservedSha,
+					observedObjectSha: pushedObservedObjectSha,
+				} = pushed && typeof pushed === "object" ? pushed : ({} as Partial<NonNullable<typeof pushed>>);
+				const tagEndpoint = pushedEndpoint ?? tag.endpoint;
 				const tagFail = (err: string) => ({
 					state: "failed" as const,
 					error: err,
@@ -365,26 +382,24 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 						tag: tag.name,
 						expectedSha: targetSha,
 						expectedObjectSha,
-						observedSha: pushed?.observedSha ?? "",
-						...(pushed?.observedObjectSha !== undefined ? { observedObjectSha: pushed.observedObjectSha } : {}),
+						observedSha: pushedObservedSha ?? "",
+						...(pushedObservedObjectSha !== undefined ? { observedObjectSha: pushedObservedObjectSha } : {}),
 					},
 				});
-				if (pushed?.tag !== tag.name || pushed.observedSha !== targetSha || pushed.remote !== tag.remote)
+				if (pushedTag !== tag.name || pushedObservedSha !== targetSha || pushedRemote !== tag.remote)
 					return { ...sideEffects, tag_push: tagFail("tag_push_sha_mismatch") };
-				if (tag.endpoint !== undefined && !endpointMatchesPinned(pushed.endpoint, tag.endpoint))
+				if (tag.endpoint !== undefined && !endpointMatchesPinned(pushedEndpoint, tag.endpoint))
 					return { ...sideEffects, tag_push: tagFail("tag_push_upstream_drift") };
-				if (pushed.observedObjectSha !== expectedObjectSha)
+				if (pushedObservedObjectSha !== expectedObjectSha)
 					return { ...sideEffects, tag_push: tagFail("tag_push_object_mismatch") };
 				sideEffects.tag_push = {
 					state: "proven",
 					detail: {
-						remote: pushed.remote,
-						...(pushed.endpoint !== undefined
-							? { endpoint: formatDeliveryReceiptEndpoint(pushed.endpoint) }
-							: {}),
-						tag: pushed.tag,
-						observedSha: pushed.observedSha,
-						observedObjectSha: pushed.observedObjectSha,
+						remote: pushedRemote,
+						...(pushedEndpoint !== undefined ? { endpoint: formatDeliveryReceiptEndpoint(pushedEndpoint) } : {}),
+						tag: pushedTag,
+						observedSha: pushedObservedSha,
+						observedObjectSha: pushedObservedObjectSha,
 					},
 				};
 			} catch (error) {
@@ -446,20 +461,25 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 			try {
 				assertDeliveryCurrent(input);
 				const pubRes = await input.release.publish();
-				if (pubRes && typeof pubRes === "object" && "id" in pubRes && pubRes.id) {
-					reportedPublicationId = String(pubRes.id);
+				const {
+					id: rawId,
+					packageName: rawPackageName,
+					version: rawVersion,
+					registry: rawRegistry,
+					integrity: rawIntegrity,
+				} = pubRes && typeof pubRes === "object" ? pubRes : ({} as Partial<NonNullable<typeof pubRes>>);
+				if (rawId) {
+					reportedPublicationId = String(rawId);
 					const meta: { packageName?: string; version?: string; registry?: string; integrity?: string } = {};
-					if ("packageName" in pubRes && typeof pubRes.packageName === "string" && pubRes.packageName)
-						meta.packageName = pubRes.packageName;
-					if ("version" in pubRes && typeof pubRes.version === "string" && pubRes.version)
-						meta.version = pubRes.version;
-					if ("registry" in pubRes && typeof pubRes.registry === "string" && pubRes.registry) {
-						const cleanReg = formatDeliveryReceiptRegistry(pubRes.registry);
+					if (typeof rawPackageName === "string" && rawPackageName) meta.packageName = rawPackageName;
+					if (typeof rawVersion === "string" && rawVersion) meta.version = rawVersion;
+					if (typeof rawRegistry === "string" && rawRegistry) {
+						const cleanReg = formatDeliveryReceiptRegistry(rawRegistry);
 						if (cleanReg) meta.registry = cleanReg;
 					}
-					if ("integrity" in pubRes && pubRes.integrity !== undefined) {
-						if (isValidPackageIntegrity(pubRes.integrity)) {
-							reportedIntegrity = pubRes.integrity.trim();
+					if (rawIntegrity !== undefined) {
+						if (isValidPackageIntegrity(rawIntegrity)) {
+							reportedIntegrity = rawIntegrity.trim();
 							meta.integrity = reportedIntegrity;
 						} else {
 							reportedIntegrity = "";
@@ -506,8 +526,9 @@ export async function executeDelivery(input: DeliveryExecutionInput): Promise<De
 				try {
 					assertDeliveryCurrent(input);
 					const depRes = await input.release.deploy(target);
-					if (depRes && typeof depRes === "object" && "id" in depRes && depRes.id) {
-						reportedDeploys.push({ target, id: String(depRes.id) });
+					const depId = depRes && typeof depRes === "object" ? depRes.id : undefined;
+					if (depId) {
+						reportedDeploys.push({ target, id: String(depId) });
 					} else reportedDeploys.push({ target, error: "Missing id" });
 				} catch (error) {
 					reportedDeploys.push({

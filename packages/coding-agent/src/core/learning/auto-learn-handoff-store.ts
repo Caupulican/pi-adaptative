@@ -38,7 +38,6 @@ const MAX_RECORD_BYTES = 4 * MAX_AUTO_LEARN_BLOCK_BYTES + 64 * 1024;
 const MAX_JOURNAL_BYTES = MAX_RECORD_BYTES + 8 * 1024;
 const MAX_DIRECTORY_ENTRIES = 4096;
 const MAX_RETAINED_CLAIMS = 64;
-
 export interface AutoLearnClaim {
 	readonly directory: string;
 	readonly runId: string;
@@ -55,29 +54,24 @@ interface ClaimJournal {
 	phase: "applying" | "completed";
 	completion?: AutoLearnHandoffRecord;
 }
-
 interface RetainedClaim {
 	journal: ClaimJournal;
 	completion?: AutoLearnHandoffRecord;
 }
-
 export type AutoLearnPublication =
 	| { status: "persisted"; record: AutoLearnHandoffRecord }
 	| { status: "acknowledged" }
 	| { status: "held" | "conflict"; reason: string };
 
 const SCAN_BATCH_SIZE = 128;
-
 interface ScanCursor {
 	tenant: string;
 	runId: string;
 }
-
 interface HandoffBatch {
 	records: Array<{ directory: string; runId: string }>;
 	issues: string[];
 }
-
 export type AutoLearnHandoffInspection =
 	| { kind: "pending"; mtimeMs: number }
 	| { kind: "recovery" }
@@ -86,11 +80,9 @@ export type AutoLearnHandoffInspection =
 function validRunId(value: unknown): value is string {
 	return typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(value);
 }
-
 function optionalString(value: unknown): boolean {
 	return value === undefined || typeof value === "string";
 }
-
 function isHandoffRecord(value: unknown): value is AutoLearnHandoffRecord {
 	if (!isPlainRecord(value) || value.version !== 1 || !validRunId(value.runId)) return false;
 	if (
@@ -160,11 +152,9 @@ function isHandoffRecord(value: unknown): value is AutoLearnHandoffRecord {
 		)
 	);
 }
-
 function belongsToSession(record: AutoLearnHandoffRecord, runId: string, sessionId: string): boolean {
 	return record.runId === runId && (record.reoffered?.sessionId ?? record.sessionId) === sessionId;
 }
-
 function isPending(record: AutoLearnHandoffRecord): boolean {
 	return (
 		record.status === "parent_session_changed" &&
@@ -174,41 +164,34 @@ function isPending(record: AutoLearnHandoffRecord): boolean {
 		record.reoffered === undefined
 	);
 }
-
 function encode(value: unknown, limit: number): string {
 	const text = JSON.stringify(value);
 	if (Buffer.byteLength(text, "utf8") > limit) throw new Error("Auto Learn handoff exceeds its storage bound");
 	return text;
 }
-
 function recordText(record: AutoLearnHandoffRecord): string {
 	if (!isHandoffRecord(record)) throw new Error("Invalid Auto Learn handoff record");
 	return encode(record, MAX_RECORD_BYTES);
 }
-
 function sameOrigin(source: AutoLearnHandoffRecord, result: AutoLearnHandoffRecord): boolean {
 	return (
 		["version", "runId", "sessionId", "childSessionId", "kind", "exit", "verdict", "rationale", "forwarded"] as const
 	).every((key) => isDeepStrictEqual(source[key], result[key]));
 }
-
 function readRecord(file: string): AutoLearnHandoffRecord {
 	const value: unknown = JSON.parse(readBoundedTextFileSync(file, MAX_RECORD_BYTES, "Auto Learn handoff"));
 	if (!isHandoffRecord(value)) throw new Error("Invalid Auto Learn handoff record");
 	return value;
 }
-
 function storedRecordText(path: string): string {
 	return encode(readRecord(path), MAX_RECORD_BYTES);
 }
-
 function readClaimSource(path: string, journal: ClaimJournal): AutoLearnHandoffRecord | undefined {
 	const source = readRecord(path);
 	return source.runId === journal.runId && sha256Hex(encode(source, MAX_RECORD_BYTES)) === journal.sourceDigest
 		? source
 		: undefined;
 }
-
 function readJournal(file: string): ClaimJournal {
 	const value: unknown = JSON.parse(readBoundedTextFileSync(file, MAX_JOURNAL_BYTES, "Auto Learn claim"));
 	if (
@@ -231,34 +214,28 @@ function readJournal(file: string): ClaimJournal {
 	}
 	return value as unknown as ClaimJournal;
 }
-
 /** Claims, recovery, retention and publication share one short filesystem transaction owner. */
 export class AutoLearnHandoffStore {
 	private readonly retentionMs: number;
 	private readonly retained = new Map<string, RetainedClaim>();
-
 	constructor(retentionMs: number) {
 		this.retentionMs = retentionMs;
 	}
-
 	private locked<T>(directory: string, operation: (directory: string) => T): T {
 		mkdirSync(directory, { recursive: true });
 		const canonical = realpathSync(directory);
 		return withFileLockSync(canonical, () => operation(canonical), { retries: 0, realpath: true });
 	}
-
 	private file(directory: string, runId: string): string {
 		if (!validRunId(runId)) throw new Error("Invalid Auto Learn run identity");
 		return join(directory, `${runId}.json`);
 	}
-
 	private protected(file: string, includeNotice = true): boolean {
 		return (
 			CLAIM_SUFFIXES.some((suffix) => existsSync(`${file}${suffix}`)) ||
 			(includeNotice && existsSync(`${file}${NOTICE_SUFFIX}`))
 		);
 	}
-
 	private prune(directory: string, now: number, publishedFile: string): void {
 		for (const name of readBoundedDirectoryNamesSync(directory, MAX_DIRECTORY_ENTRIES, "Auto Learn handoffs")) {
 			if (!name.endsWith(".json")) continue;
@@ -269,7 +246,6 @@ export class AutoLearnHandoffStore {
 			if (stat.isFile() && now - stat.mtimeMs > this.retentionMs) unlinkSync(file);
 		}
 	}
-
 	publish(directory: string, record: AutoLearnHandoffRecord): AutoLearnPublication {
 		try {
 			const text = recordText(record);
@@ -290,7 +266,6 @@ export class AutoLearnHandoffStore {
 			return { status: "held", reason: String(error).slice(0, 512) };
 		}
 	}
-
 	/** Reserve a bounded round-robin batch before reading records; held and malformed items advance too. */
 	scanProject(tenantsDir: string, cwdHash: string, handoffDirName: string): HandoffBatch {
 		if (!/^[a-f0-9]{8}$/.test(cwdHash)) throw new Error("Invalid Auto Learn project identity");
@@ -352,7 +327,6 @@ export class AutoLearnHandoffStore {
 			return { records: batch, issues };
 		});
 	}
-
 	inspect(directory: string, runId: string): AutoLearnHandoffInspection {
 		return this.locked(directory, (canonical) => {
 			const file = this.file(canonical, runId);
@@ -370,21 +344,18 @@ export class AutoLearnHandoffStore {
 			return pending ? { kind: "pending", mtimeMs: lstatSync(file).mtimeMs } : { kind: "final" };
 		});
 	}
-
 	/** Read a settled handoff only for the session that owns it. */
 	readForSession(directory: string, runId: string, sessionId: string): AutoLearnHandoffRecord {
 		return this.locked(directory, (canonical) =>
 			this.readOwned(this.file(canonical, runId), runId, sessionId, false),
 		);
 	}
-
 	private readOwned(file: string, runId: string, sessionId: string, forWrite: boolean): AutoLearnHandoffRecord {
 		if (this.protected(file, forWrite) || this.retained.has(file)) throw new Error("Auto Learn handoff is in use");
 		const record = readRecord(file);
 		if (!belongsToSession(record, runId, sessionId)) throw new Error("Auto Learn handoff belongs to another session");
 		return record;
 	}
-
 	/** Resolve an exact retained run only inside this project's tenants and current effective ownership. */
 	findForSession(tenantsDir: string, cwdHash: string, runId: string, sessionId: string): string {
 		if (!/^[a-f0-9]{8}$/.test(cwdHash) || !validRunId(runId)) throw new Error("Invalid Auto Learn selection");
@@ -408,7 +379,6 @@ export class AutoLearnHandoffStore {
 		if (matches.length !== 1) throw new Error("No unique Auto Learn handoff is owned by this session");
 		return matches[0]!;
 	}
-
 	/** Serialize a selected entry's application and publication against every handoff writer. */
 	async reofferEntry(
 		directory: string,
@@ -444,7 +414,6 @@ export class AutoLearnHandoffStore {
 			{ retries: 0, realpath: true },
 		);
 	}
-
 	/** Bounded, validated local attempt history for the current session's next learner. */
 	recentSkillOutcomes(directory: string, sessionId: string): AutoLearnHandoffRecord[] {
 		if (!existsSync(directory)) return [];
@@ -463,7 +432,6 @@ export class AutoLearnHandoffStore {
 		}
 		return records;
 	}
-
 	/** Accounting can acknowledge a publication even after its UI notice has been consumed. */
 	hasPublished(
 		directory: string,
@@ -483,7 +451,6 @@ export class AutoLearnHandoffStore {
 			}
 		});
 	}
-
 	claim(
 		directory: string,
 		runId: string,
@@ -522,7 +489,6 @@ export class AutoLearnHandoffStore {
 			return { claim: { directory: canonical, runId, id: journal.id, sourceDigest: journal.sourceDigest }, record };
 		});
 	}
-
 	complete(claim: AutoLearnClaim, record: AutoLearnHandoffRecord): AutoLearnPublication {
 		const file = this.file(claim.directory, claim.runId);
 		const retained = this.retained.get(file);
@@ -540,7 +506,6 @@ export class AutoLearnHandoffStore {
 			return { status: "held", reason: String(error).slice(0, 512) };
 		}
 	}
-
 	private finish(file: string, retained: RetainedClaim): AutoLearnPublication {
 		if (
 			!existsSync(`${file}${JOURNAL_SUFFIX}`) &&
@@ -587,7 +552,6 @@ export class AutoLearnHandoffStore {
 		if (published.status === "persisted") this.retained.delete(file);
 		return published;
 	}
-
 	private writePublication(file: string, text: string): AutoLearnPublication {
 		const conflict = { status: "conflict", reason: "publication_conflict" } as const;
 		if (existsSync(file) && storedRecordText(file) !== text) return conflict;
@@ -599,7 +563,6 @@ export class AutoLearnHandoffStore {
 		const record = readRecord(file);
 		return recordText(record) === text ? { status: "persisted", record } : conflict;
 	}
-
 	/** A queued parent notice acknowledges delivery; until then recovery retains the exact receipt. */
 	acknowledge(directory: string, record: AutoLearnHandoffRecord): boolean {
 		try {
@@ -627,7 +590,6 @@ export class AutoLearnHandoffStore {
 			return false;
 		}
 	}
-
 	recover(directory: string, runId: string, sessionId: string, now: number): AutoLearnPublication {
 		try {
 			return this.locked(directory, (canonical) => {

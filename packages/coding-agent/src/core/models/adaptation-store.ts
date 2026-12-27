@@ -24,7 +24,6 @@ import {
 const STORE_VERSION = 1;
 const MAX_RULES_PER_MODEL = 5;
 const RETIRE_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
-
 export interface ModelAdaptationRule {
 	mode: string;
 	text: string;
@@ -86,11 +85,9 @@ interface ProfileMutation {
 	entry?: StoredModelAdaptation;
 	applied: boolean;
 }
-
 function emptyProfile(): ModelAdaptationProfile {
 	return { rules: [], teachStats: {} };
 }
-
 function sanitizePerfProfile(perf: unknown): ModelPerfProfile | undefined {
 	if (!isModelPerfProfile(perf)) return undefined;
 	if (perf.decodeTokensPerSecond !== undefined && perf.decodeTokensPerSecond > MAX_DECODE_TOKENS_PER_SECOND) {
@@ -99,7 +96,6 @@ function sanitizePerfProfile(perf: unknown): ModelPerfProfile | undefined {
 	}
 	return perf;
 }
-
 function normalizeProfile(profile: Partial<ModelAdaptationProfile> | undefined): ModelAdaptationProfile {
 	const perf = sanitizePerfProfile(profile?.perf);
 	return {
@@ -111,7 +107,6 @@ function normalizeProfile(profile: Partial<ModelAdaptationProfile> | undefined):
 		teachStats: isRecordObject(profile?.teachStats) ? filterTeachStats(profile.teachStats) : {},
 	};
 }
-
 function isRule(value: unknown): value is ModelAdaptationRule {
 	return (
 		isRecordObject(value) &&
@@ -121,7 +116,6 @@ function isRule(value: unknown): value is ModelAdaptationRule {
 		typeof value.lastFiredAt === "string"
 	);
 }
-
 function isProtocol(value: unknown): value is ModelProtocolCalibration {
 	if (!isRecordObject(value) || typeof value.version !== "number") return false;
 	if (value.status === "failed") {
@@ -137,7 +131,6 @@ function isProtocol(value: unknown): value is ModelProtocolCalibration {
 		typeof value.calibratedAt === "string"
 	);
 }
-
 function isToolProbe(value: unknown): value is ModelToolProbe {
 	return (
 		isRecordObject(value) &&
@@ -152,7 +145,6 @@ function isToolProbe(value: unknown): value is ModelToolProbe {
 		(value.diagnostic === undefined || typeof value.diagnostic === "string")
 	);
 }
-
 function isTeachStats(value: unknown): value is ModelTeachStats {
 	return (
 		isRecordObject(value) &&
@@ -161,26 +153,22 @@ function isTeachStats(value: unknown): value is ModelTeachStats {
 		typeof value.recurrenceAfter === "number"
 	);
 }
-
 function filterTeachStats(value: Record<string, unknown>): Record<string, ModelTeachStats> {
 	return Object.fromEntries(
 		Object.entries(value).filter((entry): entry is [string, ModelTeachStats] => isTeachStats(entry[1])),
 	);
 }
-
 function ruleRecency(rule: ModelAdaptationRule): number {
 	const lastFired = Date.parse(rule.lastFiredAt);
 	if (Number.isFinite(lastFired)) return lastFired;
 	const added = Date.parse(rule.addedAt);
 	return Number.isFinite(added) ? added : 0;
 }
-
 /**
  * Minimum post-rule recurrences before efficacy can retire a rule early — a single relapse is
  * noise, not proof the rule stopped working.
  */
 const MIN_RECURRENCE_AFTER_FOR_EFFICACY = 2;
-
 /**
  * Efficacy-based early retirement. `agent-session.ts`'s `_handleModelAdaptationTelemetry` bumps
  * `recurrenceBefore` each time a failure mode recurs BEFORE a standing rule exists for it (the
@@ -193,7 +181,6 @@ function isRuleEffective(stats: ModelTeachStats | undefined): boolean {
 	if (!stats || stats.recurrenceAfter < MIN_RECURRENCE_AFTER_FOR_EFFICACY) return true; // not enough post-rule evidence yet
 	return stats.recurrenceAfter < stats.recurrenceBefore;
 }
-
 /**
  * Prune rules past the time-based outer bound (`RETIRE_AFTER_MS`, always enforced) OR past efficacy
  * (a rule that stopped reducing recurrence retires early; a rule that keeps helping persists until
@@ -207,17 +194,14 @@ function pruneRetiredRules(
 	const cutoff = now.getTime() - RETIRE_AFTER_MS;
 	return rules.filter((rule) => ruleRecency(rule) >= cutoff && isRuleEffective(teachStats[rule.mode]));
 }
-
 function enforceRuleCap(rules: readonly ModelAdaptationRule[]): ModelAdaptationRule[] {
 	if (rules.length <= MAX_RULES_PER_MODEL) return [...rules];
 	return [...rules].sort((a, b) => ruleRecency(b) - ruleRecency(a)).slice(0, MAX_RULES_PER_MODEL);
 }
-
 function mergeRule(rules: readonly ModelAdaptationRule[], rule: ModelAdaptationRule): ModelAdaptationRule[] {
 	const withoutSameMode = rules.filter((existing) => existing.mode !== rule.mode);
 	return enforceRuleCap([...withoutSameMode, rule]);
 }
-
 function parseAdaptationHost(value: unknown, hostId: string): Record<string, StoredModelAdaptation> | undefined {
 	if (!isRecordObject(value)) return undefined;
 	const profiles: Record<string, StoredModelAdaptation> = {};
@@ -240,15 +224,12 @@ function parseAdaptationHost(value: unknown, hostId: string): Record<string, Sto
 	}
 	return profiles;
 }
-
 function perfSamples(entry: StoredModelAdaptation): number {
 	return entry.profile.perf?.samples ?? 0;
 }
-
 function teachEvidence(stats: ModelTeachStats): number {
 	return stats.recurrenceBefore + stats.recurrenceAfter;
 }
-
 /**
  * Fold the profiles stored under earlier host ids of this machine into one row. Per model the profile
  * backed by more perf samples is the base (the later one on a tie); the rest only contribute what the base
@@ -293,10 +274,8 @@ function foldLegacyAdaptationHosts(
 	}
 	return { data, rows: Object.keys(data).length };
 }
-
 export class ModelAdaptationStore {
 	private readonly storage: HostStateStore<Record<string, StoredModelAdaptation>>;
-
 	/**
 	 * Perf samples waiting to be folded into their model's profile, per model, in arrival order.
 	 *
@@ -314,7 +293,6 @@ export class ModelAdaptationStore {
 	private readonly deferPerfSamples: boolean;
 	private unregisterExitFlush: (() => void) | undefined;
 	private closed = false;
-
 	constructor(
 		filePath: string,
 		options?: { fingerprint?: () => HostFingerprint; readOnly?: boolean; deferPerfSamples?: boolean },
@@ -331,14 +309,12 @@ export class ModelAdaptationStore {
 		this.deferPerfSamples = options?.deferPerfSamples === true && !readOnly;
 		if (this.deferPerfSamples) this.unregisterExitFlush = registerProcessExitFlush(() => this.flush());
 	}
-
 	static forAgentDir(
 		agentDir: string,
 		options?: { fingerprint?: () => HostFingerprint; readOnly?: boolean; deferPerfSamples?: boolean },
 	): ModelAdaptationStore {
 		return new ModelAdaptationStore(stateFile(agentDir, "model-adaptation.json"), options);
 	}
-
 	/** Fold every deferred perf sample into its profile now, one transaction per model. */
 	flush(): void {
 		if (this.perfFlushTimer) {
@@ -351,7 +327,6 @@ export class ModelAdaptationStore {
 			this.mutateProfile(model, new Date(last.at), () => undefined, last.at);
 		}
 	}
-
 	/** Flush deferred perf samples and stop deferring; the owning session calls it on dispose. */
 	close(): void {
 		this.flush();
@@ -359,7 +334,6 @@ export class ModelAdaptationStore {
 		this.unregisterExitFlush?.();
 		this.unregisterExitFlush = undefined;
 	}
-
 	/** Keep the complete profile read-modify-write transaction under the host-state lock. */
 	private mutateProfile(
 		model: string,
@@ -401,13 +375,11 @@ export class ModelAdaptationStore {
 		}
 		return result;
 	}
-
 	/** Persist the profile for a model on the CURRENT host. Best-effort, returns the entry. */
 	save(model: string, profile: ModelAdaptationProfile, at?: string): StoredModelAdaptation {
 		const now = at ?? new Date().toISOString();
 		return this.mutateProfile(model, new Date(now), () => profile, now).entry!;
 	}
-
 	private findSiblingFreeEntry(
 		hostProfiles: Record<string, StoredModelAdaptation> | undefined,
 		model: string,
@@ -428,7 +400,6 @@ export class ModelAdaptationStore {
 		});
 		return matches.length === 1 ? matches[0]![1] : undefined;
 	}
-
 	/** Profile for a model on the current host; prunes retired rules before returning. */
 	get(model: string, now: Date = new Date()): ModelAdaptationProfile {
 		const hostProfiles = this.storage.getHost();
@@ -441,7 +412,6 @@ export class ModelAdaptationStore {
 		}
 		return profile;
 	}
-
 	/** Add or replace one standing rule, enforcing the per-model cap. */
 	addRule(
 		model: string,
@@ -461,14 +431,12 @@ export class ModelAdaptationStore {
 		}));
 		return result.entry!;
 	}
-
 	removeRule(model: string, mode: string, at = new Date()): boolean {
 		return this.mutateProfile(model, at, (profile) => {
 			const rules = profile.rules.filter((rule) => rule.mode !== mode);
 			return rules.length === profile.rules.length ? undefined : { ...profile, rules };
 		}).applied;
 	}
-
 	/** Update last-fired recency for an existing rule. No-op when absent. */
 	markRuleFired(model: string, mode: string, at = new Date()): StoredModelAdaptation | undefined {
 		const result = this.mutateProfile(model, at, (profile) => {
@@ -479,12 +447,10 @@ export class ModelAdaptationStore {
 		});
 		return result.applied ? result.entry : undefined;
 	}
-
 	setProtocol(model: string, protocol: ModelProtocolCalibration, at?: string): StoredModelAdaptation {
 		const now = at ?? (protocol.status === "failed" ? protocol.attemptedAt : protocol.calibratedAt);
 		return this.mutateProfile(model, new Date(now), (profile) => ({ ...profile, protocol }), now).entry!;
 	}
-
 	/** Record graded evidence that demotes a model's capability tier; `undefined` clears it. */
 	setCapabilityTier(model: string, demotion: CapabilityTierDemotion | undefined, at?: string): StoredModelAdaptation {
 		const now = at ?? demotion?.at ?? new Date().toISOString();
@@ -498,7 +464,6 @@ export class ModelAdaptationStore {
 			now,
 		).entry!;
 	}
-
 	/** A graded text route and its successful calibration share one durable transaction. */
 	setToolProbe(
 		model: string,
@@ -514,7 +479,6 @@ export class ModelAdaptationStore {
 			now,
 		).entry!;
 	}
-
 	recordPerfSample(model: string, sample: ModelPerfSample, at?: string): StoredModelAdaptation | undefined {
 		if (!hasUsableModelPerfSample(sample)) return undefined;
 		const now = at ?? sample.at ?? new Date().toISOString();
@@ -540,7 +504,6 @@ export class ModelAdaptationStore {
 		}
 		return this.applyPerfSample(model, sample, now);
 	}
-
 	private applyPerfSample(model: string, sample: ModelPerfSample, now: string): StoredModelAdaptation | undefined {
 		const result = this.mutateProfile(
 			model,
@@ -553,7 +516,6 @@ export class ModelAdaptationStore {
 		);
 		return result.applied ? result.entry : undefined;
 	}
-
 	removeProtocol(model: string, at = new Date()): boolean {
 		return this.mutateProfile(model, at, (profile) => {
 			if (!profile.protocol) return undefined;
@@ -561,7 +523,6 @@ export class ModelAdaptationStore {
 			return rest;
 		}).applied;
 	}
-
 	setTeachStats(model: string, mode: string, stats: ModelTeachStats, at?: string): StoredModelAdaptation {
 		const now = at ?? new Date().toISOString();
 		return this.mutateProfile(
@@ -574,7 +535,6 @@ export class ModelAdaptationStore {
 			now,
 		).entry!;
 	}
-
 	/** Profiles for the current host (default) or an explicit host id. */
 	getForHost(hostId?: string): StoredModelAdaptation[] {
 		return Object.values(this.storage.getHost(hostId) ?? {}).map((entry) => ({
@@ -582,7 +542,6 @@ export class ModelAdaptationStore {
 			profile: normalizeProfile(entry.profile),
 		}));
 	}
-
 	/** Every stored profile across all hosts (for cross-machine comparisons). */
 	getAll(): StoredModelAdaptation[] {
 		return this.storage

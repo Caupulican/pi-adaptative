@@ -79,7 +79,6 @@ import type { WorkerWriteReach } from "./plan-write-facts.ts";
 
 /** Reconcile passes one drain may run before it yields to the next event. */
 const MAX_DRAIN_PASSES = 16;
-
 export interface PlanExecutorDeps extends PlanReleasePorts {
 	/** Fires after every orchestration store commit. */
 	readonly subscribeStore: (listener: () => void) => () => void;
@@ -115,7 +114,6 @@ export interface PlanExecutorDeps extends PlanReleasePorts {
 function optionalStakes(stakes: ProofStakesLevel | undefined): { stakes?: ProofStakesLevel } {
 	return stakes !== undefined ? { stakes } : {};
 }
-
 /** A join result file the executor wrote; anything else, a partial record included, reads as absent. */
 function readJoinResult(path: string): JoinResult | undefined {
 	try {
@@ -125,7 +123,6 @@ function readJoinResult(path: string): JoinResult | undefined {
 		return undefined;
 	}
 }
-
 export class PlanExecutor implements PlanExecutorPort {
 	private readonly deps: PlanExecutorDeps;
 	private readonly abort = new AbortController();
@@ -164,7 +161,6 @@ export class PlanExecutor implements PlanExecutorPort {
 	private disposed = false;
 	private readonly retries = new Map<string, DeliveryRetry>();
 	private readonly liveRetries = new Set<string>();
-
 	constructor(deps: PlanExecutorDeps) {
 		this.deps = deps;
 		this.releases = new PlanReleases(
@@ -176,7 +172,6 @@ export class PlanExecutor implements PlanExecutorPort {
 		this.merges = new MergeLandings(deps, () => this.requestDrain());
 		this.unregisterMachine = registerMachine(this.nodeMachine, deps.sessionId());
 	}
-
 	/** Subscribes to the store and runs the startup reconcile (restart recovery), telling the owner of each lost plan. */
 	start(): void {
 		if (this.unsubscribeStore || this.disposed) return;
@@ -188,7 +183,6 @@ export class PlanExecutor implements PlanExecutorPort {
 		});
 		this.requestDrain();
 	}
-
 	dispose(): void {
 		if (this.disposed) return;
 		this.disposed = true;
@@ -201,7 +195,6 @@ export class PlanExecutor implements PlanExecutorPort {
 		this.merges.dispose();
 		this.unregisterMachine();
 	}
-
 	/** Re-read requirements and wake parked work after a goal or plan change. */
 	reconsider(): void {
 		this.parked.clear();
@@ -209,13 +202,11 @@ export class PlanExecutor implements PlanExecutorPort {
 		this.releases.reconsider();
 		this.requestDrain();
 	}
-
 	/** Closes every open plan `covers` names as cancelled for `reason` (the owner's stop, `stopSessionWorkers`): its running steps, prepared dispatches and placed jobs stop for `reasonCode`, as a planner's cancel stops them for `plan_closed`. */
 	cancelOpenPlans(reason: string, reasonCode: string, covers: (planId: string) => boolean): void {
 		for (const [planId, plan] of Object.entries(this.deps.runtime().getSnapshot().plans))
 			if (!plan.closed && covers(planId)) this.closePlan(planId, "cancelled", reason, reasonCode);
 	}
-
 	/** Whether a release, review, vote or landing for this step is executing now. */
 	hasActiveOperation(planId: string, nodeId: string): boolean {
 		if (this.disposed) return false;
@@ -231,12 +222,10 @@ export class PlanExecutor implements PlanExecutorPort {
 			this.merges.awaitingRetry(planId, nodeId, plan.record.version)
 		);
 	}
-
 	/** The terminal route's predicate: the task runs (or ran) a step of a retained plan. */
 	ownsTask(taskId: string): boolean {
 		return planNodeOfTask(this.deps.runtime().getSnapshot(), taskId) !== undefined;
 	}
-
 	async applyToolCall(input: PlanToolInput, context: PlanCallContext): Promise<PlanToolResult> {
 		if (this.disposed) return { ok: false, text: "Plans are unavailable: the session is closing." };
 		const runtime = this.deps.runtime();
@@ -312,11 +301,9 @@ export class PlanExecutor implements PlanExecutorPort {
 		await this.releaseNow();
 		return this.result(planId, [input.action === "start" ? "PLAN_STARTED" : "PLAN_UPDATE"], accepted.notes);
 	}
-
 	private now(): number {
 		return (this.deps.timers?.() ?? SYSTEM_TIMER_PORT).now();
 	}
-
 	/** Closes a plan. Its running steps stop through their own cancels (the reconcile); a prepared step that was never admitted is released here, by the plan's scope, since nothing else would release it. */
 	private closePlan(planId: string, status: PlanCloseStatus, reason: string, laneReasonCode: string): void {
 		this.deps.runtime().closePlan({ planId, status, reason });
@@ -325,7 +312,6 @@ export class PlanExecutor implements PlanExecutorPort {
 		for (const key of this.pendingJoins.keys()) if (key.startsWith(`${planId}:`)) this.pendingJoins.delete(key);
 		this.deps.fleet().cancel({ kind: "plan", planId }, laneReasonCode);
 	}
-
 	/** Holds a step for re-planning in plain words, only on the spec version the caller read and while the step still waits: a step revised, released or held since is left as it is. */
 	private holdStep(planId: string, nodeId: string, since: number, detail: string): void {
 		const plan = this.deps.runtime().getSnapshot().plans[planId];
@@ -349,7 +335,6 @@ export class PlanExecutor implements PlanExecutorPort {
 		});
 		harnessLog.info("plan", "a plan step waits for re-planning", { planId, nodeId });
 	}
-
 	private holdAfterOperation(planId: string, nodeId: string, since: number, detail: string): void {
 		if (this.disposed) return;
 		const plan = this.deps.runtime().getSnapshot().plans[planId];
@@ -366,18 +351,15 @@ export class PlanExecutor implements PlanExecutorPort {
 			harnessLog.warn("plan", "a step hold could not be recorded", { planId, nodeId, error: causeHeadline(error) });
 		}
 	}
-
 	private operationHoldKey(planId: string, nodeId: string, since: number, version: number): string {
 		return JSON.stringify(["operation-hold", planId, nodeId, since, version]);
 	}
-
 	/** Runs a drain now (parked work included) and waits for the releases it started. */
 	private async releaseNow(): Promise<void> {
 		this.reconsider();
 		await Promise.resolve();
 		await this.releases.settleStarts();
 	}
-
 	private result(
 		planId: string,
 		codes: Parameters<typeof renderCommsStateLine>[0],
@@ -417,16 +399,13 @@ export class PlanExecutor implements PlanExecutorPort {
 			waiting: view.counts.waiting,
 		};
 	}
-
 	// ---- the drain ----
-
 	/** Retry state keeps only identity; each attempt is rebuilt from the latest projection. */
 	private canRetry(key: string): boolean {
 		this.liveRetries.add(key);
 		const retry = this.retries.get(key);
 		return !retry || (!retry.pending && !retry.exhausted);
 	}
-
 	private retryFailure(key: string): void {
 		if (this.disposed) return;
 		let retry = this.retries.get(key);
@@ -441,30 +420,25 @@ export class PlanExecutor implements PlanExecutorPort {
 		}
 		retry.schedule();
 	}
-
 	private retrySucceeded(key: string): void {
 		const state = this.retries.get(key);
 		if (!state) return;
 		this.retries.delete(key);
 		state.reset();
 	}
-
 	private resetExhaustedRetries(): void {
 		for (const [key, retry] of this.retries) if (retry.exhausted) this.retrySucceeded(key);
 	}
-
 	private pruneRetries(): void {
 		for (const key of this.retries.keys()) if (!this.liveRetries.has(key)) this.retrySucceeded(key);
 		for (const key of this.failedHolds.keys()) if (!this.liveRetries.has(key)) this.failedHolds.delete(key);
 	}
-
 	private requestDrain(): void {
 		this.dirty = true;
 		if (this.draining || this.disposed) return;
 		this.draining = true;
 		queueMicrotask(() => this.drain());
 	}
-
 	private drain(): void {
 		let passes = 0;
 		try {
@@ -481,7 +455,6 @@ export class PlanExecutor implements PlanExecutorPort {
 			this.draining = false;
 		}
 	}
-
 	private pass(): void {
 		const runtime = this.deps.runtime();
 		const snapshot = runtime.getSnapshot();
@@ -555,7 +528,6 @@ export class PlanExecutor implements PlanExecutorPort {
 		this.releases.subscribe();
 		this.observe(runtime.getSnapshot());
 	}
-
 	private actionKey(action: PlanAction): string {
 		switch (action.kind) {
 			case "cancel_task":
@@ -573,20 +545,17 @@ export class PlanExecutor implements PlanExecutorPort {
 				return `${action.kind}:${action.planId}:${action.nodeId}`;
 		}
 	}
-
 	private planOf(planId: string): { snapshot: TaskRuntimeProjection; plan: PlanRuntimeState; record: PlanRecord } {
 		const snapshot = this.deps.runtime().getSnapshot();
 		const plan = snapshot.plans[planId];
 		if (!plan || isPlanFromNewerBuild(plan.record)) throw new Error(`plan ${planId} is not runnable`);
 		return { snapshot, plan, record: plan.record };
 	}
-
 	private nodeOf(record: PlanRecord, nodeId: string): PlanNodeSpec {
 		const node = record.nodes.find((entry) => entry.id === nodeId);
 		if (!node) throw new Error(`plan ${record.planId} has no step ${nodeId}`);
 		return node;
 	}
-
 	private apply(action: Exclude<PlanAction, { kind: "release" }>): void {
 		const runtime = this.deps.runtime();
 		switch (action.kind) {
@@ -668,7 +637,6 @@ export class PlanExecutor implements PlanExecutorPort {
 				return;
 		}
 	}
-
 	/** Stops a task the plan no longer runs: through its lane when an attempt is live, else in the store. */
 	private cancelTask(taskId: string, reason: string): void {
 		const snapshot = this.deps.runtime().getSnapshot();
@@ -686,7 +654,6 @@ export class PlanExecutor implements PlanExecutorPort {
 		} else this.deps.runtime().cancelTask(taskId, reason);
 		harnessLog.info("plan", "a plan task is stopped", { taskId, reason, live });
 	}
-
 	/** A host revision (verify wrap, re-placement): version+1 with the new nodes; a version the facts refuse holds the step for the root's revise instead. */
 	private hostRevision(
 		planId: string,
@@ -733,7 +700,6 @@ export class PlanExecutor implements PlanExecutorPort {
 		harnessLog.info("plan", "a plan is revised by the host", { planId, nodeId, what, version });
 		return true;
 	}
-
 	private joinIdentity(plan: PlanRuntimeState, planId: string, nodeId: string): JoinIdentity {
 		const n = nextPlanJoinNumber(plan.nodes[nodeId]);
 		const relative = joinArtifactPath(planId, nodeId, n);
@@ -745,7 +711,6 @@ export class PlanExecutor implements PlanExecutorPort {
 			artifact: absolute.length <= PLAN_LIMITS.artifactChars ? absolute : relative,
 		};
 	}
-
 	/** A join uses one current plan snapshot and settlement identity before dispatching on its rule. */
 	private decideJoin(action: Extract<PlanAction, { kind: "code_join" | "worker_join" }>): void {
 		const { planId, nodeId } = action;
@@ -817,7 +782,6 @@ export class PlanExecutor implements PlanExecutorPort {
 			},
 		);
 	}
-
 	/** S6: the vote's candidates are judged on its criteria and the exit they reach acts (`plan-vote-rubric.ts`). The plan is re-read after the judgment: a vote that moved on in the meantime is left as it is. */
 	private async judgeVote(
 		planId: string,
@@ -869,7 +833,6 @@ export class PlanExecutor implements PlanExecutorPort {
 			settleVote(latest.candidates, current.plan, current.record, node, identity, step),
 		);
 	}
-
 	private mergeIsCurrent(planId: string, nodeId: string, version: number, since: number): boolean {
 		if (this.disposed) return false;
 		const plan = this.deps.runtime().getSnapshot().plans[planId];
@@ -878,7 +841,6 @@ export class PlanExecutor implements PlanExecutorPort {
 			!!plan && !plan.closed && plan.record.version === version && node?.since === since && !node.held && !node.join
 		);
 	}
-
 	/** Applies a landing's step to its merge join: settle, wait for a retry, add the merge worker, or hold with its words. */
 	private actOnMerge(planId: string, nodeId: string, since: number, step: MergeStep): void {
 		const { snapshot, plan, record } = this.planOf(planId);
@@ -893,7 +855,6 @@ export class PlanExecutor implements PlanExecutorPort {
 			this.settleJoin(planId, nodeId, mergeResult(snapshot, plan, record, this.nodeOf(record, nodeId), identity));
 		}
 	}
-
 	/** The stakes a released step's settled outcome reads: the host's claim of that attempt (receipts, changed files, findings) and the outcome. Read here, when the step settles, and recorded on the step, so the plan's sheet never reads the branch. A reading that fails is logged and the step settles without a level, as a proof sheet that cannot be built does: stakes inform and never hold a step. */
 	private stakesOfStep(
 		snapshot: TaskRuntimeProjection,
@@ -915,7 +876,6 @@ export class PlanExecutor implements PlanExecutorPort {
 			return undefined;
 		}
 	}
-
 	/** Writes the join's full result, then records the settlement. A failed write is logged; the plan still moves. */
 	private settleJoin(planId: string, nodeId: string, result: JoinResult): void {
 		const bounded = (value: JoinResult): string => JSON.stringify(value);
@@ -952,9 +912,7 @@ export class PlanExecutor implements PlanExecutorPort {
 			members: result.members.length,
 		});
 	}
-
 	// ---- releases ----
-
 	/** Rule 5: one release through the fleet. A read-only step may go to a linked machine (`plan-placement.ts`); otherwise it starts here, within the room's ready window. */
 	private release(action: Extract<PlanAction, { kind: "release" }>, snapshot: TaskRuntimeProjection): void {
 		const plan = snapshot.plans[action.planId];
@@ -975,9 +933,7 @@ export class PlanExecutor implements PlanExecutorPort {
 		}
 		this.releases.start(node, built.dispatch);
 	}
-
 	// ---- plan-updates and the machine shadow ----
-
 	private deliverUpdates(updates: readonly PlanUpdateIntent[]): void {
 		this.currentUpdates.clear();
 		if (updates.length === 0) return;
@@ -1021,7 +977,6 @@ export class PlanExecutor implements PlanExecutorPort {
 			void this.deliverUpdate(deliveryId, retryKey, intent, delivery);
 		}
 	}
-
 	private async deliverUpdate(
 		deliveryId: string,
 		retryKey: string,
@@ -1058,7 +1013,6 @@ export class PlanExecutor implements PlanExecutorPort {
 			this.delivering.delete(deliveryId);
 		}
 	}
-
 	private observe(snapshot: TaskRuntimeProjection): void {
 		if (snapshot === this.lastSnapshot) return;
 		this.lastSnapshot = snapshot;
@@ -1086,7 +1040,6 @@ export class PlanExecutor implements PlanExecutorPort {
 		// or its text changes).
 		if (visibleChange) this.deps.planChanged();
 	}
-
 	/** Records each step of a plan whose state moved since the last observation; a step new to the plan moves nothing. */
 	private recordStepMoves(before: PlanView | undefined, view: PlanView): void {
 		if (before === undefined) return;

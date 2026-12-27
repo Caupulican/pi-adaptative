@@ -70,7 +70,6 @@ const MAX_MIME_DEPTH = 8;
 /** An access token is renewed this long before Google said it expires. */
 const TOKEN_EXPIRY_MARGIN_MS = 60_000;
 const DEFAULT_TOKEN_LIFETIME_MS = 3600_000;
-
 const CLIENT_ID_SHAPE = /^\d{1,30}-[a-z0-9]{1,64}\.apps\.googleusercontent\.com$/;
 const CLIENT_SECRET_SHAPE = /^[A-Za-z0-9_-]{10,128}$/;
 /** The same shape the redaction masks (`OUTBOUND_ONLY_TOKEN_SHAPES`, `core/security/secret-text.ts`). */
@@ -85,7 +84,6 @@ const ATTACHMENT_ID = /^[A-Za-z0-9_-]{1,1024}$/;
 const MAIL_ADDRESS = /^[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})+$/;
 /** A Message-ID kept for the reply's threading headers: no quote, backslash, space or angle bracket inside. */
 const MESSAGE_ID = /^<[^<>\s"\\]{1,200}>$/;
-
 const CREDENTIALS_REJECTED_REASON =
 	"Google rejected the Gmail credentials (the client or its refresh token). Replace the credentials file; it is read again on each retry";
 const SCOPE_REASON =
@@ -103,20 +101,17 @@ const MAX_MAIL_REFUSALS = 3;
 const RETRIED_STATUSES = new Set([401, 403, 404, 408, 429]);
 const GAP_WARNING =
 	"Gmail no longer keeps the mailbox history from Pi's last read position; mail that arrived since then was not read. Reading goes on from now.";
-
 /** Google's reasons for a 403: compared only, never shown. */
 const RATE_LIMIT_REASONS = new Set(["rateLimitExceeded", "userRateLimitExceeded", "RATE_LIMIT_EXCEEDED"]);
 const SCOPE_REASONS = new Set(["insufficientPermissions", "ACCESS_TOKEN_SCOPE_INSUFFICIENT"]);
 const API_OFF_REASONS = new Set(["accessNotConfigured", "SERVICE_DISABLED"]);
 /** Labels of mail that is not new mail someone sent the mailbox. */
 const NOT_INBOUND_LABELS = ["SENT", "DRAFT", "SPAM", "TRASH"];
-
 interface GmailCredentials {
 	readonly clientId: string;
 	readonly clientSecret: string;
 	readonly refreshToken: string;
 }
-
 /** The mailbox this run reads: its own address, and the history id read up to (saved: the one the file holds). */
 interface Mailbox {
 	readonly account: string;
@@ -125,7 +120,6 @@ interface Mailbox {
 	/** Where a pass that read its last allowed page left the listing, so the next pass reads on from there. */
 	resume?: { readonly start: string; readonly pageToken: string };
 }
-
 /** Where a reply goes: the thread, the verified sender, the subject and the Message-ID it answers. */
 interface ReplyTarget {
 	readonly thread: string;
@@ -133,18 +127,14 @@ interface ReplyTarget {
 	readonly subject: string;
 	readonly messageId?: string;
 }
-
 /** How the sign-in service answered a token request that did not end in a token: no Gmail call was made. */
 type TokenFailure =
 	| { readonly kind: "credentials_rejected" }
 	| { readonly kind: "sign_in_refused"; readonly status: number }
 	| { readonly kind: "sign_in_unreachable" }
 	| { readonly kind: "sign_in_stopped" };
-
 type TokenOutcome = { readonly kind: "ok"; readonly token: string } | TokenFailure;
-
 type GmailOutcome = ApiOutcome | TokenFailure;
-
 /** One Gmail API call: a GET, or a POST of `body`. */
 interface GmailRequest {
 	readonly path: string;
@@ -154,12 +144,10 @@ interface GmailRequest {
 	/** Whether a 2xx object is the answer asked for; any object by default. */
 	readonly succeeded?: (payload: Record<string, unknown>) => boolean;
 }
-
 /** One read of a mail: its answer, or how the mail ends (`end` undefined: skipped, the pass goes on). */
 type MailPartRead =
 	| { readonly kind: "ok"; readonly payload: Record<string, unknown> }
 	| { readonly kind: "end"; readonly end: PassEnd | undefined };
-
 /** How one pass over the mailbox's history ended. */
 type PassEnd =
 	| { readonly kind: "done" }
@@ -170,17 +158,14 @@ type PassEnd =
 	| { readonly kind: "suspend"; readonly reason: string }
 	| { readonly kind: "transient"; readonly reason: string }
 	| { readonly kind: "wait"; readonly ms: number };
-
 /** Whether decimal history id `left` comes after `right` (both validated, no leading zeros; they exceed 2^53). */
 function isLater(left: string, right: string): boolean {
 	return left.length !== right.length ? left.length > right.length : left > right;
 }
-
 /** One header line's value on one line: folding undone, any other line break a space. */
 function flatHeader(value: string): string {
 	return value.replace(/\r?\n[ \t]+/g, " ").replace(/[\r\n]+/g, " ");
 }
-
 /** The mail's headers by lower-cased name, in their order. */
 function readHeaders(headers: unknown): readonly { readonly name: string; readonly value: string }[] {
 	if (!Array.isArray(headers)) return [];
@@ -190,7 +175,6 @@ function readHeaders(headers: unknown): readonly { readonly name: string; readon
 			read.push({ name: header.name.toLowerCase(), value: flatHeader(header.value) });
 	return read;
 }
-
 /** The one mailbox of a `From` header, lower-cased, with its display name; undefined for none or several. */
 function readFrom(value: string | undefined): { readonly address: string; readonly name?: string } | undefined {
 	if (value === undefined) return undefined;
@@ -203,7 +187,6 @@ function readFrom(value: string | undefined): { readonly address: string; readon
 	const name = plainLine((angle?.[1] ?? "").trim().replace(/^"(.*)"$/, "$1"));
 	return { address: address.toLowerCase(), ...(name ? { name } : {}) };
 }
-
 /**
  * An `Authentication-Results` value as result sets: comments dropped, quoted strings kept whole, split on `;` and
  * white space outside quotes. The first set is the authserv-id (and its version).
@@ -240,11 +223,9 @@ function resultSets(value: string): string[][] {
 	flush();
 	return sets;
 }
-
 const unquoted = (value: string): string => value.replace(/^"(.*)"$/, "$1").toLowerCase();
 const domainOf = (value: string | undefined): string | undefined =>
 	value === undefined ? undefined : value.slice(value.lastIndexOf("@") + 1);
-
 /**
  * Whether the results Gmail wrote (the first `Authentication-Results` header, authserv-id `mx.google.com`) show the
  * `From` domain authenticated: DMARC passing for it, or DKIM signed by it and SPF passing for it. Anything else is not.
@@ -271,7 +252,6 @@ function authenticatedBy(domain: string, header: string | undefined): boolean {
 	}
 	return dkim && spf;
 }
-
 /** The first `text/plain` part that is not an attachment, depth-first and bounded; undefined when the mail has none. */
 function plainPart(root: unknown): Record<string, unknown> | undefined {
 	let visited = 0;
@@ -294,7 +274,6 @@ function plainPart(root: unknown): Record<string, unknown> | undefined {
 	};
 	return walk(root, 0);
 }
-
 /** A part's body as text in its declared charset, bounded; undefined when it has none or the charset is unknown. */
 function decodeBody(part: Record<string, unknown>): string | undefined {
 	const body = part.body;
@@ -309,7 +288,6 @@ function decodeBody(part: Record<string, unknown>): string | undefined {
 	}
 	return decoder.decode(Buffer.from(body.data, "base64url").subarray(0, MAX_BODY_BYTES));
 }
-
 /**
  * The mail's text without what it quotes: `>` lines, an "On … wrote:" attribution and an "Original Message" separator
  * with the header lines under it are left out. Every other line is kept, so a reply written below or between quoted
@@ -340,7 +318,6 @@ function withoutQuotedHistory(body: string): string {
 		.replace(/\n{3,}/g, "\n\n")
 		.trim();
 }
-
 /** The reply address of a mail: an opaque record only {@link readReplyTarget} reads back. */
 function replyAddress(target: ReplyTarget): string {
 	return JSON.stringify({
@@ -350,7 +327,6 @@ function replyAddress(target: ReplyTarget): string {
 		...(target.messageId ? { m: target.messageId } : {}),
 	});
 }
-
 function readReplyTarget(address: unknown): ReplyTarget | undefined {
 	if (typeof address !== "string") return undefined;
 	let parsed: unknown;
@@ -367,12 +343,9 @@ function readReplyTarget(address: unknown): ReplyTarget | undefined {
 	if (m !== undefined && (typeof m !== "string" || !MESSAGE_ID.test(m))) return undefined;
 	return { thread: t, to: f, subject: s, ...(m ? { messageId: m } : {}) };
 }
-
 /** What one mail becomes: nothing for the core, or the event it is handed. */
 type MailReading = { readonly kind: "ignore" } | { readonly kind: "event"; readonly message: ChannelMessage };
-
 const IGNORE: MailReading = { kind: "ignore" };
-
 /** A mail from `messages.get?format=full` as the core sees it, or ignored before it (see the module comment). */
 function readMail(mail: unknown, account: string): MailReading {
 	if (!isPlainRecord(mail) || !isPlainRecord(mail.payload)) return IGNORE;
@@ -426,7 +399,6 @@ function readMail(mail: unknown, account: string): MailReading {
 		},
 	};
 }
-
 /** Header text as is when it is printable ASCII, else as RFC 2047 UTF-8 words of at most 45 bytes each. */
 function headerText(value: string): string {
 	if (/^[\x20-\x7e]*$/.test(value)) return value;
@@ -442,7 +414,6 @@ function headerText(value: string): string {
 	if (chunk) words.push(chunk);
 	return words.map((word) => `=?UTF-8?B?${Buffer.from(word, "utf8").toString("base64")}?=`).join("\r\n ");
 }
-
 /** The reply as an RFC 5322 message, base64url as `messages.send` takes it. Throws when a header would break a line. */
 function rawReply(target: ReplyTarget, text: string): string {
 	const subject = /^re:/i.test(target.subject) ? target.subject : `Re: ${target.subject}`.trim();
@@ -465,7 +436,6 @@ function rawReply(target: ReplyTarget, text: string): string {
 	];
 	return Buffer.from(lines.join("\r\n"), "utf8").toString("base64url");
 }
-
 /** Google's machine reasons of a refusal (`error.errors[].reason`, `error.status`, `error.details[].reason`). */
 function googleReasons(payload: unknown): Set<string> {
 	const reasons = new Set<string>();
@@ -478,7 +448,6 @@ function googleReasons(payload: unknown): Set<string> {
 				if (isPlainRecord(entry) && typeof entry.reason === "string") reasons.add(entry.reason);
 	return reasons;
 }
-
 function sendRefusal(outcome: RefusedApiOutcome): string {
 	const { status } = outcome;
 	if (status === 429) return "Gmail kept rate-limiting the reply (HTTP 429); it was not sent.";
@@ -493,7 +462,6 @@ function sendRefusal(outcome: RefusedApiOutcome): string {
 	}
 	return `Gmail refused the reply (HTTP ${status}); it was not sent.`;
 }
-
 export interface GmailChannelProviderOptions extends ChannelTransportOptions {
 	readonly agentDir: string;
 	readonly warn: (message: string) => void;
@@ -590,7 +558,6 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 			refusal: sendRefusal,
 		});
 	}
-
 	/** The credentials, or a throw naming the file and what is wrong with it (never its content). */
 	protected readSecrets(): void {
 		const path = this.credentialsPath;
@@ -626,7 +593,6 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 		this.access = undefined;
 		this.mailbox = undefined;
 	}
-
 	/** A usable access token: the one held until shortly before it expires, else a new one (one request at a time). */
 	private accessToken(signal: AbortSignal): Promise<TokenOutcome> {
 		const access = this.access;
@@ -673,7 +639,6 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 			this.access = { token, expiresAt: this.timers.now() + Math.max(0, lifetimeMs - TOKEN_EXPIRY_MARGIN_MS) };
 		return { kind: "ok", token };
 	}
-
 	/** One Gmail call with a usable access token; a 401 drops the token and the call is made once more with a new one. */
 	private async authorized(
 		call: (token: string) => Promise<ApiOutcome>,
@@ -704,14 +669,12 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 			timeoutMs: REQUEST_ABORT_MS,
 		});
 	}
-
 	/** Warn once per run for `key`. */
 	private warnOnce(key: string, message: string): void {
 		if (this.warned.has(key)) return;
 		this.warned.add(key);
 		this.warn(message);
 	}
-
 	/** Reads the mailbox's history pass after pass: at once while more is left, else after the quiet wait. */
 	protected async receive(
 		onInbound: ChannelInboundHandler,
@@ -747,7 +710,6 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 			await reports.failed(end.reason);
 		}
 	}
-
 	/** Why a Gmail call that did not succeed ends the pass. */
 	private failed(outcome: Exclude<GmailOutcome, { kind: "ok" }>, call: string): PassEnd {
 		if (outcome.kind === "stopped" || outcome.kind === "sign_in_stopped") return { kind: "stopped" };
@@ -775,7 +737,6 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 			reason: `Gmail answered ${call} with HTTP ${outcome.status}; reading is retried with backoff`,
 		};
 	}
-
 	/** The mailbox's own address and its current history id. */
 	private async profile(
 		signal: AbortSignal,
@@ -796,7 +757,6 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 			return { kind: "transient", reason: "Gmail answered getProfile unreadably; reading is retried with backoff" };
 		return { account: emailAddress.toLowerCase(), historyId };
 	}
-
 	/** The saved read position of `account`'s mailbox; undefined when there is none, it is unreadable or another mailbox's. */
 	private readCursor(account: string): string | undefined {
 		let text: string | undefined;
@@ -820,7 +780,6 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 		}
 		return owner === digest(account) ? historyId : undefined;
 	}
-
 	/** Keep the read position when it moved; a failed write keeps it in memory and is tried again at the next move. */
 	private saveCursor(mailbox: Mailbox): void {
 		if (mailbox.saved === mailbox.cursor) return;
@@ -837,7 +796,6 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 			);
 		}
 	}
-
 	/** The mailbox's history read up to now: each new mail handed to the core in order, the read position moved after it. */
 	private async pass(onInbound: ChannelInboundHandler, signal: AbortSignal): Promise<PassEnd> {
 		if (!this.mailbox) {
@@ -914,7 +872,6 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 		if (pageToken !== undefined) mailbox.resume = { start, pageToken };
 		return { kind: "more" };
 	}
-
 	/** Gmail no longer has the history from the read position: go on from the mailbox's current id, and say so once. */
 	private async restart(mailbox: Mailbox, signal: AbortSignal): Promise<PassEnd> {
 		const profile = await this.profile(signal);
@@ -925,7 +882,6 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 		this.warn(GAP_WARNING);
 		return { kind: "done" };
 	}
-
 	/**
 	 * One read of a mail (`messages.get`, or its text part's `attachments.get`): the answer, or how the mail ends. A mail
 	 * deleted since it arrived is skipped silently; one whose whole answer is too large or not a mail, or that Gmail keeps
@@ -969,7 +925,6 @@ export class GmailChannelProvider extends ChannelTransport implements ChannelPro
 		}
 		return { kind: "end", end: this.failed(outcome, call) };
 	}
-
 	/** One new mail: read, then handed to the core unless it is ignored. Returns why the pass ends, or nothing to go on. */
 	private async deliver(
 		id: string,
