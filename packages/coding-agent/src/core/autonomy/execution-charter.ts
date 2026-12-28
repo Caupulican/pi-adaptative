@@ -114,9 +114,10 @@ const tagRe = (open = false) => {
 	const qv = String.raw`(?:"${open ? /[^"\r\n]*/.source : DQ_BODY}"|'[^'\r\n]*'|\x60[^\x60\r\n]*\x60)`;
 	const part = `(?:${qv}|(?!(?:[.:/!?\\])}]?[[({]\\s*|[.:/!?\\])}])(?:do\\s+not|don'?t|never|no|without)[\\s(]+${REFUSAL_ITEM})[^\\s,;&"'\`])`;
 	const qd = `${qv}(?:(?=[.!?:)\\]}]*(?:[\\s,;&/]|$))|${part}*(?:${OPEN_QUOTE_SRC})?)|${OPEN_QUOTE_SRC}`;
-	const tok = `(${qd}|don't(?=\\s|$)|(?:${part}|[^\\S \\t\\r\\n])+(?:${OPEN_QUOTE_SRC})?[,;]?)`;
+	const token = (body: string) => `(${qd}|don't(?=\\s|$)|${body}+(?:${OPEN_QUOTE_SRC})?[,;]?)`;
+	const tok = token(`(?:${part}|[^\\S \\t\\r\\n])`);
 	const dir = `\\b(?:(${COMPOUND_TAG_VERB_SRC})(?:${TAG_TOKEN_SEP_SRC}${TAG_MOD_SRC}tag${TAG_TOKEN_SEP_SRC}${tok}|(?!${TAG_TOKEN_SEP_SRC}(?:${TAG_MOD_SRC})?tags?(?:\\s|$))${TAG_TOKEN_SEP_SRC}${tok})|(?:(${SIMPLE_TAG_VERB_SRC})[^\\S\\r\\n]+)?(?:${TAG_MOD_SRC})tag${TAG_TOKEN_SEP_SRC}${tok})`;
-	const push = `^[ \\t]+${TAG_MOD_SRC}(?:tag[ \\t]+(?!(?:on)?to(?:[ \\t]|$)|["'\`]?-)${tok}|tags?(?![^\\s,;&)\\]}]))`;
+	const push = `^[^\\S\\r\\n]+${TAG_MOD_SRC}(?:tag[^\\S\\r\\n]+(?!(?:on)?to(?:[^\\S\\r\\n]|$)|["'\`]?-)${token(part)}|tags?(?![^\\s,;&)\\]}]))`;
 	const [next, quote, qTag] = [re(`(\\s+)(?![\\s()/])${tok}`, "iy"), re(qv, "y"), re(`^${qv}/`, "")];
 	return { dir: re(dir), next, quote, qTag, push: re(push, "i") };
 };
@@ -200,10 +201,10 @@ const [UNNAMED_TAG_PUSH_RE, TAIL_WORDS_RE] = [re(UNNAMED_TAG_PUSH_SRC), /(?:\s+\
 const GIT_VERB_SRC = "pull|tag|push|commit|branch";
 const USER_STOP = `(?:(?:(?:${GIT_VERB_SRC})|"(?:${GIT_VERB_SRC})"|'(?:${GIT_VERB_SRC})'|\`(?:${GIT_VERB_SRC})\`)|${[...ARG_BOUNDARIES].join("|")})`;
 const USER_ARG = re(
-	String.raw`[ \t]+(?!["'\x60]?-|${USER_STOP}(?![.!?]*[[({])(?:[.!?]*(?:[\s,;&()[\]{}|]|$)|[.:/](?:do|don'?t|never|no|without)[\s(]))\S`,
+	String.raw`[^\S\r\n]+(?!["'\x60]?-|${USER_STOP}(?![.!?]*[[({])(?:[.!?]*(?:[\s,;&()[\]{}|]|$)|[.:/](?:do|don'?t|never|no|without)[\s(]))\S`,
 	"iy",
 );
-const OPT_NEG_RE = /(?:do\s+not[\s(]|not\s+full\s*authorization\b)/iy;
+const [OPT_NEG_RE, NEXT_ARG_RE] = [/(?:do\s+not[\s(]|not\s+full\s*authorization\b)/iy, /([^\S\r\n]+)([^\s,;&|()]+)/y];
 const isPosix = (mode: LexMode, raw: string) => hasPosixEsc(mode) && !WINDOWS_ARG_RE.test(raw);
 function scanToken(s: string, at: number, raw: string, mode: LexMode, ctx: LexCtx, line = true, depth = [0, 0, 0]) {
 	const [end, posix] = [at + raw.length, line && isPosix(mode, raw)];
@@ -235,7 +236,7 @@ function matchTagTail(text: string, pos: number, slot: PushSlot, mode: LexMode, 
 	let [dash, skip, tagFlag, prevFlag] = [false, false, false, ""];
 	for (
 		let tokM = nextShellArg(text, pos, mode, { optVal: skip, prevFlag, slot, tokPrefix: "", dash });
-		tokM && /^[ \t]+$/.test(tokM.gap);
+		tokM && /^[^\S\r\n]+$/.test(tokM.gap);
 		tokM = nextShellArg(text, pos, mode, { optVal: skip, prevFlag, slot, tokPrefix: "", dash })
 	) {
 		const [raw, at] = [tokM.raw, tokM.start];
@@ -266,7 +267,7 @@ function matchTagTail(text: string, pos: number, slot: PushSlot, mode: LexMode, 
 		else if (slot === "ref" && nextSlot !== "name") break;
 		slot = nextSlot;
 		if (clipped || (!val && stem !== tok)) break;
-		const next = val && stem !== tok && tok.endsWith(".") && matchAt(/([ \t]+)([^\s,;&|()]+)/y, text, pos)?.[2];
+		const next = val && stem !== tok && tok.endsWith(".") && matchAt(NEXT_ARG_RE, text, pos)?.[2];
 		if (next && startsLineAction(next.toLowerCase())) [strong, tagFlag] = [true, false];
 	}
 	return -1;
@@ -316,7 +317,7 @@ function commandArgsEnd(text: string, end: number, mode?: LexMode, read?: ReadAr
 		if (read === "push" && !optVal) slot = pushSlot(slot, flag);
 		if ((!q || stopAt < end) && (mode || !depth.some(Boolean)) && !/^\.$|(?<!\.)\.\.$/.test(tok)) {
 			const [stem, dot] = [trimPunctuation(tok, /[.!?]/), tok.endsWith(".")];
-			const nextM = stem !== tok && stopAt === end && matchAt(/([ \t]+)([^\s,;&|()]+)/y, text, end);
+			const nextM = stem !== tok && stopAt === end && matchAt(NEXT_ARG_RE, text, end);
 			const [next, after] = [nextM ? nextM[2]!.toLowerCase() : "", read === "push" ? /^(?:[ \t]|$)/ : GIT_SUB_AFTER];
 			const option = /^["'`]?--?[a-z0-9]/.test(next) || (read && read !== "push" && normFlag(next) === "--");
 			const action = startsLineAction(next) || (next === "now" && read === "commit");
@@ -393,7 +394,7 @@ function normalizeTagArgs(text: string, end: number, mode: LexMode) {
 	};
 	const stop = commandArgsEnd(text, end, mode, read);
 	const name = skip ? "" : first.slice(0, stop - at);
-	const unnamed = quotedTagRe.test(name) || (!name && /^[ \t]*[\r\n.:/([{]/.test(text.slice(stop)));
+	const unnamed = quotedTagRe.test(name) || (!name && /^[^\S\r\n]*[\r\n.:/([{]/.test(text.slice(stop)));
 	const command = unnamed ? "git tags" : name ? `git tag ${name}` : "git tag";
 	return { stop, command: inactive ? PULL_ACTION_PLACEHOLDER : command };
 }
@@ -511,7 +512,7 @@ function normalizeGitCommands(text: string, open = false, spans?: GitSpan[]): st
 			const t = d && args[d[0].length] !== "/" ? parsePushArgs(args.slice(d[0].length), argMode) : undefined;
 			const tagDest = !!t && (!t.pos.length || (t.pos.length === 2 && /^(?:on)?to$/i.test(t.pos[0]!)));
 			const ok = tagDest && !t.hasBranch && !t.noTags && !t.ambiguous && !t.missing;
-			if (ok) out += d?.[1] && !DEST_VERBS.has(d[1].toLowerCase()) ? d[0] : " tags";
+			if (ok) out += d?.[1] && !DEST_VERBS.has(d[1].toLowerCase()) ? ` tag ${d[1]}` : " tags";
 			else {
 				const parsed = parsePushArgs(args, argMode);
 				const tags = isTagOnlyPushArgs(parsed);

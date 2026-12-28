@@ -297,7 +297,7 @@ function findBalancedLiteralEnd(
 		LIT_NEG_G_RE.lastIndex = 0;
 		for (let neg = LIT_NEG_G_RE.exec(inner); neg; neg = LIT_NEG_G_RE.exec(inner)) {
 			const rest = body.slice(dqStart + neg.index + neg[0].length);
-			const gap = /^[^\S\r\n(]+/.exec(rest);
+			const gap = /^(?:[^\S\r\n]|\()+/.exec(rest);
 			if (gap && refusalItemRe.test(rest.slice(gap[0].length))) return -1;
 		}
 		inDq = false;

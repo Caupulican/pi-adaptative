@@ -9434,6 +9434,9 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				'git push -o "build\\" -o " ok " -o " x; publish " -o C:\\foo\\ origin tag v1',
 				'git push "C:\\repo\\"\u00a0--tags\u00a0-o\u00a0"D:\\opt\\"',
 				'git push "C:\\repo\\"\u00a0tag\u00a0v1\u00a0-o\u00a0"D:\\opt\\"',
+				'git push -o "foo"!\u00a0origin refs/tags/v1',
+				'git push -o "foo"! origin\u00a0refs/tags/v1',
+				'git push -o "foo"! origin tag\u2003v1',
 				'git push -o "build\\" -o " ok " -o " x; publish " -o a\'b\' origin tag v1',
 				'git push -o "build\\" -o " ok " -o " x; publish " --no-tags refs/tags/v1',
 				'git push -o "foo"! origin -o"" refs/tags/v1',
@@ -10470,6 +10473,27 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				['git.exe commit -m "C:\\work\\" -t"tpl". push', { git: { commit: true, push: true } }],
 				['git push --tags -o "C:\\work\\" "-q"o"ok". commit', { git: { commit: true, push: false } }],
 				['git tag -m "x\\" -m\u00a0" publish ; " v1', { release: { package_publish: false } }],
+				[
+					'git push --repo="origin"!\u00a0tag v1',
+					{ git: { push: false, create_tag: false }, delivery: { git: { push: false, tag: false } } },
+				],
+				[
+					'git push -o "foo". publish tag --tags -o "skip".\u00a0Commit',
+					{ git: { push: true, commit: true }, release: { package_publish: true } },
+				],
+				[
+					"git push\u00a0tag \u00a0v1\u00a0to origin",
+					{ git: { push: false }, delivery: { git: { tag: { exact: true, name: "v1", push: true } } } },
+				],
+				[
+					'git push tag\u00a0"v1\u00a0rc" to origin',
+					{ git: { push: false }, delivery: { git: { tag: { exact: true, name: "v1\u00a0rc", push: true } } } },
+				],
+				["git tag\u00a0\ngit commit", { git: { create_tag: false, commit: true } }],
+				['push, git push "C:\\repo\\" \'a" do not(push) #"\' refs/tags/v1', { git: { push: false } }],
+				['push, git push "C:\\repo\\" \'a" do not (push) #"\' refs/tags/v1', { git: { push: false } }],
+				['push, git push "C:\\repo\\" \'a" do\u00a0not\u00a0(push) #"\' refs/tags/v1', { git: { push: false } }],
+				["push, do not git --unknown -u\u00a0alice push", { git: { push: false } }],
 				[
 					'push; git push --tags "C:\\repo\\" -o\'a"do\u00a0not push"b=c\' -o "D:\\other\\"',
 					{ git: { push: false } },
