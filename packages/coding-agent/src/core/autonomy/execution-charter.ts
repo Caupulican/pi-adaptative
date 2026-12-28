@@ -41,15 +41,12 @@ export interface CharterAcquisitionGrant extends Readonly<Partial<ExecutionChart
 	readonly allowPackageInstalls?: boolean;
 }
 /** Combines compiled start-charter acquisition policy with any explicit live owner grant. */
-export function resolveCharterAcquisitionPolicy(
-	{ acquisition: a }: ExecutionCharter,
-	g?: CharterAcquisitionGrant,
-): ExecutionCharterAcquisitionPolicy {
+export function resolveCharterAcquisitionPolicy({ acquisition: a }: ExecutionCharter, g?: CharterAcquisitionGrant) {
 	return {
 		shell_execution: a.shell_execution || g?.shell_execution === true || g?.allowShellExecution === true,
 		network_downloads: a.network_downloads || g?.network_downloads === true || g?.allowNetworkDownloads === true,
 		package_installs: a.package_installs || g?.package_installs === true || g?.allowPackageInstalls === true,
-	};
+	} satisfies ExecutionCharterAcquisitionPolicy;
 }
 export interface AuthorityBlockRecord {
 	readonly schema_version: "1.0";
@@ -191,16 +188,14 @@ const tagArg = String.raw`[ \t]+(?:${quotedArg(String.raw`(?:(?!-)(?:[^\s,;&|"\x
 const pushSwitch = `(?:--(?:force|delete|set-upstream|(?:no-)?(?:verify|thin|progress|atomic|follow-tags|force-if-includes|signed|force-with-lease|recurse-submodules)|quiet|verbose|dry-run|porcelain|ipv[46]|prune)|-[qvfnu46d]+)`;
 const DQ_NON = String.raw`(?:${LITERAL_QUOTE_SRC}|(?!${LITERAL_QUOTE_SRC})[^"\r\n])*`;
 const DQ_VAL = String.raw`(?:${WIN_BARE}[^\s,;&|"'\x60]*|(?!${WIN_BARE})(?:'[^'\r\n]*'|\x60[^\x60\r\n]*\x60|\\[^\r\n]|[^\s,;&|"'\x60\\])+)`;
-const pushOpt = (v = String.raw`(?:'[^'\r\n]*'|\x60[^\x60\r\n]*\x60|[^\s,;&|"'\x60]+)`) =>
-	String.raw`(?:['\x60]?(?:--(?:${PUSH_VALUES})|-[qvfnu46d]*o)['\x60]?[ \t]+${v}|-(?:-[\w-]+=${v}|[qvfnu46d]*o${v})|['\x60]?-(?:-(?:(?!(?:${PUSH_VALUES}|tags)(?![\w-]))[\w-]+)?|[qvfnu46d]+(?!o))['\x60]?|'(?:-[qvfnu46d]*o[^'\r\n]+|--[\w-]+=[^'\r\n]*)'|\x60(?:-[qvfnu46d]*o[^\x60\r\n]+|--[\w-]+=[^\x60\r\n]*)\x60)`;
+const DQ_PATH_OPT = String.raw`(?:(?:['\x60]?(?:--(?:${PUSH_VALUES})|-[qvfnu46d]*o)['\x60]?[ \t]+|--[\w-]+=|-[qvfnu46d]*o)${DQ_VAL}|['\x60]?-(?:-(?:(?!(?:${PUSH_VALUES}|tags)(?![\w-]))[\w-]+)?|[qvfnu46d]+(?!o))['\x60]?|'(?:-[qvfnu46d]*o[^'\r\n]+|--[\w-]+=[^'\r\n]*)'|\x60(?:-[qvfnu46d]*o[^\x60\r\n]+|--[\w-]+=[^\x60\r\n]*)\x60)`;
 const NON_DQ_TAG = String.raw`(?:['\x60]?(?:(?!-)(?:[^\s,;&|"'\x60:]*:)?\+?refs/tags/[^\s,;&|"'\x60:]+|--tags)|['\x60]?tag['\x60]?[ \t]+['\x60]?(?!-)[^\s,;&|"'\x60]+)['\x60]?(?=[\s,;&|)]|$)`;
-const NO_TAG_NOTE = String.raw`(?!(?=(?:[ \t]+${pushOpt()})*[ \t]+${NON_DQ_TAG})(?<=(?:(?:[ \t]["'\x60]?(?:--(?:${PUSH_VALUES})|-[qvfnu46d]*o)["'\x60]?[ \t]*|=)"|[ \t]"(?:-[qvfnu46d]*o|--[\w-]+=))[^"\r\n]*[,;&|][^"\r\n]*"))`;
-const DQ_OPEN_ARG = String.raw`[ \t]+(?:(?:["'\x60]?(?:--(?:${PUSH_VALUES})|-[qvfnu46d]*o)["'\x60]?[ \t]+|${inlinePush}|["'\x60]?tag["'\x60]?[ \t]+)"|"(?:${inlinePush}|(?:--(?:${PUSH_VALUES})|-[qvfnu46d]*o|--|${pushSwitch}|--tags|(?!-)(?:[^\s,;&|"'\x60:]*:)?\+?refs/tags/[^\s,;&|"'\x60:]+|tag)"))`;
-const DQ_PATH_OPT = pushOpt(DQ_VAL);
+const NO_TAG_NOTE = String.raw`(?!(?=(?:[ \t]+${DQ_PATH_OPT})*[ \t]+${NON_DQ_TAG})(?<=(?:[ \t](?:["'\x60]?(?:--(?:${PUSH_VALUES})|-[qvfnu46d]*o)["'\x60]?[ \t]+|${inlinePush})"|[ \t]"${inlinePush})(?:[^"\r\n]|\\")*[,;&|](?:[^"\r\n,;&|]|\\")*"))`;
+const DQ_OPEN_ARG = String.raw`[ \t]+(?:(?:["'\x60]?(?:--(?:${PUSH_VALUES})|-[qvfnu46d]*o)["'\x60]?[ \t]+|${inlinePush}|["'\x60]?tag["'\x60]?[ \t]+)"(?:${DQ_BODY}"(?!(?<=(?:[ \t]["'\x60]?(?:--(?:${PUSH_VALUES})|-[qvfnu46d]*o)["'\x60]?[ \t]*|=)")(?![ \t]+["'\x60]?(?:--(?:${PUSH_VALUES})|-[qvfnu46d]*o)["'\x60]?[ \t]+)[^"\r\n]*")|[^"\r\n]*\\"${QUOTE_END})${QUOTE_END}|"(?:${inlinePush}|(?:--(?:${PUSH_VALUES})|-[qvfnu46d]*o|--|${pushSwitch}|--tags|(?!-)(?:[^\s,;&|"'\x60:]*:)?\+?refs/tags/[^\s,;&|"'\x60:]+|tag)"))`;
 const DQ_PATH = String.raw`(?:${WIN_Q_ROOT}|(?=[^"\r\n]*\\"(?=${DQ_NON}(?:${WIN_OPEN}|[\r\n]|$))(?:[ \t]+${DQ_PATH_OPT})*(?:${DQ_OPEN_ARG}|[ \t]+${NON_DQ_TAG}(?:[ \t]+(?:${DQ_PATH_OPT}|${NON_DQ_TAG}))*(?:${DQ_OPEN_ARG}|[ \t]*(?:[\r\n]|$|[,;&|)](?![^"\r\n]*"[ \t]+-))))))`;
 const dqPair = (p: string) => String.raw`(?:(?=${p})[^"\r\n]*|(?!${p})${DQ_BODY})`;
 const dqEnd = (p: string) =>
-	String.raw`${DQ_BODY}"(?!${ARG_QUOTE_START}(?!(?:${DQ_NON}${WIN_OPEN}${dqPair(p)}"(?!(?<=[,;&|][^"\r\n]*")${ARG_QUOTE_START}${NO_TAG_NOTE}[^"\r\n]*(?:[\r\n]|$)))*${DQ_NON}(?:[,;&|][^"\r\n]*${WIN_OPEN}${NO_TAG_NOTE}[^"\r\n]*)?(?:[\r\n]|$)))${QUOTE_END}`;
+	String.raw`${DQ_BODY}"(?!${ARG_QUOTE_START}(?!(?:${DQ_NON}${WIN_OPEN}${dqPair(p)}"(?!(?<=[,;&|](?:[^"\r\n]|\\")*")${ARG_QUOTE_START}${NO_TAG_NOTE}[^"\r\n]*(?:[\r\n]|$)))*${DQ_NON}(?:[,;&|](?:[^"\r\n]|\\")*${WIN_OPEN}${NO_TAG_NOTE}[^"\r\n]*)?(?:[\r\n]|$)))${QUOTE_END}`;
 const WIN_SPLIT = String.raw`(?:${WIN_Q_ROOT}|(?<=\s(?:-[a-z46]*[moFu][ \t]*|(?:-c[ \t]*|--[\w-]+(?:=|[ \t]+))(?:core\.worktree=)?)")(?=[^"\r\n]*\\")(?!${dqEnd(WIN_Q_ROOT)}))[^"\r\n]*\\"`;
 const WIN_NEXT_VALUE = `${WIN_OPEN}(?!${WIN_SPLIT})${DQ_BODY}"${QUOTE_END}`;
 const DQ_SPLIT = String.raw`(?=[^"\r\n]*\\"${QUOTE_END})(?!${dqEnd(WIN_Q_ROOT)}|${dqEnd(DQ_PATH)})`;
@@ -251,6 +246,11 @@ const mixedLong = `${PUSH_VALUES}|${tagFlags.names}|${COMMIT_VALUES}|${GIT_LONG_
 const mixedFlags = valueFlags("omFcCt", mixedLong, "Su", `${pushFlags.optLong}|${commitFlags.optLong}`);
 const GIT_LONG_OPT = `(?:version|help|(?:exec|html|man|info)-path|paginate|no-(?:pager|replace-objects|lazy-fetch|optional-locks|advice)|bare|(?:literal|glob|noglob|icase)-pathspecs)`;
 const [GIT_VERBS, GIT_VERB_SRC] = [["push", "commit", "branch"], "pull|tag|push|commit|branch"];
+const USER_STOP = `(?:${quotedArg(`(?:${GIT_VERB_SRC})`)}|${[...ARG_BOUNDARIES].join("|")})`;
+const USER_ARG = re(String.raw`[ \t]+(?!["'\x60]?-|${USER_STOP}${QUOTE_END})\S`, "iy");
+const needsValue = (f: typeof pushFlags, s: string, t: string, i: number) =>
+	f.bare.test(s) ||
+	(f === mixedFlags && (/^-[qvfnu46d]*o$/.test(s) || (/^-[asf]*u$/.test(s) && !!matchAt(USER_ARG, t, i))));
 const GIT_SUBS = `${gitNames.builtins} ${gitNames.network}`.replaceAll(" ", "|");
 const GIT_SUB_AFTER = re(`^(?:[ \\t]+(?:${GIT_SUBS})(?![\\w-])|$)`, "i");
 function gitPrefix(executable: string, value: string, open: boolean): string {
@@ -279,13 +279,13 @@ const OPT_NEG_RE = /(?:do\s+not[\s(]|not\s+full\s*authorization\b)/iy;
 const isPosix = (a: RegExp, r: string) => a !== WIN_COMMAND_ARG_RE && a !== WIN_OPEN_ARG_RE && !WINDOWS_ARG_RE.test(r);
 type ReadArgument = "push" | "commit" | "bad" | ((arg: string, start: number) => number | boolean);
 function nextFlagAt(text: string, pos: number, args: RegExp, flags: typeof pushFlags, open: boolean, msg = false) {
-	let [depth, action] = [[0, 0, 0], false];
+	let [depth, action, path] = [[0, 0, 0], false, false];
 	for (args.lastIndex = pos; ; ) {
 		const m = args.exec(text);
 		if (!m || /[\r\n,;&]/.test(m[1]!)) return -1;
-		const [raw, at] = [m[2]!, args.lastIndex - m[2]!.length];
+		const [raw, at, low] = [m[2]!, args.lastIndex - m[2]!.length, m[2]!.toLowerCase()];
 		const [flag, outer] = [normFlag(raw), raw.replace(isPosix(args, raw) ? POSIX_QUOTES : ARG_QUOTES, "")];
-		if (flag === "--" || ARG_BOUNDARIES.has(raw.toLowerCase()) || /^[[({]|\|/.test(outer)) return -1;
+		if (flag === "--" || ARG_BOUNDARIES.has(low) || /^[[({]|\|/.test(outer)) return -1;
 		for (const c of outer)
 			if ("([{".includes(c)) depth["([{".indexOf(c)]!++;
 			else if (")]}".includes(c) && --depth[")]}".indexOf(c)]! < 0) return -1;
@@ -293,7 +293,8 @@ function nextFlagAt(text: string, pos: number, args: RegExp, flags: typeof pushF
 		if (depth.some(Boolean)) continue;
 		if (!action && gitCommandAt(text, at, open, /^[ \t]+["'`]?--?[a-z0-9]/i)) return at;
 		if ((!action || msg) && (flags.bare.test(flag) || flags.inline.test(flag))) return at;
-		action ||= startsLineAction(raw.toLowerCase(), false);
+		if (!path && !action) action = startsLineAction(low, false);
+		if (!action) path = !/[.!?]$/.test(outer) && (path || /[\\/]|\w\.\w/.test(flag));
 	}
 }
 function commandArgsEnd(text: string, end: number, lineArgs?: RegExp, read?: ReadArgument, open = false): number {
@@ -357,7 +358,7 @@ function commandArgsEnd(text: string, end: number, lineArgs?: RegExp, read?: Rea
 			const flag = normFlag(tok);
 			if (!optionValue && flag === "--") read = undefined;
 			remote ||= !optionValue && (!flag.startsWith("-") || PUSH_REPO.test(flag));
-			optionValue = !optionValue && !!read && flags.bare.test(flag) && !empty;
+			optionValue = !optionValue && !!read && needsValue(flags, flag, text, end) && !empty;
 		} else if (read) {
 			const stop = read(tok, start);
 			if (typeof stop === "number") return stop;
@@ -420,7 +421,7 @@ function normalizeTagArgs(text: string, end: number, args: RegExp, open = false)
 	return { stop, command: inactive ? PULL_ACTION_PLACEHOLDER : command };
 }
 function parsePushArgs(rawArgs: string, args: RegExp, mode?: "open" | "bad") {
-	const pos: string[] = [];
+	const [pos, flags] = [[] as string[], mode === "bad" ? mixedFlags : pushFlags];
 	let [hasTag, noTags, hasRemote, hasBranch, skip, dash, unclear] = [false, false, false, false, false, false, false];
 	for (let m = matchAt(args, rawArgs, 0); m; m = args.exec(rawArgs)) {
 		const [arg, raw] = [m[2]!, normFlag(m[2]!)];
@@ -430,7 +431,7 @@ function parsePushArgs(rawArgs: string, args: RegExp, mode?: "open" | "bad") {
 			if (/^--(?:all|branches|mirror)$/i.test(raw)) hasBranch = true;
 			else if (/^--(?:no-)?tags$/i.test(raw)) [hasTag, noTags] = [raw.length === 6, raw.length !== 6];
 			hasRemote ||= PUSH_REPO.test(raw);
-			const [val, empty] = [(mode === "bad" ? mixedFlags : pushFlags).bare.test(raw), /(?:""|''|``)$/.test(arg)];
+			const [val, empty] = [needsValue(flags, raw, rawArgs, args.lastIndex), /(?:""|''|``)$/.test(arg)];
 			[unclear, skip] = [unclear || (val && empty), val && !(empty && mode === "open")];
 		} else pos.push(raw);
 	}
@@ -492,14 +493,13 @@ function normalizeGitCommands(text: string, open = false, spans?: GitSpan[]): st
 		// Stop before a slash-joined action instead of scanning its arguments and then rewinding.
 		const tag = verb === "tag" ? normalizeTagArgs(text, end, argRe, open) : undefined;
 		const read = verb === "push" || verb === "commit" ? verb : undefined;
-		const pushTagRe = (open ? TAG_WIN : TAG_POSIX).push;
-		const head = read === "push" && pushTagRe.exec(text.slice(end));
+		const head = read === "push" && (open ? TAG_WIN : TAG_POSIX).push.exec(text.slice(end));
 		const sl = head && end + head[0].length;
 		cur = tag?.stop ?? (sl && slashAction(text, sl, open) ? sl : commandArgsEnd(text, end, argRe, read, open));
 		out += tag?.command ?? (verb === "pull" ? PULL_ACTION_PLACEHOLDER : `git ${verb}`);
 		if (read === "push") {
 			const args = text.slice(end, cur);
-			const d = pushTagRe.exec(args);
+			const d = (open ? TAG_WIN : TAG_POSIX).push.exec(args);
 			const t = d && args[d[0].length] !== "/" ? parsePushArgs(args.slice(d[0].length), argRe) : undefined;
 			const tagDest = !!t && (!t.pos.length || (t.pos.length === 2 && /^(?:on)?to$/i.test(t.pos[0]!)));
 			const ok = tagDest && !t.hasBranch && !t.noTags && !t.ambiguous && !t.missing;
