@@ -8728,6 +8728,25 @@ it("requires the action's own authority alongside requested network access", () 
 	});
 });
 
+it("requires a recognized action kind even when publication is authorized", () => {
+	const charter = compileExecutionCharter({
+		objectiveId: "r62-publish-effect",
+		initialGrants: { release: { package_publish: true } },
+	});
+	for (const kind of ["git_unknown", "external:custom", "release_custom", "deploy_destroy", "publish_custom"]) {
+		expect(evaluateCharterAuthority(charter, { kind, publishRequested: true })).toMatchObject({
+			outcome: "deny",
+			missingAuthority: `action:${kind}`,
+		});
+	}
+	for (const kind of ["publish", "package_publish", "read"]) {
+		expect(evaluateCharterAuthority(charter, { kind, publishRequested: true })).toEqual({
+			outcome: "allow",
+			grantRef: "charter:release.package_publish",
+		});
+	}
+});
+
 it("checks each requested effect, the declared action and its cost ceiling", () => {
 	const charter = compileExecutionCharter({
 		objectiveId: "r48-multiple-effects",
@@ -8813,6 +8832,14 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 					admission,
 				});
 				expect(allowed.delivery.git.push).toMatchObject({ exact: true, remote: "origin", ref: "refs/heads/main" });
+			}
+			// Only the text outside both tag destinations can authorize another action.
+			const firstTag = 'create tag "v1\\"/commit"';
+			const secondTag = 'create tag "v2\\"suffix" commit "x';
+			for (const prompt of [firstTag, secondTag, `${firstTag}\n${secondTag}`, `${secondTag}\r\n${firstTag}`]) {
+				const input = { objectiveId: "r62-shared-tag", prompt, admission };
+				expect(compileExecutionCharter(input).git.commit).toBe(false);
+				expect(compileExecutionCharter({ ...input, prompt: `${prompt}\ncommit` }).git.commit).toBe(true);
 			}
 			const splitTag = compileExecutionCharter({
 				objectiveId: "r55-conflicting-tag",
@@ -9244,6 +9271,19 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				'git push origin -o "foo"! "--" refs/tags/v1',
 				'git push origin refs/tags/v1 -o "foo". - Thanks',
 				'git push origin refs/tags/v1 -o "foo". -- Thanks',
+				'git push -o "foo"! publish -o "say \\"hello\\" now" refs/tags/v1',
+				'git push -o "foo"! publish "--push-option=say \\"hello\\" now" refs/tags/v1',
+				'git push -o "foo"! publish \'-osay"no thanks"\' refs/tags/v1',
+				'git push -o "foo"! publish -o "C:\\temp\\" -o "say \\"hello\\" now" refs/tags/v1',
+				'git push -o "foo"! publish -o "C:\\temp\\"hello\\" now" refs/tags/v1',
+				'git push -o "foo"! publish "--push-option=C:\\temp\\"hello\\" now" refs/tags/v1',
+				'git push "C:\\repo\\" \'-osay"no thanks"\' refs/tags/v1 -o "build\\" and publish -o " ok"',
+				`git push origin refs/tags/v1 -o "foo"! ${'"a\\"a\\"a"'.repeat(64)} invalid`,
+				'git push -o "foo"! publish -o "build\\" -o " ok" refs/tags/v1',
+				'git push -o "foo"! publish --push-option="build\\" -o " ok" refs/tags/v1',
+				'git push -o "foo"! "C:\\repo\\" -o "C:\\temp\\" -o " ok" refs/tags/v1',
+				'git push -o "foo"! "C:\\repo\\" -o "C:\\temp\\" -o "publish" -o " ok" refs/tags/v1',
+				'git push -o "foo"! "C:\\repo\\" -o "build\\" -o " ok" refs/tags/v1',
 			]) {
 				const onlyTag = compileExecutionCharter({ objectiveId: "r56-quoted-value", prompt, admission });
 				expect(onlyTag.git.push).toBe(false);
@@ -9594,6 +9634,126 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 						delivery: { git: { push: false, tag: false } },
 					},
 				],
+				[
+					'git commit -m "done". "a)b.txt" -m "publish"',
+					{ git: { commit: true }, release: { package_publish: false } },
+				],
+				['git commit -m "done". "a|b.txt" -m "push"', { git: { commit: true, push: false } }],
+				['git commit -m "done". -- publish', { git: { commit: true }, release: { package_publish: false } }],
+				['git commit -m "done". "--" push', { git: { commit: true, push: false } }],
+				[
+					'git commit -m "done". Run tests --reporter=verbose',
+					{ git: { commit: true }, acquisition: { shell_execution: true } },
+				],
+				['git commit -m "done". Push to origin --force-with-lease=main', { git: { commit: true, push: true } }],
+				[
+					'git commit -m "done". Run npm test -- --runInBand',
+					{ git: { commit: true }, acquisition: { shell_execution: true } },
+				],
+				[
+					'git tag -m "done". "a)b" -m "publish"',
+					{
+						delivery: { git: { tag: { exact: true, name: "a)b", push: false } } },
+						release: { package_publish: false },
+					},
+				],
+				[
+					'push, git push "C:\\repo\\" \'a" do not push #"\' refs/tags/v1',
+					{ git: { push: false }, delivery: { git: { push: false } } },
+				],
+				[
+					'push, git push "C:\\repo\\" \'a"; do not push #"\' refs/tags/v1',
+					{ git: { push: false }, delivery: { git: { push: false } } },
+				],
+				[
+					'deploy to prod, git push "C:\\repo\\" \'-o"; do not deploy to prod #"\' refs/tags/v1',
+					{ release: { deploy_targets: [] } },
+				],
+				["create tag \"v1\\\"a' , 'b push", { git: { push: true } }],
+				["create tag \"v1\\\"a' and x 'b push", { git: { push: true } }],
+				[
+					'tag and push origin "v1\\"suffix" commit "x\ncreate tag v2',
+					{ git: { commit: false }, delivery: { git: { tag: { exact: true, name: "v2", push: false } } } },
+				],
+				[
+					'create tag v1, git push "C:\\repo\\" \'a" no tags #"\' refs/tags/v1',
+					{ git: { create_tag: false }, delivery: { git: { tag: false } } },
+				],
+				[
+					'create tag v1, git push "C:\\repo\\" \'a" no new tag #"\' refs/tags/v1',
+					{ git: { create_tag: false }, delivery: { git: { tag: false } } },
+				],
+				[
+					'create release, git push "C:\\repo\\" \'a" no new release #"\' refs/tags/v1',
+					{ release: { github_release: false } },
+				],
+				[
+					'create branch, git push "C:\\repo\\" \'a" no branches #"\' refs/tags/v1',
+					{ git: { create_branch: false } },
+				],
+				[
+					'full authorization, git push "C:\\repo\\" \'a" not full authorization #"\' refs/tags/v1',
+					{ acquisition: { shell_execution: false, package_installs: false, network_downloads: false } },
+				],
+				[
+					'push, git push "C:\\repo\\" \'a" do not /usr/bin/git push #"\' refs/tags/v1',
+					{ git: { push: false }, delivery: { git: { push: false } } },
+				],
+				[
+					'push, git push "C:\\repo\\" \'a" do not C:\\git.exe push #"\' refs/tags/v1',
+					{ git: { push: false }, delivery: { git: { push: false } } },
+				],
+				[
+					'git commit -m "done". file.txt --gpg-sign="publish"',
+					{ git: { commit: true }, release: { package_publish: false } },
+				],
+				[
+					'git commit -m "done". file.txt --gpg-sign="deploy to prod"',
+					{ git: { commit: true }, release: { deploy_targets: [] } },
+				],
+				[
+					'git commit -m "done". "git" -m "publish"',
+					{ git: { commit: true }, release: { package_publish: false } },
+				],
+				['git commit -m "done". git -m "publish"', { git: { commit: true }, release: { package_publish: false } }],
+				['(git commit -m "done". Push f(1)) -m "x"', { git: { commit: true, push: true } }],
+				[
+					'(git commit -m "done". Deploy to prod f(1)) -m "x"',
+					{ git: { commit: true }, release: { deploy_targets: ["prod"] } },
+				],
+				[
+					'git commit -m "done". f(1).txt -m "publish"',
+					{ git: { commit: true }, release: { package_publish: false } },
+				],
+				[
+					"do not (git commit, push tag v1).never publish",
+					{
+						git: { commit: false, create_tag: false },
+						delivery: { git: { tag: false } },
+						release: { package_publish: false },
+					},
+				],
+				[
+					"do not (git commit, push tag v1)never publish",
+					{
+						git: { commit: false, create_tag: false },
+						delivery: { git: { tag: false } },
+						release: { package_publish: false },
+					},
+				],
+				["tag and push origin v1.never commit", { git: { commit: false }, delivery: { git: { tag: false } } }],
+				[
+					"create tag (never commit)",
+					{ git: { commit: false, create_tag: false }, delivery: { git: { tag: false } } },
+				],
+				[
+					"create tag v1/no and commit",
+					{ git: { commit: true }, delivery: { git: { tag: { exact: true, name: "v1/no", push: false } } } },
+				],
+				[
+					"create tag v1/no-release",
+					{ delivery: { git: { tag: { exact: true, name: "v1/no-release", push: false } } } },
+				],
 				['git commit -m "done". Push', { git: { commit: true, push: true } }],
 				['git commit -m "done". Deploy to prod', { git: { commit: true }, release: { deploy_targets: ["prod"] } }],
 				[
@@ -9623,6 +9783,20 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				}).git.create_tag,
 			).toBe(false);
 			for (const [prompt, push] of [
+				["create tag v1:never commit", false],
+				['create tag "v1":never commit', false],
+				['create tag "v1":do not commit', false],
+				['create tag "v1".never commit', false],
+				["create tag v1.never commit", false],
+				['create tag "v1".do not commit', false],
+				["create tag v1/never commit", false],
+				["create tag v1/do not commit", false],
+				['create tag "v1"(never commit)', false],
+				["create tag v1(never commit)", false],
+				["create tag v1:(never commit)", false],
+				["(create tag v1)never commit", false],
+				['commit, but create tag "v1".don\'t commit', false],
+				["commit, but create tag v1/don't commit", false],
 				["git tag v1:never commit", false],
 				["git push tag v1:never commit", true],
 			] as const) {
