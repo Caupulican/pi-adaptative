@@ -10511,7 +10511,7 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				[`git.exe -C "C:\\repo\\" push ${'-o "ok" '.repeat(32)}-o "D:\\other\\" pull origin main`, { push: false }],
 				['git.exe -C "C:\\repo\\" push "D:\\remote\\" main; '.repeat(128), { push: true }],
 				['git -C " repo\\" push -o " build\\" origin main; '.repeat(128), { push: true }],
-				['git -C " repo\\" push " build\\" origin main; '.repeat(128), { push: true }],
+				['git -C " repo\\" push " x\\" origin main; '.repeat(128), { push: false }],
 				['git.exe -C "C:\\repo\\" push -o "ok " a\\" -o "D:\\other\\" pull origin main', { push: false }],
 				['git commit -m "publish"! -m "push"', { commit: true, push: false }],
 				['git -C "C:\\repo\\" push -o "build\\" pull origin main', { push: false }],
