@@ -631,10 +631,10 @@ function normalizePromptTagToken(rawToken: string, openParens: number) {
 	}
 	for (let n = Math.min(extra, openParens); n > 0; n--) end = rawToken.lastIndexOf(")", end - 1);
 	const token = rawToken.slice(0, end).replace(/(?<!\.)\.[;,]?$|[;,]$/, "");
-	const [f, l, trailingLength] = [token[0], token[token.length - 1], rawToken.length - token.length];
+	const trailingLength = rawToken.length - token.length;
 	if (quoteEnd && quoteEnd === token.length)
 		return { token: token.slice(1, -1), quoted: true, invalid: token.length === 2, trailingLength };
-	const invalid = isQuote(f) || isQuote(l) || token.length === 0 || !isValidTagName(token);
+	const invalid = /["'`]/.test(token) || token.length === 0 || !isValidTagName(token);
 	return { token, quoted: false, invalid, trailingLength };
 }
 function compileCharterGrants(rawPrompt: string, input: CompileExecutionCharterInput) {

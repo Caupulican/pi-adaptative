@@ -9599,6 +9599,7 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				'(create tag "v1"-"a):publish")',
 				'(create tag v1-"a)/publish")',
 				'(create tag v1-"a)/publish)',
+				'create tag v1-"a"b',
 				"(create tag \"v1'a)/publish'b)",
 				'create tag "v1""',
 			]) {
