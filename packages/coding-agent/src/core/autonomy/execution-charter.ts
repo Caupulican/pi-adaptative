@@ -430,7 +430,8 @@ function normalizeGitCommands(text: string): string {
 			if (ok && direct?.[1] && !DEST_VERBS.has(direct[1].toLowerCase())) out += direct[0];
 			else if (ok || isTagOnlyPushArgs(args, argRe)) out += " tags";
 		}
-		if (/^[[({]/.test(text[cur] ?? "") || (/^[.:/]/.test(text[cur] ?? "") && !slashAction(text, cur))) out += " ";
+		const sep = text.slice(cur, cur + 2);
+		if (/^[[({]/.test(sep) || (/^[.:/]\S/.test(sep) && !slashAction(text, cur))) out += " ";
 	}
 	return out + text.slice(cur);
 }
