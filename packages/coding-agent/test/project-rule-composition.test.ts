@@ -9642,6 +9642,10 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				"push, git -C repo:never push",
 				"push, git -C repo:don't push",
 				"push, git -C repo,do not push",
+				"push, git -C repo(never push)",
+				"push, git -C repo,never push",
+				"push, git -C repo:no push",
+				"push, git -C repo:without push",
 			]) {
 				expect(compileExecutionCharter({ objectiveId: "r43-pull-denial", prompt }).git.push).toBe(false);
 			}

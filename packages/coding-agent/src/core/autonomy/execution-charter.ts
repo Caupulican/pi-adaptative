@@ -367,6 +367,7 @@ function isTagOnlyPushArgs(rawArgs: string): boolean {
 const isActionSeg = (s: string) => startsAction(s.toLowerCase()) || /^(?:tags|branches|branching)$/i.test(s);
 const isGitPathPrefix = (p: string) =>
 	/^(?:[a-z]:|\.{1,2}|~)[\\/]|^\\\\|^\/[^/]+\//i.test(p) || (p.length > 1 && !p.startsWith("/") && !p.includes(":"));
+const OPT_REF_RE = /[.:/,([{](?:never|no|without|don'?t|dont)$/i;
 function normalizeGitCommands(text: string): string {
 	let [out, cur] = ["", 0];
 	for (const m of text.matchAll(GIT_COMMAND_RE)) {
@@ -389,9 +390,12 @@ function normalizeGitCommands(text: string): string {
 		const end = m.index + m[0].length;
 		const argRe =
 			(verb === "push" || !verb) && !/\.exe\b/i.test(m[0].slice(0, cmdLen)) ? PUSH_ARG_RE : COMMAND_ARG_RE;
-		if (!verb) {
+		const optEnd = verb ? m.index + m[0].slice(0, -verb.length).trimEnd().length : end;
+		const optRef = verb ? OPT_REF_RE.exec(text.slice(m.index + cmdLen, optEnd)) : null;
+		if (!verb || optRef) {
 			out += `${text.slice(cur, start)}git`;
-			cur = Math.min(end, commandArgsEnd(text, m.index + cmdLen, true, argRe, end));
+			const stop = optRef ? optEnd - optRef[0].length : commandArgsEnd(text, m.index + cmdLen, true, argRe, end);
+			cur = Math.min(end, stop);
 			if (/^[[({]/.test(text[cur] ?? "")) out += " ";
 			continue;
 		}
