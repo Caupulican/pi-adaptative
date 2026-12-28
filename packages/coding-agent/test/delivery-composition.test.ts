@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it, vi } from "vitest";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { compileExecutionCharter } from "../src/core/autonomy/execution-charter.ts";
 import { GoalLoopController } from "../src/core/goal-loop-controller.ts";
 import { goalCompletionKey } from "../src/core/goals/goal-completion-admission.ts";
@@ -62,6 +62,44 @@ import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { certificate } from "./fixtures/steering-certificate.ts";
 
 const upstream = { remote: "origin", ref: "refs/heads/main" };
+
+const isAmbientGitConfigKey = (key: string) =>
+	key === "GIT_CONFIG" ||
+	key === "GIT_CONFIG_COUNT" ||
+	key === "GIT_CONFIG_GLOBAL" ||
+	key === "GIT_CONFIG_NOSYSTEM" ||
+	key === "GIT_CONFIG_PARAMETERS" ||
+	key === "GIT_CONFIG_SYSTEM" ||
+	key.startsWith("GIT_CONFIG_KEY_") ||
+	key.startsWith("GIT_CONFIG_VALUE_");
+
+let isolatedGitConfigDir = "";
+let savedAmbientGitConfig: Record<string, string | undefined> = {};
+
+beforeAll(() => {
+	isolatedGitConfigDir = mkdtempSync(join(tmpdir(), "pi-delivery-gitconfig-"));
+	const emptyGitConfig = join(isolatedGitConfigDir, "empty.gitconfig");
+	writeFileSync(emptyGitConfig, "", "utf8");
+	savedAmbientGitConfig = {};
+	for (const key of Object.keys(process.env)) {
+		if (isAmbientGitConfigKey(key)) {
+			savedAmbientGitConfig[key] = process.env[key];
+			delete process.env[key];
+		}
+	}
+	process.env.GIT_CONFIG_NOSYSTEM = "1";
+	process.env.GIT_CONFIG_GLOBAL = emptyGitConfig;
+});
+
+afterAll(() => {
+	for (const key of Object.keys(process.env)) {
+		if (isAmbientGitConfigKey(key)) delete process.env[key];
+	}
+	for (const [key, value] of Object.entries(savedAmbientGitConfig)) {
+		if (value !== undefined) process.env[key] = value;
+	}
+	if (isolatedGitConfigDir) rmSync(isolatedGitConfigDir, { recursive: true, force: true });
+});
 
 function fixture(commit = true) {
 	const charter = compileExecutionCharter({

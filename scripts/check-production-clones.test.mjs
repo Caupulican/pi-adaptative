@@ -14,6 +14,7 @@ import {
 	CLONE_SCANNER_IGNORES,
 	CLONE_SOURCE_ROOTS,
 	discoverCloneCandidates,
+	evaluateImplementationCloneRatchet,
 	validateCloneReport,
 	validateCoverageSummary,
 } from "./production-clone-gate.mjs";
@@ -642,4 +643,58 @@ test("short type-dependent projections preserve the constructor and fallback", (
 	].join("\n"));
 	const { report } = scanImplementations(root, [{ path: "cause.ts" }]);
 	assert.deepEqual(report.findings.map(f => f.sites.map(s => s.name)), [["brief", "label"]]);
+});
+
+test("evaluateImplementationCloneRatchet ignores workflow findings, fails on growth, and shrinks downward only", () => {
+	const findings = [
+		{ kind: "implementation", crossFile: true, sites: [{ path: "a.ts" }, { path: "b.ts" }] },
+		{ kind: "implementation", crossFile: false, sites: [{ path: "a.ts" }, { path: "a.ts" }, { path: "a.ts" }] },
+		{ kind: "workflow", crossFile: true, sites: [{ path: "c.ts" }, { path: "d.ts" }] },
+	];
+	const exact = evaluateImplementationCloneRatchet(findings, {
+		maxImplementationFamilies: 2,
+		maxCrossFileImplementationFamilies: 1,
+		maxImplementationSites: 5,
+	});
+	assert.equal(exact.families, 2);
+	assert.equal(exact.crossFileFamilies, 1);
+	assert.equal(exact.sites, 5);
+	assert.deepEqual(exact.failures, []);
+	assert.deepEqual(exact.shrunk, []);
+
+	const grown = evaluateImplementationCloneRatchet(findings, {
+		maxImplementationFamilies: 1,
+		maxCrossFileImplementationFamilies: 0,
+		maxImplementationSites: 4,
+	});
+	assert.equal(grown.failures.length, 3);
+	assert.deepEqual(grown.nextRatchet, {
+		maxImplementationFamilies: 1,
+		maxCrossFileImplementationFamilies: 0,
+		maxImplementationSites: 4,
+	});
+
+	const shrunk = evaluateImplementationCloneRatchet(findings, {
+		maxImplementationFamilies: 4,
+		maxCrossFileImplementationFamilies: 3,
+		maxImplementationSites: 9,
+	});
+	assert.deepEqual(shrunk.failures, []);
+	assert.equal(shrunk.shrunk.length, 3);
+	assert.deepEqual(shrunk.nextRatchet, {
+		maxImplementationFamilies: 2,
+		maxCrossFileImplementationFamilies: 1,
+		maxImplementationSites: 5,
+	});
+});
+
+test("implementation clone ratchet file and check script keep the structural ceiling enforceable", () => {
+	const ratchet = JSON.parse(readFileSync(join(repositoryRoot, "scripts/implementation-clone-ratchet.json"), "utf8"));
+	for (const key of ["maxImplementationFamilies", "maxCrossFileImplementationFamilies", "maxImplementationSites"]) {
+		assert.equal(Number.isInteger(ratchet[key]) && ratchet[key] >= 0, true, `${key} must be a non-negative integer`);
+	}
+	assert.ok(ratchet.maxCrossFileImplementationFamilies <= ratchet.maxImplementationFamilies);
+	const checkScript = readFileSync(join(repositoryRoot, "scripts/check-production-clones.mjs"), "utf8");
+	assert.match(checkScript, /evaluateImplementationCloneRatchet/);
+	assert.match(checkScript, /implementation-clone-ratchet\.json/);
 });

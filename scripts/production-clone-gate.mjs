@@ -187,3 +187,56 @@ export function validateCoverageSummary(output, expectedSources) {
 	}
 	return analyzedSources;
 }
+
+const IMPLEMENTATION_CLONE_METRICS = [
+	["maxImplementationFamilies", "implementation clone families"],
+	["maxCrossFileImplementationFamilies", "cross-file implementation clone families"],
+	["maxImplementationSites", "implementation clone sites"],
+];
+
+export function evaluateImplementationCloneRatchet(findings, ratchet) {
+	if (!Array.isArray(findings)) {
+		throw new Error("implementation clone analysis is missing its findings array");
+	}
+	if (!ratchet || typeof ratchet !== "object") {
+		throw new Error("implementation clone ratchet must be an object");
+	}
+	for (const [key] of IMPLEMENTATION_CLONE_METRICS) {
+		if (!Number.isInteger(ratchet[key]) || ratchet[key] < 0) {
+			throw new Error(`implementation clone ratchet ${key} must be a non-negative integer`);
+		}
+	}
+	const implementation = findings.filter((item) => item?.kind === "implementation");
+	const actuals = {
+		maxImplementationFamilies: implementation.length,
+		maxCrossFileImplementationFamilies: implementation.filter((item) => item.crossFile === true).length,
+		maxImplementationSites: implementation.reduce(
+			(sum, item) => sum + (Array.isArray(item.sites) ? item.sites.length : 0),
+			0,
+		),
+	};
+	const failures = [];
+	const shrunk = [];
+	const nextRatchet = { ...ratchet };
+	for (const [key, label] of IMPLEMENTATION_CLONE_METRICS) {
+		const limit = ratchet[key];
+		const actual = actuals[key];
+		if (actual > limit) {
+			failures.push(
+				`${label} grew from ${limit} to ${actual} (+${actual - limit}); consolidate duplicate logic instead of raising ${key}.`,
+			);
+			nextRatchet[key] = limit;
+		} else if (actual < limit) {
+			shrunk.push(`${label}: ${limit} -> ${actual}`);
+			nextRatchet[key] = actual;
+		}
+	}
+	return {
+		families: actuals.maxImplementationFamilies,
+		crossFileFamilies: actuals.maxCrossFileImplementationFamilies,
+		sites: actuals.maxImplementationSites,
+		failures,
+		shrunk,
+		nextRatchet,
+	};
+}

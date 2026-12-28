@@ -1,0 +1,6 @@
+{
+	"description": "Shrink-only ceiling on structural implementation clone families reported by scripts/implementation-clones.mjs. Enforced by scripts/check-production-clones.mjs (in check:static). Lower with `node scripts/check-production-clones.mjs --update-ratchet` as families are consolidated; never raise.",
+	"maxImplementationFamilies": 110,
+	"maxCrossFileImplementationFamilies": 100,
+	"maxImplementationSites": 268
+}

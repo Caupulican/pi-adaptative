@@ -9,6 +9,7 @@ import {
 	CLONE_LIMITS,
 	CLONE_SOURCE_ROOTS,
 	discoverCloneCandidates,
+	evaluateImplementationCloneRatchet,
 	validateCloneReport,
 	validateCoverageSummary,
 } from "./production-clone-gate.mjs";
@@ -24,9 +25,25 @@ const jscpdRunner = jscpdDirectory ? join(jscpdDirectory, "run-jscpd.js") : unde
 const reportFilename = "jscpd-report.json";
 
 function parseArguments(argv) {
-	if (argv.length === 0) return undefined;
-	if (argv.length === 2 && argv[0] === "--report-dir" && argv[1]) return resolve(argv[1]);
-	throw new Error("usage: node scripts/check-production-clones.mjs [--report-dir <directory>]");
+	let reportDir;
+	let updateRatchet = false;
+	for (let i = 0; i < argv.length; i++) {
+		const arg = argv[i];
+		if (arg === "--update-ratchet") {
+			updateRatchet = true;
+			continue;
+		}
+		if (arg === "--report-dir") {
+			const value = argv[++i];
+			if (!value || value.startsWith("--") || reportDir !== undefined) {
+				throw new Error("usage: node scripts/check-production-clones.mjs [--report-dir <directory>] [--update-ratchet]");
+			}
+			reportDir = resolve(value);
+			continue;
+		}
+		throw new Error("usage: node scripts/check-production-clones.mjs [--report-dir <directory>] [--update-ratchet]");
+	}
+	return { reportDir, updateRatchet };
 }
 
 function printCloneSummary(report, limit = 25) {
@@ -65,7 +82,7 @@ let eligibleCandidates = [];
 let belowMinimumCandidates = [];
 
 try {
-	const requestedReportDirectory = parseArguments(process.argv.slice(2));
+	const { reportDir: requestedReportDirectory, updateRatchet } = parseArguments(process.argv.slice(2));
 	pruneOwnedReports(requestedReportDirectory ? [requestedReportDirectory] : []);
 	reportDirectory = requestedReportDirectory ?? mkdtempSync(join(tmpdir(), "pi-jscpd-"));
 	temporaryReport = requestedReportDirectory === undefined;
@@ -85,15 +102,44 @@ try {
 	const evidence = join(reportDirectory, "implementation-clones.json");
 	writeFileSync(evidence, JSON.stringify(analysis, null, 2));
 	console.log(`Implementation scan: ${analysis.parsed} JS/TS files, ${analysis.units} functions, ${analysis.regions} initialization regions, ${analysis.textualOnly.length} files with text coverage only.`);
+	const formatFindingSites = (sites, limit) =>
+		`${sites
+			.slice(0, limit)
+			.map((s) => `${s.path}:${s.line} ${s.name}`)
+			.join(" ↔ ")}${sites.length > limit ? ` and ${sites.length - limit} more` : ""}`;
+	const findingsByKind = { implementation: [], workflow: [] };
 	for (const kind of ["implementation", "workflow"]) {
-		const found = analysis.findings.filter(item => item.kind === kind);
+		const found = analysis.findings.filter((item) => item.kind === kind);
+		findingsByKind[kind] = found;
 		console.log(`${found.length} ${kind} families need review (${found.filter(item => item.crossFile).length} across files).`);
-		for (const {sequences, sites} of found.slice(0, 5)) {
-			const where = sites.slice(0, 2).map(s => `${s.path}:${s.line} ${s.name}`).join(" ↔ ");
-			console.warn(`- ${sequences.length ? sequences[0].join(" → ") + " | " : ""}${where}${sites.length > 2 ? " and " + (sites.length - 2) + " more" : ""}`);
+		for (const { sequences, sites } of found.slice(0, 5)) {
+			console.warn(`- ${sequences.length ? `${sequences[0].join(" → ")} | ` : ""}${formatFindingSites(sites, 2)}`);
 		}
 	}
 	if (analysis.findings.length) console.warn(`Candidate matches require ownership review. Full evidence: ${evidence}`);
+
+	const ratchetPath = resolve(repositoryRoot, "scripts/implementation-clone-ratchet.json");
+	const ratchet = JSON.parse(readFileSync(ratchetPath, "utf8"));
+	const ratchetResult = evaluateImplementationCloneRatchet(analysis.findings, ratchet);
+	if (ratchetResult.failures.length > 0) {
+		for (const failure of ratchetResult.failures) console.error(`implementation clone ratchet: ${failure}`);
+		for (const { sites } of findingsByKind.implementation.slice(0, 15)) {
+			console.error(`- ${formatFindingSites(sites, 3)}`);
+		}
+		console.error(`Full evidence: ${evidence}`);
+		throw new Error(ratchetResult.failures.join(" "));
+	}
+	if (updateRatchet && ratchetResult.shrunk.length > 0) {
+		writeFileSync(ratchetPath, `${JSON.stringify(ratchetResult.nextRatchet, null, "\t")}\n`);
+		console.log(`Updated scripts/implementation-clone-ratchet.json (${ratchetResult.shrunk.join(", ")}).`);
+	} else if (ratchetResult.shrunk.length > 0) {
+		console.log(
+			`Implementation clone ratchet shrank (${ratchetResult.shrunk.join(", ")}); run \`node scripts/check-production-clones.mjs --update-ratchet\` to lower the json.`,
+		);
+	}
+	console.log(
+		`Implementation clone ratchet passed: ${ratchetResult.families}/${ratchet.maxImplementationFamilies} families (${ratchetResult.crossFileFamilies}/${ratchet.maxCrossFileImplementationFamilies} cross-file, ${ratchetResult.sites}/${ratchet.maxImplementationSites} sites).`,
+	);
 
 	const scan = (...args) => {
 		const result = spawnSync(process.execPath, [jscpdRunner, ...CLONE_SOURCE_ROOTS, "--config", configPath, ...args], {
