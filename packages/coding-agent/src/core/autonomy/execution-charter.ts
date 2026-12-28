@@ -218,7 +218,12 @@ function matchTagTail(text: string, pos: number, hasRemote: boolean, args: RegEx
 	for (let m = matchAt(args, text, pos); m && /^[ \t]+$/.test(m[1]!); m = matchAt(args, text, pos)) {
 		const [raw, at] = [m[2]!, args.lastIndex - m[2]!.length];
 		pos = args.lastIndex;
-		if ((!skip && ARG_BOUNDARIES.has(raw.toLowerCase())) || /^[[({]/.test(raw)) break;
+		if (ARG_BOUNDARIES.has(raw.toLowerCase())) {
+			if (!skip) break;
+			skip = false;
+			continue;
+		}
+		if (/^[[({]/.test(raw)) break;
 		const [stopAt, q] = scanToken(text, at, raw, args, open);
 		const [tok, clipped] = [raw.slice(0, stopAt - at), stopAt < pos];
 		if (!tok) break;
