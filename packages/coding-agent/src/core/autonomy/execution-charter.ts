@@ -144,12 +144,10 @@ const NEG_TOK_RE = re(String.raw`don't(?!\w)|\w[\w-]*(?:${WORD_JOIN}[\w-]+)*|\S`
 const neg = (m: RegExpExecArray) => ({ start: m.index, end: m.index + m[0].length, lower: m[0].toLowerCase() });
 const tokenizeNegText = (t: string): NegToken[] => Array.from(t.matchAll(NEG_TOK_RE), neg);
 const isDeployTarget = (tok: NegToken) => DEPLOY_TOKEN_RE.test(tok.lower) && !DEPLOY_STOP_WORDS.has(tok.lower);
-const continuesDest = (t: readonly NegToken[], i: number): boolean =>
-	i + 2 < t.length &&
-	/^[/:.]$/.test(t[i + 1]!.lower) &&
-	t[i + 1]!.start === t[i]!.end &&
-	t[i + 2]!.start === t[i + 1]!.end &&
-	DEST_TOKEN_RE.test(t[i + 2]!.lower);
+function continuesDest(t: readonly NegToken[], i: number) {
+	const [a, b, c] = [t[i], t[i + 1], t[i + 2]];
+	return !!c && b!.start === a!.end && c.start === b!.end && /^[/:.]$/.test(b!.lower) && DEST_TOKEN_RE.test(c.lower);
+}
 const isAndOrAt = (t: readonly NegToken[], i: number): boolean =>
 	t[i]!.lower === "and" && t[i + 1]?.lower === "/" && continuesDest(t, i) && t[i + 2]!.lower === "or";
 function readDestEnd(tokens: readonly NegToken[], idx: number): number {
@@ -182,41 +180,73 @@ const BALANCED_LITERAL = String.raw`(?:(?!(?<=[.:/,([{\s]don)'t\b)'${literalBody
 const [WIN_OPEN, WIN_CLAUSE_END, WIN_OPEN_END] = [`"${ARG_QUOTE_START}`, /[\r\n]|$/.source, /[\r\n,;&|]|$/.source];
 const WINDOWS_ARG_RE = /^(?:[\w.-]+=|-(?:[qvfnu46d]*o|[aefinopqsvz]*[mFcCtSu]))?(?![a-z]:\/\/)(?:[a-z]:[\\/]|\\\\)/i;
 const [WIN_BARE, TAG_REFSPEC_RE] = [WINDOWS_ARG_RE.source.slice(1), /^(?:[^:]*:)?\+?refs\/tags\/[^:]*$/i];
-const inlinePush = `(?:--(?:${pushFlags.names})=|-[qvfnu46d]*o)`;
+const [inlinePush, pVal] = [`(?:--(?:${pushFlags.names})=|-[qvfnu46d]*o)`, `(?:--(?:${PUSH_VALUES})|-[qvfnu46d]*o)`];
 const quotedArg = (s: string) => String.raw`(?:${s}|"${s}"|'${s}'|\x60${s}\x60)`;
 const tagArg = String.raw`[ \t]+(?:${quotedArg(String.raw`(?:(?!-)(?:[^\s,;&|"\x27\x60:]*:)?\+?refs/tags/[^\s,;&|"\x27\x60:]+|--tags)`)}|${quotedArg("tag")}[ \t]+${quotedArg(/(?!-)[^\s,;&|"'\x60]+/.source)})(?=[\s,;&|)]|$)`;
-const pushSwitch = `(?:--(?:force|delete|set-upstream|(?:no-)?(?:verify|thin|progress|atomic|follow-tags|force-if-includes|signed|force-with-lease|recurse-submodules)|quiet|verbose|dry-run|porcelain|ipv[46]|prune)|-[qvfnu46d]+)`;
+const pushSwitch = `(?:--(?:force|delete|set-upstream|no-tags|(?:no-)?(?:verify|thin|progress|atomic|follow-tags|force-if-includes|signed|force-with-lease|recurse-submodules|prune)|quiet|verbose|dry-run|porcelain|ipv[46])|-[qvfnu46d]+)`;
 const DQ_NON = String.raw`(?:${LITERAL_QUOTE_SRC}|(?!${LITERAL_QUOTE_SRC})[^"\r\n])*`;
-const TAG_NOTE = String.raw`(?!(?=[ \t]+(?:(?:-[qvfnu46d]+|--)[ \t]+)*(?:['\x60]?(?:(?:[^\s,;&|"'\x60:]*:)?\+?refs/tags/|--tags)|['\x60]?tag['\x60]?[ \t]))(?<=[ \t](?:["'\x60]?(?:-[qvfnu46d]*o|--(?:${PUSH_VALUES}))["'\x60]?[ \t]+|-[qvfnu46d]*o|--(?:${PUSH_VALUES})=)"(?:[^"\r\n]|\\")*[,;&|](?:[^"\r\n,;&|]|\\")*"))`;
+const TAG_NOTE = String.raw`(?!(?<=[ \t](?:(?:["'\x60]?${pVal}["'\x60]?[ \t]+|${inlinePush})"|"${inlinePush})(?:[^"\r\n]|\\")*[,;&|](?:[^"\r\n,;&|]|\\")*"))`;
 const DQ_WIN_END = String.raw`${DQ_BODY}"(?!${ARG_QUOTE_START}(?!(?:${DQ_NON}${WIN_OPEN}(?:(?=${WIN_Q_ROOT})[^"\r\n]*|(?!${WIN_Q_ROOT})${DQ_BODY})"(?!(?<=[,;&|](?:[^"\r\n]|\\")*")${ARG_QUOTE_START}[^"\r\n]*(?:[\r\n]|$)))*${DQ_NON}(?:[,;&|](?:[^"\r\n]|\\")*${WIN_OPEN}${TAG_NOTE}[^"\r\n]*)?(?:[\r\n]|$)))${QUOTE_END}`;
 const WIN_SPLIT = String.raw`(?:${WIN_Q_ROOT}|(?<=\s(?:-[a-z46]*[moFu][ \t]*|(?:-c[ \t]*|--[\w-]+(?:=|[ \t]+))(?:core\.worktree=)?)")(?=[^"\r\n]*\\")(?!${DQ_WIN_END}))[^"\r\n]*\\"`;
 const WIN_NEXT_VALUE = `${WIN_OPEN}(?!${WIN_SPLIT})${DQ_BODY}"${QUOTE_END}`;
-const PUSH_OPT_SRC = String.raw`[ \t]+(?:${quotedArg(pushSwitch)}|(?:${quotedArg(`(?:--(?:${PUSH_VALUES})|-[qvfnu46d]*o)`)}[ \t]+|${inlinePush})(?:${WIN_NEXT_VALUE}|${BALANCED_LITERAL}|[^\s,;&|"'\x60]+)|${['"', "'", "`"].map((q) => `${q}(?!-[qvfnu46d]*o${q})${inlinePush}${q === '"' ? DQ_BODY : literalBody(q)}${q}`).join("|")})(?=[ \t])`;
-const T_STEP_S = String.raw`(?:${quotedArg(pushSwitch)}|'(?!-[qvfnu46d]*o')${inlinePush}[^'\r\n]*'|\x60(?!-[qvfnu46d]*o\x60)${inlinePush}[^\x60\r\n]*\x60)(?=[\s,;&|)]|$)`;
-const T_FLAG_S = String.raw`(?:${quotedArg(`(?:--(?:${PUSH_VALUES})|-[qvfnu46d]*o)`)}[ \t]+|${inlinePush}|(?="(?!-[qvfnu46d]*o")${inlinePush}))`;
-const T_VAL_S = String.raw`(?:${WIN_BARE}[^\s,;&|"'\x60]*|(?!${WIN_BARE})(?:'[^'\r\n]*'|\x60[^\x60\r\n]*\x60|\\[^\r\n]|[^\s,;&|()"'\x60\\])+)(?=[\s,;&|)]|$)`;
-const T_DD_S = String.raw`[ \t]+${quotedArg("--")}(?![ \t]+["'\x60]?--tags\b)(?=[\s,;&|)]|$)`;
-const [T_TAG, T_DASH, T_STEP, T_FLAG, T_VAL] = [tagArg, T_DD_S, T_STEP_S, T_FLAG_S, T_VAL_S].map((s) => re(s, "iy"));
-const [T_DQ, T_WDQ] = [re(`"${DQ_BODY}"(?=[\\s,;&|)]|$)`, "y"), /"[^"\r\n]*\\"(?=[\s,;&|)]|$)/y];
-function matchTagTail(text: string, start: number, hasRemote: boolean): string | null {
-	const seen = new Set<number>();
-	const end = (r: RegExp, at: number) => (matchAt(r, text, at) ? r.lastIndex : -1);
-	const vals = (at: number, v = end(T_VAL!, at)) =>
-		text[at] === '"' ? [...new Set([end(T_DQ, at), end(T_WDQ, at)].filter((x) => x >= 0))] : v < 0 ? [] : [v];
-	const any = (ns: number[], r: string) => ns.reduce<string | null>((h, n) => h ?? walk(n, false, r), null);
-	const walk = (p: number, d: boolean, r: string, k = p * 4 + (d ? 2 : 0) + (r ? 1 : 0)): string | null => {
-		if (seen.has(k) || !seen.add(k)) return null;
-		if (r && matchAt(/[ \t]*(?:[\r\n,;&|)]|$)/y, text, p)) return r;
-		const t = normFlag(matchAt(T_TAG!, text, p)?.[0].trim() ?? "");
-		const hit = t && (!d || !/^--tags$/i.test(t)) ? walk(T_TAG!.lastIndex, d, r || t) : null;
-		if (hit || d) return hit;
-		if (matchAt(T_DASH!, text, p)) return walk(T_DASH!.lastIndex, true, r);
-		const at = end(/[ \t]+/y, p);
-		const [sw, fl] = at < 0 ? [-1, -1] : [end(T_STEP!, at), end(T_FLAG!, at)];
-		return sw >= 0 ? walk(sw, false, r) : fl >= 0 ? any(vals(fl), r) : null;
-	};
-	const sp = hasRemote ? -1 : end(/[ \t]+/y, start);
-	return walk(start, false, "") ?? (sp >= 0 ? any(vals(sp), "") : null);
+const PUSH_OPT_SRC = String.raw`[ \t]+(?:${quotedArg(pushSwitch)}|(?:${quotedArg(pVal)}[ \t]+|${inlinePush})(?:${WIN_NEXT_VALUE}|${BALANCED_LITERAL}|[^\s,;&|"'\x60]+)|${['"', "'", "`"].map((q) => `${q}(?!-[qvfnu46d]*o${q})${inlinePush}${q === '"' ? DQ_BODY : literalBody(q)}${q}`).join("|")})(?=[ \t])`;
+const T_SWITCH = re(`^${pushSwitch}$`, "i");
+const isArgStop = (s: string, at: number, end: number, low: string, opt: boolean, open: boolean) =>
+	ARG_BOUNDARIES.has(low) && (!opt || !!matchAt(OPT_NEG_RE, s, at) || refusalLen(s, at, end, open) > 0);
+function scanToken(s: string, at: number, raw: string, args: RegExp, open: boolean, line = true, depth = [0, 0, 0]) {
+	const [end, qRe, posix] = [at + raw.length, open ? WIN_OPEN_QUOTED_RE : WIN_QUOTED_RE, line && isPosix(args, raw)];
+	let [q, openAt, stopAt] = ["", -1, end];
+	for (let k = 0; k < raw.length && stopAt === end; k++) {
+		const [c, pos] = [raw[k]!, at + k];
+		const path = !q && c === '"' && line && args !== GIT_ARG_RE && matchAt(qRe, s, pos);
+		if (path) k += path[0].length - 1;
+		else if (c === "\\" && (q === '"' || (!q && (posix || raw[k + 1] === '"' || raw[k + 1] === "\\")))) k++;
+		else if (q) q = c === q ? "" : q;
+		else if (c === "'" && k >= 4 && /^[.:/]don't(?!\w)/i.test(raw.slice(k - 4, k + 3))) continue;
+		else if (`"'\``.includes(c)) q = c;
+		else if ("([{".includes(c)) {
+			const ref = c === "(" && !depth.some(Boolean) ? refusalLen(s, at, pos, open) : 0;
+			if (ref || /^\s*(?:do\s+not|don'?t|never|no|without)[\s(]/i.test(s.slice(pos + 1))) stopAt = pos - ref;
+			else if (!depth.some(Boolean)) [openAt, depth["([{".indexOf(c)]] = [pos, 1];
+			else depth["([{".indexOf(c)]!++;
+		} else if (")]}".includes(c) && --depth[")]}".indexOf(c)]! < 0) stopAt = pos;
+	}
+	if (stopAt === end && line) stopAt = depth.some(Boolean) ? openAt : q ? end : end - refusalLen(s, at, end, open);
+	return [stopAt, q] as const;
+}
+// Use this reading's token boundaries; parsePushArgs decides whether any later ref is a branch.
+function matchTagTail(text: string, pos: number, hasRemote: boolean, args: RegExp, open: boolean, strong: boolean) {
+	let [dash, skip, named, tagsAt] = [false, false, false, -1];
+	for (let m = matchAt(args, text, pos); m && /^[ \t]+$/.test(m[1]!); m = matchAt(args, text, pos)) {
+		const [raw, at] = [m[2]!, args.lastIndex - m[2]!.length];
+		pos = args.lastIndex;
+		if (isArgStop(text, at, pos, raw.toLowerCase(), skip, open) || /^[[({]/.test(raw)) break;
+		const [stopAt, q] = scanToken(text, at, raw, args, open);
+		const [tok, clipped] = [raw.slice(0, stopAt - at), stopAt < pos];
+		if (!tok) break;
+		const stem = (q && !clipped) || /^\.$|(?<!\.)\.\.$/.test(tok) ? tok : trimPunctuation(tok, /[.!?]/);
+		const [rawNorm, word] = [normFlag(tok), normFlag(stem)];
+		let val = skip;
+		if (skip) skip = false;
+		else if (!dash && rawNorm.startsWith("-")) {
+			hasRemote ||= PUSH_REPO.test(rawNorm);
+			val = word !== "--tags" && pushFlags.inline.test(rawNorm);
+			if (word === "--tags" && !named) return at;
+			if (word === "--tags") tagsAt = tagsAt < 0 ? at : tagsAt;
+			else if (rawNorm === "--") dash = true;
+			else if (pushFlags.bare.test(rawNorm)) skip = !(open && /(?:""|''|``)$/.test(tok));
+			else if (!val && !T_SWITCH.test(rawNorm)) break;
+		} else if (TAG_REFSPEC_RE.test(word)) return at;
+		else if (named && stem) {
+			if (tagsAt >= 0 || !strong) return tagsAt >= 0 ? tagsAt : at;
+			named = false;
+		} else if (hasRemote && !/^tag$/i.test(word)) break;
+		else [named, hasRemote] = [hasRemote, true];
+		if (clipped || (!val && stem !== tok)) break;
+		const next = val && stem !== tok && tok.endsWith(".") && matchAt(/([ \t]+)([^\s,;&|()]+)/y, text, pos)?.[2];
+		if (next && startsLineAction(next.toLowerCase())) strong = true;
+	}
+	return -1;
 }
 function winPathEnd(end: string, literal = end === WIN_OPEN_END ? LITERAL_QUOTE_SRC : BALANCED_LITERAL) {
 	const lit = `(?=['\\x60]${ARG_QUOTE_START})${literal}`;
@@ -292,9 +322,7 @@ const isPosix = (a: RegExp, r: string) => a !== WIN_COMMAND_ARG_RE && a !== WIN_
 type ReadArgument = "push" | "commit" | "bad" | ((arg: string, start: number) => number | boolean);
 function nextFlagAt(text: string, pos: number, args: RegExp, flags: typeof pushFlags, open: boolean, msg = false) {
 	let [depth, action, path] = [[0, 0, 0], false, false];
-	for (args.lastIndex = pos; ; ) {
-		const m = args.exec(text);
-		if (!m || /[\r\n,;&]/.test(m[1]!)) return -1;
+	for (let m = matchAt(args, text, pos); m && !/[\r\n,;&]/.test(m[1]!); m = args.exec(text)) {
 		const [raw, at, low] = [m[2]!, args.lastIndex - m[2]!.length, m[2]!.toLowerCase()];
 		const [flag, outer] = [normFlag(raw), raw.replace(isPosix(args, raw) ? POSIX_QUOTES : ARG_QUOTES, "")];
 		if (flag === "--" || ARG_BOUNDARIES.has(low) || /^[[({]|\|/.test(outer)) return -1;
@@ -308,40 +336,20 @@ function nextFlagAt(text: string, pos: number, args: RegExp, flags: typeof pushF
 		if (!path && !action) action = startsLineAction(low, false);
 		if (!action) path = !/[.!?:]$/.test(outer) && (path || /[\\/]|\w\.\w/.test(flag));
 	}
+	return -1;
 }
 function commandArgsEnd(text: string, end: number, lineArgs?: RegExp, read?: ReadArgument, open = false): number {
-	const [args, depth, quoted] = [lineArgs ?? COMMAND_ARG_RE, [0, 0, 0], open ? WIN_OPEN_QUOTED_RE : WIN_QUOTED_RE];
+	const [args, depth] = [lineArgs ?? COMMAND_ARG_RE, [0, 0, 0]];
 	const flags = read === "push" ? pushFlags : read === "commit" ? commitFlags : read === "bad" ? mixedFlags : tagFlags;
-	let [optionValue, remote, more] = [false, false, -1];
-	for (args.lastIndex = end; ; args.lastIndex = end) {
-		const m = args.exec(text);
-		if (!m) return end;
+	let [optVal, remote, more] = [false, false, -1];
+	for (let m = matchAt(args, text, end); m; m = matchAt(args, text, end)) {
 		const [gap, raw, arg] = [m[1]!, m[2]!, m[2]!.toLowerCase()];
-		const [start, posix] = [args.lastIndex - raw.length, lineArgs && isPosix(args, raw)];
+		const [start, atEnd] = [args.lastIndex - raw.length, args.lastIndex];
 		if (/[\r\n]/.test(gap) && (lineArgs || (!depth.some(Boolean) && startsLineAction(arg)))) return end;
-		const [boundary, optNeg] = [ARG_BOUNDARIES.has(arg), matchAt(OPT_NEG_RE, text, start)];
-		const split = !optionValue || optNeg || (boundary && refusalLen(text, start, args.lastIndex, open));
-		if (!depth.some(Boolean) && (/[,;&]/.test(gap) || (boundary && split))) return end;
+		if (!depth.some(Boolean) && (/[,;&]/.test(gap) || isArgStop(text, start, atEnd, arg, optVal, open))) return end;
 		if (lineArgs && /^[[({]/.test(arg)) return end;
 		end += m[0].length;
-		let [q, openAt, stopAt] = ["", -1, end];
-		for (let k = 0; k < raw.length && stopAt === end; k++) {
-			const [c, pos] = [raw[k]!, start + k];
-			const path = !q && c === '"' && lineArgs && args !== GIT_ARG_RE && matchAt(quoted, text, pos);
-			if (path) k += path[0].length - 1;
-			else if (c === "\\" && (q === '"' || (!q && (posix || raw[k + 1] === '"' || raw[k + 1] === "\\")))) k++;
-			else if (q) q = c === q ? "" : q;
-			else if (c === "'" && k >= 4 && /^[.:/]don't(?!\w)/i.test(raw.slice(k - 4, k + 3))) continue;
-			else if (`"'\``.includes(c)) q = c;
-			else if ("([{".includes(c)) {
-				const ref = c === "(" && !depth.some(Boolean) ? refusalLen(text, start, pos, open) : 0;
-				if (ref || /^\s*(?:do\s+not|don'?t|never|no|without)[\s(]/i.test(text.slice(pos + 1))) stopAt = pos - ref;
-				else if (!depth.some(Boolean)) [openAt, depth["([{".indexOf(c)]] = [pos, 1];
-				else depth["([{".indexOf(c)]!++;
-			} else if (")]}".includes(c) && --depth[")]}".indexOf(c)]! < 0) stopAt = pos;
-		}
-		if (stopAt === end && lineArgs)
-			stopAt = depth.some(Boolean) ? openAt : q ? end : end - refusalLen(text, start, end, open);
+		let [stopAt, q] = scanToken(text, start, raw, args, open, !!lineArgs, depth);
 		let tok = raw.slice(0, stopAt - start);
 		if ((!q || stopAt < end) && (lineArgs || !depth.some(Boolean)) && !/^\.$|(?<!\.)\.\.$/.test(tok)) {
 			const [stem, dot] = [trimPunctuation(tok, /[.!?]/), tok.endsWith(".")];
@@ -349,15 +357,15 @@ function commandArgsEnd(text: string, end: number, lineArgs?: RegExp, read?: Rea
 			const [next, after] = [m ? m[2]!.toLowerCase() : "", read === "push" ? /^(?:[ \t]|$)/ : GIT_SUB_AFTER];
 			const option = /^["'`]?--?[a-z0-9]/.test(next) || (read && read !== "push" && normFlag(next) === "--");
 			const action = startsLineAction(next) || (next === "now" && read === "commit");
-			const tag = read === "push" && m && !option ? matchTagTail(text, end, remote) : null;
-			const tagTail = !!tag && (!(dot && action) || TAG_REFSPEC_RE.test(tag) || /^--tags$/i.test(tag));
+			const pTail = read === "push" && !!m && !option;
+			if (pTail && end >= more) more = matchTagTail(text, end, remote, args, open, dot && action);
+			const [tagTail, endMark] = [pTail && end < more, /["'`]$/.test(stem) || (dot && !tok.endsWith(".."))];
 			const cmd = m && gitCommandAt(text, end + m[1]!.length, open, tagTail ? undefined : after);
-			const endMark = /["'`]$/.test(stem) || (dot && !tok.endsWith(".."));
-			const msg = !!read && read !== "push" && !dot && (optionValue || flags.inline.test(normFlag(stem)));
+			const msg = !!read && read !== "push" && !dot && (optVal || flags.inline.test(normFlag(stem)));
 			const ok = tagTail || option || ((!endMark || msg) && !action);
 			if (!ok && m && read && read !== "push" && end >= more) more = nextFlagAt(text, end, args, flags, open, msg);
 			const cont = !!next && !cmd && !ARG_BOUNDARIES.has(next) && (ok || end < more);
-			const val = optionValue || (read && flags.inline.test(normFlag(cont ? tok : stem)));
+			const val = optVal || (read && flags.inline.test(normFlag(cont ? tok : stem)));
 			if (stem !== tok && (!val || (stem && !cont && (!!next || endMark)))) tok = stem;
 		}
 		stopAt = start + tok.length;
@@ -365,16 +373,17 @@ function commandArgsEnd(text: string, end: number, lineArgs?: RegExp, read?: Rea
 		const empty = open && /(?:""|''|``)$/.test(tok);
 		if (typeof read === "string") {
 			const flag = normFlag(tok);
-			if (!optionValue && flag === "--") read = undefined;
-			remote ||= !optionValue && (!flag.startsWith("-") || PUSH_REPO.test(flag));
-			optionValue = !optionValue && !!read && needsValue(flags, flag, text, end) && !empty;
+			if (!optVal && flag === "--") read = undefined;
+			remote ||= !optVal && (!flag.startsWith("-") || PUSH_REPO.test(flag));
+			optVal = !optVal && !!read && needsValue(flags, flag, text, end) && !empty;
 		} else if (read) {
 			const stop = read(tok, start);
 			if (typeof stop === "number") return stop;
-			optionValue = stop && !empty;
+			optVal = stop && !empty;
 		}
 		if (stopAt < end) return stopAt;
 	}
+	return end;
 }
 function gitCommandAt(text: string, start: number, open = false, after?: RegExp): boolean {
 	const m = matchAt(open ? GIT_OPEN_AT_RE : GIT_AT_RE, text, start);
@@ -392,11 +401,10 @@ function refusalLen(text: string, start: number, end: number, open = false): num
 	let cmd = first;
 	while (toks[cmd]?.lower === "(") cmd++;
 	if (toks[cmd] && gitCommandAt(text, end - m[1]!.length + toks[cmd]!.start, open)) return m[0].length;
-	const itemEnd = matchNegItem(win, toks, first);
-	if (itemEnd < 0) return 0;
-	const t = toks[itemEnd];
-	const bad = t?.lower === "/" && t.start === toks[itemEnd - 1]!.end && matchNegItem(win, toks, itemEnd + 1) < 0;
-	return bad ? 0 : m[0].length;
+	const k = matchNegItem(win, toks, first);
+	if (k < 0) return 0;
+	const t = toks[k];
+	return t?.lower === "/" && t.start === toks[k - 1]!.end && matchNegItem(win, toks, k + 1) < 0 ? 0 : m[0].length;
 }
 const WIN_ARG_SRC = `(?<=\\s)${WIN_BARE}[^\\s,;&"'\`]*|`;
 const gitArgs = (e?: string) => re(commandArgSource(/\\[^\r\n]/.source, WIN_ARG_SRC, e && winQuoteSrc(e)), "giy");
@@ -447,13 +455,12 @@ function parsePushArgs(rawArgs: string, args: RegExp, mode?: "open" | "bad") {
 	return { pos, hasTag, noTags, hasRemote, hasBranch, missing: skip, ambiguous: unclear };
 }
 function isTagOnlyPushArgs({ pos, hasRemote, hasBranch, hasTag: tag }: ReturnType<typeof parsePushArgs>): boolean {
-	if (hasBranch) return false;
-	for (let i = !hasRemote && pos.length && !TAG_REFSPEC_RE.test(pos[0]!) ? 1 : 0; i < pos.length; i++) {
+	for (let i = !hasRemote && pos.length && !TAG_REFSPEC_RE.test(pos[0]!) ? 1 : 0; !hasBranch && i < pos.length; i++) {
 		if (/^tag$/i.test(pos[i]!) && i + 1 < pos.length) [tag, i] = [true, i + 1];
 		else if (TAG_REFSPEC_RE.test(pos[i]!)) tag = true;
 		else return false;
 	}
-	return tag;
+	return !hasBranch && tag;
 }
 const isActionSeg = (s: string) => ACTION_WORD_RE.test(s.toLowerCase()) || /^(?:tags|branches|branching)$/i.test(s);
 const isGitPathPrefix = (p: string) =>
@@ -501,9 +508,10 @@ function normalizeGitCommands(text: string, open = false, spans?: GitSpan[]): st
 		// Stop before a slash-joined action instead of scanning its arguments and then rewinding.
 		const tag = verb === "tag" ? normalizeTagArgs(text, end, argRe, open) : undefined;
 		const read = verb === "push" || verb === "commit" ? verb : undefined;
-		const head = read === "push" && (open ? TAG_WIN : TAG_POSIX).push.exec(text.slice(end));
-		const sl = head && end + head[0].length;
-		cur = tag?.stop ?? (sl && slashAction(text, sl, open) ? sl : commandArgsEnd(text, end, argRe, read, open));
+		const sl = read === "push" ? ((open ? TAG_WIN : TAG_POSIX).push.exec(text.slice(end))?.[0].length ?? 0) : 0;
+		cur =
+			tag?.stop ??
+			(sl && slashAction(text, end + sl, open) ? end + sl : commandArgsEnd(text, end, argRe, read, open));
 		out += tag?.command ?? (verb === "pull" ? PULL_ACTION_PLACEHOLDER : `git ${verb}`);
 		if (read === "push") {
 			const args = text.slice(end, cur);
@@ -532,18 +540,17 @@ function sharedPrompt(text: string, a: GitSpan[], b: GitSpan[], tags = false) {
 	while (i < a.length || j < b.length) {
 		const [x, y] = [a[i], b[j]];
 		const start = Math.min(x?.start ?? Infinity, y?.start ?? Infinity);
-		const [left, right] = [x?.start === start ? a[i++] : undefined, y?.start === start ? b[j++] : undefined];
+		const [l, r] = [x?.start === start ? a[i++] : undefined, y?.start === start ? b[j++] : undefined];
 		let word = " \u0003 ";
-		if (left && right && left.end === right.end) {
-			const [lw, rw] = [left.word.trimEnd(), right.word.trimEnd()];
-			const tail = left.stop >= right.stop ? left.word : right.word;
+		if (l && r && l.end === r.end) {
+			const [lw, rw, tail] = [l.word.trimEnd(), r.word.trimEnd(), l.stop >= r.stop ? l.word : r.word];
 			if (lw === rw) word = tail;
 			// Preserve a request for the same tag action, leaving conflicting names unresolved.
 			else if (!tags && lw.startsWith("git tag ") && rw.startsWith("git tag "))
 				word = `${lw}, ${rw}${tail.slice(tail.trimEnd().length)}`;
 		}
 		if (start >= cur) out += text.slice(cur, start) + word;
-		cur = Math.max(cur, left?.stop ?? 0, right?.stop ?? 0);
+		cur = Math.max(cur, l?.stop ?? 0, r?.stop ?? 0);
 	}
 	const shared = out + text.slice(cur);
 	if (tags || !shared.includes('\\"') || !/\btag/i.test(shared)) return shared;
@@ -561,39 +568,38 @@ function matchNegItem(text: string, tokens: readonly NegToken[], i: number, grou
 	}
 	return end;
 }
-function matchNegAction(text: string, tokens: readonly NegToken[], i: number): number {
-	const [len, first] = [tokens.length, tokens[i]?.lower];
+function matchNegAction(text: string, t: readonly NegToken[], i: number): number {
+	const [len, first] = [t.length, t[i]?.lower];
 	if (first === undefined) return -1;
-	if (first === TAG_ACTION_PLACEHOLDER) return readToDest(tokens, i + 1);
-	const git = first === "git" && i + 1 < len && tokens[i + 1]!.lower !== "git";
-	if (git && !GIT_VERBS.includes(tokens[i + 1]!.lower)) return matchNegAction(text, tokens, i + 1);
+	if (first === TAG_ACTION_PLACEHOLDER) return readToDest(t, i + 1);
+	const git = first === "git" && i + 1 < len && t[i + 1]!.lower !== "git";
+	if (git && !GIT_VERBS.includes(t[i + 1]!.lower)) return matchNegAction(text, t, i + 1);
 	const isPush = first === "push" || first === "pushing";
 	const item = isPush || first === "create" || first === "creating" ? i + 1 : i;
-	const bk = item < len && ARTICLES.has(tokens[item]!.lower) ? item + 1 : item;
-	const k = tokens[bk]?.lower === "git" ? bk + 1 : bk;
-	if (k < len && /^tags?$/.test(tokens[k]!.lower) && (!isPush || !continuesDest(tokens, k)))
-		return readToDest(tokens, k + 1);
+	const bk = item < len && ARTICLES.has(t[item]!.lower) ? item + 1 : item;
+	const k = t[bk]?.lower === "git" ? bk + 1 : bk;
+	if (k < len && /^tags?$/.test(t[k]!.lower) && (!isPush || !continuesDest(t, k))) return readToDest(t, k + 1);
 	if (isPush) {
-		const [toEnd, d] = [readToDest(tokens, i + 1), readOptArticleDestEnd(tokens, i + 1)];
-		return toEnd > i + 1 ? toEnd : d < 0 ? i + 1 : Math.max(d, readToDest(tokens, d), readDestEnd(tokens, d));
+		const [toEnd, d] = [readToDest(t, i + 1), readOptArticleDestEnd(t, i + 1)];
+		return toEnd > i + 1 ? toEnd : d < 0 ? i + 1 : Math.max(d, readToDest(t, d), readDestEnd(t, d));
 	}
-	if (first === "commit" || first === "committing") return readObjectDest(tokens, i + 1, COMMIT_OBJECTS);
+	if (first === "commit" || first === "committing") return readObjectDest(t, i + 1, COMMIT_OBJECTS);
 	if (first === "deploy" || first === "deploying") {
-		const n = i + (tokens[i + 1]?.lower === "to" ? 2 : 1);
-		return n < len && isDeployTarget(tokens[n]!) ? n + 1 : i + 1;
+		const n = i + (t[i + 1]?.lower === "to" ? 2 : 1);
+		return n < len && isDeployTarget(t[n]!) ? n + 1 : i + 1;
 	}
 	const pk = git || (/^(?:npm|package|pip)$/.test(first) && i + 1 < len) ? i + 1 : i;
-	const verb = tokens[pk]!.lower;
-	if (verb === "publish" || verb === "publishing") return readObjectDest(tokens, pk + 1, PUBLISH_OBJECTS);
-	const phraseEnd = matchAt(AUTHORITY_ITEM_RE, text, tokens[i]!.start) ? AUTHORITY_ITEM_RE.lastIndex : 0;
+	const verb = t[pk]!.lower;
+	if (verb === "publish" || verb === "publishing") return readObjectDest(t, pk + 1, PUBLISH_OBJECTS);
+	const phraseEnd = matchAt(AUTHORITY_ITEM_RE, text, t[i]!.start) ? AUTHORITY_ITEM_RE.lastIndex : 0;
 	const command = git || SHELL_ACTION_RE.test(verb) || ACQUIRE_ACTION_RE.test(verb);
 	if (command || phraseEnd || (first === "npm" && verb === "i")) {
-		const end = commandArgsEnd(text, phraseEnd || tokens[pk]!.end);
-		for (let next = pk + 1; ; next++) if (next >= len || tokens[next]!.start >= end) return next;
+		const end = commandArgsEnd(text, phraseEnd || t[pk]!.end);
+		for (let next = pk + 1; ; next++) if (next >= len || t[next]!.start >= end) return next;
 	}
-	const rk = tokens[bk]?.lower === "github" ? bk + 1 : bk;
-	if (tokens[rk]?.lower === "release" || tokens[rk]?.lower === "releasing") return rk + 1;
-	if (bk < len && /^branch(?:es|ing)?$/.test(tokens[bk]!.lower)) return bk + 1;
+	const rk = t[bk]?.lower === "github" ? bk + 1 : bk;
+	if (t[rk]?.lower === "release" || t[rk]?.lower === "releasing") return rk + 1;
+	if (bk < len && /^branch(?:es|ing)?$/.test(t[bk]!.lower)) return bk + 1;
 	return ACTION_STARTS.has(first) ? i + 1 : -1;
 }
 function collectNegatedSpans(text: string): { bodyStart: number; end: number; body: string }[] {
@@ -603,10 +609,10 @@ function collectNegatedSpans(text: string): { bodyStart: number; end: number; bo
 		const w = tokens[i]!.lower;
 		const itemStart = w === "do" && tokens[i + 1]?.lower === "not" ? i + 2 : NEGATORS.has(w) ? i + 1 : -1;
 		if (itemStart < 0) continue;
-		const [group, pendingCommas] = [{ depth: 0 }, [] as number[]];
+		const [group, commas] = [{ depth: 0 }, [] as number[]];
 		const item1End = matchNegItem(text, tokens, itemStart, group);
 		if (item1End < 0) continue;
-		let [cursor, confirmedCursor, minDepth] = [item1End, item1End, Infinity];
+		let [cursor, ok, minD] = [item1End, item1End, Infinity];
 		while (cursor < tokens.length) {
 			const sep = tokens[cursor]!.lower;
 			const c = sep === "," || sep === ";" ? cursor + 1 : cursor;
@@ -614,19 +620,18 @@ function collectNegatedSpans(text: string): { bodyStart: number; end: number; bo
 			const joined = /^(?:and|or|[&/])$/.test(tokens[c]!.lower);
 			if (!joined && ((sep !== "," && !(group.depth && sep === ";")) || deadCommas.has(cursor))) break;
 			const depth = group.depth;
-			minDepth = Math.min(minDepth, depth);
+			minD = Math.min(minD, depth);
 			const nextEnd = matchNegItem(text, tokens, !joined ? c : isAndOrAt(tokens, c) ? c + 3 : c + 1, group);
 			if (nextEnd < 0) break;
-			if ((joined && depth === minDepth) || group.depth < minDepth)
-				[confirmedCursor, minDepth, pendingCommas.length] = [nextEnd, Infinity, 0];
-			else pendingCommas.push(cursor);
+			if ((joined && depth === minD) || group.depth < minD) [ok, minD, commas.length] = [nextEnd, Infinity, 0];
+			else commas.push(cursor);
 			cursor = nextEnd;
 		}
-		for (const idx of pendingCommas) deadCommas.add(idx);
-		const [bodyStart, end] = [tokens[itemStart]!.start, tokens[confirmedCursor - 1]!.end];
+		for (const idx of commas) deadCommas.add(idx);
+		const [bodyStart, end] = [tokens[itemStart]!.start, tokens[ok - 1]!.end];
 		spans.push({ bodyStart, end, body: text.slice(bodyStart, end) });
 		// A second destination can consume the verb in "origin:never run tests". Revisit its prefix.
-		let last = confirmedCursor - 1;
+		let last = ok - 1;
 		while (last >= itemStart + 2 && continuesDest(tokens, last - 2)) last -= 2;
 		i = Math.max(itemStart - 1, last - 2);
 	}
@@ -650,65 +655,59 @@ function normalizePromptTagToken(rawToken: string, openParens: number, quoteRe =
 		return { token: token.slice(1, -1), quoted: true, invalid: token.length === 2, trailingLength };
 	return { token, quoted: false, invalid: /["'`]/.test(token) || !isValidTagName(token), trailingLength };
 }
-function readPromptTags(rawPrompt: string, tg: typeof TAG_POSIX, collect = false) {
+function readPromptTags(raw: string, tg: typeof TAG_POSIX, collect = false) {
 	const spans: GitSpan[] = [];
 	// Pass 1: collect non-stopword tag directive spans without swallowing trailing punctuation or negation prefixes.
-	type TagToken = ReturnType<typeof normalizePromptTagToken>;
-	const directives: { verb: string; parsed: TagToken; start: number; end: number }[] = [];
-	let [parenDepth, parenCursor, cursor, negScopePrompt] = [0, 0, 0, ""];
-	for (let match = matchAt(tg.dir, rawPrompt, 0); match; match = tg.dir.exec(rawPrompt)) {
+	const dirs: { verb: string; parsed: ReturnType<typeof normalizePromptTagToken>; start: number; end: number }[] = [];
+	let [pd, pc, cursor, negScope] = [0, 0, 0, ""];
+	for (let match = matchAt(tg.dir, raw, 0); match; match = tg.dir.exec(raw)) {
 		const [verb, rawToken] = [(match[1] ?? match[4] ?? "").toLowerCase(), (match[2] ?? match[3] ?? match[5])!];
-		for (; parenCursor < match.index; parenCursor++)
-			parenDepth += rawPrompt[parenCursor] === "(" ? 1 : rawPrompt[parenCursor] === ")" && parenDepth ? -1 : 0;
-		const parsed = normalizePromptTagToken(rawToken, parenDepth, tg.quote);
+		for (; pc < match.index; pc++) pd += raw[pc] === "(" ? 1 : raw[pc] === ")" && pd ? -1 : 0;
+		const parsed = normalizePromptTagToken(rawToken, pd, tg.quote);
 		const [bare, nounless] = [parsed.quoted ? "" : parsed.token.toLowerCase(), Boolean(match[3])];
 		if (DEST_BOUNDARIES.has(bare) || (!nounless && ARTICLES.has(bare))) continue;
 		let [end, nextAction] = [tg.dir.lastIndex - parsed.trailingLength, false];
-		let ambiguous =
-			rawToken.includes(PULL_ACTION_PLACEHOLDER) ||
-			DEST_VERBS.has(bare) ||
-			(nounless && (/\bor\b/.test(verb) || ARTICLES.has(bare) || /\S\s+\S/.test(bare)));
+		let ambiguous = rawToken.includes(PULL_ACTION_PLACEHOLDER) || DEST_VERBS.has(bare);
+		if (nounless) ambiguous ||= /\bor\b/.test(verb) || ARTICLES.has(bare) || /\S\s+\S/.test(bare);
 		const barePull = !parsed.quoted && parsed.token === PULL_ACTION_PLACEHOLDER;
-		const next = nounless && !parsed.trailingLength && !barePull ? matchAt(tg.next, rawPrompt, end) : null;
+		const next = nounless && !parsed.trailingLength && !barePull ? matchAt(tg.next, raw, end) : null;
 		if (next) {
-			const ref = normalizePromptTagToken(next[2]!, parenDepth, tg.quote);
+			const ref = normalizePromptTagToken(next[2]!, pd, tg.quote);
 			const low = ref.token.toLowerCase();
 			nextAction = !ref.quoted && /[\r\n]/.test(next[1]!) && startsLineAction(low);
 			if (!nextAction && (ref.quoted || !DEST_BOUNDARIES.has(low)))
 				[ambiguous, end] = [true, tg.next.lastIndex - ref.trailingLength];
 		}
 		const [start, dest] = [match.index, tg.dir.lastIndex - rawToken.length];
-		if (collect) spans.push({ start, end: dest, stop: end, word: rawPrompt.slice(start, end) });
-		if (ambiguous)
-			negScopePrompt += rawPrompt.slice(cursor, dest) + (barePull ? ` and ${PULL_ACTION_PLACEHOLDER}` : "");
+		if (collect) spans.push({ start, end: dest, stop: end, word: raw.slice(start, end) });
+		if (ambiguous) negScope += raw.slice(cursor, dest) + (barePull ? ` and ${PULL_ACTION_PLACEHOLDER}` : "");
 		else {
-			negScopePrompt += rawPrompt.slice(cursor, start);
-			const [conj, offset] = [TAG_JOIN_RE.exec(verb)?.[1], negScopePrompt.length];
-			negScopePrompt += `${conj ? `${TAG_ACTION_PLACEHOLDER} ${conj} ` : ""}${TAG_ACTION_PLACEHOLDER}`;
-			directives.push({ verb, parsed, start: offset, end: negScopePrompt.length });
+			negScope += raw.slice(cursor, start);
+			const [conj, offset] = [TAG_JOIN_RE.exec(verb)?.[1], negScope.length];
+			negScope += `${conj ? `${TAG_ACTION_PLACEHOLDER} ${conj} ` : ""}${TAG_ACTION_PLACEHOLDER}`;
+			dirs.push({ verb, parsed, start: offset, end: negScope.length });
 		}
 		// A new action line continues a negated list without becoming a second destination.
-		if (nextAction) negScopePrompt += " and ";
-		tg.dir.lastIndex = parenCursor = cursor = end;
+		if (nextAction) negScope += " and ";
+		tg.dir.lastIndex = pc = cursor = end;
 	}
-	return { spans, directives, negScopePrompt: negScopePrompt + rawPrompt.slice(cursor) };
+	return { spans, directives: dirs, negScopePrompt: negScope + raw.slice(cursor) };
 }
 function compileCharterGrants(rawPrompt: string, input: CompileExecutionCharterInput, open = false) {
 	const { git: ig, release: ir, acquisition: ia } = input.initialGrants ?? {};
 	const { directives, negScopePrompt } = readPromptTags(rawPrompt, open ? TAG_WIN : TAG_POSIX);
-	const [distinctTagTokens, negSpans] = [new Set<string>(), collectNegatedSpans(negScopePrompt)];
-	let [hasTagPush, anyTagInvalid, denyTagCreate, denyTagPush, tagIdx, depIdx] = [false, false, false, false, 0, 0];
+	const [tags, negSpans] = [new Set<string>(), collectNegatedSpans(negScopePrompt)];
+	let [hasTagPush, badTag, denyTagCreate, denyTagPush, tagIdx, depIdx] = [false, false, false, false, 0, 0];
 	// Pass 2: compute maximal negated-list spans on the original-length text (avoiding length-changing lowercasing).
 	for (const d of directives) {
 		while (tagIdx < negSpans.length && negSpans[tagIdx]!.end < d.end) tagIdx++;
 		const [span, isPush] = [negSpans[tagIdx], d.verb.includes("push")];
-		if (span && d.start >= span.bodyStart && d.end <= span.end) {
+		if (span && d.start >= span.bodyStart && d.end <= span.end)
 			[denyTagPush, denyTagCreate] = [denyTagPush || isPush, denyTagCreate || !d.verb || /creat|tag/.test(d.verb)];
-			continue;
+		else if (!/\bor\b/i.test(d.verb)) {
+			[hasTagPush, badTag] = [hasTagPush || isPush, badTag || d.parsed.invalid];
+			tags.add(d.parsed.token);
 		}
-		if (/\bor\b/i.test(d.verb)) continue;
-		[hasTagPush, anyTagInvalid] = [hasTagPush || isPush, anyTagInvalid || d.parsed.invalid];
-		distinctTagTokens.add(d.parsed.token);
 	}
 	const branchPushPrompt = negScopePrompt
 		.replace(UNNAMED_TAG_PUSH_RE, TAG_ACTION_PLACEHOLDER)
@@ -718,15 +717,13 @@ function compileCharterGrants(rawPrompt: string, input: CompileExecutionCharterI
 	const denied = (p: string) => denyInSpans(negSpans, p);
 	const [denyCommit, denyPublish] = [denied("commit(?:ting)?"), denied("publish(?:ing)?")];
 	const [denyGh, denyBranch] = [denied("(?:github\\s+)?releas(?:e|ing)"), denied("branch(?:es|ing)?")];
-	const tagCreateRe = new RegExp(`\\b(?:(?:create|creating)\\s+)?${TAG_NOUN_SRC}`, "i");
-	denyTagCreate ||=
-		denied(`(?:create|creating)\\s+(?:${TAG_JOIN_SRC})\\s+push(?:ing)?\\s+${TAG_NOUN_SRC}`) ||
-		negSpans.some((s) => tagCreateRe.test(s.body.replace(UNNAMED_TAG_PUSH_RE, TAG_ACTION_PLACEHOLDER)));
+	const tagCR = new RegExp(`\\b(?:(?:create|creating)\\s+)?${TAG_NOUN_SRC}`, "i");
+	denyTagCreate ||= denied(`(?:create|creating)\\s+(?:${TAG_JOIN_SRC})\\s+push(?:ing)?\\s+${TAG_NOUN_SRC}`);
+	denyTagCreate ||= negSpans.some((s) => tagCR.test(s.body.replace(UNNAMED_TAG_PUSH_RE, TAG_ACTION_PLACEHOLDER)));
 	denyTagPush ||= denied(`push(?:ing)?\\s+${TAG_NOUN_SRC}`) || denied(TAG_AND_PUSH_SRC);
 	// A tag/v1 destination can deny a branch push even though an ambiguous tag push cannot grant one.
-	const denyPush =
-		denyInSpans(branchNegSpans, "push(?:ing)?") ||
-		denied(`(?:push(?:ing)?\\s+${TAG_NOUN_SRC}/[a-z0-9][\\w-]*|${TAG_AND_PUSH_SRC})`);
+	let denyPush = denyInSpans(branchNegSpans, "push(?:ing)?");
+	denyPush ||= denied(`(?:push(?:ing)?\\s+${TAG_NOUN_SRC}/[a-z0-9][\\w-]*|${TAG_AND_PUSH_SRC})`);
 	// Check authorizations. Work verbs do not grant commit: fix, implement, repair, refactor, build.
 	const requested = (v: string, t = negScopePrompt) => re(`\\b${v}\\b(?!${UNCLEAR_SUFFIX})`, "i").test(t);
 	const push = !denyPush && (requested("push", branchPushPrompt) || !!ig?.push);
@@ -735,24 +732,20 @@ function compileCharterGrants(rawPrompt: string, input: CompileExecutionCharterI
 	const ghRel = /\b(github\s+release|create\s+release|tag\s+and\s+release)\b/i;
 	const github_release = !denyGh && (ghRel.test(negScopePrompt) || !!ir?.github_release);
 	const { tag_name: initialTag, tag_push: initialPush } = ig ?? {};
-	const [hasPromptTag, onePromptTag] = [distinctTagTokens.size > 0, !anyTagInvalid && distinctTagTokens.size === 1];
-	const tagConflict = !!initialTag && hasPromptTag && !(onePromptTag && distinctTagTokens.has(initialTag));
+	const [hasTag, oneTag] = [tags.size > 0, !badTag && tags.size === 1];
+	const tagConflict = !!initialTag && hasTag && !(oneTag && tags.has(initialTag));
 	let tagName: string | undefined;
-	if (initialTag) tagName = tagConflict ? (anyTagInvalid ? "~invalid" : undefined) : initialTag;
-	else if (initialTag === undefined && hasPromptTag)
-		tagName = anyTagInvalid ? "~invalid" : onePromptTag ? distinctTagTokens.values().next().value : undefined;
-	const viaPrompt = initialPush !== false && onePromptTag && tagName !== undefined && hasTagPush;
+	if (initialTag) tagName = tagConflict ? (badTag ? "~invalid" : undefined) : initialTag;
+	else if (initialTag === undefined && hasTag) tagName = badTag ? "~invalid" : oneTag ? [...tags][0] : undefined;
+	const viaPrompt = initialPush !== false && oneTag && tagName !== undefined && hasTagPush;
 	const tagPush = !denyPush && !denyTagPush && !denyTagCreate && !tagConflict && (initialPush === true || viaPrompt);
-	const create_tag = !denyTagCreate && ((initialTag === undefined ? hasPromptTag : !!initialTag) || !!ig?.create_tag);
+	const create_tag = !denyTagCreate && ((initialTag === undefined ? hasTag : !!initialTag) || !!ig?.create_tag);
 	const create_branch = !denyBranch && (requested("branch") || !!ig?.create_branch);
 	// External acquisition: granted only by trusted start text or an explicit initial grant.
-	const denyAcq =
-		denied(`(?:${ACQUIRE_VERBS}|${PULL_ASSET_SRC}|npm\\s+i|${DEPENDENCY_SRC})`) ||
-		/\b(?:do\s+not|don'?t|never|no)\s+(?:install|download|fetch)/i.test(rawPrompt);
-	const fullAuth =
-		!denied(FULL_AUTH_SRC) &&
-		!/\b(?:do\s+not|don'?t|never|no|not|without)\s+full\s*authorization\b/i.test(rawPrompt) &&
-		/\bfull\s*authorization\b/i.test(negScopePrompt);
+	let denyAcq = denied(`(?:${ACQUIRE_VERBS}|${PULL_ASSET_SRC}|npm\\s+i|${DEPENDENCY_SRC})`);
+	denyAcq ||= /\b(?:do\s+not|don'?t|never|no)\s+(?:install|download|fetch)/i.test(rawPrompt);
+	let fullAuth = !denied(FULL_AUTH_SRC) && /\bfull\s*authorization\b/i.test(negScopePrompt);
+	fullAuth &&= !/\b(?:do\s+not|don'?t|never|no|not|without)\s+full\s*authorization\b/i.test(rawPrompt);
 	const acqHit = (re: RegExp, extra?: boolean) => !denyAcq && (fullAuth || re.test(negScopePrompt) || !!extra);
 	const package_installs = acqHit(re(`\\b(?:install|npm\\s+i|${DEPENDENCY_SRC})\\b`, "i"), ia?.package_installs);
 	const network_downloads = acqHit(NETWORK_ACTION_RE, package_installs || ia?.network_downloads);
