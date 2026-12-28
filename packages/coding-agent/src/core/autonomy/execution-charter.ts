@@ -220,21 +220,21 @@ function readToDest(tokens: readonly NegToken[], i: number): number {
 const matchOptArticleBefore = (t: readonly NegToken[], j: number, pred: (tok: NegToken) => boolean): number =>
 	!t[j] ? -1 : ARTICLES.has(t[j]!.lower) && t[j + 1] && pred(t[j + 1]!) ? j + 1 : pred(t[j]!) ? j : -1;
 const DQ_FALLBACK_SRC = /"(?:(?:\\[^\r\n]|[^"\\\r\n])*"|[^"\r\n]*\\"(?=[\s;&|]|$))/.source;
-const SHELL_QUOTE_SRC = `(?:${DQ_FALLBACK_SRC}|'[^'\\r\\n]*'|\`[^\`\\r\\n]*\`)`;
+const SHELL_QUOTE_SRC = `(?:${DQ_FALLBACK_SRC}|(?!(?<=[.:/,([{]don)'t\\b)'[^'\\r\\n]*'|\`[^\`\\r\\n]*\`)`;
 const ESC_BS_SRC = '\\\\(?:[\\\\"]|(?![\\\\"]))';
 const commandArgSource = (escapeSrc: string, prefix = "") =>
 	`([\\s,;&]+)(don't\\b|(?:(?<=[.:/]don)'t\\b|${prefix}${SHELL_QUOTE_SRC}|${escapeSrc}|[^\\s,;&"'\`\\\\]|,(?=[<>=!~])|&(?=[\\w.-]+=))+(?:${OPEN_QUOTE_SRC})?|${OPEN_QUOTE_SRC})`;
-const COMMAND_ARG_RE = new RegExp(commandArgSource(ESC_BS_SRC), "iy");
-const CMD_ARG_G_RE = new RegExp(commandArgSource(ESC_BS_SRC), "giy");
+const COMMAND_ARG_RE = new RegExp(commandArgSource(ESC_BS_SRC), "giy");
 // Prefer Windows separators for git.exe and Windows paths. Else a backslash can escape a space.
 const WIN_Q_ROOT = "(?:[\\w.-]+=)?(?:[a-z]:[\\\\/]|\\\\\\\\|\\.{1,2}\\\\)";
 const WINDOWS_PATH_SRC = `(?:[\\w.-]+=)?["'\`]${WIN_Q_ROOT}|(?:[\\w.-]+=)?(?:[a-z]:[\\\\/]|\\\\\\\\|[\\w.-]*\\\\(?=[\\w.]))`;
-const WINDOWS_VALUE_SRC = `(?:"${WIN_Q_ROOT}[^"\\r\\n]*"|"(?!${WIN_Q_ROOT})${DQ_FALLBACK_SRC.slice(1)}|'[^'\\r\\n]*'|\`[^\`\\r\\n]*\`|${ESC_BS_SRC}|[^\\s;&|"'\`\\\\])+`;
+const WINDOWS_VALUE_SRC = `(?:"${WIN_Q_ROOT}[^"\\r\\n]*"|"(?!${WIN_Q_ROOT})${DQ_FALLBACK_SRC.slice(1)}|(?!(?<=[.:/,([{]don)'t\\b)'[^'\\r\\n]*'|\`[^\`\\r\\n]*\`|${ESC_BS_SRC}|[^\\s;&|"'\`\\\\])+`;
 const SHELL_VALUE_SRC = `(?:\\\\[^\\r\\n]|${SHELL_QUOTE_SRC}|[^\\s;&|"'\\\\\`])+`;
 const GIT_VALUE_SRC = `(?:(?=${WINDOWS_PATH_SRC})${WINDOWS_VALUE_SRC}|(?!${WINDOWS_PATH_SRC})${SHELL_VALUE_SRC})`;
 const GIT_LONG_VAL_OPT = "(?:git-dir|work-tree|namespace|exec-path|super-prefix|config-env|attr-source)";
 const GIT_VERBS = ["push", "commit", "branch"];
 const GIT_VERB_SRC = `pull|tag|${GIT_VERBS.join("|")}`;
+const QUOTED_TAG_RE = new RegExp(`^${QUOTED_VALUE_SRC}/`);
 const DIRECT_PUSH_TAG_RE = new RegExp(
 	`^[ \\t]+${TAG_MOD_SRC}(?:tag[ \\t]+(?!(?:on)?to(?:[ \\t]|$)|["'\`]?-)${TAG_TOKEN_SRC}|tags?(?![^\\s,;&)\\]}]))`,
 	"i",
@@ -245,7 +245,7 @@ function gitPrefix(executable: string, value: string): string {
 	const command = `(?:\\b${executable}|${qCmd('"')}|${qCmd("'")})`;
 	// A later quoted option or ref must not turn a path's final backslash into an escaped quote.
 	const next = `(?:-c(?:[\\w.-]+=|(?="))|-[a-z](?=[ \\t]|$)|--[\\w-]+(?=[= \\t]|$)|(?:${GIT_VERB_SRC})(?![\\w-]))`;
-	const path = `(?:core\\.worktree=)?"(?:core\\.worktree=|(?![\\w.-]+=))[^"/\\r\\n]*\\\\"(?=[ \\t]+${next})(?=[^"\\r\\n]*(?:[\\r\\n]|$|(?<=[\\s=]|\\s-c)"[^"\\r\\n]*"(?=[\\s,;&)]|$)))`;
+	const path = `(?:core\\.worktree=)?"(?:core\\.worktree=|(?![\\w.-]+=))[^"/\\r\\n]*\\\\"(?=[ \\t]+${next})(?=[^"\\r\\n]*(?:[\\r\\n]|$|(?<=[\\s=]|\\s-c)"(?![ \\t][^"\\r\\n]*[ \\t=]"[^"\\r\\n]*")[^"\\r\\n]*"(?=[\\s,;&)]|$)))`;
 	value = `(?:${path}|${value})`;
 	const option = `(?:-c[ \\t]*${value}|-(?!c)[a-z]|--${GIT_LONG_VAL_OPT}(?:=|[ \\t]+)${value}|--(?!${GIT_LONG_VAL_OPT}(?:[= \\t]|$))[\\w-]+(?:=${value})?)`;
 	return `${command}(?:[ \\t]+${option})*`;
@@ -256,26 +256,27 @@ const GIT_COMMAND_RE = new RegExp(
 );
 const GIT_AT_RE = new RegExp(`((?:(?![-\\s,;&|"'\`])[^\\s,;&|"'\`]*[\\\\/])?)(?:${GIT_COMMAND_RE.source})`, "iy");
 const TAIL_WORDS_RE = /(?:\s+\S+){1,6}/y;
-function commandArgsEnd(text: string, end: number, singleLine = false, args = COMMAND_ARG_RE, limit = text.length) {
+type ReadArgument = (arg: string, start: number) => number | undefined;
+function commandArgsEnd(text: string, end: number, lineArgs?: RegExp, read?: ReadArgument): number {
+	const args = lineArgs ?? COMMAND_ARG_RE;
 	const depth = [0, 0, 0];
-	for (args.lastIndex = end; end < limit; args.lastIndex = end) {
+	for (args.lastIndex = end; ; args.lastIndex = end) {
 		const m = args.exec(text);
 		if (!m) return end;
 		const [gap, raw] = [m[1]!, m[2]!];
 		const arg = raw.toLowerCase();
-		if (/[\r\n]/.test(gap) && (singleLine || (!depth.some(Boolean) && startsLineAction(arg)))) return end;
+		if (/[\r\n]/.test(gap) && (lineArgs || (!depth.some(Boolean) && startsLineAction(arg)))) return end;
 		if (!depth.some(Boolean) && (/[,;&]/.test(gap) || (DEST_BOUNDARIES.has(arg) && !/^(?:on)?to$/.test(arg))))
 			return end;
-		if (singleLine && /^[[({]/.test(arg)) return end;
+		if (lineArgs && /^[[({]/.test(arg)) return end;
 		end = args.lastIndex;
+		const stop = read?.(raw, end - raw.length);
+		if (stop !== undefined) return stop;
+		const posix = args === PUSH_ARG_RE && !WINDOWS_ARG_RE.test(raw);
 		let [q, openAt] = ["", -1];
 		for (let k = 0; k < raw.length; k++) {
 			const c = raw[k]!;
-			if (
-				c === "\\" &&
-				(q === '"' || (!q && (args !== COMMAND_ARG_RE || raw[k + 1] === '"' || raw[k + 1] === "\\")))
-			)
-				k++;
+			if (c === "\\" && (q === '"' || (!q && (posix || raw[k + 1] === '"' || raw[k + 1] === "\\")))) k++;
 			else if (q) q = c === q ? "" : q;
 			else if (c === "'" && k >= 4 && /^[.:/]don't(?!\w)/i.test(raw.slice(k - 4, k + 3))) continue;
 			else if (`"'\``.includes(c)) q = c;
@@ -286,13 +287,17 @@ function commandArgsEnd(text: string, end: number, singleLine = false, args = CO
 				depth["([{".indexOf(c)]!++;
 			} else if (")]}".includes(c) && --depth[")]}".indexOf(c)]! < 0) return end - raw.length + k;
 		}
-		if (singleLine && depth.some(Boolean)) return openAt;
+		if (lineArgs && depth.some(Boolean)) return openAt;
 		// Keep an attached refusal visible without exposing the preceding ref as a grant.
-		const cut = singleLine && !q ? attachedRefusalLen(text, arg, end) : 0;
+		const cut = lineArgs && !q ? attachedRefusalLen(text, arg, end) : 0;
 		if (cut) return end - cut;
 		if (!q && !depth.some(Boolean) && /[.!?]$/.test(arg) && !/^\.{1,2}$/.test(arg)) return end - 1;
 	}
-	return end;
+}
+function gitCommandAt(text: string, start: number): boolean {
+	GIT_AT_RE.lastIndex = start;
+	const m = GIT_AT_RE.exec(text);
+	return !!m?.[2] && (!m[1] || isGitPathPrefix(m[1]));
 }
 function attachedRefusalLen(text: string, arg: string, end: number): number {
 	const m = /[.:/](do|don'?t|never|no|without)$/.exec(arg);
@@ -305,41 +310,50 @@ function attachedRefusalLen(text: string, arg: string, end: number): number {
 	const toks = tokenizeNegText(win);
 	const first = m[1] === "do" ? 2 : 1;
 	// A Git command can have arbitrarily many options before the verb.
-	GIT_AT_RE.lastIndex = end - m[1]!.length + toks[first]!.start;
-	const gm = GIT_AT_RE.exec(text);
-	if (gm?.[2] && (!gm[1] || isGitPathPrefix(gm[1]))) return m[0].length;
+	if (gitCommandAt(text, end - m[1]!.length + toks[first]!.start)) return m[0].length;
 	const itemEnd = matchNegItem(win, toks, first);
 	if (itemEnd < 0) return 0;
 	const t = toks[itemEnd];
 	const bad = t?.lower === "/" && t.start === toks[itemEnd - 1]!.end && matchNegItem(win, toks, itemEnd + 1) < 0;
 	return bad ? 0 : m[0].length;
 }
-const PUSH_ARG_RE = new RegExp(
-	commandArgSource(/\\[^\r\n]/.source, `(?:[a-z]:[\\\\/]|\\\\\\\\)[^\\s,;&"'\`]+|`),
-	"giy",
-);
+const WINDOWS_ARG_RE = /^(?:[\w.-]+=)?(?:[a-z]:[\\/]|\\\\)/i;
+const WIN_ARG_SRC = `(?<=\\s)${WINDOWS_ARG_RE.source.slice(1)}[^\\s,;&"'\`]*|`;
+const PUSH_ARG_RE = new RegExp(commandArgSource(/\\[^\r\n]/.source, WIN_ARG_SRC), "giy");
 const TAG_REFSPEC_RE = /^(?:[^:]*:)?\+?refs\/tags\/[^:]*$/i;
-const TAG_VAL_OPT_RE =
-	/^-[^-mFu]*[mFu]$|^--(?:message|file|local-user|cleanup|sort|(?:no-)?contains|(?:no-)?merged|points-at|format|color)$/i;
-function normalizeTagArgs(rawArgs: string): string | undefined {
-	CMD_ARG_G_RE.lastIndex = 0;
-	let [first, hasFlag, skip, dash] = ["", false, false, false];
-	for (const [, , arg] of rawArgs.matchAll(CMD_ARG_G_RE)) {
-		const raw = arg!.replace(/["'`]/g, "");
-		if (skip) skip = false;
-		else if (!dash && raw === "--") [hasFlag, dash] = [true, true];
-		else if (!dash && raw.startsWith("-")) {
-			if (/^-[^-]*[dlv]|^--(?:delete|list|verify)$/i.test(raw)) return PULL_ACTION_PLACEHOLDER;
-			[hasFlag, skip] = [true, TAG_VAL_OPT_RE.test(raw)];
-		} else first ||= arg!;
-	}
-	return hasFlag ? (first ? `git tag ${first}` : "git tag") : undefined;
+const TAG_VAL_OPT_RE = /^-[^-mFu]*[mFu]$|^--(?:message|file|local-user|cleanup|trailer)$/;
+const TAG_NON_CREATE_RE =
+	/^-[^-mFu]*[dDlLvVni]|^--(?:delete|list|verify|(?:no-)?(?:contains|merged|column)|points-at|sort|format|color|ignore-case|omit-empty)(?:=|$)/;
+function slashAction(text: string, slash: number): boolean {
+	if (text[slash] !== "/") return false;
+	const word = /^[^\s,;&/]+/.exec(text.slice(slash + 1))?.[0] ?? "";
+	return startsLineAction(word.toLowerCase()) || gitCommandAt(text, slash + 1);
 }
-function parsePushArgs(rawArgs: string) {
+function normalizeTagArgs(text: string, end: number, args: RegExp) {
+	let [first, at, skip, dash, inactive] = ["", 0, false, false, false];
+	const stop = commandArgsEnd(text, end, args, (arg, start) => {
+		const raw = arg.replace(/["'`]/g, "").replace(/^--.*/, (flag) => flag.toLowerCase());
+		if (skip) skip = false;
+		else if (!dash && raw === "--") dash = true;
+		else if (!dash && raw.startsWith("-")) {
+			inactive ||= TAG_NON_CREATE_RE.test(raw);
+			skip = TAG_VAL_OPT_RE.test(raw) && !/(?:""|''|``)$/.test(arg);
+		} else if (!first) {
+			[first, at] = [arg, start];
+			const head = QUOTED_TAG_RE.exec(arg);
+			if (head && slashAction(text, start + head[0].length - 1)) return start + head[0].length - 1;
+		}
+		return undefined;
+	});
+	const name = first.slice(0, stop - at);
+	const tag = QUOTED_TAG_RE.test(name) || (!name && /^[ \t]*[\r\n]/.test(text.slice(stop))) ? "git tags" : "git tag";
+	return { stop, command: inactive ? PULL_ACTION_PLACEHOLDER : name && tag === "git tag" ? `git tag ${name}` : tag };
+}
+function parsePushArgs(rawArgs: string, args: RegExp) {
 	const pos: string[] = [];
-	PUSH_ARG_RE.lastIndex = 0;
+	args.lastIndex = 0;
 	let [hasTag, noTags, hasRemote, hasBranch, skip, dash] = [false, false, false, false, false, false];
-	for (const [, , arg] of rawArgs.matchAll(PUSH_ARG_RE)) {
+	for (const [, , arg] of rawArgs.matchAll(args)) {
 		const raw = arg!.replace(/["'`]/g, "");
 		if (skip) skip = false;
 		else if (!dash && raw === "--") dash = true;
@@ -347,13 +361,14 @@ function parsePushArgs(rawArgs: string) {
 			if (/^--(?:all|branches|mirror)$/i.test(raw)) hasBranch = true;
 			else if (/^--(?:no-)?tags$/i.test(raw)) [hasTag, noTags] = [raw.length === 6, raw.length !== 6];
 			hasRemote ||= /^--repo(?:=|$)/i.test(raw);
-			skip = /^-[^-o]*o$/.test(raw) || /^--(?:push-option|repo|receive-pack|exec)$/i.test(raw);
+			const val = /^-[^-o]*o$/.test(raw) || /^--(?:push-option|repo|receive-pack|exec)$/i.test(raw);
+			skip = val && !/(?:""|''|``)$/.test(arg!);
 		} else pos.push(raw);
 	}
 	return { pos, hasTag, noTags, hasRemote, hasBranch };
 }
-function isTagOnlyPushArgs(rawArgs: string): boolean {
-	const { pos, hasRemote, hasBranch, hasTag } = parsePushArgs(rawArgs);
+function isTagOnlyPushArgs(rawArgs: string, args: RegExp): boolean {
+	const { pos, hasRemote, hasBranch, hasTag } = parsePushArgs(rawArgs, args);
 	if (hasBranch) return false;
 	let tag = hasTag;
 	let i = !hasRemote && pos.length && !TAG_REFSPEC_RE.test(pos[0]!) ? 1 : 0;
@@ -367,7 +382,7 @@ function isTagOnlyPushArgs(rawArgs: string): boolean {
 const isActionSeg = (s: string) => startsAction(s.toLowerCase()) || /^(?:tags|branches|branching)$/i.test(s);
 const isGitPathPrefix = (p: string) =>
 	/^(?:[a-z]:|\.{1,2}|~)[\\/]|^\\\\|^\/[^/]+\//i.test(p) || (p.length > 1 && !p.startsWith("/") && !p.includes(":"));
-const OPT_REF_RE = /[.:/,([{](?:never|no|without|don'?t|dont)$/i;
+const OPT_REF_RE = /[.:/,([{](?:never|no|without|don'?t|do|don)$/i;
 function normalizeGitCommands(text: string): string {
 	let [out, cur] = ["", 0];
 	for (const m of text.matchAll(GIT_COMMAND_RE)) {
@@ -389,37 +404,33 @@ function normalizeGitCommands(text: string): string {
 		}
 		const end = m.index + m[0].length;
 		const argRe =
-			(verb === "push" || !verb) && !/\.exe\b/i.test(m[0].slice(0, cmdLen)) ? PUSH_ARG_RE : COMMAND_ARG_RE;
+			(verb === "push" || verb === "tag") && !/\.exe\b/i.test(m[0].slice(0, cmdLen)) ? PUSH_ARG_RE : COMMAND_ARG_RE;
 		const optEnd = verb ? m.index + m[0].slice(0, -verb.length).trimEnd().length : end;
-		const optRef = verb ? OPT_REF_RE.exec(text.slice(m.index + cmdLen, optEnd)) : null;
-		if (!verb || optRef) {
-			out += `${text.slice(cur, start)}git`;
-			const stop = optRef ? optEnd - optRef[0].length : commandArgsEnd(text, m.index + cmdLen, true, argRe, end);
-			cur = Math.min(end, stop);
-			if (/^[[({]/.test(text[cur] ?? "")) out += " ";
+		const refusal = OPT_REF_RE.exec(text.slice(m.index + cmdLen, optEnd))?.[0];
+		out += text.slice(cur, start);
+		if (!verb) {
+			out += "git";
+			cur = end - (refusal?.length ?? 0);
 			continue;
 		}
-		const tagEnd = verb === "tag" ? commandArgsEnd(text, end, true, COMMAND_ARG_RE) : end;
-		const tagNorm = verb === "tag" ? normalizeTagArgs(text.slice(end, tagEnd)) : undefined;
-		out += text.slice(cur, start) + (verb === "pull" ? PULL_ACTION_PLACEHOLDER : (tagNorm ?? `git ${verb}`));
-		cur = tagNorm !== undefined ? tagEnd : verb === "tag" ? end : commandArgsEnd(text, end, true, argRe);
+		if (refusal && !/don?$/i.test(refusal)) out += `${refusal} `;
+		// Stop before a slash-joined action instead of scanning its arguments and then rewinding.
+		const tag = verb === "tag" ? normalizeTagArgs(text, end, argRe) : undefined;
+		const head = verb === "push" && DIRECT_PUSH_TAG_RE.exec(text.slice(end));
+		const slash = head && end + head[0].length;
+		cur = tag?.stop ?? (slash && slashAction(text, slash) ? slash : commandArgsEnd(text, end, argRe));
+		out += tag?.command ?? (verb === "pull" ? PULL_ACTION_PLACEHOLDER : `git ${verb}`);
 		if (verb === "push") {
 			const args = text.slice(end, cur);
 			const direct = DIRECT_PUSH_TAG_RE.exec(args);
-			const rest0 = direct && args[direct[0].length] === "/" ? args.slice(direct[0].length + 1) : "";
-			if (rest0 && startsLineAction(rest0.match(/^[^\s,;&/]+/)?.[0].toLowerCase() ?? ""))
-				cur = end + direct![0].length;
-			const rest = direct ? text.slice(end + direct[0].length, cur) : "";
-			const t = direct && !rest.startsWith("/") ? parsePushArgs(rest) : undefined;
-			const ok =
-				!!t &&
-				!t.hasBranch &&
-				!t.noTags &&
-				(!t.pos.length || (t.pos.length === 2 && /^(?:on)?to$/i.test(t.pos[0]!)));
+			const rest = direct ? args.slice(direct[0].length) : "";
+			const t = direct && !rest.startsWith("/") ? parsePushArgs(rest, argRe) : undefined;
+			const tagDest = !!t && (!t.pos.length || (t.pos.length === 2 && /^(?:on)?to$/i.test(t.pos[0]!)));
+			const ok = tagDest && !t.hasBranch && !t.noTags;
 			if (ok && direct?.[1] && !DEST_VERBS.has(direct[1].toLowerCase())) out += direct[0];
-			else if (ok || isTagOnlyPushArgs(args)) out += " tags";
+			else if (ok || isTagOnlyPushArgs(args, argRe)) out += " tags";
 		}
-		if (/^[[({]/.test(text[cur] ?? "")) out += " ";
+		if (/^[[({]/.test(text[cur] ?? "") || (/^[.:/]/.test(text[cur] ?? "") && !slashAction(text, cur))) out += " ";
 	}
 	return out + text.slice(cur);
 }
@@ -668,17 +679,9 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 	else if (structuredTagName === undefined && hasPromptTagDirective)
 		explicitTagName = anyTagInvalid ? "~invalid" : onePromptTag ? distinctTagTokens.values().next().value : undefined;
 	const promptPushesResolvedTag =
-		!anyTagInvalid &&
-		explicitTagName !== undefined &&
-		distinctTagTokens.size === 1 &&
-		promptPushTagTokens.size === 1 &&
-		promptPushTagTokens.has(explicitTagName);
-	const grantTagPush =
-		!denyPush &&
-		!denyTagPush &&
-		!denyTagCreate &&
-		!tagConflict &&
-		(structuredTagPush === false ? false : structuredTagPush === true || promptPushesResolvedTag);
+		onePromptTag && explicitTagName !== undefined && promptPushTagTokens.has(explicitTagName);
+	const wantsTagPush = structuredTagPush === true || (structuredTagPush !== false && promptPushesResolvedTag);
+	const grantTagPush = !denyPush && !denyTagPush && !denyTagCreate && !tagConflict && wantsTagPush;
 	const grantCreateTag =
 		!denyTagCreate &&
 		(Boolean(explicitTagName) ||
@@ -737,11 +740,7 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 		grantPublish,
 		grantGithubRelease,
 		deployTargets: Array.from(deployTargets),
-		git: {
-			...input.initialGrants?.git,
-			tag_name: explicitTagName,
-			tag_push: grantTagPush,
-		},
+		git: { ...input.initialGrants?.git, tag_name: explicitTagName, tag_push: grantTagPush },
 		release: input.initialGrants?.release,
 		admission: input.admission,
 	});
