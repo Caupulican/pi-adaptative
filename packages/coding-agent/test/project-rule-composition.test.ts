@@ -10198,7 +10198,14 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 						delivery: { git: { tag: { exact: true, name: "v1", push: false } } },
 					},
 				],
-				['git push -o "foo"! tag publish', { git: { push: true }, release: { package_publish: true } }],
+				[
+					'git push -o "foo"! Tag v1 and publish',
+					{
+						git: { push: true, create_tag: true },
+						release: { package_publish: true },
+						delivery: { git: { tag: { exact: true, name: "v1", push: false } } },
+					},
+				],
 				['(git push -o "foo". Publish) refs/tags/v1', { git: { push: true }, release: { package_publish: true } }],
 				[
 					'(git push -o "foo". Publish -o bar) refs/tags/v1',
