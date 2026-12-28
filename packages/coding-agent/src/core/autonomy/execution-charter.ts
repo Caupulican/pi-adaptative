@@ -199,29 +199,41 @@ function readDestEnd(tokens: readonly NegToken[], idx: number): number {
 	if (idx >= tokens.length || !DEST_TOKEN_RE.test(tokens[idx]!.lower)) return -1;
 	let end = idx + 1;
 	while (continuesDest(tokens, end - 1)) end += 2;
-	return (end === idx + 1 && DEST_STOP_WORDS.has(tokens[idx]!.lower)) || (end === idx + 3 && isAndOrAt(tokens, idx))
-		? -1
-		: end;
+	if (end === idx + 1 && DEST_STOP_WORDS.has(tokens[idx]!.lower)) return -1;
+	return end === idx + 3 && isAndOrAt(tokens, idx) ? -1 : end;
 }
-function readOptArticleDestEnd(tokens: readonly NegToken[], idx: number): number {
-	const art = idx < tokens.length && ARTICLES.has(tokens[idx]!.lower) && !continuesDest(tokens, idx);
-	const next = art ? readDestEnd(tokens, idx + 1) : -1;
-	return next > 0 ? next : readDestEnd(tokens, idx);
+function readOptArticleDestEnd(t: readonly NegToken[], i: number): number {
+	const end = readDestEnd(t, i);
+	return end === i + 1 && ARTICLES.has(t[i]!.lower) ? Math.max(end, readDestEnd(t, i + 1)) : end;
 }
 function readToDest(tokens: readonly NegToken[], i: number): number {
 	if (tokens[i]?.lower !== "to" && tokens[i]?.lower !== "onto") return i;
 	const end = readOptArticleDestEnd(tokens, i + 1);
 	return end < 0 ? i : Math.max(end, readDestEnd(tokens, end));
 }
-const matchOptArticleBefore = (t: readonly NegToken[], j: number, pred: (tok: NegToken) => boolean): number =>
-	!t[j] ? -1 : ARTICLES.has(t[j]!.lower) && t[j + 1] && pred(t[j + 1]!) ? j + 1 : pred(t[j]!) ? j : -1;
-const DQ_FALLBACK_SRC = /"(?:(?:\\[^\r\n]|[^"\\\r\n])*"|[^"\r\n]*\\"(?=[.!?]?(?:[\s,;&()[\]{}|]|$)))/.source;
+function readObjectDest(t: readonly NegToken[], i: number, objects: ReadonlySet<string>): number {
+	const j = ARTICLES.has(t[i]?.lower ?? "") && objects.has(t[i + 1]?.lower ?? "") ? i + 1 : i;
+	return readToDest(t, objects.has(t[j]?.lower ?? "") ? j + 1 : i);
+}
+const QUOTE_END = /(?=[.!?]*(?:[\s,;&()[\]{}|]|$)|[.:/](?:do|don'?t|never|no|without)\s)/.source;
+const DQ_BODY = /(?:\\[^\r\n]|[^"\\\r\n])*/.source;
+const DQ_FALLBACK_SRC = String.raw`"(?:${DQ_BODY}"|[^"\r\n]*\\"${QUOTE_END})`;
 const LITERAL_QUOTE_SRC = /(?:(?!(?<=[.:/,([{\s]don)'t\b)'[^'\r\n]*'|`[^`\r\n]*`)/.source;
 const WIN_Q_ROOT = "(?:[\\w.-]+=)?(?:[a-z]:[\\\\/]|\\\\\\\\|\\.{1,2}\\\\)";
-const WIN_VALUE_GAP = String.raw`(?:${LITERAL_QUOTE_SRC}|(?!${LITERAL_QUOTE_SRC})[^"\r\n])*`;
-const WIN_NEXT_VALUE = String.raw`(?<=[\s=]"|\s-[a-z46]*[cmoFu]")(?:(?=${WIN_Q_ROOT})[^"\r\n]*"|(?!${WIN_Q_ROOT})(?:(?:\\[^\r\n]|[^"\\\r\n])*"|[^"\r\n]*\\"(?![^"\r\n]*")))(?=[.!?]?(?:[\s,;&()[\]{}]|$)|[.:/](?:do|don'?t|never|no|without)\s)`;
-const WIN_PATH_END = String.raw`(?=(?:${WIN_VALUE_GAP}"${WIN_NEXT_VALUE})*${WIN_VALUE_GAP}(?:[\r\n]|$))`;
-const WIN_DQ_SRC = `"${WIN_Q_ROOT}[^"\\r\\n]*"(?:(?<!\\\\")|${WIN_PATH_END})`;
+const ARG_QUOTE_START = /(?<=[\s=]["'`]|\s-[a-z46]*[cmoFu]["'`])/.source;
+const WIN_LITERAL = `(?=['\`]${ARG_QUOTE_START})${LITERAL_QUOTE_SRC}`;
+const WIN_VALUE_GAP = String.raw`(?:${WIN_LITERAL}|(?!${WIN_LITERAL})[^"\r\n,;&|])*(?:[,;&|]${DQ_BODY}(?=["\r\n]|$))?`;
+const WIN_OPEN = `"${ARG_QUOTE_START}`;
+const WIN_CLAUSE_END = String.raw`(?:[\r\n]|$|[,;&|]${DQ_BODY}${WIN_OPEN}(?!${QUOTE_END}))`;
+// Stop before the next path that has to resolve its own trailing backslash.
+const WIN_SPLIT = String.raw`(?:${WIN_Q_ROOT}|(?<=\s(?:-c[ \t]*|--[\w-]+(?:=|[ \t]+))(?:core\.worktree=)?"))[^"\r\n]*\\"`;
+const WIN_NEXT_VALUE = String.raw`${WIN_OPEN}(?!${WIN_SPLIT})(?:${DQ_BODY}"|[^"\r\n]*\\"(?![^"\r\n]*"))${QUOTE_END}`;
+const winPathEnd = (end = WIN_CLAUSE_END) =>
+	`(?=(?:${WIN_VALUE_GAP}${WIN_NEXT_VALUE})*${WIN_VALUE_GAP}(?:${end}|${WIN_OPEN}${WIN_SPLIT}))`;
+const PUSH_LONG_VALUE = /^--(?:push-option|repo|receive-pack|exec)$/i;
+const WIN_REMOTE = String.raw`"(?<=\spush[ \t]+(?:(?!${PUSH_LONG_VALUE.source.slice(1, -1)}[ \t])(?:--(?!repo=)[\w-]+(?:=[^\s,;&|'"\x60]+)?|-[a-np-z46]+)[ \t]+)*(?:--repo(?:=|[ \t]+))?")${WIN_Q_ROOT}[^"\r\n]*\\"${winPathEnd("[,;&|]")}|`;
+const UNCLEAR_PATH_PUSH = new RegExp(String.raw`\\"[ \t]+push\b[^"\r\n]*${WIN_OPEN}${WIN_SPLIT}`, "i");
+const WIN_DQ_SRC = `"${WIN_Q_ROOT}[^"\\r\\n]*"(?:(?<!\\\\")|${winPathEnd()})`;
 const WIN_QUOTED_RE = new RegExp(`^${WIN_DQ_SRC}`, "i");
 const SHELL_QUOTE_SRC = `(?:${DQ_FALLBACK_SRC}|${LITERAL_QUOTE_SRC})`;
 const WIN_QUOTE_SRC = `(?:${WIN_DQ_SRC}|(?!${WIN_DQ_SRC})${SHELL_QUOTE_SRC})`;
@@ -229,7 +241,7 @@ const ESC_BS_SRC = '\\\\(?:[\\\\"]|(?![\\\\"]))';
 const commandArgSource = (escapeSrc: string, prefix = "", quote = SHELL_QUOTE_SRC) =>
 	`([\\s,;&]+)(don't\\b|(?:(?<=[.:/]don)'t\\b|${prefix}${quote}|${escapeSrc}|[^\\s,;&"'\`\\\\]|,(?=[<>=!~])|&(?=[\\w.-]+=))+(?:${OPEN_QUOTE_SRC})?|${OPEN_QUOTE_SRC})`;
 const COMMAND_ARG_RE = new RegExp(commandArgSource(ESC_BS_SRC), "giy");
-const WIN_COMMAND_ARG_RE = new RegExp(commandArgSource(ESC_BS_SRC, "", WIN_QUOTE_SRC), "giy");
+const WIN_COMMAND_ARG_RE = new RegExp(commandArgSource(ESC_BS_SRC, WIN_REMOTE, WIN_QUOTE_SRC), "giy");
 const WINDOWS_PATH_SRC = `(?:[\\w.-]+=)?["'\`]${WIN_Q_ROOT}|(?:[\\w.-]+=)?(?:[a-z]:[\\\\/]|\\\\\\\\|[\\w.-]*\\\\(?=[\\w.]))`;
 const WINDOWS_VALUE_SRC = `(?:${WIN_QUOTE_SRC}|${ESC_BS_SRC}|[^\\s;&|"'\`\\\\])+`;
 const SHELL_VALUE_SRC = `(?:\\\\[^\\r\\n]|${SHELL_QUOTE_SRC}|[^\\s;&|"'\\\\\`])+`;
@@ -246,10 +258,11 @@ function gitPrefix(executable: string, value: string): string {
 	const qCmd = (q: '"' | "'") =>
 		`${q === "'" ? "(?<!\\w)" : ""}${q}(?:[^${q}\\s,;&|\\\\/]*[\\\\/](?:[^${q}\\r\\n,;&|]*[\\\\/])?)?${executable}${q}`;
 	const command = `(?:\\b${executable}|${qCmd('"')}|${qCmd("'")})`;
-	// A later quoted option or ref must not turn a path's final backslash into an escaped quote.
 	const next = `(?:-c(?:[\\w.-]+=|(?="))|-[a-z](?=[ \\t]|$)|--[\\w-]+(?=[= \\t]|$)|(?:${GIT_VERB_SRC})(?![\\w-]))`;
-	const path = `(?:core\\.worktree=)?"(?:core\\.worktree=|(?![\\w.-]+=))[^"/\\r\\n]*\\\\"(?=[ \\t]+${next})${WIN_PATH_END}`;
-	value = `(?:${path}|${value})`;
+	const path = `(?:core\\.worktree=)?"(?:${WIN_Q_ROOT}[^"/\\r\\n]*\\\\"(?=[ \\t]+${next})${winPathEnd("[,;&|]|[\\r\\n]|$")}|(?:core\\.worktree=|(?![\\w.-]+=))[^"/\\r\\n]*\\\\"(?=[ \\t]+${next})${winPathEnd()})`;
+	// Preserve an attached POSIX suffix even before an option or a non-authorizing subcommand.
+	const attached = String.raw`(?:core\.worktree=)?"(?!${WIN_Q_ROOT})[^"\r\n]*\\"[ \t]+(?:${GIT_VERB_SRC})\b${DQ_BODY}(?!${WIN_NEXT_VALUE})"(?:${WIN_Q_ROOT}[^"\r\n]*\\"(?:\\[^\r\n]|[^\s"'\x60\\,;&|])*|(?!(?:${WIN_Q_ROOT}))(?:\\[^\r\n]|[^\s"'\x60\\,;&|])+)(?=[\s,;&|]|$)`;
+	value = executable === "git" ? `(?:${attached}|${path}|${value})` : `(?:${path}|${value})`;
 	const option = `(?:-c[ \\t]*${value}|-(?!c)[a-z]|--${GIT_LONG_VAL_OPT}(?:=|[ \\t]+)${value}|--(?!${GIT_LONG_VAL_OPT}(?:[= \\t]|$))[\\w-]+(?:=${value})?)`;
 	return `${command}(?:[ \\t]+${option})*`;
 }
@@ -261,8 +274,7 @@ const GIT_AT_RE = new RegExp(`((?:(?![-\\s,;&|"'\`])[^\\s,;&|"'\`]*[\\\\/])?)(?:
 const TAIL_WORDS_RE = /(?:\s+\S+){1,6}/y;
 type ReadArgument = (arg: string, start: number) => number | undefined;
 function commandArgsEnd(text: string, end: number, lineArgs?: RegExp, read?: ReadArgument): number {
-	const args = lineArgs ?? COMMAND_ARG_RE;
-	const depth = [0, 0, 0];
+	const [args, depth] = [lineArgs ?? COMMAND_ARG_RE, [0, 0, 0]];
 	for (args.lastIndex = end; ; args.lastIndex = end) {
 		const m = args.exec(text);
 		if (!m) return end;
@@ -312,8 +324,7 @@ function attachedRefusalLen(text: string, arg: string, end: number): number {
 	const tail = TAIL_WORDS_RE.exec(text)?.[0];
 	if (!tail || (m[1] === "do" && !/^\s+not\s/i.test(tail))) return 0;
 	const win = m[1] + tail;
-	const toks = tokenizeNegText(win);
-	const first = m[1] === "do" ? 2 : 1;
+	const [toks, first] = [tokenizeNegText(win), m[1] === "do" ? 2 : 1];
 	// A Git command can have arbitrarily many options before the verb.
 	if (gitCommandAt(text, end - m[1]!.length + toks[first]!.start)) return m[0].length;
 	const itemEnd = matchNegItem(win, toks, first);
@@ -324,7 +335,7 @@ function attachedRefusalLen(text: string, arg: string, end: number): number {
 }
 const WINDOWS_ARG_RE = /^(?:[\w.-]+=)?(?:[a-z]:[\\/]|\\\\)/i;
 const WIN_ARG_SRC = `(?<=\\s)${WINDOWS_ARG_RE.source.slice(1)}[^\\s,;&"'\`]*|`;
-const PUSH_ARG_RE = new RegExp(commandArgSource(/\\[^\r\n]/.source, WIN_ARG_SRC, WIN_QUOTE_SRC), "giy");
+const PUSH_ARG_RE = new RegExp(commandArgSource(/\\[^\r\n]/.source, WIN_ARG_SRC + WIN_REMOTE, WIN_QUOTE_SRC), "giy");
 const TAG_REFSPEC_RE = /^(?:[^:]*:)?\+?refs\/tags\/[^:]*$/i;
 const unquoteArg = (arg: string) => arg.replace(/"([^"]*)"|'([^']*)'|`([^`]*)`/g, "$1$2$3");
 const TAG_VAL_OPT_RE = /^-[^-mFu]*[mFu]$|^--(?:message|file|local-user|cleanup|trailer)$/;
@@ -358,9 +369,8 @@ function normalizeTagArgs(text: string, end: number, args: RegExp) {
 }
 function parsePushArgs(rawArgs: string, args: RegExp, attachedEmpty = false) {
 	const pos: string[] = [];
-	let ambiguous = false;
 	args.lastIndex = 0;
-	let [hasTag, noTags, hasRemote, hasBranch, skip, dash] = [false, false, false, false, false, false];
+	let [hasTag, noTags, hasRemote, hasBranch, skip, dash, unclear] = [false, false, false, false, false, false, false];
 	for (const [, , arg] of rawArgs.matchAll(args)) {
 		const raw = unquoteArg(arg!);
 		if (skip) skip = false;
@@ -369,13 +379,13 @@ function parsePushArgs(rawArgs: string, args: RegExp, attachedEmpty = false) {
 			if (/^--(?:all|branches|mirror)$/i.test(raw)) hasBranch = true;
 			else if (/^--(?:no-)?tags$/i.test(raw)) [hasTag, noTags] = [raw.length === 6, raw.length !== 6];
 			hasRemote ||= /^--repo(?:=|$)/i.test(raw);
-			const val = /^-[^-o]*o$/.test(raw) || /^--(?:push-option|repo|receive-pack|exec)$/i.test(raw);
+			const val = /^-[^-o]*o$/.test(raw) || PUSH_LONG_VALUE.test(raw);
 			const empty = val && /(?:""|''|``)$/.test(arg!);
-			ambiguous ||= empty;
+			unclear ||= empty;
 			skip = val && !(empty && attachedEmpty);
 		} else pos.push(raw);
 	}
-	return { pos, hasTag, noTags, hasRemote, hasBranch, ambiguous };
+	return { pos, hasTag, noTags, hasRemote, hasBranch, ambiguous: unclear };
 }
 function isTagOnlyPushArgs(parsed: ReturnType<typeof parsePushArgs>): boolean {
 	let { pos, hasRemote, hasBranch, hasTag: tag } = parsed;
@@ -417,11 +427,14 @@ function normalizeGitCommands(text: string): string {
 		const optEnd = verb ? m.index + m[0].slice(0, -verb.length).trimEnd().length : end;
 		const refusal = OPT_REF_RE.exec(text.slice(m.index + cmdLen, optEnd))?.[0];
 		out += text.slice(cur, start);
+		// A relative -C value can also read as a Windows push. Retain its denial without granting it.
+		const unclear = UNCLEAR_PATH_PUSH.test(m[0]) ? `git push${UNCLEAR_PUSH_SUFFIX}` : "";
 		if (!verb) {
-			out += "git";
-			cur = end - (refusal?.length ?? 0);
+			out += unclear || "git";
+			cur = refusal ? end - refusal.length : unclear ? commandArgsEnd(text, end, argRe) : end;
 			continue;
 		}
+		if (unclear) out += `${unclear} and `;
 		if (refusal && !/don?$/i.test(refusal)) out += `${refusal} `;
 		// Stop before a slash-joined action instead of scanning its arguments and then rewinding.
 		const tag = verb === "tag" ? normalizeTagArgs(text, end, argRe) : undefined;
@@ -459,11 +472,10 @@ function matchNegItem(text: string, tokens: readonly NegToken[], i: number): num
 	if (first === TAG_ACTION_PLACEHOLDER) return readToDest(tokens, i + 1);
 	const git = first === "git" && i + 1 < len && tokens[i + 1]!.lower !== "git";
 	if (git && !GIT_VERBS.includes(tokens[i + 1]!.lower)) return matchNegItem(text, tokens, i + 1);
-	const isCreate = first === "create" || first === "creating";
 	const isPush = first === "push" || first === "pushing";
-	let k = isCreate || isPush ? i + 1 : i;
-	if (k < len && ARTICLES.has(tokens[k]!.lower)) k++;
-	if (tokens[k]?.lower === "git") k++;
+	const item = isPush || first === "create" || first === "creating" ? i + 1 : i;
+	const bk = item < len && ARTICLES.has(tokens[item]!.lower) ? item + 1 : item;
+	const k = tokens[bk]?.lower === "git" ? bk + 1 : bk;
 	if (k < len && /^tags?$/.test(tokens[k]!.lower) && (!isPush || !continuesDest(tokens, k)))
 		return readToDest(tokens, k + 1);
 	if (isPush) {
@@ -473,24 +485,15 @@ function matchNegItem(text: string, tokens: readonly NegToken[], i: number): num
 		if (destEnd < 0) return i + 1;
 		return Math.max(destEnd, readToDest(tokens, destEnd), readDestEnd(tokens, destEnd));
 	}
-	if (first === "commit" || first === "committing") {
-		const objIdx = matchOptArticleBefore(tokens, i + 1, (t) => COMMIT_OBJECTS.has(t.lower));
-		return readToDest(tokens, objIdx >= 0 ? objIdx + 1 : i + 1);
-	}
+	if (first === "commit" || first === "committing") return readObjectDest(tokens, i + 1, COMMIT_OBJECTS);
 	if (first === "deploy" || first === "deploying") {
 		const n = i + 1;
-		if (n < len) {
-			if (tokens[n]!.lower === "to") return n + 1 < len && isDeployTarget(tokens[n + 1]!) ? n + 2 : n;
-			if (isDeployTarget(tokens[n]!)) return n + 1;
-		}
-		return n;
+		if (tokens[n]?.lower === "to") return n + 1 < len && isDeployTarget(tokens[n + 1]!) ? n + 2 : n;
+		return n < len && isDeployTarget(tokens[n]!) ? n + 1 : n;
 	}
 	const pk = git || (/^(?:npm|package|pip)$/.test(first) && i + 1 < len) ? i + 1 : i;
 	const verb = tokens[pk]!.lower;
-	if (verb === "publish" || verb === "publishing") {
-		const objIdx = matchOptArticleBefore(tokens, pk + 1, (t) => PUBLISH_OBJECTS.has(t.lower));
-		return readToDest(tokens, objIdx >= 0 ? objIdx + 1 : pk + 1);
-	}
+	if (verb === "publish" || verb === "publishing") return readObjectDest(tokens, pk + 1, PUBLISH_OBJECTS);
 	AUTHORITY_ITEM_RE.lastIndex = tokens[i]!.start;
 	const phraseEnd = AUTHORITY_ITEM_RE.test(text) ? AUTHORITY_ITEM_RE.lastIndex : 0;
 	const command = git || SHELL_ACTION_RE.test(verb) || ACQUIRE_ACTION_RE.test(verb);
@@ -500,10 +503,7 @@ function matchNegItem(text: string, tokens: readonly NegToken[], i: number): num
 		while (next < len && tokens[next]!.start < end) next++;
 		return next;
 	}
-	let rk = isCreate ? i + 1 : i;
-	if (rk < len && ARTICLES.has(tokens[rk]!.lower)) rk++;
-	const bk = rk;
-	if (tokens[rk]?.lower === "github") rk++;
+	const rk = tokens[bk]?.lower === "github" ? bk + 1 : bk;
 	if (tokens[rk]?.lower === "release" || tokens[rk]?.lower === "releasing") return rk + 1;
 	if (bk < len && /^branch(?:es|ing)?$/.test(tokens[bk]!.lower)) return bk + 1;
 	return ACTION_STARTS.has(first) ? i + 1 : -1;
