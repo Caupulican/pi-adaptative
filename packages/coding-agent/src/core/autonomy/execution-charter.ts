@@ -113,9 +113,7 @@ const UNNAMED_TAG_PUSH_RE = new RegExp(
 	"gi",
 );
 // Each marker is a single token outside both the Git ref and deploy target alphabets.
-const TAG_ACTION_PLACEHOLDER = "\u0000";
-const PULL_ACTION_PLACEHOLDER = "\u0001";
-const UNCLEAR_PUSH_SUFFIX = " \u0002";
+const [TAG_ACTION_PLACEHOLDER, PULL_ACTION_PLACEHOLDER, UNCLEAR_PUSH_SUFFIX] = ["\u0000", "\u0001", " \u0002"];
 const DEPLOY_TARGET_WORD_SRC = "(?!(?:when|after|if|only|and|or|to)(?![a-z0-9_-]))[a-z0-9_-]+";
 const DEPLOY_TARGET_RE = new RegExp(`\\bdeploy(?:ing)?\\s+(?:to\\s+)?(${DEPLOY_TARGET_WORD_SRC})\\b`, "gi");
 const ARTICLES = new Set(["the", "a", "an", "this", "that", "new"]);
@@ -126,12 +124,13 @@ const DEST_VERBS = wordSet(
 );
 const CLAUSE_BREAKS = "/ nor to onto when after before if only unless until while then but yet please not do";
 const DEST_BOUNDARIES = new Set([...TAG_JOIN_SRC.split("|"), ...NEGATORS, ...CLAUSE_BREAKS.split(" ")]);
-const BOUNDARY_WORD_SRC = [...DEST_BOUNDARIES].filter((w) => /^[a-z']+$/i.test(w) && !/^(?:on)?to$/.test(w)).join("|");
+const ARG_BOUNDARIES = new Set([...DEST_BOUNDARIES].filter((w) => !/^(?:on)?to$/.test(w)));
+const PUSH_VAL_OPT_SRC = /-[^-o\s]*o|--(?:push-option|repo|receive-pack|exec)/.source;
+const TAG_VAL_OPT_SRC = /-[^-mFu\s]*[mFu]|--(?:message|file|local-user|cleanup|trailer|points-at|sort|format)/.source;
 const DEST_STOP_WORDS = new Set([...DEST_BOUNDARIES, ...DEST_VERBS]);
-const SHELL_ACTIONS = "run|execute|build|test|compile|script";
-const SHELL_ACTION_RE = new RegExp(`\\b(?:${SHELL_ACTIONS})\\b`, "i");
-const ACQUIRE_VERBS = "install|download|fetch|curl|wget";
+const [SHELL_ACTIONS, ACQUIRE_VERBS] = ["run|execute|build|test|compile|script", "install|download|fetch|curl|wget"];
 const ACQUIRE_ACTION_RE = new RegExp(`^(?:${ACQUIRE_VERBS}|pull|${PULL_ACTION_PLACEHOLDER})$`);
+const SHELL_ACTION_RE = new RegExp(`\\b(?:${SHELL_ACTIONS})\\b`, "i");
 const PULL_ASSET_SRC = "pull\\s+(?:(?:the|an?)\\s+)?(?:image|binary|archive)";
 const NETWORK_ACTION_RE = new RegExp(`\\b(?:download|fetch|curl|wget|${PULL_ASSET_SRC})\\b`, "i");
 const DEPENDENCY_SRC = "(?:add\\s+(?:a\\s+)?|set\\s*up\\s+)dependenc(?:y|ies)";
@@ -142,16 +141,19 @@ const ACTION_STARTS = new Set([...DEST_VERBS, TAG_ACTION_PLACEHOLDER, PULL_ACTIO
 const NEXT_DEST_RE = new RegExp(`(\\s+)(${QUOTED_DEST_SRC}|[^\\s,;&()/][^\\s,;&]*)`, "iy");
 const startsAction = (word: string) =>
 	ACTION_STARTS.has(word) || /^(?:grant|give|full(?:authorization)?|add|set(?:up)?)$/.test(word);
-function startsLineAction(word: string, bareGit = true): boolean {
+function trimPunctuation(word: string, marks: RegExp): string {
 	let end = word.length;
-	while (end && /[.!?:)\]}]/.test(word[end - 1]!)) end--;
-	return (bareGit && word.slice(0, end) === "git") || startsAction(word.slice(0, end));
+	while (end && marks.test(word[end - 1]!)) end--;
+	return word.slice(0, end);
+}
+function startsLineAction(word: string, bareGit = true): boolean {
+	const stem = trimPunctuation(word, /[.!?:)\]}]/);
+	return (bareGit && stem === "git") || startsAction(stem);
 }
 const DEPLOY_STOP_WORDS = new Set(["when", "after", "if", "only", "and", "or", "to"]);
 const COMMIT_OBJECTS = new Set(["changes", "code", "file", "files", "it", "this", "anything"]);
 const PUBLISH_OBJECTS = new Set(["package", "it", "this"]);
-const DEST_TOKEN_RE = /^[a-z0-9][a-z0-9_/-]*(?:[.:][a-z0-9_/-]+)*$/;
-const DEPLOY_TOKEN_RE = /^[a-z0-9_-]+$/;
+const [DEST_TOKEN_RE, DEPLOY_TOKEN_RE] = [/^[a-z0-9][a-z0-9_/-]*(?:[.:][a-z0-9_/-]+)*$/, /^[a-z0-9_-]+$/];
 type NegToken = Readonly<{ start: number; end: number; lower: string }>;
 // Keep possible negators visible to matchNegItem. Only the destination reader rejoins ref components.
 const NEG_TOK_RE = /don't(?!\w)|\w[\w-]*(?:[.:](?!(?:do\s+not|don'?t|never|no|without)\s)[\w-]+)*|\S/gi;
@@ -201,18 +203,21 @@ const WIN_CLAUSE_END = /[\r\n]|$/.source;
 // The alternate Windows reading ends at a separator even if the next quote is inside prose or JSON.
 const WIN_OPEN_END = /[\r\n,;&|]|$/.source;
 // Stop before the next path that has to resolve its own trailing backslash.
-const WIN_SPLIT = String.raw`(?:${WIN_Q_ROOT}|(?<=\s(?:-c[ \t]*|--[\w-]+(?:=|[ \t]+))(?:core\.worktree=)?"))[^"\r\n]*\\"`;
+const WIN_SPLIT = String.raw`(?:${WIN_Q_ROOT}|(?<=\s(?:-[a-z46]*[moFu][ \t]*|(?:-c[ \t]*|--[\w-]+(?:=|[ \t]+))(?:core\.worktree=)?)")(?!${DQ_BODY}"(?!${ARG_QUOTE_START}${DQ_BODY}"${QUOTE_END})${QUOTE_END}))[^"\r\n]*\\"`;
 const WIN_NEXT_VALUE = `${WIN_OPEN}(?!${WIN_SPLIT})${DQ_BODY}"${QUOTE_END}`;
 function winPathEnd(end: string, literal = end === WIN_OPEN_END ? LITERAL_QUOTE_SRC : BALANCED_LITERAL) {
 	const lit = `(?=['\\x60]${ARG_QUOTE_START})${literal}`;
 	const atom = String.raw`(?:${lit}|(?!${lit})[^"\r\n,;&|])`;
 	const gap = String.raw`${atom}*(?:[,;&|]${DQ_BODY}(?=["\r\n]|$))?`;
-	const sGap = String.raw`(?:(?!\b(?:${BOUNDARY_WORD_SRC})\b)${atom})*`;
+	const sGap =
+		end === WIN_CLAUSE_END
+			? String.raw`(?:[ \t]+(?:-[a-z46]*[moFu]|--(?:message|file|local-user|push-option|repo)=?))*[ \t]*`
+			: String.raw`(?:(?!(?<=\s)(?=(?:${[...ARG_BOUNDARIES].join("|")})\s)(?<!\s(?:${PUSH_VAL_OPT_SRC}|${TAG_VAL_OPT_SRC})[ \t]+))${atom})*`;
 	return `(?=(?:${gap}${WIN_NEXT_VALUE})*${gap}(?:${end})|(?:${sGap}${WIN_NEXT_VALUE})*${sGap}${WIN_OPEN}${WIN_SPLIT})`;
 }
 const unquoteArg = (arg: string) => arg.replace(/"([^"]*)"|'([^']*)'|`([^`]*)`/g, "$1$2$3");
 const normFlag = (arg: string) => unquoteArg(arg).replace(/^--.*/, (f) => f.toLowerCase());
-const pushTakesValue = (s: string) => /^-[^-o]*o$/.test(s) || /^--(?:push-option|repo|receive-pack|exec)$/i.test(s);
+const PUSH_VAL_OPT_RE = new RegExp(`^(?:${PUSH_VAL_OPT_SRC})$`);
 const COMMIT_VAL_OPT_RE =
 	/^-[^-mFcCtSu]*[mFcCt]$|^--(?:message|file|reuse-message|reedit-message|fixup|squash|author|date|template|cleanup|trailer|pathspec-from-file)$/;
 const UNCLEAR_PATH_PUSH = new RegExp(String.raw`\\"[ \t]+push\b[^"\r\n]*${WIN_OPEN}${WIN_SPLIT}`, "i");
@@ -250,12 +255,11 @@ function gitPrefix(executable: string, value: string, open = false): string {
 	const clause = String.raw`[\r\n]|$|[,;&|]${DQ_BODY}${WIN_OPEN}(?!${suffix}*[ \t]+(?:-|(?:${commands})(?![\w-])))`;
 	const path = String.raw`(?:core\.worktree=)?"(?:${WIN_Q_ROOT}[^"\r\n]*|(?:core\.worktree=|(?![\w.-]+=))[^"/\r\n]*)\\"(?=[ \t]+${next})${winPathEnd(open ? WIN_OPEN_END : clause)}`;
 	// Preserve an attached POSIX suffix even before an option or a non-authorizing subcommand.
-	const winTail = String.raw`${WIN_Q_ROOT}[^"\r\n]*\\"(?:(?<=[.:/,([{]don)'t\b|${suffix})*`;
-	const attached = String.raw`(?:core\.worktree=)?"(?!${WIN_Q_ROOT})[^"\r\n]*\\"[ \t]+(?:${GIT_VERB_SRC})\b(?:${DQ_BODY}"${DQ_BODY}")*${DQ_BODY}(?!${WIN_NEXT_VALUE})"(?:${winTail}|(?!(?:${WIN_Q_ROOT}))${suffix}+)(?=[\s,;&|]|$)`;
-	const rootAttached = String.raw`(?:core\.worktree=)?"${WIN_Q_ROOT}[^"\r\n]*\\"[ \t]+(?:${GIT_VERB_SRC})\b(?:${DQ_BODY}"${DQ_BODY}")*${DQ_BODY}(?!${WIN_NEXT_VALUE})"${winTail}(?=[ \t]+(?:-c|--|(?:${commands})(?![\w-])))`;
-	value = open
-		? `(?:${path}|${value})`
-		: `(?:${executable === "git" ? `${attached}|` : ""}${rootAttached}|${path}|${value})`;
+	const bsTail = String.raw`[^"\r\n]*\\"(?:(?<=[.:/,([{]don)'t\b|${suffix})*`;
+	const chain = String.raw`[^"\r\n]*\\"[ \t]+(?:${GIT_VERB_SRC})\b(?:${DQ_BODY}"${DQ_BODY}"${QUOTE_END})*${DQ_BODY}(?!${WIN_NEXT_VALUE})"`;
+	const attached = String.raw`(?:core\.worktree=)?"(?!${WIN_Q_ROOT})${chain}(?:${WIN_Q_ROOT}${bsTail}|(?!${WIN_Q_ROOT})${suffix}+)(?=[\s,;&|]|$)`;
+	const rootAttached = String.raw`(?:core\.worktree=)?"${WIN_Q_ROOT}${chain}${bsTail}(?=[ \t]+(?:-[cp]|--|(?:${commands})(?![\w-])))`;
+	value = `(?:${open ? "" : `${executable === "git" ? `${attached}|` : ""}${rootAttached}|`}${path}|${value})`;
 	const option = `(?:-c[ \\t]*${value}|-(?!c)[a-z]|--${GIT_LONG_VAL_OPT}(?:=|[ \\t]+)${value}|--(?!${GIT_LONG_VAL_OPT}(?:[= \\t]|$))[\\w-]+(?:=${value})?)`;
 	return `${command}(?:[ \\t]+${option})*`;
 }
@@ -278,7 +282,7 @@ function commandArgsEnd(text: string, end: number, lineArgs?: RegExp, read?: Rea
 		if (!m) return end;
 		const [gap, raw, arg] = [m[1]!, m[2]!, m[2]!.toLowerCase()];
 		if (/[\r\n]/.test(gap) && (lineArgs || (!depth.some(Boolean) && startsLineAction(arg)))) return end;
-		const boundary = DEST_BOUNDARIES.has(arg) && !/^(?:on)?to$/.test(arg);
+		const boundary = ARG_BOUNDARIES.has(arg);
 		OPT_NEG_RE.lastIndex = args.lastIndex - raw.length;
 		const split = !optionValue || OPT_NEG_RE.test(text) || (boundary && refusalLen(text, arg, args.lastIndex, open));
 		if (!depth.some(Boolean) && (/[,;&]/.test(gap) || (boundary && split))) return end;
@@ -304,23 +308,21 @@ function commandArgsEnd(text: string, end: number, lineArgs?: RegExp, read?: Rea
 				}
 			} else if (")]}".includes(c) && --depth[")]}".indexOf(c)]! < 0) stopAt = start + k;
 		}
-		if (stopAt === end && lineArgs && depth.some(Boolean)) stopAt = openAt;
-		else if (stopAt === end) {
-			const [cut, punct] = [
-				lineArgs && !q ? refusalLen(text, arg, end, open) : 0,
-				/[.!?]+$/.exec(arg)?.[0].length ?? 0,
-			];
-			if (cut) stopAt = end - cut;
-			else if (!q && !depth.some(Boolean) && punct && !/^\.{1,2}$/.test(arg) && !/(?<!\.)\.\.$/.test(arg))
-				stopAt = end - punct;
-		}
-		const tok = stopAt < end ? raw.slice(0, stopAt - start) : raw;
+		if (stopAt === end && lineArgs)
+			stopAt = depth.some(Boolean) ? openAt : q ? end : end - refusalLen(text, arg, end, open);
+		let tok = raw.slice(0, stopAt - start);
+		const trimmed =
+			(!q || stopAt < end) && (lineArgs || !depth.some(Boolean)) && tok !== "." && !/(?<!\.)\.\.$/.test(tok)
+				? trimPunctuation(tok, /[.!?]/)
+				: tok;
+		if (trimmed || !optionValue || stopAt < end) tok = trimmed;
+		stopAt = start + tok.length;
 		if (!tok) return stopAt;
 		const empty = open && /(?:""|''|``)$/.test(tok);
 		if (read === "push" || read === "commit") {
 			const flag = normFlag(tok);
 			if (!optionValue && flag === "--") read = undefined;
-			const takes = read === "push" ? pushTakesValue(flag) : read === "commit" && COMMIT_VAL_OPT_RE.test(flag);
+			const takes = read === "push" ? PUSH_VAL_OPT_RE.test(flag) : read === "commit" && COMMIT_VAL_OPT_RE.test(flag);
 			optionValue = !optionValue && takes && !empty;
 		} else if (read) {
 			const stop = read(tok, start);
@@ -346,7 +348,9 @@ function refusalLen(text: string, arg: string, end: number, open = false): numbe
 	const win = m[1] + tail;
 	const [toks, first] = [tokenizeNegText(win), m[1] === "do" ? 2 : 1];
 	// A Git command can have arbitrarily many options before the verb.
-	if (gitCommandAt(text, end - m[1]!.length + toks[first]!.start, open)) return m[0].length;
+	let cmd = first;
+	while (toks[cmd]?.lower === "(") cmd++;
+	if (toks[cmd] && gitCommandAt(text, end - m[1]!.length + toks[cmd]!.start, open)) return m[0].length;
 	const itemEnd = matchNegItem(win, toks, first);
 	if (itemEnd < 0) return 0;
 	const t = toks[itemEnd];
@@ -358,7 +362,7 @@ const WIN_ARG_SRC = `(?<=\\s)${WINDOWS_ARG_RE.source.slice(1)}[^\\s,;&"'\`]*|`;
 const pushArgRe = (e: string) => new RegExp(commandArgSource(/\\[^\r\n]/.source, WIN_ARG_SRC, winQuoteSrc(e)), "giy");
 const [PUSH_ARG_RE, PUSH_OPEN_ARG_RE] = [pushArgRe(WIN_CLAUSE_END), pushArgRe(WIN_OPEN_END)];
 const TAG_REFSPEC_RE = /^(?:[^:]*:)?\+?refs\/tags\/[^:]*$/i;
-const TAG_VAL_OPT_RE = /^-[^-mFu]*[mFu]$|^--(?:message|file|local-user|cleanup|trailer|points-at|sort|format)$/;
+const TAG_VAL_OPT_RE = new RegExp(`^(?:${TAG_VAL_OPT_SRC})$`);
 const TAG_NON_CREATE_RE =
 	/^-[^-mFu]*[dDlLvVni]|^--(?:delete|list|verify|(?:no-)?(?:contains|merged|column)|points-at|sort|format|color|ignore-case|omit-empty)(?:=|$)/;
 function slashAction(text: string, slash: number, open = false): boolean {
@@ -393,14 +397,14 @@ function parsePushArgs(rawArgs: string, args: RegExp, attachedEmpty = false) {
 	args.lastIndex = 0;
 	let [hasTag, noTags, hasRemote, hasBranch, skip, dash, unclear] = [false, false, false, false, false, false, false];
 	for (const [, , arg] of rawArgs.matchAll(args)) {
-		const raw = unquoteArg(arg!);
+		const raw = normFlag(arg!);
 		if (skip) skip = false;
 		else if (!dash && raw === "--") dash = true;
 		else if (!dash && raw.startsWith("-")) {
 			if (/^--(?:all|branches|mirror)$/i.test(raw)) hasBranch = true;
 			else if (/^--(?:no-)?tags$/i.test(raw)) [hasTag, noTags] = [raw.length === 6, raw.length !== 6];
 			hasRemote ||= /^--repo(?:=|$)/i.test(raw);
-			const val = pushTakesValue(raw);
+			const val = PUSH_VAL_OPT_RE.test(raw);
 			const empty = val && /(?:""|''|``)$/.test(arg!);
 			unclear ||= empty;
 			skip = val && !(empty && attachedEmpty);
@@ -449,9 +453,9 @@ function normalizeGitCommands(text: string, open = false, spans?: GitSpan[]): st
 		const optEnd = verb ? m.index + m[0].slice(0, -verb.length).trimEnd().length : end;
 		const refusal = OPT_REF_RE.exec(text.slice(m.index + cmdLen, optEnd))?.[0];
 		normalized += text.slice(cur, start);
-		const emit = (word: string) => {
-			spans?.push({ start, end, stop: cur, word });
-			normalized += word;
+		const emit = (w: string) => {
+			spans?.push({ start, end, stop: cur, word: w });
+			normalized += w;
 		};
 		// A relative -C value can also read as a Windows push. Retain its denial without granting it.
 		const unclear = UNCLEAR_PATH_PUSH.test(m[0]) ? `git push${UNCLEAR_PUSH_SUFFIX}` : "";
@@ -473,8 +477,8 @@ function normalizeGitCommands(text: string, open = false, spans?: GitSpan[]): st
 		if (read === "push") {
 			const args = text.slice(end, cur);
 			const direct = DIRECT_PUSH_TAG_RE.exec(args);
-			const rest = direct ? args.slice(direct[0].length) : "";
-			const t = direct && !rest.startsWith("/") ? parsePushArgs(rest, argRe) : undefined;
+			const t =
+				direct && args[direct[0].length] !== "/" ? parsePushArgs(args.slice(direct[0].length), argRe) : undefined;
 			const tagDest = !!t && (!t.pos.length || (t.pos.length === 2 && /^(?:on)?to$/i.test(t.pos[0]!)));
 			const ok = tagDest && !t.hasBranch && !t.noTags && !t.ambiguous && !t.missing;
 			if (ok && direct?.[1] && !DEST_VERBS.has(direct[1].toLowerCase())) out += direct[0];
@@ -516,13 +520,23 @@ function sharedGitPrompt(text: string, a: GitSpan[], b: GitSpan[]) {
 	}
 	return out + text.slice(cur);
 }
-function matchNegItem(text: string, tokens: readonly NegToken[], i: number): number {
+function matchNegItem(text: string, tokens: readonly NegToken[], i: number, group = { depth: 0 }): number {
+	for (; tokens[i]?.lower === "("; i++) group.depth++;
+	let [end, p] = [matchNegAction(text, tokens, i), 0];
+	if (group.depth && end >= 0) {
+		for (p = end; /^[.!?]$/.test(tokens[p]?.lower ?? ""); p++);
+		if (tokens[p]?.lower === ")") end = p;
+	}
+	for (; group.depth && tokens[end]?.lower === ")"; end++) group.depth--;
+	return end;
+}
+function matchNegAction(text: string, tokens: readonly NegToken[], i: number): number {
 	const len = tokens.length;
 	if (i >= len) return -1;
 	const first = tokens[i]!.lower;
 	if (first === TAG_ACTION_PLACEHOLDER) return readToDest(tokens, i + 1);
 	const git = first === "git" && i + 1 < len && tokens[i + 1]!.lower !== "git";
-	if (git && !GIT_VERBS.includes(tokens[i + 1]!.lower)) return matchNegItem(text, tokens, i + 1);
+	if (git && !GIT_VERBS.includes(tokens[i + 1]!.lower)) return matchNegAction(text, tokens, i + 1);
 	const isPush = first === "push" || first === "pushing";
 	const item = isPush || first === "create" || first === "creating" ? i + 1 : i;
 	const bk = item < len && ARTICLES.has(tokens[item]!.lower) ? item + 1 : item;
@@ -563,13 +577,15 @@ function collectNegatedSpans(text: string): { bodyStart: number; end: number; bo
 	const spans: { bodyStart: number; end: number; body: string }[] = [];
 	const deadCommas = new Set<number>();
 	const len = tokens.length;
-	for (let i = 0; i < len; ) {
+	for (let i = 0; i < len; i++) {
 		const w = tokens[i]!.lower;
 		const itemStart = w === "do" && tokens[i + 1]?.lower === "not" ? i + 2 : NEGATORS.has(w) ? i + 1 : -1;
-		const item1End = itemStart >= 0 ? matchNegItem(text, tokens, itemStart) : -1;
-		if (item1End < 0 && ++i) continue;
+		if (itemStart < 0) continue;
+		const group = { depth: 0 };
+		const item1End = matchNegItem(text, tokens, itemStart, group);
+		if (item1End < 0) continue;
 		const bodyStart = tokens[itemStart]!.start;
-		let [confirmedEnd, cursor, confirmedCursor] = [tokens[item1End - 1]!.end, item1End, item1End];
+		let [confirmedEnd, cursor, confirmedCursor, minDepth] = [tokens[item1End - 1]!.end, item1End, item1End, Infinity];
 		const pendingCommas: number[] = [];
 		while (cursor < len) {
 			const sep = tokens[cursor]!.lower;
@@ -577,14 +593,18 @@ function collectNegatedSpans(text: string): { bodyStart: number; end: number; bo
 			if (c >= len) break;
 			const nextLow = tokens[c]!.lower;
 			const joined = nextLow === "and" || nextLow === "or" || nextLow === "&" || nextLow === "/";
-			if (!joined && (sep !== "," || deadCommas.has(cursor))) break;
+			if (!joined && ((sep !== "," && !(group.depth && sep === ";")) || deadCommas.has(cursor))) break;
 			const nextIdx = !joined ? c : isAndOrAt(tokens, c) ? c + 3 : c + 1;
-			const nextEnd = matchNegItem(text, tokens, nextIdx);
+			const [depth, target] = [group.depth, Math.min(minDepth, group.depth)];
+			const nextEnd = matchNegItem(text, tokens, nextIdx, group);
 			if (nextEnd < 0) break;
-			if (joined) {
-				[confirmedEnd, confirmedCursor] = [tokens[nextEnd - 1]!.end, nextEnd];
+			if ((joined && depth <= target) || group.depth < target) {
+				[confirmedEnd, confirmedCursor, minDepth] = [tokens[nextEnd - 1]!.end, nextEnd, Infinity];
 				pendingCommas.length = 0;
-			} else pendingCommas.push(cursor);
+			} else {
+				minDepth = target;
+				pendingCommas.push(cursor);
+			}
 			cursor = nextEnd;
 		}
 		for (const idx of pendingCommas) deadCommas.add(idx);
@@ -592,7 +612,7 @@ function collectNegatedSpans(text: string): { bodyStart: number; end: number; bo
 		// A second destination can consume the verb in "origin:never run tests". Revisit its prefix.
 		let last = confirmedCursor - 1;
 		while (last >= itemStart + 2 && continuesDest(tokens, last - 2)) last -= 2;
-		i = Math.max(itemStart, last - 1);
+		i = Math.max(itemStart - 1, last - 2);
 	}
 	return spans;
 }
@@ -600,13 +620,13 @@ function denyInSpans(spans: readonly { body: string }[], verbPattern: string): b
 	const re = new RegExp(`\\b${verbPattern}\\b`, "i");
 	return spans.some((s) => re.test(s.body));
 }
-function normalizePromptTagToken(rawToken: string, hasOpenParen: boolean) {
+function normalizePromptTagToken(rawToken: string, openParens: number) {
 	const isQuote = (c: string | undefined) => c === '"' || c === "'" || c === "`";
-	const strip =
-		/[;,]$/.test(rawToken) ||
-		(rawToken.endsWith(".") && !rawToken.endsWith("..")) ||
-		(rawToken.endsWith(")") && !rawToken.includes("(") && hasOpenParen);
-	const [token, trailingLength] = [strip ? rawToken.slice(0, -1) : rawToken, strip ? 1 : 0];
+	let token = rawToken;
+	if (/[;,]$/.test(token) || (token.endsWith(".") && !token.endsWith(".."))) token = token.slice(0, -1);
+	for (let n = openParens; n > 0 && token.endsWith(")") && !token.includes("("); n--) token = token.slice(0, -1);
+	if (token.endsWith(".") && !token.endsWith("..")) token = token.slice(0, -1);
+	const trailingLength = rawToken.length - token.length;
 	const [f, l] = [token[0], token[token.length - 1]];
 	if (token.length >= 2 && isQuote(f) && l === f && token.indexOf(f, 1) === token.length - 1)
 		return { token: token.slice(1, -1), quoted: true, invalid: token.length === 2, trailingLength };
@@ -624,11 +644,9 @@ function compileCharterGrants(rawPrompt: string, input: CompileExecutionCharterI
 	TAG_DIRECTIVE_RE.lastIndex = 0;
 	for (let match = TAG_DIRECTIVE_RE.exec(rawPrompt); match !== null; match = TAG_DIRECTIVE_RE.exec(rawPrompt)) {
 		const [verb, rawToken] = [(match[1] ?? match[4] ?? "").toLowerCase(), (match[2] ?? match[3] ?? match[5])!];
-		for (; parenCursor < match.index; parenCursor++) {
-			if (rawPrompt[parenCursor] === "(") parenDepth++;
-			else if (rawPrompt[parenCursor] === ")" && parenDepth > 0) parenDepth--;
-		}
-		const parsed = normalizePromptTagToken(rawToken, parenDepth > 0);
+		for (; parenCursor < match.index; parenCursor++)
+			parenDepth += rawPrompt[parenCursor] === "(" ? 1 : rawPrompt[parenCursor] === ")" && parenDepth ? -1 : 0;
+		const parsed = normalizePromptTagToken(rawToken, parenDepth);
 		const [bare, nounless] = [parsed.quoted ? "" : parsed.token.toLowerCase(), Boolean(match[3])];
 		if (DEST_BOUNDARIES.has(bare) || (!nounless && ARTICLES.has(bare))) continue;
 		let [end, nextAction] = [TAG_DIRECTIVE_RE.lastIndex - parsed.trailingLength, false];
@@ -641,7 +659,7 @@ function compileCharterGrants(rawPrompt: string, input: CompileExecutionCharterI
 			NEXT_DEST_RE.lastIndex = end;
 			const next = NEXT_DEST_RE.exec(rawPrompt);
 			if (next) {
-				const ref = normalizePromptTagToken(next[2]!, parenDepth > 0);
+				const ref = normalizePromptTagToken(next[2]!, parenDepth);
 				const low = ref.token.toLowerCase();
 				nextAction = !ref.quoted && /[\r\n]/.test(next[1]!) && startsLineAction(low);
 				if (!nextAction && (ref.quoted || !DEST_BOUNDARIES.has(low)))
@@ -696,30 +714,23 @@ function compileCharterGrants(rawPrompt: string, input: CompileExecutionCharterI
 	// A tag/v1 destination can deny a branch push even though an ambiguous tag push cannot grant one.
 	const denyPush =
 		denyInSpans(branchNegSpans, "push(?:ing)?") ||
-		denied(`push(?:ing)?\\s+${TAG_NOUN_SRC}/[a-z0-9][\\w-]*`) ||
-		denied(TAG_AND_PUSH_SRC);
+		denied(`(?:push(?:ing)?\\s+${TAG_NOUN_SRC}/[a-z0-9][\\w-]*|${TAG_AND_PUSH_SRC})`);
 	// Check authorizations. Work verbs do not grant commit: fix, implement, repair, refactor, build.
 	const promptPush = /\bpush\b/i.test(branchPushPrompt.replaceAll(`push${UNCLEAR_PUSH_SUFFIX}`, ""));
 	const push = !denyPush && (promptPush || !!ig?.push);
 	const commit = !denyCommit && (/\bcommit\b/i.test(negScopePrompt) || !!ig?.commit);
 	const package_publish = !denyPublish && (/\bpublish\b/i.test(negScopePrompt) || !!ir?.package_publish);
-	const github_release =
-		!denyGh &&
-		(/\b(github\s+release|create\s+release|tag\s+and\s+release)\b/i.test(negScopePrompt) || !!ir?.github_release);
-	const { tag_name: initialTag, tag_push: structuredTagPush } = ig ?? {};
+	const ghRel = /\b(github\s+release|create\s+release|tag\s+and\s+release)\b/i;
+	const github_release = !denyGh && (ghRel.test(negScopePrompt) || !!ir?.github_release);
+	const { tag_name: initialTag, tag_push: initialPush } = ig ?? {};
 	const [hasPromptTag, onePromptTag] = [distinctTagTokens.size > 0, !anyTagInvalid && distinctTagTokens.size === 1];
 	const tagConflict = !!initialTag && hasPromptTag && !(onePromptTag && distinctTagTokens.has(initialTag));
 	let tagName: string | undefined;
 	if (initialTag) tagName = tagConflict ? (anyTagInvalid ? "~invalid" : undefined) : initialTag;
 	else if (initialTag === undefined && hasPromptTag)
 		tagName = anyTagInvalid ? "~invalid" : onePromptTag ? distinctTagTokens.values().next().value : undefined;
-	const tagPush =
-		!denyPush &&
-		!denyTagPush &&
-		!denyTagCreate &&
-		!tagConflict &&
-		(structuredTagPush === true ||
-			(structuredTagPush !== false && onePromptTag && tagName !== undefined && hasTagPush));
+	const viaPrompt = initialPush !== false && onePromptTag && tagName !== undefined && hasTagPush;
+	const tagPush = !denyPush && !denyTagPush && !denyTagCreate && !tagConflict && (initialPush === true || viaPrompt);
 	const create_tag = !denyTagCreate && ((initialTag === undefined ? hasPromptTag : !!initialTag) || !!ig?.create_tag);
 	const create_branch = !denyBranch && (/\bbranch\b/i.test(negScopePrompt) || !!ig?.create_branch);
 	// External acquisition: granted only by trusted start text or an explicit initial grant.
@@ -731,10 +742,8 @@ function compileCharterGrants(rawPrompt: string, input: CompileExecutionCharterI
 		!/\b(?:do\s+not|don'?t|never|no|not|without)\s+full\s*authorization\b/i.test(rawPrompt) &&
 		/\bfull\s*authorization\b/i.test(negScopePrompt);
 	const acqHit = (re: RegExp, extra?: boolean) => !denyAcq && (fullAuth || re.test(negScopePrompt) || !!extra);
-	const package_installs = acqHit(
-		new RegExp(`\\b(?:install|npm\\s+i|${DEPENDENCY_SRC})\\b`, "i"),
-		ia?.package_installs,
-	);
+	const pkgRe = new RegExp(`\\b(?:install|npm\\s+i|${DEPENDENCY_SRC})\\b`, "i");
+	const package_installs = acqHit(pkgRe, ia?.package_installs);
 	const network_downloads = acqHit(NETWORK_ACTION_RE, package_installs || ia?.network_downloads);
 	const shell = fullAuth || SHELL_ACTION_RE.test(negScopePrompt) || !!ia?.shell_execution;
 	const shell_execution = !negSpans.some((s) => SHELL_ACTION_RE.test(s.body)) && shell;
@@ -751,13 +760,10 @@ function compileCharterGrants(rawPrompt: string, input: CompileExecutionCharterI
 	}
 	if (denyAllDeploy) deployTargets.clear();
 	else for (const t of [...deployTargets]) if (deniedDeployTargets.has(t.toLowerCase())) deployTargets.delete(t);
-	return {
-		git: { commit, push, force_push: !!ig?.force_push, create_branch, create_tag },
-		release: { package_publish, github_release, deploy_targets: Array.from(deployTargets) },
-		acquisition: { shell_execution, network_downloads, package_installs },
-		tagName,
-		tagPush,
-	};
+	const git = { commit, push, force_push: !!ig?.force_push, create_branch, create_tag };
+	const release = { package_publish, github_release, deploy_targets: Array.from(deployTargets) };
+	const acquisition = { shell_execution, network_downloads, package_installs };
+	return { git, release, acquisition, tagName, tagPush };
 }
 /** Compiles trusted start instructions and initial policy into an immutable ExecutionCharter. */
 export function compileExecutionCharter(input: CompileExecutionCharterInput): ExecutionCharter {
@@ -766,7 +772,7 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 	const [strict, windows]: [GitSpan[], GitSpan[]] = [[], []];
 	const rawPrompt = normalizeGitCommands(prompt, false, dual ? strict : undefined);
 	const g = compileCharterGrants(rawPrompt, input);
-	const { git, release, acquisition } = g;
+	const { git, release, acquisition: acq } = g;
 	const alt = dual ? normalizeGitCommands(prompt, true, windows) : rawPrompt;
 	for (const reading of dual ? new Set([alt, sharedGitPrompt(prompt, strict, windows)]) : []) {
 		if (reading === rawPrompt) continue;
@@ -774,7 +780,7 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 		const [same, wt] = [g.tagName === w.tagName, new Set(w.release.deploy_targets)];
 		for (const k of ["commit", "push", "force_push", "create_branch", "create_tag"] as const) git[k] &&= w.git[k];
 		for (const k of ["shell_execution", "network_downloads", "package_installs"] as const)
-			acquisition[k] &&= w.acquisition[k];
+			acq[k] &&= w.acquisition[k];
 		release.package_publish &&= w.release.package_publish;
 		release.github_release &&= w.release.github_release;
 		release.deploy_targets = release.deploy_targets.filter((t) => wt.has(t));
@@ -801,7 +807,7 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 		repository_scopes: input.repositoryScopes && [...input.repositoryScopes],
 		git,
 		release,
-		acquisition,
+		acquisition: acq,
 		delivery,
 		secret_scopes: input.secretScopes && [...input.secretScopes],
 		max_cost_usd: input.maxCostUsd ?? null,
@@ -831,8 +837,8 @@ export function evaluateCharterAuthority(
 		return unauth("Destructive actions are", "system:destructive");
 	// Requested effects add requirements to the declared kind. Force supersedes plain push.
 	const git = gitPolicyKey(kind);
-	const force = action.forcePushRequested || git === "force_push";
-	const push = force ? "force_push" : action.pushRequested || git === "push" ? "push" : undefined;
+	const reqPush = action.pushRequested || git === "push" ? "push" : undefined;
+	const push = action.forcePushRequested || git === "force_push" ? "force_push" : reqPush;
 	let grantRef: string | undefined;
 	for (const key of [push, git === "push" || git === "force_push" ? undefined : git] as const) {
 		if (!key) continue;
@@ -846,19 +852,16 @@ export function evaluateCharterAuthority(
 		grantRef ??= "charter:release.package_publish";
 	}
 	if (action.deployRequested || deploy) {
-		if (!charter.release.deploy_targets.length)
-			return unauth("Deployment is", "release:deploy", " (no deploy targets)");
-		const bad = [deployTarget, kind.startsWith("deploy:") ? kind.slice(7) : ""].find(
-			(t) => t && !charter.release.deploy_targets.includes(t),
-		);
+		const targets = charter.release.deploy_targets;
+		if (!targets.length) return unauth("Deployment is", "release:deploy", " (no deploy targets)");
+		const kindTarget = kind.startsWith("deploy:") ? kind.slice(7) : "";
+		const bad = [deployTarget, kindTarget].find((t) => t && !targets.includes(t));
 		if (bad) return unauth(`Deployment target '${bad}' is`, `release:deploy:${bad}`);
 		grantRef ??= "charter:release.deploy";
 	}
-	if (costIncurred && charter.max_cost_usd != null && costIncurred > charter.max_cost_usd)
-		return deny(
-			`Action cost ($${costIncurred}) exceeds charter max cost ($${charter.max_cost_usd})`,
-			"budget:cost_ceiling",
-		);
+	const max = charter.max_cost_usd;
+	if (costIncurred && max != null && costIncurred > max)
+		return deny(`Action cost ($${costIncurred}) exceeds charter max cost ($${max})`, "budget:cost_ceiling");
 	const combined = kind === "external_acquisition" || kind === "external:acquisition";
 	const acq = (key: keyof ExecutionCharterAcquisitionPolicy): AuthorityDecision => {
 		const effective = resolveCharterAcquisitionPolicy(charter, grantedAuthority);
@@ -873,11 +876,9 @@ export function evaluateCharterAuthority(
 	if (/^(?:external[_:])?network_download$/.test(kind)) return acq("network_downloads");
 	if (/^(?:external[_:])?shell_execution$/.test(kind)) return acq("shell_execution");
 	// PH-104: An extra grant never authorizes an unknown high-impact kind.
+	const msg = `Action kind '${kind}' is an unauthorized high-impact git/release/external/destructive action`;
 	if (!git && !publish && !deploy && /^(?:git|release|external|destructive|publish|deploy)/.test(kind))
-		return deny(
-			`Action kind '${kind}' is an unauthorized high-impact git/release/external/destructive action`,
-			`action:${kind}`,
-		);
+		return deny(msg, `action:${kind}`);
 	if (action.networkRequested && (!grantRef || !charter.acquisition.network_downloads))
 		return acq("network_downloads");
 	return { outcome: "allow", grantRef: grantRef ?? `charter:standard:${kind}` };
