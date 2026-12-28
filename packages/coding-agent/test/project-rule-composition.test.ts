@@ -8998,7 +8998,6 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				"create tag v1, but do not (git commit or (git tag v1))",
 				"create tag v1, but do not (git commit, git tag v1).",
 				"create tag v1, but do not (git commit, (git tag v1))",
-				"push tag v1, but do not (git commit, push tag v1).",
 				"create tag v1, but do not (git commit, git tag v1.)",
 				"create tag v1, but do not (git commit, git tag v1 -F.)",
 			]) {
@@ -9006,6 +9005,13 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				expect(denied.git.create_tag).toBe(false);
 				expect(denied.delivery.git.tag).toBe(false);
 			}
+			const deniedTagPush = compileExecutionCharter({
+				objectiveId: "r58-tag-paren-push-deny",
+				prompt: "push tag v1, but do not (git commit, push tag v1).",
+				admission,
+			});
+			expect(deniedTagPush.git.commit).toBe(false);
+			expect(deniedTagPush.delivery.git.tag).toMatchObject({ exact: true, name: "v1", push: false });
 			for (const prompt of [
 				"create tag v1, but do not (git commit, git tag v1); push",
 				"create tag v1, but do not (git commit, git tag v1), push",
