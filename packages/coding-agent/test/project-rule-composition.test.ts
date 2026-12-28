@@ -9310,6 +9310,7 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				'git push -o "foo"! "C:\\repo\\" -o "a \\" publish " -o "say \\" -q now " -o " ok" refs/tags/v1',
 				'git push -o "foo"! "C:\\repo\\" -o "a \\" publish " -o "a \\" -o b" -o " ok" refs/tags/v1',
 				'git push -o "foo"! "C:\\repo\\" -o "a \\" publish " -o "a \\" -o b " -o " ok" refs/tags/v1',
+				'git push -o "foo"! "C:\\repo\\" -o "a \\" publish " -o "a \\" -- " -o " ok" refs/tags/v1',
 				'git push -o "foo"! "C:\\repo\\" -o skip\\ ci refs/tags/v1',
 				'git push -o "foo"! "C:\\repo\\" -o skip\\ publish refs/tags/v1',
 				'git push -o "foo"! "C:\\repo\\" --push-option=skip\\ publish refs/tags/v1',

@@ -188,19 +188,19 @@ const [WIN_BARE, inlinePush] = [WINDOWS_ARG_RE.source.slice(1), `(?:--(?:${pushF
 const quotedArg = (s: string) => String.raw`(?:${s}|"${s}"|'${s}'|\x60${s}\x60)`;
 const tagArg = String.raw`[ \t]+(?:${quotedArg(String.raw`(?:(?!-)(?:[^\s,;&|"\x27\x60:]*:)?\+?refs/tags/[^\s,;&|"\x27\x60:]+|--tags)`)}|${quotedArg("tag")}[ \t]+${quotedArg(/(?!-)[^\s,;&|"'\x60]+/.source)})(?=[\s,;&|)]|$)`;
 const pushSwitch = `(?:--(?:force|delete|set-upstream|(?:no-)?(?:verify|thin|progress|atomic|follow-tags|force-if-includes|signed|force-with-lease|recurse-submodules)|quiet|verbose|dry-run|porcelain|ipv[46]|prune)|-[qvfnu46d]+)`;
-const pushOptHead = String.raw`(?:${quotedArg(`(?:--(?:${PUSH_VALUES})|-[qvfnu46d]*o)`)}[ \t]+|${inlinePush})`;
 const DQ_NON = String.raw`(?:${LITERAL_QUOTE_SRC}|(?!${LITERAL_QUOTE_SRC})[^"\r\n])*`;
 // Stop before the next path that has to resolve its own trailing backslash.
-const DQ_PATH = String.raw`(?:${WIN_Q_ROOT}|(?=[^"\r\n]*\\"(?=${DQ_NON}(?:${WIN_OPEN}|[\r\n]|$))(?:[ \t]+${quotedArg(pushSwitch)})*(?:[ \t]+(?:["'\x60]${inlinePush}|${pushOptHead}(?:["'\x60]|[^\s,;&|"'\x60]+(?=[ \t]+(?:[^\s"'\x60]|["'\x60]-)|${tagArg}))|${quotedArg("--")}(?=[ \t]))|${tagArg})))`;
-const DQ_PAIR = String.raw`(?:(?=${DQ_PATH})[^"\r\n]*|(?!${DQ_PATH})${DQ_BODY})`;
-const DQ_END = String.raw`${DQ_BODY}"(?!${ARG_QUOTE_START}(?!(?:${DQ_NON}${WIN_OPEN}${DQ_PAIR}")*${DQ_NON}(?:[,;&|][^"\r\n]*${WIN_OPEN}[^"\r\n]*)?(?:[\r\n]|$)))${QUOTE_END}`;
-const WIN_SPLIT = String.raw`(?:${WIN_Q_ROOT}|(?<=\s(?:-[a-z46]*[moFu][ \t]*|(?:-c[ \t]*|--[\w-]+(?:=|[ \t]+))(?:core\.worktree=)?)")(?=[^"\r\n]*\\")(?!${DQ_END}))[^"\r\n]*\\"`;
+const tagStart = String.raw`[ \t]+["'\x60]?(?:--["'\x60]?[ \t]+(?:[^\s"'\x60]|["'\x60](?:[^\s,;&|"'\x60:]*:)?\+?refs/tags/)|--tags(?=[ \t"'\x60,;)|&]|$)|(?:[^\s,;&|"'\x60:]*:)?\+?refs/tags/|tag["'\x60]?[ \t]+)`;
+const DQ_PATH = String.raw`(?:${WIN_Q_ROOT}|(?=[^"\r\n]*\\"(?=${DQ_NON}(?:${WIN_OPEN}|[\r\n]|$))(?:[ \t]+["'\x60]?${pushSwitch}["'\x60]?)*(?:[ \t]+(?:["'\x60]${inlinePush}|(?:["'\x60]?(?:--(?:${PUSH_VALUES})|-[qvfnu46d]*o)["'\x60]?[ \t]+|${inlinePush})(?:["'\x60]|[^\s,;&|"'\x60]+(?=[ \t]+(?:[^\s"'\x60]|["'\x60]-)|${tagStart})))|${tagStart})))`;
+const dqPair = (p: string) => String.raw`(?:(?=${p})[^"\r\n]*|(?!${p})${DQ_BODY})`;
+const DQ_WIN_END = String.raw`${DQ_BODY}"(?!${ARG_QUOTE_START}(?!(?:${DQ_NON}${WIN_OPEN}${dqPair(WIN_Q_ROOT)}")*${DQ_NON}(?:[,;&|][^"\r\n]*${WIN_OPEN}[^"\r\n]*)?(?:[\r\n]|$)))${QUOTE_END}`;
+const WIN_SPLIT = String.raw`(?:${WIN_Q_ROOT}|(?<=\s(?:-[a-z46]*[moFu][ \t]*|(?:-c[ \t]*|--[\w-]+(?:=|[ \t]+))(?:core\.worktree=)?)")(?=[^"\r\n]*\\")(?!${DQ_WIN_END}))[^"\r\n]*\\"`;
 const WIN_NEXT_VALUE = `${WIN_OPEN}(?!${WIN_SPLIT})${DQ_BODY}"${QUOTE_END}`;
-const DQ_SPLIT = String.raw`(?=[^"\r\n]*\\"${QUOTE_END})(?!${DQ_END})`;
+const DQ_SPLIT = String.raw`(?=[^"\r\n]*\\"${QUOTE_END})(?!${DQ_BODY}"(?!${ARG_QUOTE_START}(?!(?:${DQ_NON}${WIN_OPEN}${dqPair(DQ_PATH)}")*${DQ_NON}(?:[,;&|][^"\r\n]*${WIN_OPEN}[^"\r\n]*)?(?:[\r\n]|$)))${QUOTE_END})`;
 const DQ_NEXT = String.raw`(?:(?=${DQ_SPLIT})[^"\r\n]*|(?!${DQ_SPLIT})${DQ_BODY})`;
 const pushOption = (dq = "", val = dq ? `"${dq}"|${LITERAL_QUOTE_SRC}` : `${WIN_NEXT_VALUE}|${BALANCED_LITERAL}`) =>
-	String.raw`[ \t]+(?:${quotedArg(pushSwitch)}|${pushOptHead}(?:${val}|${dq ? String.raw`(?:${WIN_BARE}[^\s,;&|"'\x60]*|(?!${WIN_BARE})(?:\\[^\r\n]|[^\s,;&|"'\x60\\])+)` : /[^\s,;&|"'\x60]+/.source})|${['"', "'", "`"].map((q) => `${q}(?!-[qvfnu46d]*o${q})${inlinePush}${q === '"' ? dq || DQ_BODY : dq ? `[^${q}\\r\\n]*` : literalBody(q)}${q}`).join("|")})(?=[ \t])`;
-const nextTagSrc = (dq = DQ_PAIR) =>
+	String.raw`[ \t]+(?:${quotedArg(pushSwitch)}|(?:${quotedArg(`(?:--(?:${PUSH_VALUES})|-[qvfnu46d]*o)`)}[ \t]+|${inlinePush})(?:${val}|${dq ? String.raw`(?:${WIN_BARE}[^\s,;&|"'\x60]*|(?!${WIN_BARE})(?:\\[^\r\n]|[^\s,;&|"'\x60\\])+)` : /[^\s,;&|"'\x60]+/.source})|${['"', "'", "`"].map((q) => `${q}(?!-[qvfnu46d]*o${q})${inlinePush}${q === '"' ? dq || DQ_BODY : dq ? `[^${q}\\r\\n]*` : literalBody(q)}${q}`).join("|")})(?=[ \t])`;
+const nextTagSrc = (dq = dqPair(DQ_PATH)) =>
 	String.raw`(?:([ \t]+(?:${WIN_BARE}[^\s,;&|()"'\x60]*|(?!${WIN_BARE})(?:"${dq === DQ_NEXT ? /[^"\r\n]*/.source : DQ_BODY}"|'[^'\r\n]*'|\x60[^\x60\r\n]*\x60|\\[^\r\n]|[^\s,;&|()"'\x60\\])+))(?:${pushOption(dq)})*)??(?:[ \t]+${quotedArg("--")}(?![ \t]+["'\x60]?--tags\b))?(${tagArg})`;
 const [TAG_TAIL, WIN_TAIL] = [re(nextTagSrc(), "iy"), re(nextTagSrc(DQ_NEXT), "iy")];
 function winPathEnd(end: string, literal = end === WIN_OPEN_END ? LITERAL_QUOTE_SRC : BALANCED_LITERAL) {
