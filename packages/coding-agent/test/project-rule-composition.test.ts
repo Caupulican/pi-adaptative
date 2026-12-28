@@ -8794,6 +8794,68 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 			expect(tagNamedPush.delivery.git.push).toBe(false);
 			expect(tagNamedPush.delivery.git.tag).toMatchObject({ exact: true, name: "release/push", push: false });
 
+			// Each reading sees a branch push in a different command. Neither command authorizes it.
+			const directory = 'git -C "C:\\repo\\" push; publish " status';
+			const tagsOnly = 'git.exe push -o "C:\\work\\" refs/tags/v1; note "unfinished words';
+			for (const prompt of [
+				`${directory}\n${tagsOnly}`,
+				`${tagsOnly}\r\n${directory}`,
+				`${directory}; ${tagsOnly}`,
+				`${directory}\n${tagsOnly}\n`.repeat(64),
+			]) {
+				const mixed = compileExecutionCharter({ objectiveId: "r55-mixed-commands", prompt, admission });
+				expect(mixed.git.push).toBe(false);
+				expect(mixed.delivery.git.push).toBe(false);
+				expect(mixed.release.package_publish).toBe(false);
+				const allowed = compileExecutionCharter({
+					objectiveId: "r55-shared-push",
+					prompt: `${prompt}\ngit push origin main`,
+					admission,
+				});
+				expect(allowed.delivery.git.push).toMatchObject({ exact: true, remote: "origin", ref: "refs/heads/main" });
+			}
+			const splitTag = compileExecutionCharter({
+				objectiveId: "r55-conflicting-tag",
+				prompt: 'git.exe tag -m "C:\\work\\" v1; note "unfinished v2',
+				admission,
+			});
+			expect(splitTag.delivery.git.tag).toBe(false);
+			expect(splitTag.delivery.unresolved).toContainEqual({ action: "tag", error: "tag_name_required" });
+			const keepTag = compileExecutionCharter({
+				objectiveId: "r55-denied-tag-push",
+				prompt: 'create and push tag v1.\ndo not git.exe -C "C:\\repo\\" push origin main; note:"check status',
+				admission,
+			});
+			expect(keepTag.delivery.git.tag).toMatchObject({ exact: true, name: "v1", push: false });
+			expect(keepTag.delivery.git.push).toBe(false);
+			const scoped = compileExecutionCharter({
+				objectiveId: "r55-intersection",
+				prompt:
+					'do not git commit -m "C:\\work\\" or deploy to staging or install or run tests or create a github release; note:"unfinished words',
+				initialGrants: {
+					release: { deploy_targets: ["staging", "production"], github_release: true },
+					acquisition: { network_downloads: true, package_installs: true, shell_execution: true },
+				},
+			});
+			expect(scoped.release).toMatchObject({ deploy_targets: ["production"], github_release: false });
+			expect(scoped.acquisition).toEqual({
+				network_downloads: false,
+				package_installs: false,
+				shell_execution: false,
+			});
+			expect(
+				compileExecutionCharter({
+					objectiveId: "r55-opt-not-deploy",
+					prompt: "git push -o not deploy to staging",
+				}).release.deploy_targets,
+			).toEqual([]);
+			expect(
+				compileExecutionCharter({
+					objectiveId: "r55-opt-not-fullauth",
+					prompt: "full authorization, git push -o not full authorization",
+				}).acquisition.shell_execution,
+			).toBe(false);
+
 			const quotedJoin = compileExecutionCharter({
 				objectiveId: "r38-quoted-join",
 				prompt: 'create tag "and/or"',
@@ -9545,6 +9607,15 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				'deploy to staging, but do not git -C "a\\" push origin main or deploy to staging; note "see log',
 				'publish, but do not git.exe -C "C:\\repo\\" push origin main or publish; note "check status',
 				'deploy to staging, but do not git.exe commit -m "C:\\work\\" or deploy to staging; note "unfinished words',
+				'deploy to staging, but do not git commit -m "C:\\work\\" or deploy to staging; note "unfinished words',
+				'deploy to staging, but do not git branch "C:\\work\\" or deploy to staging; note:"unfinished words',
+				'deploy to staging, but do not git.exe -C "C:\\repo\\" push origin main or deploy to staging; note ("check status")',
+				'deploy to staging\ndo not git commit -m "C:\\work\\" or deploy to staging "now"',
+				'deploy to staging\ndo not git branch "C:\\work\\" or deploy to staging "now"',
+				'deploy to staging, but do not git push -o"" or deploy to staging',
+				'publish, but do not git push -o"" or publish',
+				'deploy to staging, but do not git tag -m"" or deploy to staging',
+				'deploy to staging, but do not git commit -m"" or deploy to staging',
 			]) {
 				const denied = compileExecutionCharter({ objectiveId: "r40-sep-bypass", prompt });
 				expect(denied.git).toMatchObject({ commit: false, push: false, create_tag: false, create_branch: false });
@@ -9777,6 +9848,14 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				'push, git pull origin/main:do not git.exe -C "C:\\repo\\" push origin main; note "check status',
 				'push, but do not git push -o"" "C:\\repo\\" main; note " unfinished',
 				'push, but do not git push -o "C:\\work\\" refs/tags/v1; note "unfinished words',
+				'push, but do not git.exe -C "C:\\repo\\" push origin main; note:"check status',
+				'push, but do not git.exe -C "C:\\repo\\" push origin main; note {"check":"status"}',
+				'push, but do not git -C "C:\\repo\\" push origin main; note ("check status")',
+				"push, git push -o never push",
+				"push, git push --push-option do not push",
+				'push\ndo not git commit -m "C:\\work\\" or push "now"',
+				"push, git tag -m do not push",
+				"push, git commit -m do not push",
 			]) {
 				expect(compileExecutionCharter({ objectiveId: "r43-pull-denial", prompt }).git.push).toBe(false);
 			}
@@ -10059,6 +10138,39 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				['git push -o "C:\\work\\" and publish; note "x origin refs/tags/v1', { push: false }],
 				['git.exe push -o "C:\\work\\" main; note "unfinished words', { push: true }],
 				['commit, but do not git.exe -C "C:\\repo\\" commit -m "fix"; note "see log', { commit: false }],
+				['commit, but do not git pull "C:\\repo\\" or commit; note "unfinished words', { commit: false }],
+				['git push -o "C:\\work\\" refs/tags/v1; note:"unfinished words', { push: false }],
+				['git push -o skip "C:\\work\\" and publish; note " refs/tags/v1', { push: false }],
+				['git push --repo="C:\\work\\" and publish; note " refs/tags/v1', { push: false }],
+				['git push origin refs/tags/v1 -o "C:\\work\\" and publish; note "x', { push: false }],
+				['git.exe push origin refs/tags/v1 --push-option="C:\\work\\" and publish; note "x', { push: false }],
+				['git push -o and "C:\\repo\\" refs/tags/v1; note " unfinished', { push: false }],
+				['git push --push-option or "C:\\repo\\" refs/tags/v1; note " unfinished', { push: false }],
+				["git push -o and origin main", { push: true }],
+				["git push -o never publish", { push: false }],
+				['git commit -m "C:\\work\\" -m " and publish"', { commit: true, push: false }],
+				['git commit -m "C:\\work\\" -m " and push"', { commit: true, push: false }],
+				['git branch "C:\\work\\" " and publish"', { create_branch: true, push: false }],
+				['git pull "C:\\work\\" " and push"', { push: false }],
+				['commit\ndo not git pull "C:\\work\\" or commit "now"', { commit: false }],
+				["git push -o \"C:\\work\\\" and publish 'x\" -o 'y' origin refs/tags/v1", { push: false }],
+				['git push -o "C:\\work\\" and publish `x" -o `y` origin refs/tags/v1', { push: false }],
+				["git -C \"a\\\" push 'x\" -c user.name='y' pull origin main", { push: false }],
+				["git push -o not publish", { push: true }],
+				["git push -o do publish", { push: true }],
+				["git push --push-option not commit", { push: true, commit: false }],
+				["git push -o do install", { push: true }],
+				['git tag -m and -m "publish" v1', { create_tag: true }],
+				['git tag -m or -m "push" v1', { create_tag: true, push: false }],
+				['git tag -m and -l "publish"', { create_tag: false }],
+				['git commit -m and -m "publish"', { commit: true, push: false }],
+				['git commit -m or -m "push"', { commit: true, push: false }],
+				[
+					'git.exe push origin main -o "C:\\work\\"(do not commit); note "unfinished',
+					{ push: true, commit: false },
+				],
+				['git.exe push origin main -o "C:\\work\\":never commit; note "unfinished', { push: true, commit: false }],
+				['git.exe commit -m "C:\\work\\":never push; note "unfinished', { commit: true, push: false }],
 				["git -C /tmp/repo,publish status and commit", { commit: true }],
 				["git -C and -C publish status", { push: false }],
 				['git -C repo:never commit -m "publish"', { commit: false }],
