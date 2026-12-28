@@ -221,8 +221,13 @@ const PUSH_VAL_OPT_RE = new RegExp(`^(?:${PUSH_VAL_OPT_SRC})$`);
 const COMMIT_VAL_OPT_RE =
 	/^-[^-mFcCtSu]*[mFcCt]$|^--(?:message|file|reuse-message|reedit-message|fixup|squash|author|date|template|cleanup|trailer|pathspec-from-file)$/;
 const UNCLEAR_PATH_PUSH = new RegExp(String.raw`\\"[ \t]+push\b[^"\r\n]*${WIN_OPEN}${WIN_SPLIT}`, "i");
-const winDqSrc = (end = WIN_CLAUSE_END) => `"${WIN_Q_ROOT}[^"\\r\\n]*"(?:(?<!\\\\")|${winPathEnd(end)})`;
-const winQuoted = (end: string) => new RegExp(`^${winDqSrc(end)}`, "i");
+const matchAt = (re: RegExp, s: string, at: number) => {
+	re.lastIndex = at;
+	return re.exec(s);
+};
+const winDqSrc = (end = WIN_CLAUSE_END) =>
+	`(?:${end === WIN_OPEN_END ? `"${WIN_SPLIT}${winPathEnd(end)}|` : ""}"${WIN_Q_ROOT}[^"\\r\\n]*"(?:(?<!\\\\")|${winPathEnd(end)}))`;
+const winQuoted = (end: string) => new RegExp(winDqSrc(end), "iy");
 const [WIN_QUOTED_RE, WIN_OPEN_QUOTED_RE] = [winQuoted(WIN_CLAUSE_END), winQuoted(WIN_OPEN_END)];
 const SHELL_QUOTE_SRC = `(?:${DQ_FALLBACK_SRC}|${LITERAL_QUOTE_SRC})`;
 const winQuoteSrc = (end = WIN_CLAUSE_END, dq = winDqSrc(end)) => `(?:${dq}|(?!${dq})${SHELL_QUOTE_SRC})`;
@@ -283,8 +288,8 @@ function commandArgsEnd(text: string, end: number, lineArgs?: RegExp, read?: Rea
 		const [gap, raw, arg] = [m[1]!, m[2]!, m[2]!.toLowerCase()];
 		if (/[\r\n]/.test(gap) && (lineArgs || (!depth.some(Boolean) && startsLineAction(arg)))) return end;
 		const boundary = ARG_BOUNDARIES.has(arg);
-		OPT_NEG_RE.lastIndex = args.lastIndex - raw.length;
-		const split = !optionValue || OPT_NEG_RE.test(text) || (boundary && refusalLen(text, arg, args.lastIndex, open));
+		const optNeg = !!matchAt(OPT_NEG_RE, text, args.lastIndex - raw.length);
+		const split = !optionValue || optNeg || (boundary && refusalLen(text, arg, args.lastIndex, open));
 		if (!depth.some(Boolean) && (/[,;&]/.test(gap) || (boundary && split))) return end;
 		if (lineArgs && /^[[({]/.test(arg)) return end;
 		end += m[0].length;
@@ -293,7 +298,7 @@ function commandArgsEnd(text: string, end: number, lineArgs?: RegExp, read?: Rea
 		let [q, openAt, stopAt] = ["", -1, end];
 		for (let k = 0; k < raw.length && stopAt === end; k++) {
 			const c = raw[k]!;
-			const path = !q && c === '"' && args !== COMMAND_ARG_RE && quoted.exec(raw.slice(k));
+			const path = !q && c === '"' && args !== COMMAND_ARG_RE && matchAt(quoted, text, start + k);
 			if (path) k += path[0].length - 1;
 			else if (c === "\\" && (q === '"' || (!q && (posix || raw[k + 1] === '"' || raw[k + 1] === "\\")))) k++;
 			else if (q) q = c === q ? "" : q;
@@ -333,17 +338,14 @@ function commandArgsEnd(text: string, end: number, lineArgs?: RegExp, read?: Rea
 	}
 }
 function gitCommandAt(text: string, start: number, open = false): boolean {
-	const re = open ? GIT_OPEN_AT_RE : GIT_AT_RE;
-	re.lastIndex = start;
-	const m = re.exec(text);
+	const m = matchAt(open ? GIT_OPEN_AT_RE : GIT_AT_RE, text, start);
 	return !!m?.[2] && (!m[1] || isGitPathPrefix(m[1]));
 }
 function refusalLen(text: string, arg: string, end: number, open = false): number {
 	const m = /(?:^|[.:/])(do|don'?t|never|no|without)$/.exec(arg);
 	if (!m) return 0;
 	// Bound the lookahead by whole words so padding cannot hide a refusal or split a ref.
-	TAIL_WORDS_RE.lastIndex = end;
-	const tail = TAIL_WORDS_RE.exec(text)?.[0];
+	const tail = matchAt(TAIL_WORDS_RE, text, end)?.[0];
 	if (!tail || (m[1] === "do" && !/^\s+not\s/i.test(tail))) return 0;
 	const win = m[1] + tail;
 	const [toks, first] = [tokenizeNegText(win), m[1] === "do" ? 2 : 1];
@@ -558,8 +560,7 @@ function matchNegAction(text: string, tokens: readonly NegToken[], i: number): n
 	const pk = git || (/^(?:npm|package|pip)$/.test(first) && i + 1 < len) ? i + 1 : i;
 	const verb = tokens[pk]!.lower;
 	if (verb === "publish" || verb === "publishing") return readObjectDest(tokens, pk + 1, PUBLISH_OBJECTS);
-	AUTHORITY_ITEM_RE.lastIndex = tokens[i]!.start;
-	const phraseEnd = AUTHORITY_ITEM_RE.test(text) ? AUTHORITY_ITEM_RE.lastIndex : 0;
+	const phraseEnd = matchAt(AUTHORITY_ITEM_RE, text, tokens[i]!.start) ? AUTHORITY_ITEM_RE.lastIndex : 0;
 	const command = git || SHELL_ACTION_RE.test(verb) || ACQUIRE_ACTION_RE.test(verb);
 	if (command || phraseEnd || (first === "npm" && verb === "i")) {
 		const end = commandArgsEnd(text, phraseEnd || tokens[pk]!.end);
@@ -656,8 +657,7 @@ function compileCharterGrants(rawPrompt: string, input: CompileExecutionCharterI
 			(nounless && (/\bor\b/.test(verb) || ARTICLES.has(bare) || /\S\s+\S/.test(bare)));
 		const barePull = !parsed.quoted && parsed.token === PULL_ACTION_PLACEHOLDER;
 		if (nounless && !parsed.trailingLength && !barePull) {
-			NEXT_DEST_RE.lastIndex = end;
-			const next = NEXT_DEST_RE.exec(rawPrompt);
+			const next = matchAt(NEXT_DEST_RE, rawPrompt, end);
 			if (next) {
 				const ref = normalizePromptTagToken(next[2]!, parenDepth);
 				const low = ref.token.toLowerCase();

@@ -9087,10 +9087,13 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				'git push -o "C:\\work\\" --no-tags -o "D:\\other\\" origin refs/tags/v1',
 				'git push -o "C:\\work\\" skip -o "build\\" origin refs/tags/v1',
 				'git push -o "C:\\work\\" -o -o and deploy to prod -o "D:\\other\\" origin refs/tags/v1',
+				'git push origin refs/tags/v1 -o "build\\" -o " ok"',
+				'git push origin refs/tags/v1 -o "build\\" and publish -o " ok"',
 			]) {
 				const onlyTag = compileExecutionCharter({ objectiveId: "r56-quoted-value", prompt, admission });
 				expect(onlyTag.git.push).toBe(false);
 				expect(onlyTag.delivery.git.push).toBe(false);
+				expect(onlyTag.release.package_publish).toBe(false);
 				expect(onlyTag.release.deploy_targets).toEqual([]);
 			}
 			expect(
