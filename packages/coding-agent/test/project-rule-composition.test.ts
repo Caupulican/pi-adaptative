@@ -9284,6 +9284,20 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				'git push -o "foo"! "C:\\repo\\" -o "C:\\temp\\" -o " ok" refs/tags/v1',
 				'git push -o "foo"! "C:\\repo\\" -o "C:\\temp\\" -o "publish" -o " ok" refs/tags/v1',
 				'git push -o "foo"! "C:\\repo\\" -o "build\\" -o " ok" refs/tags/v1',
+				'git push -o "foo"! "C:\\repo\\" -o "say \\"hello\\" now " -o " ok" refs/tags/v1',
+				'git push -o "foo"! "C:\\repo\\" --push-option="say \\"hello\\" now " -o " ok" refs/tags/v1',
+				`git push "C:\\repo\\" '-oa" no ${"(".repeat(128)}x #"' refs/tags/v1`,
+				"git push origin refs/tags/v1 -o skip! /usr/bin/git difftool",
+				"git push origin refs/tags/v1 -o skip! git.exe mergetool",
+				'git push -o "foo"! "C:\\repo\\" -o "a \\" b " -o " ok" refs/tags/v1',
+				'git push -o "foo"! "C:\\repo\\" -o "say \\" hello \\" now " -o " ok" refs/tags/v1',
+				'git push -o "foo"! "C:\\repo\\" -o "a \\" publish " -o " ok" refs/tags/v1',
+				'git push -o "foo"! "C:\\repo\\" --push-option="a \\" publish " -o " ok" refs/tags/v1',
+				'git push -o "foo"! "C:\\repo\\" -o "a \\" publish " -o ",x" refs/tags/v1',
+				'git push -o "foo"! "C:\\repo\\" -o "a \\" publish " -o " ok " -o " ok" refs/tags/v1',
+				'git push -o "foo"! "C:\\repo\\" -o "a \\" publish " -o "C:\\temp\\" -o " ok" refs/tags/v1',
+				'git push -o "foo"! "C:\\repo\\" -o "build\\" -o " ok " -o " ok" refs/tags/v1',
+				'git push -o "foo"! "C:\\repo\\" -o "a \\" publish " -o " ok" refs/tags/v1; note " unfinished',
 			]) {
 				const onlyTag = compileExecutionCharter({ objectiveId: "r56-quoted-value", prompt, admission });
 				expect(onlyTag.git.push).toBe(false);
@@ -9716,6 +9730,58 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 					{ git: { commit: true }, release: { package_publish: false } },
 				],
 				['git commit -m "done". git -m "publish"', { git: { commit: true }, release: { package_publish: false } }],
+				['git commit -m "done". git --message push', { git: { commit: true, push: false } }],
+				['git commit -m "done". "git" --message push', { git: { commit: true, push: false } }],
+				['git commit -m "done". git --file push', { git: { commit: true, push: false } }],
+				['git commit -m "done". git --message=release push', { git: { commit: true, push: false } }],
+				['git commit -m "done". "git" --file=notes push', { git: { commit: true, push: false } }],
+				['git commit -m "done". git --gpg-sign=key push', { git: { commit: true, push: false } }],
+				["git --message=publish", { release: { package_publish: false } }],
+				['git commit -m "done". git --no-pager push origin main', { git: { commit: true, push: true } }],
+				['git commit -m "done". git --amend push -m "ok"', { git: { commit: true, push: false } }],
+				['git commit -m "done". git --signoff push -m "ok"', { git: { commit: true, push: false } }],
+				['git commit -m "done". git --no-verify push -m "ok"', { git: { commit: true, push: false } }],
+				['git commit -m "done". git --all push -m "ok"', { git: { commit: true, push: false } }],
+				[
+					'git tag -m "done". git --force commit -m "ok"',
+					{ git: { commit: false }, delivery: { git: { tag: { exact: true, name: "git", push: false } } } },
+				],
+				[
+					'git tag -m "done". git --annotate commit -m "ok"',
+					{ git: { commit: false }, delivery: { git: { tag: { exact: true, name: "git", push: false } } } },
+				],
+				[
+					'git tag -m "done". git --delete commit -m "ok"',
+					{ git: { commit: false, create_tag: false }, delivery: { git: { tag: false } } },
+				],
+				['git commit -m "done". git --bare push origin main', { git: { commit: true, push: true } }],
+				[
+					`git commit -m "done". ${'\\"x'.repeat(128)} -m "publish"`,
+					{ git: { commit: true }, release: { package_publish: false } },
+				],
+				['git tag -m "done". a\\)b -m "publish"', { release: { package_publish: false } }],
+				['git tag -m "done". a\\|b -m "publish"', { release: { package_publish: false } }],
+				['git tag -m "done". \\(a -m "deploy to prod"', { release: { deploy_targets: [] } }],
+				[
+					'git tag "v1"//usr/bin/git push',
+					{ git: { push: true }, delivery: { git: { tag: { exact: true, name: "v1", push: false } } } },
+				],
+				[
+					'push, git push "C:\\repo\\" \'a" do not "git" push #"\' refs/tags/v1',
+					{ git: { push: false }, delivery: { git: { push: false } } },
+				],
+				[
+					'push, git push "C:\\repo\\" \'a" do not "/usr/bin/git" push #"\' refs/tags/v1',
+					{ git: { push: false }, delivery: { git: { push: false } } },
+				],
+				[
+					'push, git push "C:\\repo\\" `a" do not \'git\' push #"` refs/tags/v1',
+					{ git: { push: false }, delivery: { git: { push: false } } },
+				],
+				[
+					'push, git push "C:\\repo\\" `a" do not \'/usr/bin/git\' push #"` refs/tags/v1',
+					{ git: { push: false }, delivery: { git: { push: false } } },
+				],
 				['(git commit -m "done". Push f(1)) -m "x"', { git: { commit: true, push: true } }],
 				[
 					'(git commit -m "done". Deploy to prod f(1)) -m "x"',
@@ -9750,6 +9816,60 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 					"create tag v1/no and commit",
 					{ git: { commit: true }, delivery: { git: { tag: { exact: true, name: "v1/no", push: false } } } },
 				],
+				[
+					"create tag v1/no  and commit",
+					{ git: { commit: true }, delivery: { git: { tag: { exact: true, name: "v1/no", push: false } } } },
+				],
+				[
+					"create tag v1/no\r\nand commit",
+					{ git: { commit: true }, delivery: { git: { tag: { exact: true, name: "v1/no", push: false } } } },
+				],
+				[
+					"create tag v1/no when ready",
+					{ delivery: { git: { tag: { exact: true, name: "v1/no", push: false } } } },
+				],
+				["create tag v1/no please", { delivery: { git: { tag: { exact: true, name: "v1/no", push: false } } } }],
+				[
+					"push tag v1/no to origin",
+					{
+						git: { push: false },
+						delivery: { git: { tag: { exact: true, name: "v1/no", push: true, remote: "origin" } } },
+					},
+				],
+				[
+					"create tag v1:never(git commit)",
+					{ git: { commit: false }, delivery: { git: { tag: { exact: true, name: "v1", push: false } } } },
+				],
+				[
+					'create tag "v1":never(git commit)',
+					{ git: { commit: false }, delivery: { git: { tag: { exact: true, name: "v1", push: false } } } },
+				],
+				[
+					'create tag "v1":do not(git commit)',
+					{ git: { commit: false }, delivery: { git: { tag: { exact: true, name: "v1", push: false } } } },
+				],
+				[
+					'create tag "v1":never(push, publish)',
+					{
+						git: { push: false },
+						release: { package_publish: false },
+						delivery: { git: { tag: { exact: true, name: "v1", push: false } } },
+					},
+				],
+				[
+					'create tag "v1":never(npm install)',
+					{
+						acquisition: { package_installs: false, network_downloads: false },
+						delivery: { git: { tag: { exact: true, name: "v1", push: false } } },
+					},
+				],
+				["create tag v1/no(rc)", { delivery: { git: { tag: { exact: true, name: "v1/no(rc)", push: false } } } }],
+				["push origin:never(git commit)", { git: { push: true, commit: false } }],
+				["push origin.never(git commit)", { git: { push: true, commit: false } }],
+				['git commit -m "done".never(git push)', { git: { commit: true, push: false } }],
+				['git commit -m "done".do not(git push)', { git: { commit: true, push: false } }],
+				['push, git commit -m "done".never(push)', { git: { commit: true, push: false } }],
+				['push, git commit -m "done"(never(push))', { git: { commit: true, push: false } }],
 				[
 					"create tag v1/no-release",
 					{ delivery: { git: { tag: { exact: true, name: "v1/no-release", push: false } } } },
@@ -9790,6 +9910,8 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				["create tag v1.never commit", false],
 				['create tag "v1".do not commit', false],
 				["create tag v1/never commit", false],
+				["create tag v1/never  commit", false],
+				["create tag v1/no (commit)", false],
 				["create tag v1/do not commit", false],
 				['create tag "v1"(never commit)', false],
 				["create tag v1(never commit)", false],
@@ -9807,6 +9929,8 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 			for (const command of [
 				'git push tag "v1"/git.exe commit',
 				'git push tag "v1"/bin/git commit',
+				'git push tag "v1"//usr/bin/git commit',
+				'git tag "v1"//usr/bin/git commit',
 				'git tag "v1"/git commit',
 				'git tag -a "v1"/git commit',
 				'git tag -m "build" "v1"/git.exe commit',
