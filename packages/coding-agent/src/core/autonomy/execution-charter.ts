@@ -256,9 +256,9 @@ const GIT_COMMAND_RE = new RegExp(
 );
 const GIT_AT_RE = new RegExp(`((?:(?![-\\s,;&|"'\`])[^\\s,;&|"'\`]*[\\\\/])?)(?:${GIT_COMMAND_RE.source})`, "iy");
 const TAIL_WORDS_RE = /(?:\s+\S+){1,6}/y;
-function commandArgsEnd(text: string, end: number, singleLine = false, args = COMMAND_ARG_RE): number {
+function commandArgsEnd(text: string, end: number, singleLine = false, args = COMMAND_ARG_RE, limit = text.length) {
 	const depth = [0, 0, 0];
-	for (args.lastIndex = end; ; args.lastIndex = end) {
+	for (args.lastIndex = end; end < limit; args.lastIndex = end) {
 		const m = args.exec(text);
 		if (!m) return end;
 		const [gap, raw] = [m[1]!, m[2]!];
@@ -292,6 +292,7 @@ function commandArgsEnd(text: string, end: number, singleLine = false, args = CO
 		if (cut) return end - cut;
 		if (!q && !depth.some(Boolean) && /[.!?]$/.test(arg) && !/^\.{1,2}$/.test(arg)) return end - 1;
 	}
+	return end;
 }
 function attachedRefusalLen(text: string, arg: string, end: number): number {
 	const m = /[.:/](do|don'?t|never|no|without)$/.exec(arg);
@@ -369,10 +370,13 @@ const isGitPathPrefix = (p: string) =>
 function normalizeGitCommands(text: string): string {
 	let [out, cur] = ["", 0];
 	for (const m of text.matchAll(GIT_COMMAND_RE)) {
-		if (m.index < cur || !(m[1] || m[2])) continue;
+		if (m.index < cur) continue;
+		const verb = (m[1] ?? m[2])?.toLowerCase();
+		const cmdLen = m[2] ? 0 : /["']/.test(m[0][0]!) ? m[0].indexOf(m[0][0]!, 1) + 1 : m[0].search(/[ \t]|$/);
+		if (!verb && cmdLen >= m[0].length) continue;
 		// Keep a single list item so neither Git options nor refspecs can be interpreted as actions.
 		let start = m.index;
-		if (m[1] && !/["']/.test(m[0][0]!) && /[\\/]/.test(text[start - 1] ?? "")) {
+		if (!m[2] && !/["']/.test(m[0][0]!) && /[\\/]/.test(text[start - 1] ?? "")) {
 			while (start > cur && !/[\s,;&|"'`()[\]{}]/.test(text[start - 1]!)) start--;
 			// A slash immediately after the preceding verb is a join, not an absolute path.
 			if (start === cur && cur && text[start] === "/") start++;
@@ -382,12 +386,18 @@ function normalizeGitCommands(text: string): string {
 			}
 			if (!isGitPathPrefix(text.slice(start, m.index))) start = m.index;
 		}
-		const verb = (m[1] ?? m[2])!.toLowerCase();
 		const end = m.index + m[0].length;
+		const argRe =
+			(verb === "push" || !verb) && !/\.exe\b/i.test(m[0].slice(0, cmdLen)) ? PUSH_ARG_RE : COMMAND_ARG_RE;
+		if (!verb) {
+			out += `${text.slice(cur, start)}git`;
+			cur = Math.min(end, commandArgsEnd(text, m.index + cmdLen, true, argRe, end));
+			if (/^[[({]/.test(text[cur] ?? "")) out += " ";
+			continue;
+		}
 		const tagEnd = verb === "tag" ? commandArgsEnd(text, end, true, COMMAND_ARG_RE) : end;
 		const tagNorm = verb === "tag" ? normalizeTagArgs(text.slice(end, tagEnd)) : undefined;
 		out += text.slice(cur, start) + (verb === "pull" ? PULL_ACTION_PLACEHOLDER : (tagNorm ?? `git ${verb}`));
-		const argRe = verb === "push" && !/\.exe\b/i.test(m[0]) ? PUSH_ARG_RE : COMMAND_ARG_RE;
 		cur = tagNorm !== undefined ? tagEnd : verb === "tag" ? end : commandArgsEnd(text, end, true, argRe);
 		if (verb === "push") {
 			const args = text.slice(end, cur);
@@ -644,26 +654,15 @@ export function compileExecutionCharter(input: CompileExecutionCharterInput): Ex
 		!denyGithubRelease &&
 		(/\b(github\s+release|create\s+release|tag\s+and\s+release)\b/i.test(negScopePrompt) ||
 			Boolean(input.initialGrants?.release?.github_release));
-	const structuredTagName = input.initialGrants?.git?.tag_name;
-	const structuredTagPush = input.initialGrants?.git?.tag_push;
-	let tagConflict = false;
+	const { tag_name: structuredTagName, tag_push: structuredTagPush } = input.initialGrants?.git ?? {};
+	const onePromptTag = !anyTagInvalid && distinctTagTokens.size === 1;
+	const tagConflict = Boolean(
+		structuredTagName && hasPromptTagDirective && !(onePromptTag && distinctTagTokens.has(structuredTagName)),
+	);
 	let explicitTagName: string | undefined;
-	if (structuredTagName !== undefined) {
-		if (structuredTagName.length === 0) {
-			explicitTagName = undefined;
-		} else if (
-			hasPromptTagDirective &&
-			(anyTagInvalid || distinctTagTokens.size !== 1 || !distinctTagTokens.has(structuredTagName))
-		) {
-			tagConflict = true;
-			explicitTagName = anyTagInvalid ? "~invalid" : undefined;
-		} else {
-			explicitTagName = structuredTagName;
-		}
-	} else if (hasPromptTagDirective) {
-		if (anyTagInvalid) explicitTagName = "~invalid";
-		else if (distinctTagTokens.size === 1) explicitTagName = distinctTagTokens.values().next().value;
-	}
+	if (structuredTagName) explicitTagName = tagConflict ? (anyTagInvalid ? "~invalid" : undefined) : structuredTagName;
+	else if (structuredTagName === undefined && hasPromptTagDirective)
+		explicitTagName = anyTagInvalid ? "~invalid" : onePromptTag ? distinctTagTokens.values().next().value : undefined;
 	const promptPushesResolvedTag =
 		!anyTagInvalid &&
 		explicitTagName !== undefined &&

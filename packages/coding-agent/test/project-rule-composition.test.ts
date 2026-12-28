@@ -9636,6 +9636,12 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				"push, but do not git push tag --no-tags",
 				"push, but do not git push tags --no-tags",
 				"push, but do not git push tags --tags --no-tags",
+				"push, git -C repo(do not push)",
+				'push, git -C "repo"(do not push)',
+				"push, git -C repo:do not push",
+				"push, git -C repo:never push",
+				"push, git -C repo:don't push",
+				"push, git -C repo,do not push",
 			]) {
 				expect(compileExecutionCharter({ objectiveId: "r43-pull-denial", prompt }).git.push).toBe(false);
 			}
@@ -9791,6 +9797,10 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				["git tag -d v1", { create_tag: false }],
 				['git tag -am "delete" v1', { create_tag: true }],
 				["git tag -a publish", { create_tag: false }],
+				['git -C "publish" status and commit', { commit: true }],
+				['"tools/Git Tools/git" -C "a\\" push now " status', { push: false }],
+				["use git --no-pager to push", { push: true }],
+				[`${"git -C x ".repeat(128)}status and commit`, { commit: true }],
 			] as const) {
 				expect(compileExecutionCharter({ objectiveId: "r47-argument-scope", prompt })).toMatchObject({
 					git,
