@@ -8835,10 +8835,14 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				"git tag -f v1 HEAD",
 				"git tag -mhello v1",
 				'git tag -am"build" v1',
-				'git tag -m"" v1',
-				'git tag -m"" v1 v2',
-				'git tag -am"" v1 HEAD',
-				'git tag -F"" v1',
+				'git tag -m "" v1',
+				'git tag -am "" v1 HEAD',
+				'git tag -F "" v1',
+				'git tag --message="" v1',
+				`git tag -m"''" v1 v2`,
+				`git tag -m'""' v1 v2`,
+				'git tag -m "C:\\work\\" and publish" v1',
+				'git tag -m "C:\\work\\" -am"publish" v1',
 				"git tag -F notes v1",
 				"git tag -m release\\ notes v1",
 				"git tag --trailer Build=42 v1",
@@ -8847,6 +8851,21 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				const tagged = compileExecutionCharter({ objectiveId: "r50-tag-option-values", prompt, admission });
 				expect(tagged.delivery.git.tag).toMatchObject({ exact: true, name: "v1", push: false });
 				expect(tagged.release.package_publish).toBe(false);
+			}
+			// Shell quote removal leaves -m"" as -m, so the next word supplies the message.
+			for (const [prompt, name] of [
+				['git tag -m"" v1 v2', "v2"],
+				['git tag -am"" v1 HEAD', "HEAD"],
+				["git tag -m'' message v2", "v2"],
+				['git tag -F"" notes v2', "v2"],
+			] as const) {
+				const tagged = compileExecutionCharter({ objectiveId: "r51-tag-option-arity", prompt, admission });
+				expect(tagged.delivery.git.tag).toMatchObject({ exact: true, name, push: false });
+			}
+			for (const prompt of ['git tag -m"" v1', 'git tag -F"" v1']) {
+				const missing = compileExecutionCharter({ objectiveId: "r51-tag-missing-name", prompt, admission });
+				expect(missing.git.create_tag).toBe(false);
+				expect(missing.delivery.git.tag).toBe(false);
 			}
 			expect(
 				compileExecutionCharter({
@@ -9507,6 +9526,9 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				'do not git tag v1 -m "fix" or deploy to staging',
 				'do not git tag -l "publish" or deploy to staging',
 				'do not git tag "v1"/feature/publish or deploy to staging',
+				'do not git tag "v1"/git/feature/publish or deploy to staging',
+				'do not git push -o"" origin main --tags or deploy to staging',
+				'do not git.exe -C "C:\\repo\\" -c user.name="a\\"b" push origin main or deploy to staging',
 			]) {
 				const denied = compileExecutionCharter({ objectiveId: "r40-sep-bypass", prompt });
 				expect(denied.git).toMatchObject({ commit: false, push: false, create_tag: false, create_branch: false });
@@ -9702,6 +9724,8 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				"push, git -C repo:without push",
 				"push, but do not git -C repo:do push",
 				"push, git tag v1:do not push",
+				"push, git tag:do not push",
+				"push, git tag -a:never push",
 				"push, git tag v1:don't push",
 				"push, git tag -a v1:never push",
 				"push, git tag v1 refs/heads/foo:never push",
@@ -9713,6 +9737,10 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				'push, but do not git push -o"" origin main --tags',
 				'push, but do not git push -qo"" origin main --tags',
 				'push, but do not git push -o"" origin main refs/tags/v1',
+				`push, but do not git push -o"''" origin main --tags`,
+				`push, but do not git push -qo'""' origin main --tags`,
+				'push, but do not git.exe push --tags "C:\\repo\\" main -o "foo"',
+				'push, but do not git push --tags "C:\\repo\\" main -o "foo"',
 			]) {
 				expect(compileExecutionCharter({ objectiveId: "r43-pull-denial", prompt }).git.push).toBe(false);
 			}
@@ -9857,18 +9885,37 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				["git.exe push repo\\ and commit", { push: true, commit: true }],
 				["git.exe push repo\\ refs/tags/v1", { push: false, create_tag: false }],
 				["git push --repo=C:\\repo\\ and commit", { push: true, commit: true }],
+				['git.exe push "C:\\repo\\" refs/tags/v1 -o "foo"', { push: false, create_tag: false }],
+				['git push "C:\\repo\\" refs/tags/v1 -o "foo"', { push: false, create_tag: false }],
+				['git.exe -C "C:\\work\\publish\\" -c user.name="a\\"b" pull origin main and commit', { commit: true }],
+				['git.exe push "C:\\repo\\" refs/tags/v1 -o "a\\"b"', { push: false, create_tag: false }],
+				['git push "C:\\repo\\" refs/tags/v1 -o "a\\"b"', { push: false, create_tag: false }],
+				['git push "C:\\repo\\" refs/tags/v1 -qo"foo"', { push: false, create_tag: false }],
+				['git.exe push "C:\\repo\\" refs/tags/v1 -qo"foo"', { push: false, create_tag: false }],
+				['git.exe push "C:\\repo\\" refs/tags/v1 -o "  " -o "bar"', { push: false, create_tag: false }],
+				['git push "C:\\repo\\" refs/tags/v1 -o "  " -o "bar"', { push: false, create_tag: false }],
+				['git push -o"" origin main --tags', { push: false, create_tag: false }],
+				['git push -qo"" origin main refs/tags/v1', { push: false, create_tag: false }],
+				['git push -o "" origin main --tags', { push: true, create_tag: false }],
+				['git push --push-option="" origin main --tags', { push: true, create_tag: false }],
+				['git push -o "C:\\work\\" and publish" origin refs/tags/v1', { push: false, create_tag: false }],
 				["git push -o a\\(publish origin refs/tags/v1", { push: false, create_tag: false }],
 				['git push tag "v1"/feature/publish', { create_tag: false }],
 				["git push tags --no-tags", { push: true, create_tag: false }],
 				['git -C "a\\" push key="foo pull origin "main"', { push: false }],
 				['git -C "a\\" push obj-c"foo pull origin "main"', { push: false }],
 				['git -C "publish\\" -c user.name=" push" pull origin main and commit', { push: false, commit: true }],
+				['git -C "repo\\" -c user.name=" push " pull origin "main"', { push: false }],
+				['git.exe -C "repo\\" -c user.name=" push " pull origin "main"', { push: false }],
 				['git -C "a\\" push now " status "file"', { push: false }],
 				['git -C "a\\" push now " status " file"', { push: false }],
 				["git -C /tmp/repo,publish status and commit", { commit: true }],
 				["git -C and -C publish status", { push: false }],
 				['git -C repo:never commit -m "publish"', { commit: false }],
 				["git -C repo:never push origin publish", { push: false }],
+				["git -C repo:don't push origin publish", { push: false }],
+				["git.exe -C repo:don't commit -m 'publish'", { commit: false }],
+				['git -C repo:do not commit -m "publish"', { commit: false }],
 				['git -C "a\\" push key=" log --grep="fix"', { push: false }],
 				['git tag -a v1 -m "publish and deploy to staging"', { create_tag: true }],
 				['git tag -l "publish"', { create_tag: false }],
@@ -9883,6 +9930,9 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				["git tag -a publish", { create_tag: false }],
 				['git tag "v1"/feature/publish', { create_tag: false }],
 				['git tag -a "v1"/feature/publish', { create_tag: false }],
+				['git tag "v1"/git/feature/publish', { create_tag: false }],
+				['git push tag "v1"/git/feature/publish', { create_tag: false }],
+				["git tag:never commit", { create_tag: false, commit: false }],
 				["git tag v1:never commit", { create_tag: true, commit: false }],
 				["git push tag v1:never commit", { create_tag: true, commit: false }],
 				["push, git -C repo:don't push and don't commit", { push: false, commit: false }],
