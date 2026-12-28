@@ -251,8 +251,8 @@ function gitPrefix(executable: string, value: string, open = false): string {
 	const path = String.raw`(?:core\.worktree=)?"(?:${WIN_Q_ROOT}[^"\r\n]*|(?:core\.worktree=|(?![\w.-]+=))[^"/\r\n]*)\\"(?=[ \t]+${next})${winPathEnd(open ? WIN_OPEN_END : clause)}`;
 	// Preserve an attached POSIX suffix even before an option or a non-authorizing subcommand.
 	const winTail = String.raw`${WIN_Q_ROOT}[^"\r\n]*\\"(?:(?<=[.:/,([{]don)'t\b|${suffix})*`;
-	const attached = String.raw`(?:core\.worktree=)?"(?!${WIN_Q_ROOT})[^"\r\n]*\\"[ \t]+(?:${GIT_VERB_SRC})\b${DQ_BODY}(?!${WIN_NEXT_VALUE})"(?:${winTail}|(?!(?:${WIN_Q_ROOT}))${suffix}+)(?=[\s,;&|]|$)`;
-	const rootAttached = String.raw`(?:core\.worktree=)?"${WIN_Q_ROOT}[^"\r\n]*\\"[ \t]+(?:${GIT_VERB_SRC})\b${DQ_BODY}(?!${WIN_NEXT_VALUE})"${winTail}(?=[ \t]+(?:-c|--|(?:${commands})(?![\w-])))`;
+	const attached = String.raw`(?:core\.worktree=)?"(?!${WIN_Q_ROOT})[^"\r\n]*\\"[ \t]+(?:${GIT_VERB_SRC})\b(?:${DQ_BODY}"${DQ_BODY}")*${DQ_BODY}(?!${WIN_NEXT_VALUE})"(?:${winTail}|(?!(?:${WIN_Q_ROOT}))${suffix}+)(?=[\s,;&|]|$)`;
+	const rootAttached = String.raw`(?:core\.worktree=)?"${WIN_Q_ROOT}[^"\r\n]*\\"[ \t]+(?:${GIT_VERB_SRC})\b(?:${DQ_BODY}"${DQ_BODY}")*${DQ_BODY}(?!${WIN_NEXT_VALUE})"${winTail}(?=[ \t]+(?:-c|--|(?:${commands})(?![\w-])))`;
 	value = open
 		? `(?:${path}|${value})`
 		: `(?:${executable === "git" ? `${attached}|` : ""}${rootAttached}|${path}|${value})`;

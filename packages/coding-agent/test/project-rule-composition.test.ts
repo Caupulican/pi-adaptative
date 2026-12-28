@@ -8941,12 +8941,9 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				"git tag v1 --message",
 				"git tag v1 -u",
 				"git tag v1 -F.",
-				"(git tag v1 -F)",
 				"git tag v1 --message.",
-				"(git tag v1 --message)",
 				"git tag v1 -u.",
 				'git tag v1 -m"".',
-				'(git tag v1 -m"")',
 				"git tag v1 -F...",
 				"git tag v1 -F?!",
 			]) {
@@ -8961,6 +8958,9 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				expect(denied.git.create_tag).toBe(false);
 			}
 			for (const prompt of [
+				"(git tag v1 -F)",
+				"(git tag v1 --message)",
+				'(git tag v1 -m"")',
 				"git tag v1 -F:never commit",
 				"git tag v1 -F(never commit)",
 				"git tag v1 -m :never commit",
@@ -8976,6 +8976,15 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				expect(blocked.git.create_tag).toBe(false);
 				expect(blocked.delivery.git.tag).toBe(false);
 				expect(blocked.git.commit).toBe(false);
+			}
+			for (const prompt of [
+				"create tag v1 (do not git tag v1 -F)",
+				"create tag v1 (do not git tag v1 --message)",
+				'create tag v1 (do not git tag v1 -m"")',
+			]) {
+				expect(
+					compileExecutionCharter({ objectiveId: "r56-tag-paren-refusal", prompt, admission }).git.create_tag,
+				).toBe(false);
 			}
 			expect(
 				compileExecutionCharter({ objectiveId: "r56-tag-msg-punct", prompt: 'git tag v1 -m"foo".', admission })
@@ -10262,6 +10271,11 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				['git push -o "C:\\work\\" and publish "C:\\x\\" origin refs/tags/v1', { push: false }],
 				['git push -o "C:\\work\\" and publish -o "D:\\other\\" origin refs/tags/v1', { push: false }],
 				['git push -o "C:\\work\\" and publish -o "ok" -o "D:\\other\\" origin refs/tags/v1', { push: false }],
+				['git -C "C:\\repo\\" push -o "ok" -o "D:\\other\\" pull origin main', { push: false }],
+				['git.exe -C "C:\\repo\\" push -o "ok" -o "D:\\other\\" pull origin main', { push: false }],
+				['git -C "C:\\repo\\" push -o "a b" -o "D:\\other\\" pull origin main', { push: false }],
+				['git -C "a\\" push -o "ok" -o "x\\" pull origin main', { push: false }],
+				['git.exe -C "C:\\repo\\" push -o "ok" "D:\\remote\\" main', { push: true }],
 				['git -C "C:\\repo\\" push -o "D:\\other\\" pull origin main', { push: false }],
 				['git.exe -C "C:\\repo\\" push -o "D:\\other\\" pull origin main', { push: false }],
 				['git.exe -C "C:\\repo\\" push "D:\\remote\\" -u main', { push: true }],
