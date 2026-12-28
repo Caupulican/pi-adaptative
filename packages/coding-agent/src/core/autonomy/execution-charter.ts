@@ -215,15 +215,16 @@ function readToDest(tokens: readonly NegToken[], i: number): number {
 }
 const matchOptArticleBefore = (t: readonly NegToken[], j: number, pred: (tok: NegToken) => boolean): number =>
 	!t[j] ? -1 : ARTICLES.has(t[j]!.lower) && t[j + 1] && pred(t[j + 1]!) ? j + 1 : pred(t[j]!) ? j : -1;
-const DQ_FALLBACK_SRC = /"(?:(?:\\[^\r\n]|[^"\\\r\n])*"|[^"\r\n]*\\"(?=[\s;&|]|$))/.source;
-// A rooted Windows path ends at its closing quote even when its last character is a separator.
+const DQ_FALLBACK_SRC = /"(?:(?:\\[^\r\n]|[^"\\\r\n])*"|[^"\r\n]*\\"(?=[.!?]?(?:[\s,;&()[\]{}|]|$)))/.source;
+const LITERAL_QUOTE_SRC = /(?:(?!(?<=[.:/,([{\s]don)'t\b)'[^'\r\n]*'|`[^`\r\n]*`)/.source;
 const WIN_Q_ROOT = "(?:[\\w.-]+=)?(?:[a-z]:[\\\\/]|\\\\\\\\|\\.{1,2}\\\\)";
-const WIN_PATH_END = `(?=[ \\t]+-c[ \\t]*[\\w.-]+=${DQ_FALLBACK_SRC}(?=[\\s,;&)]|$)|[^"\\r\\n]*(?:[\\r\\n]|$|(?<=[\\s=]|\\s-[a-z]*[cmoF])"(?![ \\t]+[^"\\s][^"\\r\\n]*[ \\t=]"[^"\\r\\n]*")${DQ_FALLBACK_SRC.slice(1)}(?=[\\s,;&)]|$)))`;
+const WIN_VALUE_GAP = String.raw`(?:${LITERAL_QUOTE_SRC}|(?!${LITERAL_QUOTE_SRC})[^"\r\n])*`;
+const WIN_NEXT_VALUE = String.raw`(?<=[\s=]"|\s-[a-z46]*[cmoFu]")(?:(?=${WIN_Q_ROOT})[^"\r\n]*"|(?!${WIN_Q_ROOT})(?:(?:\\[^\r\n]|[^"\\\r\n])*"|[^"\r\n]*\\"(?![^"\r\n]*")))(?=[.!?]?(?:[\s,;&()[\]{}]|$)|[.:/](?:do|don'?t|never|no|without)\s)`;
+const WIN_PATH_END = String.raw`(?=(?:${WIN_VALUE_GAP}"${WIN_NEXT_VALUE})*${WIN_VALUE_GAP}(?:[\r\n]|$))`;
 const WIN_DQ_SRC = `"${WIN_Q_ROOT}[^"\\r\\n]*"(?:(?<!\\\\")|${WIN_PATH_END})`;
 const WIN_QUOTED_RE = new RegExp(`^${WIN_DQ_SRC}`, "i");
-const quoteSource = (dq: string) => `(?:${dq}|(?!(?<=[.:/,([{]don)'t\\b)'[^'\\r\\n]*'|\`[^\`\\r\\n]*\`)`;
-const SHELL_QUOTE_SRC = quoteSource(DQ_FALLBACK_SRC);
-const WIN_QUOTE_SRC = quoteSource(`${WIN_DQ_SRC}|(?!${WIN_DQ_SRC})${DQ_FALLBACK_SRC}`);
+const SHELL_QUOTE_SRC = `(?:${DQ_FALLBACK_SRC}|${LITERAL_QUOTE_SRC})`;
+const WIN_QUOTE_SRC = `(?:${WIN_DQ_SRC}|(?!${WIN_DQ_SRC})${SHELL_QUOTE_SRC})`;
 const ESC_BS_SRC = '\\\\(?:[\\\\"]|(?![\\\\"]))';
 const commandArgSource = (escapeSrc: string, prefix = "", quote = SHELL_QUOTE_SRC) =>
 	`([\\s,;&]+)(don't\\b|(?:(?<=[.:/]don)'t\\b|${prefix}${quote}|${escapeSrc}|[^\\s,;&"'\`\\\\]|,(?=[<>=!~])|&(?=[\\w.-]+=))+(?:${OPEN_QUOTE_SRC})?|${OPEN_QUOTE_SRC})`;
