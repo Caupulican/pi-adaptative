@@ -191,8 +191,6 @@ const WIN_SPLIT = String.raw`(?:${WIN_Q_ROOT}|(?<=\s(?:-[a-z46]*[moFu][ \t]*|(?:
 const WIN_NEXT_VALUE = `${WIN_OPEN}(?!${WIN_SPLIT})${DQ_BODY}"${QUOTE_END}`;
 const PUSH_OPT_SRC = String.raw`[ \t]+(?:${quotedArg(pushSwitch)}|(?:${quotedArg(pVal)}[ \t]+|${inlinePush})(?:${WIN_NEXT_VALUE}|${BALANCED_LITERAL}|[^\s,;&|"'\x60]+)|${['"', "'", "`"].map((q) => `${q}(?!-[qvfnu46d]*o${q})${inlinePush}${q === '"' ? DQ_BODY : literalBody(q)}${q}`).join("|")})(?=[ \t])`;
 const T_SWITCH = re(`^${pushSwitch}$`, "i");
-const isArgStop = (s: string, at: number, end: number, low: string, opt: boolean, open: boolean) =>
-	ARG_BOUNDARIES.has(low) && (!opt || !!matchAt(OPT_NEG_RE, s, at) || refusalLen(s, at, end, open) > 0);
 function scanToken(s: string, at: number, raw: string, args: RegExp, open: boolean, line = true, depth = [0, 0, 0]) {
 	const [end, qRe, posix] = [at + raw.length, open ? WIN_OPEN_QUOTED_RE : WIN_QUOTED_RE, line && isPosix(args, raw)];
 	let [q, openAt, stopAt] = ["", -1, end];
@@ -220,7 +218,7 @@ function matchTagTail(text: string, pos: number, hasRemote: boolean, args: RegEx
 	for (let m = matchAt(args, text, pos); m && /^[ \t]+$/.test(m[1]!); m = matchAt(args, text, pos)) {
 		const [raw, at] = [m[2]!, args.lastIndex - m[2]!.length];
 		pos = args.lastIndex;
-		if (isArgStop(text, at, pos, raw.toLowerCase(), skip, open) || /^[[({]/.test(raw)) break;
+		if ((!skip && ARG_BOUNDARIES.has(raw.toLowerCase())) || /^[[({]/.test(raw)) break;
 		const [stopAt, q] = scanToken(text, at, raw, args, open);
 		const [tok, clipped] = [raw.slice(0, stopAt - at), stopAt < pos];
 		if (!tok) break;
@@ -346,7 +344,9 @@ function commandArgsEnd(text: string, end: number, lineArgs?: RegExp, read?: Rea
 		const [gap, raw, arg] = [m[1]!, m[2]!, m[2]!.toLowerCase()];
 		const [start, atEnd] = [args.lastIndex - raw.length, args.lastIndex];
 		if (/[\r\n]/.test(gap) && (lineArgs || (!depth.some(Boolean) && startsLineAction(arg)))) return end;
-		if (!depth.some(Boolean) && (/[,;&]/.test(gap) || isArgStop(text, start, atEnd, arg, optVal, open))) return end;
+		const [boundary, optNeg] = [ARG_BOUNDARIES.has(arg), matchAt(OPT_NEG_RE, text, start)];
+		const split = !optVal || optNeg || (boundary && refusalLen(text, start, atEnd, open));
+		if (!depth.some(Boolean) && (/[,;&]/.test(gap) || (boundary && split))) return end;
 		if (lineArgs && /^[[({]/.test(arg)) return end;
 		end += m[0].length;
 		let [stopAt, q] = scanToken(text, start, raw, args, open, !!lineArgs, depth);

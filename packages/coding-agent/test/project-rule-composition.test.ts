@@ -10218,7 +10218,11 @@ it("closes R29/R30/R31 tag directives, partial-write lock, and lock read/overwri
 				],
 				[
 					'git push -o "foo"! publish -o never tag v1',
-					{ git: { push: true, create_tag: false }, release: { package_publish: true } },
+					{
+						git: { push: false, create_tag: false },
+						delivery: { git: { push: false, tag: false } },
+						release: { package_publish: false },
+					},
 				],
 				[
 					'git push -o "foo"! Publish:never tag v1',
