@@ -105,7 +105,7 @@ export interface CompileExecutionCharterInput {
 const TAG_MOD_SRC = "(?:(?:the|a|an|this|that|new)\\s+)?(?:git\\s+)?";
 const TAG_TOKEN_SEP_SRC = "(?:[ \\t\\r\\n]+|[^\\S \\t\\r\\n]+[ \\t\\r\\n]*)";
 const [DQ_BODY, TAG_JOIN_SRC] = [/(?:\\[^\r\n]|[^"\\\r\n])*/.source, "and/or|and|or|&"];
-const OPEN_QUOTE_SRC = "[\"'`][^\\r\\n,;&]*?(?=$|[\\r\\n,;&]|[ \\t](?:and|or|but|do|don'?t|never|no|without)\\b)";
+const OPEN_QUOTE_SRC = "[\"'`][^\\r\\n,;&]*?(?=$|[\\r\\n,;&]|[^\\S\\r\\n](?:and|or|but|do|don'?t|never|no|without)\\b)";
 const TAG_AND_PUSH_SRC = `tag(?:ging)?\\s+(${TAG_JOIN_SRC})\\s+push(?:ing)?`;
 const COMPOUND_TAG_VERB_SRC = `(?:creat(?:e|ing)(?:\\s*,\\s*|\\s+(?:${TAG_JOIN_SRC})\\s+))?tag(?:ging)?\\s+(?:${TAG_JOIN_SRC})\\s+push(?:ing)?`;
 const SIMPLE_TAG_VERB_SRC = `(?:create(?:\\s+(?:${TAG_JOIN_SRC})\\s+push)?|creating(?:\\s+(?:${TAG_JOIN_SRC})\\s+pushing)?|push|pushing)`;
@@ -524,7 +524,7 @@ function normalizeGitCommands(text: string, open = false, spans?: GitSpan[]): st
 		if (
 			/^[[({]/.test(sep) ||
 			(/^[.:/]\S/.test(sep) && !slashAction(text, cur, open)) ||
-			(!open && /^(?:do[ \t]+not|don'?t|never|no|without)[\s(]/i.test(text.slice(cur)))
+			(!open && /^(?:do[^\S\r\n]+not|don'?t|never|no|without)[\s(]/i.test(text.slice(cur)))
 		) {
 			out += " ";
 		}

@@ -96,9 +96,9 @@ const WINDOWS_PATH_RE = /^(?:[\w.-]+=)?(?:["'`]?(?:[a-z]:[\\/]|\\\\|\.{1,2}\\(?=
 export const WINDOWS_ARG_RE =
 	/^(?:[\w.-]+=|-(?:[qvfnu46d]*o|[aefinopqsvz]*[mFcCtSu]))?(?![a-z]:\/\/)(?:[a-z]:[\\/]|\\\\)/i;
 const QUOTE_END_RE = /(?:[.!?]*(?:[\s,;&()[\]{}|]|$)|[.:/](?:do|don'?t|never|no|without)[\s(])/iy;
-const OPEN_QUOTE_STOP_RE = /[\r\n,;&]|[ \t](?:and|or|but|do|don'?t|never|no|without)\b/i;
-const LIT_NEG_RE = /\b(?:do[ \t]+not|don'?t|never|no|without|not(?=[ \t]+full[ \t]*authorization\b))\b/i;
-const LIT_NEG_G_RE = /\b(?:do[ \t]+not|don'?t|never|no|without|not(?=[ \t]+full[ \t]*authorization\b))\b/gi;
+const OPEN_QUOTE_STOP_RE = /[\r\n,;&]|[^\S\r\n](?:and|or|but|do|don'?t|never|no|without)\b/i;
+const LIT_NEG_RE = /\b(?:do[^\S\r\n]+not|don'?t|never|no|without|not(?=[^\S\r\n]+full[^\S\r\n]*authorization\b))\b/i;
+const LIT_NEG_G_RE = /\b(?:do[^\S\r\n]+not|don'?t|never|no|without|not(?=[^\S\r\n]+full[^\S\r\n]*authorization\b))\b/gi;
 const PADDED_PATH_RE = /^[ \t][^"\r\n]*\\"(?:[.!?]*(?:[\s,;&()[\]{}|]|$)|[.:/](?:do|don'?t|never|no|without)[\s(])/i;
 const PULL_ARG_RE = /^(?:[ \t]+(?:--?[\w-]+|[\w.-]+\/|(?:origin|upstream)\b))/i;
 const GIT_ANCHOR_RE =
@@ -168,8 +168,8 @@ export function needsValue(
 }
 
 const isClauseSep = (c: string) => c === "," || c === ";" || c === "&" || c === "|";
-const skipWs = (text: string, pos: number, end: number) => {
-	while (pos < end && (text[pos] === " " || text[pos] === "\t")) pos++;
+const skipWs = (text: string, pos: number, end: number, all = false) => {
+	while (pos < end && (all ? /\s/.test(text[pos]!) : text[pos] === " " || text[pos] === "\t")) pos++;
 	return pos;
 };
 
@@ -297,7 +297,7 @@ function findBalancedLiteralEnd(
 		LIT_NEG_G_RE.lastIndex = 0;
 		for (let neg = LIT_NEG_G_RE.exec(inner); neg; neg = LIT_NEG_G_RE.exec(inner)) {
 			const rest = body.slice(dqStart + neg.index + neg[0].length);
-			const gap = /^[ \t(]+/.exec(rest);
+			const gap = /^[^\S\r\n(]+/.exec(rest);
 			if (gap && refusalItemRe.test(rest.slice(gap[0].length))) return -1;
 		}
 		inDq = false;
@@ -325,7 +325,7 @@ function isInlineFlagPrefix(prefix: string, flags: FlagSpec, allowGlobal: boolea
 
 function isFlagBeforeQuote(text: string, qPos: number, flags: FlagSpec, allowGlobal = false): boolean {
 	let end = qPos;
-	while (end > 0 && (text[end - 1] === " " || text[end - 1] === "\t")) end--;
+	while (end > 0 && /[^\S\r\n]/.test(text[end - 1]!)) end--;
 	let start = end;
 	if (end === qPos) {
 		while (start > 0 && !/\s/.test(text[start - 1]!)) start--;
@@ -452,7 +452,7 @@ function canCloseWinOpen(text: string, afterClose: number, mode: LexMode): boole
 	const lineEnd = findLineEnd(text, afterClose);
 	let [i, crossedBoundary, prevValFlag, prevFlag] = [afterClose, false, false, ""];
 	while (i < lineEnd) {
-		const j = skipWs(text, i, lineEnd);
+		const j = skipWs(text, i, lineEnd, true);
 		const hadWs = j > i;
 		if (j >= lineEnd || isClauseSep(text[j]!)) return true;
 		if (i === afterClose && !hadWs) return false;
@@ -525,8 +525,7 @@ function canCloseWinOpen(text: string, afterClose: number, mode: LexMode): boole
 		const norm = normFlag(raw);
 		if (
 			!prevValFlag &&
-			((mode.argBoundaries.has(raw.toLowerCase()) && end < lineEnd && /[ \t]/.test(text[end]!)) ||
-				/^[[({]/.test(raw))
+			((mode.argBoundaries.has(raw.toLowerCase()) && end < lineEnd && /\s/.test(text[end]!)) || /^[[({]/.test(raw))
 		) {
 			crossedBoundary = true;
 		}
@@ -569,7 +568,7 @@ function isSafeStrictToken(text: string, start: number, end: number, mode: LexMo
 function skipPushTagOrOptRun(text: string, pos: number, lineEnd: number, mode: LexMode): number {
 	let i = pos;
 	for (;;) {
-		const j = skipWs(text, i, lineEnd);
+		const j = skipWs(text, i, lineEnd, true);
 		if (j === i || j >= lineEnd) return i;
 		const tokEnd = scanBalancedWord(text, j, lineEnd);
 		if (tokEnd <= j || !isSafeStrictToken(text, j, tokEnd, mode)) return i;
@@ -580,7 +579,7 @@ function skipPushTagOrOptRun(text: string, pos: number, lineEnd: number, mode: L
 			continue;
 		}
 		if (/^tag$/i.test(norm)) {
-			const k = skipWs(text, tokEnd, lineEnd);
+			const k = skipWs(text, tokEnd, lineEnd, true);
 			const nameEnd = k > tokEnd && k < lineEnd ? scanBalancedWord(text, k, lineEnd) : -1;
 			if (nameEnd > k && isSafeStrictToken(text, k, nameEnd, mode)) {
 				const nameNorm = normFlag(text.slice(k, nameEnd));
@@ -592,7 +591,7 @@ function skipPushTagOrOptRun(text: string, pos: number, lineEnd: number, mode: L
 			return i;
 		}
 		if (pushFlags.bare.test(norm) && !PUSH_REPO.test(norm)) {
-			const k = skipWs(text, tokEnd, lineEnd);
+			const k = skipWs(text, tokEnd, lineEnd, true);
 			if (k === tokEnd || k >= lineEnd) return i;
 			const valEnd = scanBalancedWord(text, k, lineEnd);
 			if (valEnd <= k || !isSafeStrictToken(text, k, valEnd, mode)) return i;
@@ -616,7 +615,7 @@ function matchesNextWinSplit(text: string, pos: number, lineEnd: number, mode: L
 	const flags = isPush ? pushFlags : mode.flags;
 	let i = pos;
 	for (;;) {
-		const j = skipWs(text, i, lineEnd);
+		const j = skipWs(text, i, lineEnd, true);
 		if (j === i || j >= lineEnd) return false;
 		let k = j;
 		while (k < lineEnd && !/[\s,;&|]/.test(text[k]!)) {
@@ -648,7 +647,7 @@ function matchesNextWinSplit(text: string, pos: number, lineEnd: number, mode: L
 		}
 		const normFlagTok = normFlag(text.slice(j, k));
 		if (!(isPush ? isNonRepoPushBareFlag(normFlagTok) : flags.bare.test(normFlagTok))) return false;
-		const v = skipWs(text, k, lineEnd);
+		const v = skipWs(text, k, lineEnd, true);
 		if (v === k || v >= lineEnd || text[v] !== '"') return false;
 		const winClose = findWinDqClose(text, v);
 		if (winClose < 0) return false;
@@ -791,7 +790,7 @@ export function nextShellArg(text: string, pos: number, mode: LexMode, ctx: LexC
 			const dqEnd = matchWinDq(text, i, mode, i === start ? ctx : { ...ctx, tokPrefix: text.slice(start, i) });
 			if (dqEnd >= 0) {
 				i = dqEnd;
-				if (!mode.open && /^(?:do[ \t]+not|don'?t|never|no|without)[\s(]/i.test(text.slice(i))) break;
+				if (!mode.open && /^(?:do[^\S\r\n]+not|don'?t|never|no|without)[\s(]/i.test(text.slice(i))) break;
 				continue;
 			}
 			i = findOpenQuoteEnd(text, i);
@@ -886,8 +885,8 @@ function canCloseGlobalNextSplit(text: string, afterClose: number, lineEnd: numb
 	// Match subcommand/value flags (including inline `\"` like `-m"bar\"`) followed by a WIN_SPLIT.
 	let i = afterClose;
 	for (;;) {
-		const j = skipWs(text, i, lineEnd);
-		if (j >= lineEnd) return false;
+		const j = skipWs(text, i, lineEnd, true);
+		if (j === i || j >= lineEnd) return false;
 		if (text[j] === '"') {
 			const winClose = findWinDqClose(text, j);
 			const posixClose = findPosixDqClose(text, j);
@@ -922,7 +921,7 @@ function canCloseGlobalNextSplit(text: string, afterClose: number, lineEnd: numb
 			}
 			const norm = normFlag(text.slice(j, k));
 			if (globalScanFlags.bare.test(norm) || pushFlags.bare.test(norm)) {
-				const v = skipWs(text, k, lineEnd);
+				const v = skipWs(text, k, lineEnd, true);
 				if (v === k || v >= lineEnd) return false;
 				if (text[v] === '"') {
 					const winClose = findWinDqClose(text, v);
