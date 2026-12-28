@@ -4,7 +4,7 @@ import * as nodePath from "node:path";
 import { globIterateSync } from "glob";
 import { findRepositoryGitPaths, isPathWithinScope, physicalPathSync, safeRealpathSync } from "../path-scope.ts";
 import { classifyPosixShellInvocation } from "./posix-shell-options.ts";
-import { gitSubcommandViolation, isLocalBinCheck, limitedShellCommand } from "./read-only-shell-commands.ts";
+import { gitNames, gitSubcommandViolation, isLocalBinCheck, limitedShellCommand } from "./read-only-shell-commands.ts";
 import {
 	afterWrapperOptions as afterOptions,
 	extractNestedExpansionScripts,
@@ -370,7 +370,7 @@ const PACKAGE_MANAGER_NETWORK_SUBCOMMANDS: ReadonlyMap<string, ReadonlySet<strin
 		] as const
 	).map(([name, subcommands]): [string, ReadonlySet<string>] => [name, new Set<string>(subcommands)]),
 );
-const GIT_NETWORK_SUBCOMMANDS = new Set("clone fetch fetch-pack ls-remote pull push request-pull send-pack".split(" "));
+const GIT_NETWORK_SUBCOMMANDS = new Set(gitNames.network.split(" "));
 const GIT_NETWORK_ACTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
 	["remote", new Set(["prune", "set-head", "show", "update"])],
 	["submodule", new Set(["add", "update"])],
@@ -3008,11 +3008,7 @@ function wrappedInvocation(args: readonly string[], depth: number, out: ShellExe
 	}
 	return undefined;
 }
-const GIT_BUILTINS = new Set(
-	"add am annotate apply archive bisect blame branch bundle cat-file check-attr check-ignore check-mailmap check-ref-format checkout cherry cherry-pick clean column commit commit-tree config count-objects credential describe diff diff-files diff-index diff-tree fast-export fast-import fmt-merge-msg for-each-ref format-patch fsck gc grep hash-object help init interpret-trailers log ls-files ls-remote ls-tree mailinfo mailsplit maintenance merge merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-resolve merge-subtree merge-tree mktag mktree multi-pack-index mv name-rev notes pack-objects pack-redundant pack-refs patch-id prune prune-packed range-diff read-tree rebase receive-pack reflog remote repack replace rerere reset restore rev-list rev-parse revert rm send-pack shortlog show show-branch show-index show-ref sparse-checkout stage stash status stripspace submodule switch symbolic-ref tag unpack-file unpack-objects update-index update-ref upload-archive upload-pack var verify-commit verify-pack verify-tag version whatchanged worktree write-tree".split(
-		" ",
-	),
-);
+const GIT_BUILTINS = new Set(gitNames.builtins.split(" "));
 /** Parse `git -c alias.NAME=VALUE ... NAME [args]`; `--config-env` aliases are unreadable. */
 export function parseGitInlineAlias(args: readonly string[]) {
 	if (executableName(args[0] ?? "") !== "git") return undefined;

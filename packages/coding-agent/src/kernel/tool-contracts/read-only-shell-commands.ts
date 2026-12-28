@@ -1,36 +1,20 @@
 /** Shell builtin and verification command rules used by the read-only policy walk. */
 import type { ShellCommandDialect } from "./shell-command-parser.ts";
 
+export const gitNames = Object.freeze({
+	builtins:
+		"add am annotate apply archive bisect blame branch bundle cat-file check-attr check-ignore check-mailmap check-ref-format checkout cherry cherry-pick clean column commit commit-tree config count-objects credential describe diff diff-files diff-index diff-tree fast-export fast-import fmt-merge-msg for-each-ref format-patch fsck gc grep hash-object help init interpret-trailers log ls-files ls-remote ls-tree mailinfo mailsplit maintenance merge merge-base merge-file merge-index merge-octopus merge-one-file merge-ours merge-recursive merge-resolve merge-subtree merge-tree mktag mktree multi-pack-index mv name-rev notes pack-objects pack-redundant pack-refs patch-id prune prune-packed range-diff read-tree rebase receive-pack reflog remote repack replace rerere reset restore rev-list rev-parse revert rm send-pack shortlog show show-branch show-index show-ref sparse-checkout stage stash status stripspace submodule switch symbolic-ref tag unpack-file unpack-objects update-index update-ref upload-archive upload-pack var verify-commit verify-pack verify-tag version whatchanged worktree write-tree",
+	network: "clone fetch fetch-pack ls-remote pull push request-pull send-pack",
+});
+
 const SAFE_SET_LONG_OPTIONS = new Set(["errexit", "nounset", "pipefail"]);
 const POSIX_TYPE_FLAGS_RE = /^-[afpPt]+$/u;
 
-const READ_ONLY_GIT_SUBCOMMANDS = new Set([
-	"blame",
-	"cat-file",
-	"check-ignore",
-	"cherry",
-	"count-objects",
-	"describe",
-	"diff",
-	"diff-files",
-	"diff-index",
-	"diff-tree",
-	"for-each-ref",
-	"grep",
-	"log",
-	"ls-files",
-	"ls-tree",
-	"merge-base",
-	"name-rev",
-	"rev-list",
-	"rev-parse",
-	"shortlog",
-	"show",
-	"show-ref",
-	"status",
-	"version",
-	"whatchanged",
-]);
+const READ_ONLY_GIT_SUBCOMMANDS = new Set(
+	"blame cat-file check-ignore cherry count-objects describe diff diff-files diff-index diff-tree for-each-ref grep log ls-files ls-tree merge-base name-rev rev-list rev-parse shortlog show show-ref status version whatchanged".split(
+		" ",
+	),
+);
 /** `git branch` and `git tag` list refs, but a positional name or a ref-changing flag creates, moves or deletes one. */
 const GIT_REF_LISTING_SUBCOMMANDS = new Set(["branch", "tag"]);
 const GIT_REF_MUTATING_FLAG_RE =
