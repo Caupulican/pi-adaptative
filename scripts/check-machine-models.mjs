@@ -314,79 +314,17 @@ function inWorker(model, key) {
 	});
 }
 
-async function runSmallEntriesInPool(entries, runStatic, runExhaustive) {
-	const workerCount = Math.min(checkWorkers, entries.length);
-	const results = new Array(entries.length);
-	let nextIndex = 0;
-	let poolError;
-	const workers = Array.from({ length: workerCount }, () => {
-		const worker = new Worker(import.meta.filename, { workerData: { kind: "pool", charts } });
-		return new Promise((resolve, reject) => {
-			let settled = false;
-			let activeIndex;
-			const finishError = (error) => {
-				if (settled) return;
-				settled = true;
-				poolError ??= error;
-				reject(error);
-			};
-			const dispatchNext = () => {
-				if (poolError || nextIndex >= entries.length) {
-					activeIndex = undefined;
-					worker.postMessage({ done: true });
-					return;
-				}
-				activeIndex = nextIndex++;
-				worker.postMessage({ index: activeIndex, model: entries[activeIndex].spec.name, runStatic, runExhaustive });
-			};
-			worker.on("message", (message) => {
-				results[message.index] = { lines: message.lines, failures: message.failures };
-				activeIndex = undefined;
-				dispatchNext();
-			});
-			worker.once("error", finishError);
-			worker.once("exit", (code) => {
-				if (settled) return;
-				if (code === 0 && activeIndex === undefined) {
-					settled = true;
-					resolve();
-				} else {
-					finishError(new Error(`model worker exited without a complete verdict (exit ${code})`));
-				}
-			});
-			dispatchNext();
-		});
-	});
-	await Promise.all(workers);
-	return results;
-}
-
 async function checkModels() {
 	if (mode === "--changed" && selected.length === 0) {
 		console.log("machine models: no covered paths or model files changed; skipping.");
 		return;
 	}
 	const runStatic = mode !== "--explore";
-	const smallEntries = selected.filter(({ spec }) => spec.bounds.maxStates <= STATIC_BOUNDS.maxStates);
-	const largeEntries = selected.filter(({ spec }) => spec.bounds.maxStates > STATIC_BOUNDS.maxStates);
-	const smallResultsPromise =
-		smallEntries.length > 1 && checkWorkers > 1
-			? runSmallEntriesInPool(smallEntries, runStatic, exhaustive)
-			: Promise.resolve(smallEntries.map((entry) => runSmallEntry(entry, runStatic, exhaustive)));
-	smallResultsPromise.catch(() => {});
-
-	const smallResultMap = new Map();
-	const smallResults = await smallResultsPromise;
-	for (let i = 0; i < smallEntries.length; i++) {
-		smallResultMap.set(smallEntries[i].spec.name, smallResults[i]);
-	}
-
-	const largeEntryNames = new Set(largeEntries.map(({ spec }) => spec.name));
 	const problems = [];
 	for (const entry of selected) {
 		const { spec } = entry;
-		if (!largeEntryNames.has(spec.name)) {
-			const result = smallResultMap.get(spec.name);
+		if (spec.bounds.maxStates <= STATIC_BOUNDS.maxStates) {
+			const result = runSmallEntry(entry, runStatic, exhaustive);
 			for (const line of result.lines) console.log(line);
 			problems.push(...result.failures);
 			continue;
@@ -420,18 +358,7 @@ async function checkModels() {
 	if (exhaustive) console.log(`machine models: exhaustive checks passed for ${names}`);
 }
 
-if (parentPort && workerData.kind === "pool") {
-	parentPort.on("message", (task) => {
-		if (task.done) {
-			parentPort.close();
-			return;
-		}
-		const entry = MODEL_BY_NAME.get(task.model);
-		if (!entry) throw new Error(`Unknown worker model ${task.model}`);
-		const result = runSmallEntry(entry, task.runStatic, task.runExhaustive);
-		parentPort.postMessage({ index: task.index, ...result });
-	});
-} else if (parentPort) {
+if (parentPort) {
 	parentPort.postMessage(judge(selected[0], workerData.key));
 } else {
 	await checkModels();

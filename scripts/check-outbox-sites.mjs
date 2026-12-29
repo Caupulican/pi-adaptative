@@ -61,7 +61,9 @@ for (const chain of TRANSPORT_BY_CHAIN.keys()) {
 
 const OUTBOX_MINT_FILE = "packages/coding-agent/src/kernel/outbox.ts";
 const OUTBOX_CAST_MARKERS = ["OutboxClaim", "OUTBOX_CLAIM_BRAND"];
-const TRANSPORT_CHECK_TOKENS = [...new Set(TRANSPORT_TOKENS.map((token) => token.slice(0, -1).split(".").at(-1)))];
+const TRANSPORT_PREFILTERS = [...TRANSPORT_BY_CHAIN.keys()].map((chain) =>
+	chain.split(".").filter((part) => part !== "this"),
+);
 const IGNORED_AST_KEYS = new Set([
 	"loc",
 	"start",
@@ -478,7 +480,7 @@ for (const path of filesScanned) {
 	const file = repoRelative(root, path);
 	const raw = readText(path);
 	const hasOutboxMarker = file !== OUTBOX_MINT_FILE && OUTBOX_CAST_MARKERS.some((marker) => raw.includes(marker));
-	const hasTransport = TRANSPORT_CHECK_TOKENS.some((token) => raw.includes(token));
+	const hasTransport = TRANSPORT_PREFILTERS.some((parts) => parts.every((part) => raw.includes(part)));
 	if (!hasOutboxMarker && !hasTransport) continue;
 	scanFile(file, raw, hasOutboxMarker, hasTransport, failures, resolved);
 }

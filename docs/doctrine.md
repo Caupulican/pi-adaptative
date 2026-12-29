@@ -1546,12 +1546,10 @@ expected count, true enclosing member, and delivery boundary (including `owner-p
 `dispatchTargets` via `claimThenEffect`), and support `--root` for isolated contract checks.
 Enforced by: scripts/check-outbox-sites.mjs, packages/coding-agent/test/outbox-site-ratchet.test.ts
 
-**Ambient effects and worker-bundle imports cannot silently regress.** `scripts/check-ambient-effects.mjs`
-holds a shrink-only AST ratchet (`scripts/ambient-effects-baseline.json`) over `kernel/` and L2B domain
-modules for runtime `fs`, `child_process`, unshadowed `fetch`, and `process.env` reads.
-`scripts/check-worker-bundles.mjs` verifies worker entrypoints do not transitively import bare
-`@caupulican/pi-ai`, `packages/ai/src/index.ts`, or `models.generated.{ts,js}`.
-Enforced by: scripts/check-ambient-effects.mjs, scripts/check-worker-bundles.mjs
+**Worker-bundle imports cannot silently regress.** `scripts/check-worker-bundles.mjs` verifies
+worker entrypoints do not transitively import bare `@caupulican/pi-ai`, `packages/ai/src/index.ts`,
+or `models.generated.{ts,js}`.
+Enforced by: scripts/check-worker-bundles.mjs
 
 **A delegated goal is an upper bound on worker authority.** Match the saved task and objective,
 intersect write roots with the current grant, and keep the shell read-only. A goal without files

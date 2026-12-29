@@ -3,15 +3,17 @@
  * Consolidated runner for CI `Provider regressions`. Reads `check:history-work` and
  * `check:harness-regressions` from root `package.json` as the single source of truth, merges
  * the provider Vitest suites into one `packages/ai` invocation and one `packages/coding-agent`
- * invocation, and runs all groups concurrently with buffered per-group logs and fast failure.
+ * invocation, and runs groups sequentially with inherited stdio (fast groups first, exiting
+ * immediately on the first failure without orphaning grandchild test workers).
  *
  *   node scripts/run-provider-regressions.mjs
  */
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { repoRoot as root, runBufferedProcess } from "./lib/cli-flags.mjs";
+import { repoRoot as root } from "./lib/cli-flags.mjs";
 
 if (process.argv.length > 2) {
 	console.error("usage: node scripts/run-provider-regressions.mjs");
@@ -107,6 +109,7 @@ function parseRegressionPlan(scripts) {
 	const aiFileList = [...aiTests];
 	const codingAgentFileList = [...codingAgentTests];
 	return [
+		...nodeTestGroups,
 		{
 			name: `packages/ai vitest (${aiFileList.length} files)`,
 			command: "npm",
@@ -119,29 +122,7 @@ function parseRegressionPlan(scripts) {
 			args: ["exec", "--workspace", "packages/coding-agent", "--", "vitest", "run", ...codingAgentFileList],
 			shell: process.platform === "win32",
 		},
-		...nodeTestGroups,
 	];
-}
-
-async function runGroup(group, env, activeChildren, onFirstFailure) {
-	const result = await runBufferedProcess(group.command, group.args, {
-		cwd: root,
-		env,
-		shell: group.shell,
-		onStart: (child) => activeChildren.add(child),
-		onClose: (child, outcome) => {
-			activeChildren.delete(child);
-			if (!outcome.ok) onFirstFailure(outcome.exitCode);
-		},
-	});
-	const combined = result.error ?? `${result.stdout}${result.stderr}`.trimEnd();
-	return {
-		name: group.name,
-		ok: result.ok,
-		exitCode: result.exitCode,
-		elapsedMs: result.elapsedMs,
-		output: combined || (result.signal ? `exited via signal ${result.signal}` : ""),
-	};
 }
 
 const packageJson = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
@@ -152,33 +133,36 @@ const compileCacheDir =
 		: undefined;
 const env = compileCacheDir ? { ...process.env, NODE_COMPILE_CACHE: compileCacheDir } : process.env;
 const started = performance.now();
-const activeChildren = new Set();
-let firstFailureCode;
-let aborting = false;
-
-const onFirstFailure = (exitCode) => {
-	if (aborting) return;
-	aborting = true;
-	firstFailureCode = exitCode || 1;
-	for (const child of activeChildren) {
-		if (child.exitCode === null && child.signalCode === null) child.kill();
-	}
-};
 
 try {
-	const results = await Promise.all(groups.map((group) => runGroup(group, env, activeChildren, onFirstFailure)));
-	for (const result of results) {
-		const seconds = (result.elapsedMs / 1000).toFixed(2);
-		console.log(`\n=== ${result.name}: ${result.ok ? "PASS" : "FAIL"} (${seconds}s) ===`);
-		if (result.output) {
-			if (result.ok) console.log(result.output);
-			else console.error(result.output);
+	let failed = false;
+	for (const group of groups) {
+		const groupStarted = performance.now();
+		console.log(`\n=== ${group.name} ===`);
+		const result = spawnSync(group.command, group.args, {
+			cwd: root,
+			env,
+			shell: group.shell,
+			stdio: "inherit",
+		});
+		const seconds = ((performance.now() - groupStarted) / 1000).toFixed(2);
+		if (result.error) {
+			console.error(`=== ${group.name}: FAIL (${seconds}s) — ${result.error.message} ===`);
+			process.exitCode = 1;
+			failed = true;
+			break;
 		}
+		if (result.signal !== null || result.status !== 0) {
+			const detail = result.signal !== null ? `signal ${result.signal}` : `exit ${result.status}`;
+			console.error(`=== ${group.name}: FAIL (${seconds}s) — ${detail} ===`);
+			process.exitCode = result.status && result.status > 0 ? result.status : 1;
+			failed = true;
+			break;
+		}
+		console.log(`=== ${group.name}: PASS (${seconds}s) ===`);
 	}
 	const totalSeconds = ((performance.now() - started) / 1000).toFixed(2);
-	const failed = firstFailureCode !== undefined || results.some((result) => !result.ok);
-	console.log(`\nprovider-regressions (${results.length} groups): ${failed ? "FAILED" : "PASSED"} in ${totalSeconds}s`);
-	if (failed) process.exitCode = firstFailureCode ?? 1;
+	console.log(`\nprovider-regressions (${groups.length} groups): ${failed ? "FAILED" : "PASSED"} in ${totalSeconds}s`);
 } finally {
 	if (compileCacheDir) rmSync(compileCacheDir, { recursive: true, force: true });
 }

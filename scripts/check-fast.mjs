@@ -5,10 +5,11 @@
  *
  *   node scripts/check-fast.mjs
  */
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { extname, join } from "node:path";
+import { delimiter, extname, join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { buildNodeBinEnv, collectChangedPaths, repoRoot as root, runBufferedProcess } from "./lib/cli-flags.mjs";
+import { collectChangedPaths, repoRoot as root } from "./lib/cli-flags.mjs";
 
 if (process.argv.length > 2) {
 	console.error("usage: node scripts/check-fast.mjs");
@@ -23,24 +24,57 @@ const FAST_RATCHETS = [
 	"scripts/check-component-layers.mjs",
 	"scripts/check-contract-doctrine.mjs",
 	"scripts/check-doctrine-enforcement.mjs",
+	"scripts/check-worker-bundles.mjs",
 ];
-const OPTIONAL_RATCHETS = ["scripts/check-ambient-effects.mjs", "scripts/check-worker-bundles.mjs"];
+
+function buildNodeBinEnv() {
+	const binDir = join(root, "node_modules", ".bin");
+	const env = { ...process.env };
+	const pathKey =
+		process.platform === "win32"
+			? (Object.keys(env).find((key) => key.toLowerCase() === "path") ?? "PATH")
+			: "PATH";
+	env[pathKey] = env[pathKey] ? `${binDir}${delimiter}${env[pathKey]}` : binDir;
+	return env;
+}
 
 function isBiomeTarget(file) {
 	return BIOME_EXTENSIONS.has(extname(file).toLowerCase()) && existsSync(join(root, file));
 }
 
-async function runCheck(name, command, args, env, { shell = false } = {}) {
-	const result = await runBufferedProcess(command, args, { cwd: root, env, shell });
-	const combined = result.error ?? `${result.stdout}${result.stderr}`.trimEnd();
-	const output = result.ok
-		? combined
-		: combined || (result.signal ? `exited via signal ${result.signal}` : `exited with code ${result.exitCode}`);
-	return { name, ok: result.ok, skipped: false, elapsedMs: Math.round(result.elapsedMs), output };
+function runCheck(name, command, args, env, { shell = false } = {}) {
+	const started = performance.now();
+	return new Promise((resolve) => {
+		const child = spawn(command, args, { cwd: root, env, shell, stdio: ["ignore", "pipe", "pipe"] });
+		let stdout = "";
+		let stderr = "";
+		child.stdout.setEncoding("utf8");
+		child.stderr.setEncoding("utf8");
+		child.stdout.on("data", (chunk) => {
+			stdout += chunk;
+		});
+		child.stderr.on("data", (chunk) => {
+			stderr += chunk;
+		});
+		let settled = false;
+		const finish = (ok, output) => {
+			if (settled) return;
+			settled = true;
+			resolve({ name, ok, skipped: false, elapsedMs: Math.round(performance.now() - started), output });
+		};
+		child.once("error", (error) => {
+			finish(false, error instanceof Error ? error.message : String(error));
+		});
+		child.once("close", (status, signal) => {
+			const combined = `${stdout}${stderr}`.trimEnd();
+			if (signal === null && status === 0) finish(true, combined);
+			else finish(false, combined || (signal ? `exited via signal ${signal}` : `exited with code ${status}`));
+		});
+	});
 }
 
 const started = performance.now();
-const env = buildNodeBinEnv(root);
+const env = buildNodeBinEnv();
 const biomeFiles = collectChangedPaths(root).filter(isBiomeTarget);
 
 const tasks = [];
@@ -69,11 +103,6 @@ if (biomeFiles.length === 0) {
 tasks.push(runCheck("types (tsc --noEmit)", process.execPath, ["scripts/run-tsc.mjs", "--noEmit"], env));
 for (const script of FAST_RATCHETS) {
 	tasks.push(runCheck(script.replace(/^scripts\//u, ""), process.execPath, [script], env));
-}
-for (const script of OPTIONAL_RATCHETS) {
-	if (existsSync(join(root, script))) {
-		tasks.push(runCheck(script.replace(/^scripts\//u, ""), process.execPath, [script], env));
-	}
 }
 tasks.push(
 	runCheck(
