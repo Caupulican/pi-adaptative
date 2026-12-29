@@ -13,6 +13,27 @@ The OAuth registry and the packaged version sources are separate:
 See the [login registry](../packages/ai/src/utils/oauth/index.ts) for the adapters and
 [provider guide](../packages/coding-agent/docs/providers.md#subscriptions) for checking local sign-in state.
 
+## Public client review, December 29, 2026
+
+Static analysis through the pinned REA workspace reviewed Command Code 1.100.3,
+Claude Code 2.1.358 and Grok Build 2.0.31 on Linux x86-64. The public Command Code
+catalog contains 144 entries, including 119 visible models already represented in
+Pi. Its five plan labels and six behavior profiles match the existing catalog reader.
+Pi already supplies the session header required by the compatible Provider API.
+
+Pi retains its existing `/login command-code`, `/login anthropic` and `/login xai`
+interfaces and provider routing. Command Code manual-key validation now has the
+shared OAuth request deadline, covering response headers and body consumption.
+The installed Grok unified client is a different release line from Pi's reviewed
+legacy request profile. Its CLI model-selection examples do not establish replacement
+wire model IDs, so this review leaves that profile and Fast routing unchanged.
+
+The review covers public artifacts and anonymous catalogs. Live sign-in, account
+entitlement and billing behavior remain unverified. See the provider's
+[API access rules](https://commandcode.ai/docs/provider) and
+[Claude authentication guidance](https://code.claude.com/docs/en/legal-and-compliance)
+for account and application restrictions.
+
 ## Public catalog and sign-in review, December 15, 2026
 
 Pi uses a shared local status projection for Anthropic, Google Antigravity, GitHub Copilot,

@@ -372,6 +372,51 @@ describe("Command Code OAuth parity", () => {
 		});
 	});
 
+	it.each([
+		["headers", "timeout"],
+		["body", "timeout"],
+		["headers", "cancellation"],
+		["body", "cancellation"],
+	] as const)("handles %s stalls during manual validation with %s", async (phase, ending) => {
+		const deadline = new AbortController();
+		const caller = new AbortController();
+		const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+		const started = deferred<void>();
+		const reason = new DOMException("Validation timed out", "TimeoutError");
+		try {
+			const fetchMock = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+				const signal = init?.signal;
+				if (phase === "headers") {
+					return await new Promise<Response>((_resolve, reject) => {
+						signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+						started.resolve();
+					});
+				}
+				return new Response(
+					new ReadableStream<Uint8Array>({
+						start(controller) {
+							signal?.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+							started.resolve();
+						},
+					}),
+				);
+			});
+			const validation = validateCommandCodeApiKey("cc-stalled", { fetch: fetchMock, signal: caller.signal });
+			await started.promise;
+			expect(timeout).toHaveBeenCalledWith(30_000);
+			if (ending === "timeout") {
+				deadline.abort(reason);
+				await expect(validation).resolves.toEqual({ valid: false, error: "network_error", cause: reason });
+			} else {
+				const cancelled = expect(validation).rejects.toBe(reason);
+				caller.abort(reason);
+				await cancelled;
+			}
+		} finally {
+			timeout.mockRestore();
+		}
+	});
+
 	it("turns the five-minute browser timeout into manual fallback", async () => {
 		vi.useFakeTimers();
 		const auth = deferred<OAuthAuthInfo>();

@@ -1,5 +1,21 @@
 ## [Unreleased]
 
+### Added
+
+- Jev now combines a persistent metacognitive kernel with deterministic, transient steering for root and worker requests. Host-owned settings control bounded observation windows, compatible operators, cooldowns and token budgets without additional model calls.
+- `pi decisions report` now includes metacognitive interventions, token measurement methods and matched `NO_OP` outcome comparisons. Offline policy replay supports evaluation of recorded trajectories while online learning remains disabled.
+
+### Changed
+
+- Fast CLI commands defer host extension and Bedrock initialization. Release binaries are minified, and packaged documentation excludes images.
+
+### Fixed
+
+- Command Code manual sign-in no longer waits indefinitely on stalled API-key validation.
+
+- Metacognitive steering retains outstanding validation debt across observation windows and uses grounded mutation, validation and regression evidence when selecting interventions.
+- Owner notifications now use the shared outbox claim and delivery disposition path to preserve per-target delivery tracking.
+
 ## [0.105.55] - 2026-12-28
 
 ### Added

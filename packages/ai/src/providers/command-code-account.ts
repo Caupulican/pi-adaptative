@@ -219,13 +219,14 @@ export async function validateCommandCodeApiKey(
 		return { valid: false, error: "network_error", cause: new Error("Fetch is unavailable in this runtime") };
 	}
 	try {
+		const signal = createOAuthRequestSignal(options?.signal);
 		const response = await fetchImpl(buildEndpointUrl(resolveBaseUrl(options?.baseUrl), "/v1/whoami"), {
 			method: "GET",
 			headers: {
 				Authorization: `Bearer ${apiKey}`,
 				"Content-Type": "application/json",
 			},
-			signal: options?.signal,
+			signal,
 		});
 		if (!response.ok) {
 			await response.body?.cancel().catch(() => {});
@@ -236,6 +237,7 @@ export async function validateCommandCodeApiKey(
 			};
 		}
 		const body = await readBoundedResponseText(response, MAX_ACCOUNT_RESPONSE_BYTES);
+		signal.throwIfAborted();
 		if (body === undefined) {
 			return {
 				valid: false,

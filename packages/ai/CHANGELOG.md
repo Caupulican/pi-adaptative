@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- Command Code manual sign-in now applies a 30-second deadline to API-key validation, including response body reads, while preserving cancellation.
+
 ## [0.105.55] - 2026-12-28
 
 ## [0.105.54] - 2026-12-26
