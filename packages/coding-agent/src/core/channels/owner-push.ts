@@ -13,6 +13,7 @@
  * tells it, and at its next channel pass otherwise.
  */
 
+import { claimThenEffect } from "../../kernel/outbox.ts";
 import { isProcessAlive } from "../../kernel/process-liveness.ts";
 import type { ChannelChoice, ChannelProvider } from "../gateways/channel-provider.ts";
 import { hasMaskableSecretText } from "../security/secret-text.ts";
@@ -29,6 +30,7 @@ import type { ResolvedChannelPolicy } from "./channel-policy.ts";
 import {
 	attachChannelSendAuthorize,
 	ChannelAuthorizationError,
+	channelSendDisposition,
 	isChannelSendPermanentUnsent,
 	isChannelSendUnsent,
 } from "./channel-transport.ts";
@@ -884,6 +886,72 @@ export class OwnerPush {
 			sawCustodyFault = false;
 			return hit;
 		};
+		type TargetOutcomeKind = "delivered" | "ambiguous" | "permanent" | "transient" | "auth_skipped" | "custody_fault";
+		const pushTargetOutcome = (conversationKey: string, kind: TargetOutcomeKind): void => {
+			if (kind === "delivered") delivered.push(conversationKey);
+			else if (kind === "ambiguous") ambiguous.push(conversationKey);
+			else if (kind === "permanent") permanentUnsent.push(conversationKey);
+			else if (kind === "transient") transientUnsent.push(conversationKey);
+			else if (kind === "custody_fault") custodyFault.push(conversationKey);
+			else authSkipped.push(conversationKey);
+		};
+		const classifyErrorKind = (error: unknown): TargetOutcomeKind => {
+			if (error instanceof ChannelAuthorizationError) {
+				return consumeFault() ? "custody_fault" : "auth_skipped";
+			}
+			const said = shippedChannelDiagnostic(provider, error);
+			const kind: TargetOutcomeKind = isChannelSendPermanentUnsent(error)
+				? "permanent"
+				: isChannelSendUnsent(error)
+					? "transient"
+					: "ambiguous";
+			const status = kind === "ambiguous" ? "may have been delivered" : "was not sent";
+			this.host.warn(`Channel ${channel}: an update for the owner ${status}${said ? ` (${said})` : ""}.`);
+			return kind;
+		};
+		const recordTargetOutcome = (conversationKey: string, kind: TargetOutcomeKind): void => {
+			if (noticeKey === undefined) return;
+			const addIf = (list: readonly string[] | undefined, active: boolean) =>
+				active ? [...new Set([...(list ?? []), conversationKey])] : list;
+			this.host.journal(channel).update(
+				() => this.host.now(),
+				(state) => {
+					const notices = state.ownerNotices ?? [];
+					const idx = notices.findIndex((entry) => entry.key === noticeKey);
+					if (idx === -1) return;
+					const current = notices[idx]!;
+					if (!current.inFlight || current.inFlight.attemptAt !== plan.attemptAt) return;
+					const { target: _cleared, ...inFlightWithoutTarget } = current.inFlight;
+					if (plan.own) {
+						const nextD = addIf(current.deliveredTo, kind === "delivered");
+						const nextA = addIf(current.ambiguousTo, kind === "ambiguous");
+						const nextP = addIf(current.permanentTo, kind === "permanent");
+						notices[idx] = {
+							...current,
+							inFlight: inFlightWithoutTarget,
+							...(nextD?.length ? { deliveredTo: nextD } : {}),
+							...(nextA?.length ? { ambiguousTo: nextA } : {}),
+							...(nextP?.length ? { permanentTo: nextP } : {}),
+						};
+					} else {
+						const prevOv = current.overflowTargets ?? { k: plan.k };
+						const ovD = addIf(prevOv.deliveredTo, kind === "delivered");
+						const ovA = addIf(prevOv.ambiguousTo, kind === "ambiguous");
+						const ovP = addIf(prevOv.permanentTo, kind === "permanent");
+						notices[idx] = {
+							...current,
+							inFlight: inFlightWithoutTarget,
+							overflowTargets: {
+								k: plan.k,
+								...(ovD?.length ? { deliveredTo: ovD } : {}),
+								...(ovA?.length ? { ambiguousTo: ovA } : {}),
+								...(ovP?.length ? { permanentTo: ovP } : {}),
+							},
+						};
+					}
+				},
+			);
+		};
 		let perTargetPersistFailed = false;
 		let attemptedCount = 0;
 		for (const target of plan.targets) {
@@ -897,145 +965,103 @@ export class OwnerPush {
 				authSkipped.push(target.conversationKey);
 				continue;
 			}
-			if (noticeKey !== undefined && holder) {
-				let preSendStatus: "ok" | "not_holder" | "fault" = "ok";
-				try {
-					preSendStatus = this.host.journal(channel).update(
-						() => this.host.now(),
-						(state): "ok" | "not_holder" => {
-							if (!matchesHolder(state.holder, holder)) return "not_holder";
-							const notices = state.ownerNotices ?? [];
-							const idx = notices.findIndex((entry) => entry.key === noticeKey);
-							if (idx === -1) return "not_holder";
-							const current = notices[idx]!;
-							if (
-								current.retracted === true ||
-								!current.inFlight ||
-								current.inFlight.attemptAt !== plan.attemptAt
-							)
-								return "not_holder";
-							const pushes = state.ownerPushes ?? [];
-							if (!pushes.some((entry) => entry.k === plan.k)) {
-								state.ownerPushes = [...pushes, { k: plan.k, at: plan.debitAt }];
-							}
-							notices[idx] = { ...current, inFlight: { ...current.inFlight, target: target.conversationKey } };
-							return "ok";
-						},
-					).result;
-				} catch {
-					preSendStatus = "fault";
-				}
-				if (preSendStatus === "not_holder") {
-					authSkipped.push(target.conversationKey);
-					break;
-				}
-				if (preSendStatus === "fault") {
-					custodyFault.push(target.conversationKey);
-					this.host.onFault?.(channel);
-					break;
-				}
-			}
-			sawCustodyFault = false;
-			let kind: "delivered" | "ambiguous" | "permanent" | "transient" | "auth_skipped" | "custody_fault";
+			let stopAfterTarget = false;
+			const markPersistFailed = (): void => {
+				perTargetPersistFailed = true;
+				stopAfterTarget = true;
+				this.host.onFault?.(channel);
+			};
 			try {
-				await provider.send(
-					attachChannelSendAuthorize(
-						{
-							conversationKey: target.conversationKey,
-							address: target.address,
-							text: plan.text,
-							kind: "message",
-							eventId: `push:${digest(`${plan.k}:${target.conversationKey}`).slice(0, 16)}`,
-							...(plan.own && options.choices && provider.capabilities?.choices
-								? { choices: options.choices }
-								: {}),
-						},
-						() => authorizeTarget(target.senderDigest, target.conversationKey),
-					),
-				);
-				kind = "delivered";
-			} catch (error) {
-				if (error instanceof ChannelAuthorizationError) {
-					kind = consumeFault() ? "custody_fault" : "auth_skipped";
-				} else {
-					const said = shippedChannelDiagnostic(provider, error);
-					if (isChannelSendPermanentUnsent(error)) kind = "permanent";
-					else if (isChannelSendUnsent(error)) kind = "transient";
-					else kind = "ambiguous";
-					const status = kind === "ambiguous" ? "may have been delivered" : "was not sent";
-					this.host.warn(`Channel ${channel}: an update for the owner ${status}${said ? ` (${said})` : ""}.`);
-				}
+				const run = await claimThenEffect({
+					claim: () => {
+						if (noticeKey === undefined || !holder) return target;
+						let preSendStatus: "ok" | "not_holder" | "fault" = "ok";
+						try {
+							preSendStatus = this.host.journal(channel).update(
+								() => this.host.now(),
+								(state): "ok" | "not_holder" => {
+									if (!matchesHolder(state.holder, holder)) return "not_holder";
+									const notices = state.ownerNotices ?? [];
+									const idx = notices.findIndex((entry) => entry.key === noticeKey);
+									if (idx === -1) return "not_holder";
+									const current = notices[idx]!;
+									if (
+										current.retracted === true ||
+										!current.inFlight ||
+										current.inFlight.attemptAt !== plan.attemptAt
+									)
+										return "not_holder";
+									const pushes = state.ownerPushes ?? [];
+									if (!pushes.some((entry) => entry.k === plan.k)) {
+										state.ownerPushes = [...pushes, { k: plan.k, at: plan.debitAt }];
+									}
+									notices[idx] = {
+										...current,
+										inFlight: { ...current.inFlight, target: target.conversationKey },
+									};
+									return "ok";
+								},
+							).result;
+						} catch {
+							preSendStatus = "fault";
+						}
+						if (preSendStatus === "not_holder") {
+							authSkipped.push(target.conversationKey);
+							stopAfterTarget = true;
+							return undefined;
+						}
+						if (preSendStatus === "fault") {
+							custodyFault.push(target.conversationKey);
+							stopAfterTarget = true;
+							this.host.onFault?.(channel);
+							return undefined;
+						}
+						return target;
+					},
+					effect: async () => {
+						sawCustodyFault = false;
+						await provider.send(
+							attachChannelSendAuthorize(
+								{
+									conversationKey: target.conversationKey,
+									address: target.address,
+									text: plan.text,
+									kind: "message",
+									eventId: `push:${digest(`${plan.k}:${target.conversationKey}`).slice(0, 16)}`,
+									...(plan.own && options.choices && provider.capabilities?.choices
+										? { choices: options.choices }
+										: {}),
+								},
+								() => authorizeTarget(target.senderDigest, target.conversationKey),
+							),
+						);
+					},
+					classifyFailure: channelSendDisposition,
+					release: (_claim, error) => {
+						const kind = classifyErrorKind(error);
+						pushTargetOutcome(target.conversationKey, kind);
+						recordTargetOutcome(target.conversationKey, kind);
+					},
+					onReleaseFailed: markPersistFailed,
+					onUnknownOutcome: (_claim, error) => {
+						const kind = classifyErrorKind(error);
+						pushTargetOutcome(target.conversationKey, kind);
+						try {
+							recordTargetOutcome(target.conversationKey, kind);
+						} catch {
+							markPersistFailed();
+						}
+					},
+					settle: () => {
+						pushTargetOutcome(target.conversationKey, "delivered");
+						recordTargetOutcome(target.conversationKey, "delivered");
+					},
+				});
+				if (run.kind === "settle_unrecorded") markPersistFailed();
+			} catch {
+				// Failure was classified, warned, bucketed, and recorded by release/onUnknownOutcome.
 			}
-			if (kind === "delivered") delivered.push(target.conversationKey);
-			else if (kind === "ambiguous") ambiguous.push(target.conversationKey);
-			else if (kind === "permanent") permanentUnsent.push(target.conversationKey);
-			else if (kind === "transient") transientUnsent.push(target.conversationKey);
-			else if (kind === "custody_fault") custodyFault.push(target.conversationKey);
-			else authSkipped.push(target.conversationKey);
-			if (noticeKey !== undefined) {
-				try {
-					this.host.journal(channel).update(
-						() => this.host.now(),
-						(state) => {
-							const notices = state.ownerNotices ?? [];
-							const idx = notices.findIndex((entry) => entry.key === noticeKey);
-							if (idx === -1) return;
-							const current = notices[idx]!;
-							if (!current.inFlight || current.inFlight.attemptAt !== plan.attemptAt) return;
-							const { target: _cleared, ...inFlightWithoutTarget } = current.inFlight;
-							if (plan.own) {
-								const nextD =
-									kind === "delivered"
-										? [...new Set([...(current.deliveredTo ?? []), target.conversationKey])]
-										: current.deliveredTo;
-								const nextA =
-									kind === "ambiguous"
-										? [...new Set([...(current.ambiguousTo ?? []), target.conversationKey])]
-										: current.ambiguousTo;
-								const nextP =
-									kind === "permanent"
-										? [...new Set([...(current.permanentTo ?? []), target.conversationKey])]
-										: current.permanentTo;
-								notices[idx] = {
-									...current,
-									inFlight: inFlightWithoutTarget,
-									...(nextD?.length ? { deliveredTo: nextD } : {}),
-									...(nextA?.length ? { ambiguousTo: nextA } : {}),
-									...(nextP?.length ? { permanentTo: nextP } : {}),
-								};
-							} else {
-								const prevOv = current.overflowTargets ?? { k: plan.k };
-								const ovD =
-									kind === "delivered"
-										? [...new Set([...(prevOv.deliveredTo ?? []), target.conversationKey])]
-										: prevOv.deliveredTo;
-								const ovA =
-									kind === "ambiguous"
-										? [...new Set([...(prevOv.ambiguousTo ?? []), target.conversationKey])]
-										: prevOv.ambiguousTo;
-								const ovP =
-									kind === "permanent"
-										? [...new Set([...(prevOv.permanentTo ?? []), target.conversationKey])]
-										: prevOv.permanentTo;
-								notices[idx] = {
-									...current,
-									inFlight: inFlightWithoutTarget,
-									overflowTargets: {
-										k: plan.k,
-										...(ovD?.length ? { deliveredTo: ovD } : {}),
-										...(ovA?.length ? { ambiguousTo: ovA } : {}),
-										...(ovP?.length ? { permanentTo: ovP } : {}),
-									},
-								};
-							}
-						},
-					);
-				} catch {
-					perTargetPersistFailed = true;
-					this.host.onFault?.(channel);
-					break;
-				}
-			}
+			if (stopAfterTarget) break;
 		}
 		return {
 			outcome: { delivered, ambiguous, permanentUnsent, transientUnsent, authSkipped, custodyFault },

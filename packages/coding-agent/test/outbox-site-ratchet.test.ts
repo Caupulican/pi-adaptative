@@ -1,23 +1,22 @@
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it, onTestFinished } from "vitest";
 
 const sourceRoot = fileURLToPath(new URL("../../..", import.meta.url));
+const scannerPath = join(sourceRoot, "scripts/check-outbox-sites.mjs");
 
-/** Run the unchanged scanner against an isolated miniature source tree. */
+/** Run the real AST scanner against an isolated miniature repo root via `--root`. */
 function fixture(source: string, sites: object[]) {
 	const root = mkdtempSync(join(tmpdir(), "outbox-ratchet-"));
 	onTestFinished(() => rmSync(root, { recursive: true, force: true }));
-	mkdirSync(join(root, "scripts/lib"), { recursive: true });
+	mkdirSync(join(root, "scripts"), { recursive: true });
 	mkdirSync(join(root, "packages/coding-agent/src/core"), { recursive: true });
-	for (const file of ["check-outbox-sites.mjs", "lib/cli-flags.mjs", "lib/ratchet-files.mjs"])
-		copyFileSync(join(sourceRoot, "scripts", file), join(root, "scripts", file));
 	writeFileSync(join(root, "scripts/outbox-sites.json"), JSON.stringify({ sites }));
 	writeFileSync(join(root, "packages/coding-agent/src/core/example.ts"), source);
-	return spawnSync(process.execPath, [join(root, "scripts/check-outbox-sites.mjs"), "--list"], {
+	return spawnSync(process.execPath, [scannerPath, "--root", root, "--list"], {
 		encoding: "utf8",
 		timeout: 10_000,
 	});
@@ -31,7 +30,7 @@ const site = (transport: string, enclosing: string, extra: object = {}) => ({
 	...extra,
 });
 
-it("pins split optional member calls and masks comments and literal text", () => {
+it("pins split optional member calls and ignores comments and literal text", () => {
 	const source = [
 		"export class Watch {",
 		"\treportWatchFailing() {",
@@ -78,7 +77,7 @@ it("checks every whitespace-split transport against the literal effect callback 
 	expect(invalid.stderr).toMatch(/found 0 call\(s\) inside/);
 });
 
-it("finds executable template interpolations without counting template text or aliases", () => {
+it("finds executable template interpolations and catches destructured aliases without counting template text", () => {
 	const source = [
 		"export function deliver() {",
 		"\tconst s = `provider.send(ignored) $" + "{provider.send(payload)}`;",
@@ -86,7 +85,50 @@ it("finds executable template interpolations without counting template text or a
 		"\tsend(payload);",
 		"}",
 	].join("\n");
-	const result = fixture(source, [site("provider.send(", "deliver", { reason: "fixture" })]);
+	const undeclared = fixture(source, [site("provider.send(", "deliver", { reason: "fixture" })]);
+	expect(undeclared.status).toBe(1);
+	expect(undeclared.stderr).toMatch(/found 2 call\(s\)/);
+	const declared = fixture(source, [site("provider.send(", "deliver", { count: 2, reason: "fixture" })]);
+	expect(declared.status).toBe(0);
+	expect(declared.stdout).toContain("2 outward call site(s)");
+});
+
+it("catches destructured and rebound lexical aliases to watched outward calls", () => {
+	const source = [
+		"export class Dispatcher {",
+		"\tforward(deps: any) {",
+		"\t\tconst { deliverParentInput } = deps;",
+		"\t\tdeliverParentInput(payload);",
+		"\t\tconst send = deps.deliverParentInput;",
+		"\t\tsend(payload);",
+		"\t\tconst direct = this._durableCustomMessageTurns.deliverParentInput;",
+		"\t\tdirect(payload);",
+		"\t\tconst { deliverParentInput: aliased } = this.deps;",
+		"\t\taliased(payload);",
+		"\t}",
+		"}",
+	].join("\n");
+	const result = fixture(source, [
+		site("deps.deliverParentInput(", "forward", { count: 2, reason: "fixture" }),
+		site("this._durableCustomMessageTurns.deliverParentInput(", "forward", { count: 1, reason: "fixture" }),
+		site("this.deps.deliverParentInput(", "forward", { count: 1, reason: "fixture" }),
+	]);
+	expect(result.status).toBe(0);
+	expect(result.stdout).toContain("4 outward call site(s)");
+});
+
+it("respects inner lexical shadowing of alias bindings", () => {
+	const source = [
+		"export function deliver(provider: any) {",
+		"\tconst { send } = provider;",
+		"\tsend(payload);",
+		"\tconst nested = (send: (x: unknown) => void) => {",
+		"\t\tsend(payload);",
+		"\t};",
+		"\treturn nested;",
+		"}",
+	].join("\n");
+	const result = fixture(source, [site("provider.send(", "deliver", { count: 1, reason: "fixture" })]);
 	expect(result.status).toBe(0);
 	expect(result.stdout).toContain("1 outward call site(s)");
 });

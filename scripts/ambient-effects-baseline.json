@@ -1,0 +1,203 @@
+{
+	"total": 96,
+	"totals": {
+		"fs": 49,
+		"child_process": 8,
+		"fetch": 1,
+		"env": 38
+	},
+	"files": {
+		"packages/coding-agent/src/core/autonomy/envelope-enforcement.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/core/autonomy/lane-shell-scope.ts": {
+			"env": 1
+		},
+		"packages/coding-agent/src/core/autonomy/lane-tool-admission.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/core/autonomy/protected-path-watch.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/core/autonomy/repo-tier-policy.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/core/autonomy/repo-tier-shell-vars.ts": {
+			"env": 8
+		},
+		"packages/coding-agent/src/core/autonomy/test-execution-guard.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/core/autonomy/worker-git-identity.ts": {
+			"env": 1
+		},
+		"packages/coding-agent/src/core/autonomy/worker-run-environment.ts": {
+			"fs": 1,
+			"env": 3
+		},
+		"packages/coding-agent/src/core/autonomy/worker-session-private-scope.ts": {
+			"env": 3
+		},
+		"packages/coding-agent/src/core/dedup/responsibility-registry.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/core/project-rules/durable-owner-rules.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/core/project-rules/session-project-rules.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/core/proof/lesson-candidates.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/core/review/typesafe-evidence-materializer.ts": {
+			"child_process": 1
+		},
+		"packages/coding-agent/src/core/review/typesafe-pool.ts": {
+			"env": 1
+		},
+		"packages/coding-agent/src/core/soul/soul-controller.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/core/soul/soul-history.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/core/soul/soul-hold.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/core/soul/soul-watch.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/core/steering/certificate-store.ts": {
+			"fs": 2
+		},
+		"packages/coding-agent/src/core/system-one/access.ts": {
+			"env": 2
+		},
+		"packages/coding-agent/src/core/system-one/candidate-snapshot.ts": {
+			"fs": 2,
+			"child_process": 1
+		},
+		"packages/coding-agent/src/core/system-one/code-duplicates.ts": {
+			"fs": 1,
+			"child_process": 1
+		},
+		"packages/coding-agent/src/core/system-one/config.ts": {
+			"env": 1
+		},
+		"packages/coding-agent/src/core/system-one/locate-candidates.ts": {
+			"fs": 1,
+			"child_process": 1
+		},
+		"packages/coding-agent/src/core/system-one/operation-classifier.ts": {
+			"fs": 1,
+			"env": 1
+		},
+		"packages/coding-agent/src/core/system-one/ordinary-work-stop.ts": {
+			"env": 1
+		},
+		"packages/coding-agent/src/core/system-one/owner-question-routing.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/core/system-one/work-diff.ts": {
+			"fs": 1,
+			"child_process": 1
+		},
+		"packages/coding-agent/src/kernel/agent-loop.ts": {
+			"env": 1
+		},
+		"packages/coding-agent/src/kernel/boundary-ports.ts": {
+			"env": 3
+		},
+		"packages/coding-agent/src/kernel/chat-constants.ts": {
+			"env": 1
+		},
+		"packages/coding-agent/src/kernel/harness-environment.ts": {
+			"env": 2
+		},
+		"packages/coding-agent/src/kernel/harness-log.ts": {
+			"env": 2
+		},
+		"packages/coding-agent/src/kernel/path-scope.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/kernel/process-identity.ts": {
+			"env": 4
+		},
+		"packages/coding-agent/src/kernel/proxy.ts": {
+			"fetch": 1
+		},
+		"packages/coding-agent/src/kernel/reliability/host-identity.ts": {
+			"fs": 1,
+			"child_process": 1,
+			"env": 1
+		},
+		"packages/coding-agent/src/kernel/reliability/process-termination-protection.ts": {
+			"fs": 1,
+			"child_process": 1,
+			"env": 1
+		},
+		"packages/coding-agent/src/kernel/reliability/process-tree.ts": {
+			"fs": 1,
+			"child_process": 1,
+			"env": 1
+		},
+		"packages/coding-agent/src/kernel/session/session-append-order.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/kernel/session/session-bundle-lifecycle.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/kernel/session/session-file-admission.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/kernel/session/session-file-reading.ts": {
+			"fs": 2
+		},
+		"packages/coding-agent/src/kernel/session/session-file-writing.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/kernel/session/session-header.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/kernel/session/session-history-page.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/kernel/session/session-lease-sweep.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/kernel/session/session-listing.ts": {
+			"fs": 2
+		},
+		"packages/coding-agent/src/kernel/session/session-manager.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/kernel/session/session-retention-index.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/kernel/session/worker-conversation-metadata.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/kernel/session/worker-storage-identity.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/kernel/settings-contracts.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/kernel/storage/atomic-file.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/kernel/storage/bounded-file.ts": {
+			"fs": 2
+		},
+		"packages/coding-agent/src/kernel/storage/faultable-fs.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/kernel/storage/realpath.ts": {
+			"fs": 1
+		},
+		"packages/coding-agent/src/kernel/tool-contracts/read-only-shell-policy.ts": {
+			"fs": 1
+		}
+	}
+}

@@ -31,7 +31,7 @@
 		{
 			"file": "packages/coding-agent/src/core/autonomy/owner-draft-decisions.ts",
 			"transport": "appendOutwardDraftReleased(",
-			"enclosing": ["releaseAtStart"],
+			"enclosing": ["registerOutwardDraftRelease"],
 			"count": 1,
 			"reason": "At tool start the terminal records one release for the matching pending drafts on the admitted branch. A refused preparation never invokes the callback."
 		},
@@ -68,7 +68,7 @@
 			"transport": "provider.send(",
 			"enclosing": ["dispatchTargets"],
 			"count": 1,
-			"reason": "owner push: the channel journal records the push key before sending. Queued notices retry transient unsent targets with backoff and skip targets already delivered, ambiguous or permanently refused."
+			"effectCount": 1
 		},
 		{
 			"file": "packages/coding-agent/src/core/channels/reply-parts.ts",
@@ -139,6 +139,27 @@
 			"enclosing": ["deliverUpdate"],
 			"count": 1,
 			"reason": "The plan journal records the event before delivery. The executor skips recorded and in-flight deliveries. Under the append lock the parent ledger checks the delivery ID and the executor rejects superseded work."
+		},
+		{
+			"file": "packages/coding-agent/src/core/bots/root-bots.ts",
+			"transport": "deps.deliverParentInput(",
+			"enclosing": ["constructor"],
+			"count": 1,
+			"reason": "forwarding adapter for RootBotReplies: routes bot reply deliveries into the guarded parent-input ledger, which deduplicates by delivery id and checks hasDelivered before retrying"
+		},
+		{
+			"file": "packages/coding-agent/src/core/session-wiring-core.ts",
+			"transport": "this._durableCustomMessageTurns.deliverParentInput(",
+			"enclosing": ["constructor"],
+			"count": 1,
+			"reason": "forwarding adapter for HarnessNoticeController: delegates notice delivery to DurableCustomMessageTurnController, whose parent-input ledger deduplicates canonically by delivery id"
+		},
+		{
+			"file": "packages/coding-agent/src/core/session-wiring-runtime.ts",
+			"transport": "this._durableCustomMessageTurns.deliverParentInput(",
+			"enclosing": ["constructor"],
+			"count": 1,
+			"reason": "forwarding adapter wiring BackgroundLaneControllerDeps.deliverParentInput to DurableCustomMessageTurnController, whose parent-input ledger enforces delivery-id idempotency under the append lock"
 		}
 	]
 }

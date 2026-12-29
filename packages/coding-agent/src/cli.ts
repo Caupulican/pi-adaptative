@@ -7,7 +7,13 @@
  */
 import type { Args } from "./cli/args.ts";
 import { APP_NAME, VERSION } from "./core/storage/runtime-config.ts";
-import { BOT_DAEMON_COMMAND, CI_STATUS_COMMAND, DECISIONS_COMMAND } from "./kernel/cli-command-ids.ts";
+import {
+	BOT_DAEMON_COMMAND,
+	CI_STATUS_COMMAND,
+	CLI_COMMAND_ARGUMENTS as commandArguments,
+	DECISIONS_COMMAND,
+	isVersionOnlyArgs,
+} from "./kernel/cli-command-ids.ts";
 
 process.title = APP_NAME;
 process.env.PI_CODING_AGENT = "true";
@@ -16,24 +22,11 @@ process.emitWarning = (() => {}) as typeof process.emitWarning;
 
 const cliArgs = process.argv.slice(2);
 const [firstArg] = cliArgs;
-// First arguments that run a command instead of a session: their own parser reads the rest, so
-// neither the session parser nor the session help may take them.
-const commandArguments = new Set([
-	"install",
-	"remove",
-	"uninstall",
-	"update",
-	"list",
-	"config",
-	"auth",
-	"lfm3",
-	"accounting-reconcile",
-]);
 
 // Fast path: version needs nothing beyond config.ts (already loaded). Mirrors main.ts's
 // `parsed.version` output exactly; skipping main's import graph turns ~1s into ~150ms.
 // Must run before HTTP/undici setup so a compiled `pi --version` cannot die on dispatcher init.
-if ((firstArg === "--version" || firstArg === "-v") && cliArgs.length === 1) {
+if (isVersionOnlyArgs(cliArgs)) {
 	console.log(VERSION);
 	process.exit(0);
 }

@@ -116,7 +116,7 @@ jobs:
       - name: Check
         if: matrix.suite.name == 'Build, check' && runner.os == 'Linux'
         # Run the same bounded search and full chart checks, sharing the latter with the exhaustive search.
-        run: npm run check:static -- --explore
+        run: node scripts/run-ci-static-check.mjs --explore
 
       # The release gate's run selection and staged-path rules. They need no build, and their paths differ by platform.
       - name: Release staging tests

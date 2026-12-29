@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 
 import {
 	CLONE_CROSS_FORMATS,
@@ -63,6 +63,61 @@ function boundedProcessOutput(result) {
 	return output.length <= 4_000 ? output : `${output.slice(0, 4_000)}\n... scanner output truncated`;
 }
 
+const MAX_SCAN_OUTPUT_BYTES = 4 * 1024 * 1024;
+
+function startScan(args) {
+	const child = spawn(process.execPath, [jscpdRunner, ...CLONE_SOURCE_ROOTS, "--config", resolve(repositoryRoot, ".jscpd.json"), ...args], {
+		cwd: repositoryRoot,
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	let stdout = "";
+	let stderr = "";
+	let outputBytes = 0;
+	let overflow = false;
+	const append = (chunk, target) => {
+		if (overflow) return target;
+		outputBytes += Buffer.byteLength(chunk, "utf8");
+		if (outputBytes > MAX_SCAN_OUTPUT_BYTES) {
+			overflow = true;
+			child.kill();
+			return target;
+		}
+		return target + chunk;
+	};
+	child.stdout.setEncoding("utf8");
+	child.stderr.setEncoding("utf8");
+	child.stdout.on("data", (chunk) => {
+		stdout = append(chunk, stdout);
+	});
+	child.stderr.on("data", (chunk) => {
+		stderr = append(chunk, stderr);
+	});
+	const done = new Promise((resolveDone, rejectDone) => {
+		let settled = false;
+		child.once("error", (error) => {
+			if (settled) return;
+			settled = true;
+			rejectDone(error);
+		});
+		child.once("close", (status, signal) => {
+			if (settled) return;
+			settled = true;
+			if (overflow) rejectDone(new Error("jscpd output exceeded 4 MiB buffer limit"));
+			else resolveDone({ status, signal, stdout, stderr });
+		});
+	});
+	// Prevent unhandled rejections while scanImplementations runs synchronously.
+	done.catch(() => {});
+	return { child, done };
+}
+
+async function stopPendingScans(tasks) {
+	for (const task of tasks) {
+		if (task.child.exitCode === null && task.child.signalCode === null) task.child.kill();
+	}
+	await Promise.allSettled(tasks.map((task) => task.done));
+}
+
 function pruneOwnedReports(protectedDirectories = []) {
 	try {
 		const cleanup = pruneTemporaryJscpdReports({ root: tmpdir(), protectedDirectories });
@@ -97,93 +152,102 @@ try {
 	}
 	eligibleCandidates = candidates.filter((candidate) => candidate.lines >= CLONE_LIMITS.minLines);
 	belowMinimumCandidates = candidates.filter((candidate) => candidate.lines < CLONE_LIMITS.minLines);
-	const configPath = resolve(repositoryRoot, ".jscpd.json");
-	const { report: analysis } = scanImplementations(repositoryRoot, candidates);
-	const evidence = join(reportDirectory, "implementation-clones.json");
-	writeFileSync(evidence, JSON.stringify(analysis, null, 2));
-	console.log(`Implementation scan: ${analysis.parsed} JS/TS files, ${analysis.units} functions, ${analysis.regions} initialization regions, ${analysis.textualOnly.length} files with text coverage only.`);
-	const formatFindingSites = (sites, limit) =>
-		`${sites
-			.slice(0, limit)
-			.map((s) => `${s.path}:${s.line} ${s.name}`)
-			.join(" ↔ ")}${sites.length > limit ? ` and ${sites.length - limit} more` : ""}`;
-	const findingsByKind = { implementation: [], workflow: [] };
-	for (const kind of ["implementation", "workflow"]) {
-		const found = analysis.findings.filter((item) => item.kind === kind);
-		findingsByKind[kind] = found;
-		console.log(`${found.length} ${kind} families need review (${found.filter(item => item.crossFile).length} across files).`);
-		for (const { sequences, sites } of found.slice(0, 5)) {
-			console.warn(`- ${sequences.length ? `${sequences[0].join(" → ")} | ` : ""}${formatFindingSites(sites, 2)}`);
-		}
-	}
-	if (analysis.findings.length) console.warn(`Candidate matches require ownership review. Full evidence: ${evidence}`);
-
-	const ratchetPath = resolve(repositoryRoot, "scripts/implementation-clone-ratchet.json");
-	const ratchet = JSON.parse(readFileSync(ratchetPath, "utf8"));
-	const ratchetResult = evaluateImplementationCloneRatchet(analysis.findings, ratchet);
-	if (ratchetResult.failures.length > 0) {
-		for (const failure of ratchetResult.failures) console.error(`implementation clone ratchet: ${failure}`);
-		for (const { sites } of findingsByKind.implementation.slice(0, 15)) {
-			console.error(`- ${formatFindingSites(sites, 3)}`);
-		}
-		console.error(`Full evidence: ${evidence}`);
-		throw new Error(ratchetResult.failures.join(" "));
-	}
-	if (updateRatchet && ratchetResult.shrunk.length > 0) {
-		writeFileSync(ratchetPath, `${JSON.stringify(ratchetResult.nextRatchet, null, "\t")}\n`);
-		console.log(`Updated scripts/implementation-clone-ratchet.json (${ratchetResult.shrunk.join(", ")}).`);
-	} else if (ratchetResult.shrunk.length > 0) {
-		console.log(
-			`Implementation clone ratchet shrank (${ratchetResult.shrunk.join(", ")}); run \`node scripts/check-production-clones.mjs --update-ratchet\` to lower the json.`,
-		);
-	}
-	console.log(
-		`Implementation clone ratchet passed: ${ratchetResult.families}/${ratchet.maxImplementationFamilies} families (${ratchetResult.crossFileFamilies}/${ratchet.maxCrossFileImplementationFamilies} cross-file, ${ratchetResult.sites}/${ratchet.maxImplementationSites} sites).`,
-	);
-
-	const scan = (...args) => {
-		const result = spawnSync(process.execPath, [jscpdRunner, ...CLONE_SOURCE_ROOTS, "--config", configPath, ...args], {
-			cwd: repositoryRoot, encoding: "utf8", maxBuffer: 4 * 1024 * 1024,
-		});
-		if (result.error) throw result.error;
-		return result;
-	};
-	const coverageResult = scan("--reporters", "silent", "--min-tokens", "1", "--threshold", "1000000", "--no-colors", "--no-tips");
-	if (coverageResult.signal || coverageResult.status !== 0) {
-		const output = boundedProcessOutput(coverageResult);
-		throw new Error(
-			`jscpd coverage scan exited abnormally (${coverageResult.signal ?? coverageResult.status})${output ? `:\n${output}` : ""}`,
-		);
-	}
-	validateCoverageSummary(`${coverageResult.stdout ?? ""}${coverageResult.stderr ?? ""}`, eligibleCandidates.length);
-
 	const reportPath = join(reportDirectory, reportFilename);
 	if (existsSync(reportPath)) writeFileSync(reportPath, "{}");
-	const result = scan("--output", reportDirectory, "--cross-formats", CLONE_CROSS_FORMATS);
-	if (!existsSync(reportPath)) {
-		const output = boundedProcessOutput(result);
-		throw new Error(`jscpd did not emit ${reportFilename}${output ? `:\n${output}` : ""}`);
-	}
-	report = JSON.parse(readFileSync(reportPath, "utf8"));
-	const total = validateCloneReport(report);
-	if (result.signal || (result.status !== 0 && result.status !== null)) {
-		const output = boundedProcessOutput(result);
-		throw new Error(`jscpd exited abnormally (${result.signal ?? result.status})${output ? `:\n${output}` : ""}`);
-	}
 
-	if (!isDeepStrictEqual(candidates, discoverCloneCandidates(repositoryRoot))) {
-		throw new Error("Production sources changed between clone passes. Rescan the current tree.");
-	}
-	writeFileSync(manifest, JSON.stringify({
-		complete: true, limits: CLONE_LIMITS, eligible: eligibleCandidates.length, detectedSources: total.sources, candidates,
-	}, null, 2));
+	// Start both jscpd child processes before running the synchronous AST scan so they overlap.
+	const coverageTask = startScan([
+		"--reporters",
+		"silent",
+		"--min-tokens",
+		"1",
+		"--threshold",
+		"1000000",
+		"--no-colors",
+		"--no-tips",
+	]);
+	const detectionTask = startScan(["--output", reportDirectory, "--cross-formats", CLONE_CROSS_FORMATS]);
+	const pendingScans = [coverageTask, detectionTask];
+	try {
+		const { report: analysis } = scanImplementations(repositoryRoot, candidates);
+		const evidence = join(reportDirectory, "implementation-clones.json");
+		writeFileSync(evidence, JSON.stringify(analysis, null, 2));
+		console.log(`Implementation scan: ${analysis.parsed} JS/TS files, ${analysis.units} functions, ${analysis.regions} initialization regions, ${analysis.textualOnly.length} files with text coverage only.`);
+		const formatFindingSites = (sites, limit) =>
+			`${sites
+				.slice(0, limit)
+				.map((s) => `${s.path}:${s.line} ${s.name}`)
+				.join(" ↔ ")}${sites.length > limit ? ` and ${sites.length - limit} more` : ""}`;
+		const findingsByKind = { implementation: [], workflow: [] };
+		for (const kind of ["implementation", "workflow"]) {
+			const found = analysis.findings.filter((item) => item.kind === kind);
+			findingsByKind[kind] = found;
+			console.log(`${found.length} ${kind} families need review (${found.filter(item => item.crossFile).length} across files).`);
+			for (const { sequences, sites } of found.slice(0, 5)) {
+				console.warn(`- ${sequences.length ? `${sequences[0].join(" → ")} | ` : ""}${formatFindingSites(sites, 2)}`);
+			}
+		}
+		if (analysis.findings.length) console.warn(`Candidate matches require ownership review. Full evidence: ${evidence}`);
 
-	const largestLines = Math.max(...candidates.map((candidate) => candidate.lines));
-	const largestBytes = Math.max(...candidates.map((candidate) => candidate.bytes));
-	console.log(
-		`Textual clone gate passed: ${eligibleCandidates.length}/${candidates.length} eligible/owned files covered, ${total.sources} files in the 50-token detection pass, 0 textual clones (largest ${largestLines} lines / ${largestBytes} bytes).`,
-	);
-	if (temporaryReport && !analysis.findings.length) rmSync(reportDirectory, { recursive: true, force: true });
+		const ratchetPath = resolve(repositoryRoot, "scripts/implementation-clone-ratchet.json");
+		const ratchet = JSON.parse(readFileSync(ratchetPath, "utf8"));
+		const ratchetResult = evaluateImplementationCloneRatchet(analysis.findings, ratchet);
+		if (ratchetResult.failures.length > 0) {
+			for (const failure of ratchetResult.failures) console.error(`implementation clone ratchet: ${failure}`);
+			for (const { sites } of findingsByKind.implementation.slice(0, 15)) {
+				console.error(`- ${formatFindingSites(sites, 3)}`);
+			}
+			console.error(`Full evidence: ${evidence}`);
+			throw new Error(ratchetResult.failures.join(" "));
+		}
+		if (updateRatchet && ratchetResult.shrunk.length > 0) {
+			writeFileSync(ratchetPath, `${JSON.stringify(ratchetResult.nextRatchet, null, "\t")}\n`);
+			console.log(`Updated scripts/implementation-clone-ratchet.json (${ratchetResult.shrunk.join(", ")}).`);
+		} else if (ratchetResult.shrunk.length > 0) {
+			console.log(
+				`Implementation clone ratchet shrank (${ratchetResult.shrunk.join(", ")}); run \`node scripts/check-production-clones.mjs --update-ratchet\` to lower the json.`,
+			);
+		}
+		console.log(
+			`Implementation clone ratchet passed: ${ratchetResult.families}/${ratchet.maxImplementationFamilies} families (${ratchetResult.crossFileFamilies}/${ratchet.maxCrossFileImplementationFamilies} cross-file, ${ratchetResult.sites}/${ratchet.maxImplementationSites} sites).`,
+		);
+
+		const [coverageResult, result] = await Promise.all([coverageTask.done, detectionTask.done]);
+		if (coverageResult.signal || coverageResult.status !== 0) {
+			const output = boundedProcessOutput(coverageResult);
+			throw new Error(
+				`jscpd coverage scan exited abnormally (${coverageResult.signal ?? coverageResult.status})${output ? `:\n${output}` : ""}`,
+			);
+		}
+		validateCoverageSummary(`${coverageResult.stdout ?? ""}${coverageResult.stderr ?? ""}`, eligibleCandidates.length);
+
+		if (!existsSync(reportPath)) {
+			const output = boundedProcessOutput(result);
+			throw new Error(`jscpd did not emit ${reportFilename}${output ? `:\n${output}` : ""}`);
+		}
+		report = JSON.parse(readFileSync(reportPath, "utf8"));
+		const total = validateCloneReport(report);
+		if (result.signal || (result.status !== 0 && result.status !== null)) {
+			const output = boundedProcessOutput(result);
+			throw new Error(`jscpd exited abnormally (${result.signal ?? result.status})${output ? `:\n${output}` : ""}`);
+		}
+
+		if (!isDeepStrictEqual(candidates, discoverCloneCandidates(repositoryRoot))) {
+			throw new Error("Production sources changed between clone passes. Rescan the current tree.");
+		}
+		writeFileSync(manifest, JSON.stringify({
+			complete: true, limits: CLONE_LIMITS, eligible: eligibleCandidates.length, detectedSources: total.sources, candidates,
+		}, null, 2));
+
+		const largestLines = Math.max(...candidates.map((candidate) => candidate.lines));
+		const largestBytes = Math.max(...candidates.map((candidate) => candidate.bytes));
+		console.log(
+			`Textual clone gate passed: ${eligibleCandidates.length}/${candidates.length} eligible/owned files covered, ${total.sources} files in the 50-token detection pass, 0 textual clones (largest ${largestLines} lines / ${largestBytes} bytes).`,
+		);
+		if (temporaryReport && !analysis.findings.length) rmSync(reportDirectory, { recursive: true, force: true });
+	} finally {
+		await stopPendingScans(pendingScans);
+	}
 } catch (error) {
 	pruneOwnedReports(reportDirectory ? [reportDirectory] : []);
 	console.error(`Production clone gate failed: ${error instanceof Error ? error.message : String(error)}`);

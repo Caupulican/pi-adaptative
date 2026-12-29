@@ -1538,10 +1538,20 @@ before admission, including the sender and its current goal. They cannot trigger
 or nested writes. Release that read scope even on refusal. An exact replay reuses its receipt.
 Enforced by: packages/coding-agent/test/work-tree-capacity.test.ts, packages/coding-agent/test/host-event-receipt-admission.test.ts, packages/coding-agent/test/fixtures/harness/journeys/journey-7-leader.ts
 
-**Declared delivery sites stay visible when source formatting changes.** Count pinned calls
-across lines and optional chains. Ignore comments and literal text while retaining executable
-expressions. Check each declaration against its expected count and delivery boundary.
+**Declared delivery sites stay visible when source formatting changes.** Parse TypeScript/JavaScript
+with the AST scanner (`scripts/lib/source-parser.mjs`) across lines, optional chains, and intra-file
+lexical aliases (destructured properties, rebound identifiers, and shadowed inner bindings). Ignore
+comments and literal text while retaining executable expressions. Check each declaration against its
+expected count, true enclosing member, and delivery boundary (including `owner-push.ts`
+`dispatchTargets` via `claimThenEffect`), and support `--root` for isolated contract checks.
 Enforced by: scripts/check-outbox-sites.mjs, packages/coding-agent/test/outbox-site-ratchet.test.ts
+
+**Ambient effects and worker-bundle imports cannot silently regress.** `scripts/check-ambient-effects.mjs`
+holds a shrink-only AST ratchet (`scripts/ambient-effects-baseline.json`) over `kernel/` and L2B domain
+modules for runtime `fs`, `child_process`, unshadowed `fetch`, and `process.env` reads.
+`scripts/check-worker-bundles.mjs` verifies worker entrypoints do not transitively import bare
+`@caupulican/pi-ai`, `packages/ai/src/index.ts`, or `models.generated.{ts,js}`.
+Enforced by: scripts/check-ambient-effects.mjs, scripts/check-worker-bundles.mjs
 
 **A delegated goal is an upper bound on worker authority.** Match the saved task and objective,
 intersect write roots with the current grant, and keep the shell read-only. A goal without files

@@ -1,30 +1,44 @@
 #!/usr/bin/env node
 /**
  * Outbox call-site ratchet: every call of a pinned outward transport in the coding-agent source is declared in
- * scripts/outbox-sites.json by its file, transport token and enclosing function. The pinned set is TRANSPORT_TOKENS, each
- * matched in its direct and optional member/call forms across whitespace; a call reached through another name (a destructured
- * alias) is outside the set, so a new transport joins the set by adding its token. An undeclared call fails, and a declared
- * function that no longer makes the call fails too, so the list pins the present set. Each entry also pins how many calls
- * its function may make (`count`). A declared site without a `reason` is an adopter of kernel/outbox.ts: its function must
- * run `claimThenEffect(` with a literal object whose `effect:` callback holds every one of those calls (`effectCount`
- * equals `count`), so a call added anywhere else in the function fails. A declared site with a `reason` is an exception,
- * and the reason states why its record comes before its effect.
+ * scripts/outbox-sites.json by its file, transport token and enclosing function. Parsed via `@babel/parser` AST
+ * (`scripts/lib/source-parser.mjs`) with intra-file lexical alias tracking so destructured or rebound references
+ * to watched transport methods (e.g. `const { deliverParentInput } = deps; deliverParentInput(...)` or
+ * `const f = this._durableCustomMessageTurns.deliverParentInput; f(...)`) are still caught. An undeclared call fails,
+ * and a declared function that no longer makes the call fails too, so the list pins the present set. Each entry also
+ * pins how many calls its function may make (`count`). A declared site without a `reason` is an adopter of
+ * kernel/outbox.ts: its function must run `claimThenEffect(` with a literal object whose `effect:` callback holds
+ * every one of those calls (`effectCount` equals `count`). A declared site with a `reason` is an exception stating
+ * why its record comes before its effect.
  *
- *   node scripts/check-outbox-sites.mjs          check (exit 1 on any failure)
- *   node scripts/check-outbox-sites.mjs --list   print every resolved call site
+ *   node scripts/check-outbox-sites.mjs                  check (exit 1 on any failure)
+ *   node scripts/check-outbox-sites.mjs --list           print every resolved call site
+ *   node scripts/check-outbox-sites.mjs --root <dir>     scan an alternate repo root (used by tests)
  */
-import { join } from "node:path";
-import { repoRoot as root } from "./lib/cli-flags.mjs";
+import { join, resolve } from "node:path";
+import { repoRoot as defaultRepoRoot } from "./lib/cli-flags.mjs";
 import { readText, repoRelative, walkTypeScriptFiles } from "./lib/ratchet-files.mjs";
+import { parseSource } from "./lib/source-parser.mjs";
 
+function parseRootArg() {
+	const idx = process.argv.indexOf("--root");
+	if (idx === -1) return defaultRepoRoot;
+	const value = process.argv[idx + 1];
+	if (!value || value.startsWith("--")) {
+		console.error("check-outbox-sites: --root requires a directory path");
+		process.exit(1);
+	}
+	return resolve(value);
+}
+
+const root = parseRootArg();
 const scopeDirectory = join(root, "packages/coding-agent/src");
 const sitesPath = join(root, "scripts/outbox-sites.json");
 const adopterCall = "claimThenEffect(";
 
 /**
- * The transport tokens: each is a call. `function appendOutwardDraftReleased(` is a declaration, not a call, and is skipped.
- * `provider.send(` is the channel transport every owner push, control reply and reply part goes through;
- * `deliverParentInput(` is the parent-input port a note, a host event or a routine result is delivered through.
+ * The transport tokens: each is a call. `provider.send(` is the channel transport every owner push, control reply and
+ * reply part goes through; `deliverParentInput(` is the parent-input port a note, host event or routine result uses.
  */
 const TRANSPORT_TOKENS = [
 	"sendReplyParts(",
@@ -33,232 +47,387 @@ const TRANSPORT_TOKENS = [
 	"options.notify(",
 	"provider.send(",
 	"this.deps.deliverParentInput(",
+	"deps.deliverParentInput(",
+	"this._durableCustomMessageTurns.deliverParentInput(",
 ];
-/** Match the pinned identifiers while allowing whitespace around member and call punctuation. */
-function callPattern(transport) {
-	const members = transport.slice(0, -1).split(".");
-	return new RegExp(`(?<![\\w$])${members.join("\\s*(?:\\.|\\?\\.)\\s*")}\\s*(?:\\?\\.)?\\s*\\(`, "g");
+
+const TRANSPORT_BY_CHAIN = new Map(TRANSPORT_TOKENS.map((token) => [token.slice(0, -1), token]));
+const BARE_TRANSPORTS = new Set([...TRANSPORT_BY_CHAIN.keys()].filter((chain) => !chain.includes(".")));
+const WATCHED_PREFIXES = new Set();
+for (const chain of TRANSPORT_BY_CHAIN.keys()) {
+	const parts = chain.split(".");
+	for (let i = 1; i < parts.length; i++) WATCHED_PREFIXES.add(parts.slice(0, i).join("."));
 }
 
-/** A class method (at most one tab of indent) or a top-level function: `name(` opens the line. */
-const FUNCTION_LINE =
-	/^(\t?)(?:export\s+)?(?:(?:public|private|protected|static|async|readonly|override)\s+)*(?:function\s+)?([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\(/;
-/** An arrow bound to a name at the same indentation: `const name = (…) =>` or a class property `name = (…) =>`. */
-const ARROW_LINE = /^(\t?)(?:export\s+)?(?:(?:public|private|protected|static|readonly)\s+)*(?:const\s+|let\s+)?([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s+)?\(/;
-const NOT_DECLARATIONS = new Set([
-	"if",
-	"for",
-	"while",
-	"switch",
-	"catch",
-	"return",
-	"await",
-	"new",
-	"else",
-	"do",
-	"try",
-	"throw",
-	"typeof",
-	"super",
+const OUTBOX_MINT_FILE = "packages/coding-agent/src/kernel/outbox.ts";
+const OUTBOX_CAST_MARKERS = ["OutboxClaim", "OUTBOX_CLAIM_BRAND"];
+const TRANSPORT_CHECK_TOKENS = [...new Set(TRANSPORT_TOKENS.map((token) => token.slice(0, -1).split(".").at(-1)))];
+const IGNORED_AST_KEYS = new Set([
+	"loc",
+	"start",
+	"end",
+	"extra",
+	"leadingComments",
+	"trailingComments",
+	"innerComments",
+	"comments",
+	"tokens",
+	"range",
 ]);
 
-/** The name a line declares, when it opens a method, a top-level function or an arrow bound to a name. */
-function declaredName(line) {
-	if (!line.trimEnd().endsWith(";")) {
-		const fn = FUNCTION_LINE.exec(line);
-		if (fn && !NOT_DECLARATIONS.has(fn[2])) return fn[2];
+function unwrapExpr(node) {
+	let current = node;
+	while (current) {
+		if (
+			current.type === "ParenthesizedExpression" ||
+			current.type === "TSAsExpression" ||
+			current.type === "TSNonNullExpression" ||
+			current.type === "TSTypeAssertion" ||
+			current.type === "TSSatisfiesExpression"
+		) {
+			current = current.expression;
+			continue;
+		}
+		break;
 	}
-	const arrow = ARROW_LINE.exec(line);
-	if (arrow && line.includes("=>") && !NOT_DECLARATIONS.has(arrow[2])) return arrow[2];
+	return current;
+}
+
+function propNameOf(node, computed) {
+	if (!node) return undefined;
+	if (!computed && node.type === "Identifier") return node.name;
+	if (!computed && node.type === "PrivateName" && node.id?.type === "Identifier") return `#${node.id.name}`;
+	if (node.type === "StringLiteral") return node.value;
 	return undefined;
 }
 
-/** A line that closes a method or a top-level block. Scanning upward past it leaves the enclosing function. */
-const closesBlock = (line) => /^\t?\}/.test(line);
-
-/** The line index of the declaration enclosing `index`, or -1 for module-level code. */
-function enclosingDeclaration(lines, index) {
-	for (let line = index; line >= 0; line--) {
-		if (line < index && closesBlock(lines[line])) return -1;
-		if (declaredName(lines[line]) !== undefined) return line;
+function typeMentionsName(typeNode, name) {
+	if (!typeNode || typeof typeNode !== "object") return false;
+	if (typeNode.type === "TSTypeReference" && typeNode.typeName) {
+		const target = typeNode.typeName;
+		if (target.type === "Identifier" && target.name === name) return true;
+		if (target.type === "TSQualifiedName" && target.right?.name === name) return true;
 	}
-	return -1;
+	for (const [key, value] of Object.entries(typeNode)) {
+		if (IGNORED_AST_KEYS.has(key) || !value) continue;
+		if (Array.isArray(value)) {
+			if (value.some((item) => item && typeof item.type === "string" && typeMentionsName(item, name))) return true;
+		} else if (typeof value.type === "string" && typeMentionsName(value, name)) {
+			return true;
+		}
+	}
+	return false;
 }
 
-/** The line index that closes a declaration's block, or `lines.length` when the block never closes. */
-function closingLine(lines, declarationIndex) {
-	for (let line = declarationIndex + 1; line < lines.length; line++) {
-		if (closesBlock(lines[line])) return line;
-	}
-	return lines.length;
+function lookupChainToken(chain) {
+	if (!chain) return undefined;
+	const exact = TRANSPORT_BY_CHAIN.get(chain);
+	if (exact) return exact;
+	if (chain.startsWith("this.")) return TRANSPORT_BY_CHAIN.get(chain.slice(5));
+	return undefined;
 }
 
-/** The offset in `lines.join("\n")` where each line starts. */
-function lineStartsOf(lines) {
-	const starts = [];
-	let offset = 0;
-	for (const line of lines) {
-		starts.push(offset);
-		offset += line.length + 1;
+function isTrackedChain(chain) {
+	if (!chain) return false;
+	if (TRANSPORT_BY_CHAIN.has(chain) || WATCHED_PREFIXES.has(chain)) return true;
+	if (chain.startsWith("this.")) {
+		const stripped = chain.slice(5);
+		return TRANSPORT_BY_CHAIN.has(stripped) || WATCHED_PREFIXES.has(stripped);
 	}
-	return starts;
+	return false;
 }
 
-/** Map a masked-source offset back to the line that contains it. */
-function lineIndexAt(starts, offset) {
-	let low = 0;
-	let high = starts.length;
-	while (low + 1 < high) {
-		const middle = Math.floor((low + high) / 2);
-		if (starts[middle] <= offset) low = middle;
-		else high = middle;
+function lookupBinding(scope, name) {
+	for (let frame = scope; frame; frame = frame.parent) {
+		if (frame.bindings.has(name)) return frame.bindings.get(name);
 	}
-	return low;
+	return undefined;
 }
 
-/** Mask comments and literal text while retaining executable template interpolations and all source offsets. */
-function maskNonCode(text) {
-	const masked = text.split("");
-	const stack = [{ kind: "code", depth: 0, interpolation: false }];
-	const blank = (index) => {
-		if (text[index] !== "\n") masked[index] = " ";
-	};
-	for (let at = 0; at < text.length; at++) {
-		const frame = stack.at(-1);
-		const ch = text[at];
-		const next = text[at + 1];
-		if (frame.kind === "template") {
-			blank(at);
-			if (ch === "\\" && at + 1 < text.length) blank(++at);
-			else if (ch === "`") stack.pop();
-			else if (ch === "$" && next === "{") {
-				at++;
-				stack.push({ kind: "code", depth: 0, interpolation: true });
+function findOwningScope(scope, name) {
+	for (let frame = scope; frame; frame = frame.parent) {
+		if (frame.bindings.has(name)) return frame;
+	}
+	return scope;
+}
+
+function resolveChain(rawNode, scope) {
+	const node = unwrapExpr(rawNode);
+	if (!node) return undefined;
+	if (node.type === "ThisExpression") return "this";
+	if (node.type === "Identifier") {
+		const bound = lookupBinding(scope, node.name);
+		if (typeof bound === "string") return bound;
+		return node.name;
+	}
+	if (node.type === "MemberExpression" || node.type === "OptionalMemberExpression") {
+		const prop = propNameOf(node.property, node.computed);
+		if (!prop) return undefined;
+		const base = resolveChain(node.object, scope);
+		if (!base) return undefined;
+		return `${base}.${prop}`;
+	}
+	return undefined;
+}
+
+function resolveTransportToken(rawNode, scope) {
+	const node = unwrapExpr(rawNode);
+	if (!node) return undefined;
+	if (node.type === "Identifier") {
+		const bound = lookupBinding(scope, node.name);
+		if (typeof bound === "string") return lookupChainToken(bound);
+		if (bound === null) return undefined;
+		return BARE_TRANSPORTS.has(node.name) ? TRANSPORT_BY_CHAIN.get(node.name) : undefined;
+	}
+	return lookupChainToken(resolveChain(node, scope));
+}
+
+function collectPatternNames(pattern, out) {
+	if (!pattern) return;
+	if (pattern.type === "Identifier") out.push(pattern.name);
+	else if (pattern.type === "AssignmentPattern") collectPatternNames(pattern.left, out);
+	else if (pattern.type === "RestElement") collectPatternNames(pattern.argument, out);
+	else if (pattern.type === "ArrayPattern") {
+		for (const el of pattern.elements) collectPatternNames(el, out);
+	} else if (pattern.type === "ObjectPattern") {
+		for (const prop of pattern.properties) {
+			if (prop.type === "RestElement") collectPatternNames(prop.argument, out);
+			else if (prop.type === "ObjectProperty") collectPatternNames(prop.value, out);
+		}
+	}
+}
+
+function bindPatternFromChain(pattern, chain, scope) {
+	if (!pattern) return;
+	if (pattern.type === "Identifier") {
+		scope.bindings.set(pattern.name, isTrackedChain(chain) ? chain : null);
+	} else if (pattern.type === "AssignmentPattern") {
+		bindPatternFromChain(pattern.left, chain, scope);
+	} else if (pattern.type === "RestElement") {
+		const names = [];
+		collectPatternNames(pattern.argument, names);
+		for (const name of names) scope.bindings.set(name, null);
+	} else if (pattern.type === "ArrayPattern") {
+		const names = [];
+		collectPatternNames(pattern, names);
+		for (const name of names) scope.bindings.set(name, null);
+	} else if (pattern.type === "ObjectPattern") {
+		for (const prop of pattern.properties) {
+			if (prop.type === "RestElement") {
+				const names = [];
+				collectPatternNames(prop.argument, names);
+				for (const name of names) scope.bindings.set(name, null);
+				continue;
 			}
-			continue;
-		}
-		if (frame.interpolation && ch === "}") {
-			if (frame.depth === 0) stack.pop();
-			else frame.depth--;
-			continue;
-		}
-		if (frame.interpolation && ch === "{") frame.depth++;
-		if (ch === "`") {
-			blank(at);
-			stack.push({ kind: "template" });
-		} else if (ch === "'" || ch === '"') {
-			const quote = ch;
-			blank(at);
-			while (at + 1 < text.length && text[at + 1] !== "\n") {
-				const current = text[++at];
-				blank(at);
-				if (current === "\\" && at + 1 < text.length) blank(++at);
-				else if (current === quote) break;
-			}
-		} else if (ch === "/" && next === "/") {
-			while (at < text.length && text[at] !== "\n") blank(at++);
-			at--;
-		} else if (ch === "/" && next === "*") {
-			blank(at++);
-			blank(at);
-			while (at + 1 < text.length) {
-				if (text[at] === "*" && text[at + 1] === "/") {
-					blank(++at);
-					break;
-				}
-				blank(++at);
-			}
+			const key = propNameOf(prop.key, prop.computed);
+			const nextChain = chain && key ? `${chain}.${key}` : undefined;
+			bindPatternFromChain(prop.value, nextChain, scope);
 		}
 	}
-	return masked.join("");
 }
 
-/** The masked source of a file, built once when a function of the file is first resolved. */
-function maskedSource(source) {
-	source.masked ??= maskNonCode(source.lines.join("\n"));
-	return source.masked;
+function isFunctionValue(node) {
+	const unwrapped = unwrapExpr(node);
+	return unwrapped?.type === "ArrowFunctionExpression" || unwrapped?.type === "FunctionExpression";
 }
 
-const BRACKET_CLOSER = { "(": ")", "{": "}", "[": "]" };
-const isCloser = (ch) => ch === ")" || ch === "}" || ch === "]";
-
-/** The offset of the bracket that closes the one opened at `open`, or -1 when the brackets do not balance. */
-function closingBracket(masked, open) {
-	const expected = [];
-	for (let at = open; at < masked.length; at++) {
-		const ch = masked[at];
-		if (BRACKET_CLOSER[ch] !== undefined) expected.push(BRACKET_CLOSER[ch]);
-		else if (isCloser(ch)) {
-			if (expected.pop() !== ch) return -1;
-			if (expected.length === 0) return at;
-		}
-	}
-	return -1;
+function isMemberCallable(node) {
+	return node.type === "ClassMethod" || node.type === "ClassPrivateMethod";
 }
 
-/** The comma-separated members of a masked object body between `from` and `to`, as [start, end) offsets. */
-function members(masked, from, to) {
-	const spans = [];
-	let depth = 0;
-	let start = from;
-	for (let at = from; at < to; at++) {
-		const ch = masked[at];
-		if (BRACKET_CLOSER[ch] !== undefined) depth++;
-		else if (isCloser(ch)) depth--;
-		else if (ch === "," && depth === 0) {
-			spans.push({ start, end: at });
-			start = at + 1;
-		}
-	}
-	spans.push({ start, end: to });
-	return spans;
+function isClaimThenEffectCall(node) {
+	if (node.type !== "CallExpression" && node.type !== "OptionalCallExpression") return false;
+	const callee = unwrapExpr(node.callee);
+	return callee?.type === "Identifier" && callee.name === "claimThenEffect";
 }
 
-const memberKey = (text) => /^\s*([A-Za-z_$][\w$]*)/.exec(text)?.[1];
-
-/**
- * The [start, end) offsets of the `effect:` callback of every `claimThenEffect(` call that starts in [from, to) of masked
- * source. A call resolves only when its argument is a literal object with exactly one `effect:` member. Anything else (a
- * variable argument, a shorthand or method `effect`, unbalanced brackets) returns undefined, which fails the check.
- */
-function effectCallbacks(masked, from, to) {
+function findEffectCallbacks(rootNode) {
+	if (!rootNode) return [];
 	const callbacks = [];
-	const calls = callPattern(adopterCall);
-	calls.lastIndex = from;
-	for (let match = calls.exec(masked); match && match.index < to; match = calls.exec(masked)) {
-		const open = match.index + match[0].length - 1;
-		const close = closingBracket(masked, open);
-		if (close === -1 || close >= to) return undefined;
-		let objectOpen = open + 1;
-		while (objectOpen < close && /\s/.test(masked[objectOpen])) objectOpen++;
-		const objectClose = masked[objectOpen] === "{" ? closingBracket(masked, objectOpen) : -1;
-		if (objectClose === -1 || objectClose > close) return undefined;
-		const effects = members(masked, objectOpen + 1, objectClose)
-			.map((member) => ({ ...member, text: masked.slice(member.start, member.end) }))
-			.filter((member) => memberKey(member.text) === "effect");
-		const valueStart = effects.length === 1 ? /^\s*effect\s*:/.exec(effects[0].text) : null;
-		if (valueStart === null) return undefined;
-		callbacks.push({ start: effects[0].start + valueStart[0].length, end: effects[0].end });
-	}
-	return callbacks;
+	let unresolvable = false;
+	const visit = (node) => {
+		if (!node || typeof node !== "object" || unresolvable) return;
+		if (isClaimThenEffectCall(node)) {
+			const arg = unwrapExpr(node.arguments?.[0]);
+			if (!arg || arg.type !== "ObjectExpression") {
+				unresolvable = true;
+				return;
+			}
+			const effectProps = arg.properties.filter((prop) => {
+				if (prop.type !== "ObjectProperty" && prop.type !== "ObjectMethod") return false;
+				return propNameOf(prop.key, prop.computed) === "effect";
+			});
+			if (effectProps.length !== 1 || effectProps[0].type !== "ObjectProperty" || effectProps[0].shorthand) {
+				unresolvable = true;
+				return;
+			}
+			callbacks.push({ start: effectProps[0].value.start, end: effectProps[0].value.end });
+		}
+		for (const [key, value] of Object.entries(node)) {
+			if (IGNORED_AST_KEYS.has(key) || !value) continue;
+			if (Array.isArray(value)) {
+				for (const item of value) {
+					if (item && typeof item.type === "string") visit(item);
+				}
+			} else if (typeof value.type === "string") {
+				visit(value);
+			}
+		}
+	};
+	visit(rootNode);
+	return unresolvable ? undefined : callbacks;
 }
 
-/** The effect callbacks of the function a site sits in, cached per function. [] when none; undefined when unresolvable. */
 const callbackCache = new Map();
 function callbacksOf(site) {
-	if (site.declarationIndex === -1) return [];
-	const cacheKey = `${site.file}\u0000${site.declarationIndex}`;
+	if (!site.enclosingNode) return [];
+	const cacheKey = `${site.file}\u0000${site.enclosingNode.start}\u0000${site.enclosingNode.end}`;
 	if (!callbackCache.has(cacheKey)) {
-		const { source, declarationIndex } = site;
-		const closing = closingLine(source.lines, declarationIndex);
-		const masked = maskedSource(source);
-		const end = closing === source.lines.length ? masked.length : source.lineStarts[closing];
-		callbackCache.set(cacheKey, effectCallbacks(masked, source.lineStarts[declarationIndex], end));
+		callbackCache.set(cacheKey, findEffectCallbacks(site.enclosingNode));
 	}
 	return callbackCache.get(cacheKey);
 }
 
-const isInside = (site, callbacks) => callbacks.some((span) => site.offset >= span.start && site.offset < span.end);
+const isInside = (site, callbacks) =>
+	callbacks.some((span) => site.calleeStart >= span.start && site.calleeStart < span.end);
+
+function scanFile(file, raw, hasOutboxMarker, hasTransport, failures, resolved) {
+	const ast = parseSource(file, raw);
+	const rootScope = { parent: null, bindings: new Map() };
+
+	const walkChildren = (node, scope, enclosing, isTopLevel = false) => {
+		for (const [key, value] of Object.entries(node)) {
+			if (IGNORED_AST_KEYS.has(key) || !value) continue;
+			if (key === "typeAnnotation" || key === "typeParameters" || key === "returnType" || key === "superTypeParameters")
+				continue;
+			if (Array.isArray(value)) {
+				for (const item of value) {
+					if (item && typeof item.type === "string") walk(item, scope, enclosing, isTopLevel);
+				}
+			} else if (typeof value.type === "string") {
+				walk(value, scope, enclosing, isTopLevel);
+			}
+		}
+	};
+
+	const walkParams = (params, scope, enclosing) => {
+		for (const param of params ?? []) {
+			const target = param.type === "TSParameterProperty" ? param.parameter : param;
+			const names = [];
+			collectPatternNames(target, names);
+			for (const name of names) scope.bindings.set(name, null);
+			walk(param, scope, enclosing, false);
+		}
+	};
+
+	const walk = (node, scope, enclosing, isTopLevel = false) => {
+		if (!node || typeof node !== "object") return;
+
+		if (hasOutboxMarker) {
+			if (
+				(node.type === "TSAsExpression" || node.type === "TSTypeAssertion") &&
+				typeMentionsName(node.typeAnnotation, "OutboxClaim")
+			) {
+				failures.push(
+					`${file}:${node.loc.start.line}: OutboxClaim capability tokens may only be minted inside ${OUTBOX_MINT_FILE}; route through claimThenEffect().`,
+				);
+			} else if (node.type === "Identifier" && node.name === "OUTBOX_CLAIM_BRAND") {
+				failures.push(
+					`${file}:${node.loc.start.line}: OutboxClaim capability tokens may only be minted inside ${OUTBOX_MINT_FILE}; route through claimThenEffect().`,
+				);
+			}
+		}
+
+		if (node.type === "Program") {
+			for (const stmt of node.body) walk(stmt, scope, enclosing, true);
+			return;
+		}
+		if (node.type === "ExportNamedDeclaration" || node.type === "ExportDefaultDeclaration") {
+			if (node.declaration) walk(node.declaration, scope, enclosing, isTopLevel);
+			return;
+		}
+		if (node.type === "BlockStatement") {
+			const blockScope = { parent: scope, bindings: new Map() };
+			for (const stmt of node.body) walk(stmt, blockScope, enclosing, false);
+			return;
+		}
+		if (node.type === "VariableDeclaration") {
+			for (const decl of node.declarations) {
+				const nextEnclosing =
+					isTopLevel && !enclosing && decl.id?.type === "Identifier" && isFunctionValue(decl.init)
+						? { name: decl.id.name, node: unwrapExpr(decl.init) }
+						: enclosing;
+				if (decl.init) walk(decl.init, scope, nextEnclosing, false);
+				const initChain = decl.init ? resolveChain(decl.init, scope) : undefined;
+				bindPatternFromChain(decl.id, initChain, scope);
+			}
+			return;
+		}
+		if (node.type === "AssignmentExpression" && node.operator === "=" && node.left?.type === "Identifier") {
+			walk(node.right, scope, enclosing, false);
+			const rhsChain = resolveChain(node.right, scope);
+			const owner = findOwningScope(scope, node.left.name);
+			owner.bindings.set(node.left.name, isTrackedChain(rhsChain) ? rhsChain : null);
+			return;
+		}
+		const walkScopedFn = (nextEnclosing) => {
+			const fnScope = { parent: scope, bindings: new Map() };
+			walkParams(node.params, fnScope, nextEnclosing);
+			if (node.body) walk(node.body, fnScope, nextEnclosing, false);
+		};
+		if (node.type === "FunctionDeclaration" || node.type === "FunctionExpression" || node.type === "ArrowFunctionExpression") {
+			const fnName = node.type === "FunctionDeclaration" ? node.id?.name : undefined;
+			walkScopedFn(!enclosing && isTopLevel && fnName ? { name: fnName, node } : enclosing);
+			return;
+		}
+		if (isMemberCallable(node) || node.type === "ObjectMethod") {
+			const keyName = propNameOf(node.key, node.computed);
+			if (node.computed) walk(node.key, scope, enclosing, false);
+			walkScopedFn(!enclosing && keyName ? { name: keyName, node } : enclosing);
+			return;
+		}
+		if (node.type === "ClassProperty" || node.type === "ClassPrivateProperty") {
+			const keyName = propNameOf(node.key, node.computed);
+			const nextEnclosing = !enclosing && keyName && isFunctionValue(node.value) ? { name: keyName, node: node.value } : enclosing;
+			if (node.computed) walk(node.key, scope, enclosing, false);
+			if (node.value) walk(node.value, scope, nextEnclosing, false);
+			return;
+		}
+		if (node.type === "CatchClause") {
+			const catchScope = { parent: scope, bindings: new Map() };
+			if (node.param) {
+				const names = [];
+				collectPatternNames(node.param, names);
+				for (const name of names) catchScope.bindings.set(name, null);
+			}
+			walk(node.body, catchScope, enclosing, false);
+			return;
+		}
+		if (node.type === "ForStatement" || node.type === "ForInStatement" || node.type === "ForOfStatement") {
+			const loopScope = { parent: scope, bindings: new Map() };
+			walkChildren(node, loopScope, enclosing, false);
+			return;
+		}
+		if (hasTransport && (node.type === "CallExpression" || node.type === "OptionalCallExpression")) {
+			const token = resolveTransportToken(node.callee, scope);
+			if (token) {
+				const calleeStart = node.callee.loc?.start ?? node.loc.start;
+				resolved.push({
+					file,
+					line: calleeStart.line,
+					transport: token,
+					enclosing: enclosing?.name ?? "<module>",
+					enclosingNode: enclosing?.node ?? null,
+					calleeStart: node.callee.start,
+				});
+			}
+		}
+
+		walkChildren(node, scope, enclosing, false);
+	};
+
+	walk(ast.program, rootScope, null, true);
+}
 
 const key = (file, transport, enclosing) => `${file}\u0000${transport}\u0000${enclosing}`;
 
@@ -268,13 +437,20 @@ const sitesDocument = JSON.parse(readText(sitesPath));
 for (const [index, site] of sitesDocument.sites.entries()) {
 	const where = `scripts/outbox-sites.json sites[${index}]`;
 	if (typeof site.file !== "string" || site.file.length === 0) failures.push(`${where}: file must be a path string`);
-	if (!TRANSPORT_TOKENS.includes(site.transport)) failures.push(`${where}: transport "${site.transport}" is not a known token`);
-	if (!Array.isArray(site.enclosing) || site.enclosing.length === 0 || site.enclosing.some((name) => typeof name !== "string"))
+	if (!TRANSPORT_TOKENS.includes(site.transport))
+		failures.push(`${where}: transport "${site.transport}" is not a known token`);
+	if (
+		!Array.isArray(site.enclosing) ||
+		site.enclosing.length === 0 ||
+		site.enclosing.some((name) => typeof name !== "string")
+	)
 		failures.push(`${where}: enclosing must be a non-empty list of function names`);
 	if (site.reason !== undefined && (typeof site.reason !== "string" || site.reason.trim().length === 0))
 		failures.push(`${where}: reason, when present, must be a non-empty string`);
 	if (!Number.isInteger(site.count) || site.count < 1)
-		failures.push(`${where}: count must be a positive integer, the number of ${site.transport} calls its function may contain`);
+		failures.push(
+			`${where}: count must be a positive integer, the number of ${site.transport} calls its function may contain`,
+		);
 	if (site.reason === undefined) {
 		if (!Number.isInteger(site.effectCount) || site.effectCount !== site.count)
 			failures.push(
@@ -298,49 +474,13 @@ for (const [index, site] of sitesDocument.sites.entries()) {
 
 const resolved = [];
 const filesScanned = walkTypeScriptFiles(scopeDirectory);
-const OUTBOX_MINT_FILE = "packages/coding-agent/src/kernel/outbox.ts";
-const OUTBOX_CAST_PATTERNS = [
-	/\bas\s+(?:unknown\s+as\s+)?OutboxClaim\b/,
-	/<\s*OutboxClaim\b/,
-	/\bOUTBOX_CLAIM_BRAND\b/,
-];
-const TRANSPORT_CHECK_TOKENS = TRANSPORT_TOKENS.map((token) => token.slice(0, -1).split(".").at(-1));
-const OUTBOX_CAST_MARKERS = ["OutboxClaim", "OUTBOX_CLAIM_BRAND"];
-
 for (const path of filesScanned) {
 	const file = repoRelative(root, path);
 	const raw = readText(path);
 	const hasOutboxMarker = file !== OUTBOX_MINT_FILE && OUTBOX_CAST_MARKERS.some((marker) => raw.includes(marker));
 	const hasTransport = TRANSPORT_CHECK_TOKENS.some((token) => raw.includes(token));
 	if (!hasOutboxMarker && !hasTransport) continue;
-	const lines = raw.split(/\r?\n/);
-	const source = { file, lines, lineStarts: lineStartsOf(lines), masked: undefined };
-	if (hasOutboxMarker) {
-		const maskedLines = maskedSource(source).split("\n");
-		maskedLines.forEach((maskedLine, index) => {
-			if (OUTBOX_CAST_PATTERNS.some((pattern) => pattern.test(maskedLine))) {
-				failures.push(
-					`${file}:${index + 1}: OutboxClaim capability tokens may only be minted inside ${OUTBOX_MINT_FILE}; route through claimThenEffect().`,
-				);
-			}
-		});
-	}
-	if (!hasTransport) continue;
-	const masked = maskedSource(source);
-	const matches = [];
-	for (const transport of TRANSPORT_TOKENS) {
-		for (const match of masked.matchAll(callPattern(transport))) {
-			const at = match.index;
-			if (/\bfunction\s+$/.test(masked.slice(0, at))) continue;
-			matches.push({ transport, offset: at });
-		}
-	}
-	for (const { transport, offset } of matches.sort((a, b) => a.offset - b.offset)) {
-		const index = lineIndexAt(source.lineStarts, offset);
-		const declarationIndex = enclosingDeclaration(lines, index);
-		const enclosing = declarationIndex === -1 ? "<module>" : declaredName(lines[declarationIndex]);
-		resolved.push({ file, line: index + 1, transport, enclosing, source, declarationIndex, offset });
-	}
+	scanFile(file, raw, hasOutboxMarker, hasTransport, failures, resolved);
 }
 
 /** Per entry: the calls found, how many sit in the effect callback, and the lines they are on. */
