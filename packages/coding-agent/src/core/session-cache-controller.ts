@@ -171,9 +171,13 @@ export class SessionCacheController {
 	recordLastSentRequest({
 		model,
 		context,
+		requestOnlyCustomTypes,
 		sourceBoundary,
 		sourceContext,
-	}: Pick<ProviderRequestSnapshotContext, "model" | "context" | "sourceBoundary" | "sourceContext">): void {
+	}: Pick<
+		ProviderRequestSnapshotContext,
+		"model" | "context" | "requestOnlyCustomTypes" | "sourceBoundary" | "sourceContext"
+	>): void {
 		if (sourceContext.surfaceChange) {
 			markToolFreeCacheRequest(context);
 			this.custody.sanction("safety_removal", sourceContext.surfaceChange, {
@@ -193,6 +197,7 @@ export class SessionCacheController {
 		this.lastSentRequest = {
 			model,
 			context,
+			requestOnlyCustomTypes,
 			sourceBoundary: boundary,
 			assertSourceBranch: () => {
 				if (this.deps.getSessionManager() !== sessionManager)

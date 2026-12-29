@@ -68,6 +68,7 @@ import { appendEvidenceBundleSnapshot, getLatestEvidenceBundleSnapshot } from ".
 import { createRuntimeBuilderViaPort, type RuntimeReloadOptions } from "./session-runtime-ports.ts";
 import { isRawStreamSimpleFn } from "./session-stream-chain.ts";
 import { SessionWiringCore } from "./session-wiring-core.ts";
+import { hostMetacognitionSettings } from "./settings/metacognition-settings.ts";
 import { explicitAdvisorRef } from "./settings/model-routing-settings.ts";
 import { stateFile } from "./storage/agent-paths.ts";
 import { getActiveSessionBranchEntries } from "./storage/session-snapshot.ts";
@@ -109,6 +110,12 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 			warn,
 		} = this._corePorts();
 		const sm = { getSessionManager, getSettingsManager };
+		const metacognition = {
+			getSessionId: () => this.sessionManager.getSessionId(),
+			getSettings: () => hostMetacognitionSettings(this.settingsManager),
+			getLedger: getDecisionLedger,
+			isDisposed,
+		};
 		const recordOwnerFollowUp = sessionOwnerFollowUpWriter(this._agentDir, () => this.sessionManager.getSessionId());
 		const ports = {
 			...config.worktreeSyncEnginePorts,
@@ -144,6 +151,7 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 			this._unsettledLadder.flushOwnerItems(lease);
 		this._backgroundLanes = new BackgroundLaneController({
 			...sessionToolDeps,
+			metacognition,
 			onBackgroundActivity: this._workState.backgroundChanged,
 			refreshToolRegistry: () => this._runtimeBuilder.refreshToolRegistry(),
 			isDisposed,
@@ -539,6 +547,7 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 			warn,
 		});
 		const { controller: providerRequestContext, returnBrief } = createSessionProviderRequestContext({
+			metacognition,
 			sessionManager: this.sessionManager,
 			memory: this._memory,
 			pipeline: this._pipeline,
@@ -838,9 +847,10 @@ export abstract class SessionWiringRuntime extends SessionWiringCore {
 			this._providerLimitStore,
 			ownerInputPublications.persisted,
 			() => (this._eventListeners.length > 0 ? warn : undefined),
-			({ requestId, model, context, sourceContext, sourceBoundary }, deliveredNoteIds, snapshot) => {
+			(request, deliveredNoteIds, snapshot) => {
+				const { requestId, model, context, sourceContext } = request;
 				this._durableCustomMessageTurns.displayParentNotes(deliveredNoteIds);
-				this._cache.recordLastSentRequest({ model, context, sourceContext, sourceBoundary });
+				this._cache.recordLastSentRequest(request);
 				this._continuousChatPrefix.record(context, model);
 				this._foregroundRecovery.toolManifests.offerRoot(sourceContext.tools, this._runtimeBuilder);
 				this._cache.guard.guardSurface(snapshot, {

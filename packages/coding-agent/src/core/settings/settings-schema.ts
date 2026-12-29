@@ -39,6 +39,7 @@ import type { LanguageSetting } from "../language/language.ts";
 import type { WorkerModelPinsSettings } from "../orchestration/worker-model-pins.ts";
 import type { SystemOneProviderChoice } from "../system-one/access.ts";
 import type { ToolkitScript } from "../util/script-registry.ts";
+import type { MetacognitionSettings } from "./metacognition-settings.ts";
 import type { OrchestrationSettings, OrchestratorSelection } from "./orchestration-settings.ts";
 import type { WorkerOutcomeSettings } from "./worker-outcome-settings.ts";
 export interface CompactionSettings {
@@ -647,6 +648,8 @@ export interface Settings {
 	orchestration?: OrchestrationSettings; // Retention of closed orchestration work: days a closed objective stays before idle release (0 keeps it)
 	/** TypeSafe System One configuration (direct API or OpenRouter) */
 	systemOne?: SystemOneSettings;
+	/** Deterministic, request-only Jev steering and intervention telemetry. */
+	metacognition?: MetacognitionSettings;
 	/** Proactive per-turn cost guard (#34). */
 	costGuard?: Partial<CostGuardSettings>;
 	/** Per-request reasoning policy for turns the operator did not start. */

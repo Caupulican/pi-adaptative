@@ -75,6 +75,7 @@ import { evaluateSurfaceFitness } from "../model-router/fitness-gate.ts";
 import { resolveProviderAccountKey } from "../provider-admission/account-key.ts";
 import type { ModelFitnessReport } from "../research/model-fitness.ts";
 import type { ResolvedCompactionSettings, ResolvedModelRouterSettings } from "../settings/settings-schema.ts";
+import { METACOGNITIVE_STEERING_CUSTOM_TYPE } from "../steering/metacognitive-steering.ts";
 import type { ModelRegistry } from "./model-registry.ts";
 import { resolveConfiguredModel } from "./model-resolver.ts";
 import { materializeRequestAuth, type RequestAuth } from "./request-auth.ts";
@@ -117,23 +118,23 @@ function usesXaiSubscriptionSessionReplacement(model: Model<Api>): boolean {
 }
 
 /** The session lane's last sent provider request: its model, the context as sent, and the history it was planned from. */
-export type LastSentRequest = {
+export type LastSentRequest = Pick<ProviderRequestSnapshotContext, "requestOnlyCustomTypes"> & {
 	readonly model: Model<Api>;
 	readonly context: Context;
 	readonly assertSourceBranch?: () => void;
 } & (
-	| { readonly sourceMessages: readonly AgentMessage[]; readonly sourceBoundary?: never }
-	| {
-			readonly sourceBoundary: NonNullable<ProviderRequestSnapshotContext["sourceBoundary"]>;
-			readonly sourceMessages?: never;
-	  }
-);
+		| { readonly sourceMessages: readonly AgentMessage[]; readonly sourceBoundary?: never }
+		| {
+				readonly sourceBoundary: NonNullable<ProviderRequestSnapshotContext["sourceBoundary"]>;
+				readonly sourceMessages?: never;
+		  }
+	);
 
 /**
  * The summarizer request for a compaction on the session's own model, which reads the session's cached
  * prefix whatever the provider or the retention strategy: the lane's system prompt, tools and cache
- * session id, and (when it is still the head of the live history) the context exactly as the lane last
- * sent it, extended by the messages persisted since and materialized the same way. Undefined for a
+ * session id, and (when it is still the live prefix and contains no single-use steering) the context
+ * as sent, extended by the messages persisted since and materialized the same way. Undefined for a
  * summarizer on another model, which shares no cache with the session.
  */
 export function sessionLaneSummarizerRequest(input: {
@@ -201,6 +202,9 @@ function extendSentContext(
 	materializeNewer: (newer: readonly AgentMessage[]) => Context["messages"],
 ): Context | undefined {
 	if (!sent || !sameCacheLane(sent.model, model)) return undefined;
+	// A summarizer is a separate request. Rebuild from the transcript when the cached prefix
+	// contains one-cycle advice, even if it otherwise matches the current branch exactly.
+	if (sent.requestOnlyCustomTypes?.includes(METACOGNITIVE_STEERING_CUSTOM_TYPE)) return undefined;
 	// A reusable message prefix cannot carry old instructions or grants into the summarizer.
 	if (
 		(sent.context.systemPrompt ?? "") !== (current.systemPrompt ?? "") ||

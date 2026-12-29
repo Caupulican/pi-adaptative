@@ -412,11 +412,14 @@ export class WorkerSemanticSupervisor {
 				// FR-065: Anti-oscillation (one steer + grace period, then stop and reroute).
 				if (priorSteeringCount === 0) {
 					action = "steer_once";
-					summaryEvent =
-						workerState === "repeating"
-							? "Worker steering initiated · strategy repeating"
-							: "Worker steering initiated · progress stalled or insufficient";
-					reasonCodes.push("worker_stuck_steer_once");
+					if (workerState === "repeating") {
+						summaryEvent = "Worker steering initiated · strategy repeating";
+						reasonCodes.push("worker_repeating_steer_once");
+					} else {
+						summaryEvent = "Worker steering initiated · progress stalled or insufficient";
+						if (workerState === "stuck") reasonCodes.push("worker_stuck_steer_once");
+						reasonCodes.push("meaningful_progress_insufficient");
+					}
 				} else {
 					applyPostSteer();
 				}
@@ -430,6 +433,7 @@ export class WorkerSemanticSupervisor {
 			const signalRecord: WorkerSupervisionSignal = {
 				...this.signalIdentity(attempt),
 				action,
+				worker_state: workerState,
 				certificate_id: certId,
 				reason_codes: reasonCodes,
 				explanation: summaryEvent ?? `Supervisor observed worker state: action=${action}`,

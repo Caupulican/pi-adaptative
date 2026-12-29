@@ -37,6 +37,7 @@ import type { MemoryPromptInclusionReport } from "./context/memory-diagnostics.t
 import type { ContextPipeline } from "./context-pipeline.ts";
 import type { SessionSemanticUsageDelivery } from "./cost/semantic-usage-delivery.ts";
 import type { SpawnedUsageTotals } from "./cost/usage-records.ts";
+import { type MetacognitiveHost, MetacognitiveSteering } from "./execution/metacognitive-delivery.ts";
 import type { SessionSemanticPlaneController } from "./execution/session-semantic-plane-controller.ts";
 import type { ExpertSelectionService } from "./expert-routing/service.ts";
 import type { ContextUsage } from "./extensions/index.ts";
@@ -905,6 +906,7 @@ export function bindSubmissionInputOptions<TEnded>(
 }
 /** Owners for request context planning; late-assigned members are passed as getters. */
 export interface SessionProviderRequestContextOwners {
+	readonly metacognition?: MetacognitiveHost;
 	readonly sessionManager: SessionManager;
 	readonly memory: MemoryController;
 	readonly pipeline: ContextPipeline;
@@ -949,6 +951,17 @@ export function createSessionProviderRequestContext(
 		warn: owners.warn,
 	});
 	const controller = new ProviderRequestContextController({
+		steering:
+			owners.metacognition &&
+			new MetacognitiveSteering(owners.metacognition, "root", () => {
+				const epoch = owners.foreground().getCurrentSubmissionEpoch();
+				if (epoch === undefined) return undefined;
+				return {
+					sessionId: owners.sessionManager.getSessionId(),
+					cwd: owners.cwd(),
+					attemptId: `submission:${epoch}`,
+				};
+			}),
 		// A side trip reads its small brief, never the transcript (see ModelRouterController.projectTurnContext).
 		transformBase: async (messages) => owners.modelRouter().projectTurnContext(messages),
 		transformExtensions: memory.createContextProjection(owners.extensionRunner),

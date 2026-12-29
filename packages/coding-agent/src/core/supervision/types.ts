@@ -1,3 +1,5 @@
+import type { WorkerSupervisionState } from "../steering/programs.ts";
+
 export type WorkerSupervisionAction =
 	| "continue"
 	| "steer_once"
@@ -15,6 +17,8 @@ export interface WorkerSupervisionSignal {
 	readonly task_id: string;
 	readonly attempt_id: string;
 	readonly action: WorkerSupervisionAction;
+	/** Accepted choice only. Deterministic controls and inconclusive choices have no semantic state. */
+	readonly worker_state?: WorkerSupervisionState;
 	readonly certificate_id: string;
 	readonly reason_codes?: readonly string[];
 	readonly created_at: string;

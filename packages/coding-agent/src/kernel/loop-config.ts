@@ -423,6 +423,8 @@ export interface AgentContextPlanRequest {
  * it.
  */
 export interface AgentContextWire {
+	/** Ordinary loop only. Read on acceptance, since discarded previews never acquire an identity. */
+	readonly requestId?: () => AgentRequestId | undefined;
 	/**
 	 * Messages a host projection places around the plan (a continuous-chat turn view and its state). Each object is
 	 * immutable and reused for as long as its content holds, so a reader may key what it derives by identity.
@@ -467,6 +469,17 @@ export interface AgentProviderHistoryPlan {
 	accept(candidate: ProviderHistoryCandidate, messages: readonly Message[], lastSource?: AgentMessage): void;
 	observeAssistant(provider: AssistantMessage, final: AssistantMessage): void;
 }
+/** Facts after the loop finishes a usable response and its tool batch, before the next plan. */
+export interface SettledProviderTurn {
+	readonly requestId: AgentRequestId;
+	/** Only tool calls, for joining receipts without exposing assistant prose or reasoning. */
+	readonly assistant: AssistantMessage;
+	readonly toolResults: readonly ToolResultMessage[];
+	/** Absent when the loop did not run its identical-result guard for this batch. */
+	readonly unchangedBatches?: number;
+	readonly verificationBlocksCompletion: boolean;
+	readonly usedTokens?: number;
+}
 /**
  * Replay-safe context plan. `messages` is compactable history. `transientMessages` and
  * `transientSystemPrompt` are mandatory request-local context that compaction must never summarize
@@ -480,6 +493,8 @@ export interface AgentContextPlan {
 	compressionPolicy?: string;
 	/** Publish compression state with the frozen source extent after the provider returns a usable result. */
 	acceptProviderHistory?: (sentPrefixCount?: number) => void;
+	/** Observe the outcome of this request only, without changing the loop's decisions. */
+	observeSettledTurn?: (turn: SettledProviderTurn) => void;
 	/** Release this committed attempt on dispatch failure, stream rejection or cancellation. */
 	rejectProviderHistory?: () => void;
 	/** The path projection's live proof that a retained mapping still names the same path. */
@@ -594,6 +609,8 @@ export interface ProviderRequestSnapshotContext extends ProviderRequestAdmission
 	requestId: AgentRequestId;
 	/** Final provider-message interval occupied by replaceable request-only projections; no content is retained. */
 	requestOnlyMessageRange?: { readonly start: number; readonly count: number };
+	/** Names of the request-only projections in this plan. A cache can exclude single-use material. */
+	readonly requestOnlyCustomTypes?: readonly string[];
 	/** Non-secret account scope frozen with the API key that this request will transport. */
 	providerAccountKey?: string;
 	/** Request-local reasoning value that will be sent to transport. */

@@ -56,6 +56,21 @@ export interface SupervisionActionRecord {
 	readonly elapsedMs: number;
 }
 
+export type WorkerSupervisionCause =
+	| Extract<WorkerSupervisionSignal["worker_state"], "stuck" | "repeating" | "off_track">
+	| "post_steer_no_new_progress"
+	| "validation_churn";
+
+/** The reason for a control decision, independent of its outcome or any later model exposure. */
+export function workerSupervisionCause(verdict: WorkerSupervisionSignal): WorkerSupervisionCause | undefined {
+	if (verdict.action !== "steer_once" && verdict.action !== "steer_now" && verdict.action !== "stop_and_reroute")
+		return undefined;
+	if (verdict.reason_codes?.includes("validation_churn_without_implementation")) return "validation_churn";
+	if (verdict.reason_codes?.includes("post_steer_no_new_progress")) return "post_steer_no_new_progress";
+	const state = verdict.worker_state;
+	return state === "stuck" || state === "repeating" || state === "off_track" ? state : undefined;
+}
+
 /** One live worker observation, assembled by the lane that is actually running the worker. */
 export interface WorkerProgressObservation extends LiveWorkerAttempt {
 	/** The worker-agent identity the session's control surface addresses. */
@@ -260,10 +275,10 @@ export class WorkerSupervisionCoordinator {
 		}
 		if (!verdict) return undefined;
 		if (this.deps.isSemanticEnabled?.() === false) {
-			this.recordAction(verdict, observation, "stale");
+			this.recordAction(verdict, observation, "stale", workerSupervisionCause(verdict));
 			return undefined;
 		}
-		return this.applyAndRecord(verdict, observation, STALL_DIRECTIVE, signal);
+		return this.applyAndRecord(verdict, observation, signal);
 	}
 
 	/**
@@ -293,24 +308,24 @@ export class WorkerSupervisionCoordinator {
 				? "Worker rerouted · repeated broad validation with no new implementation"
 				: "Worker steered · repeated broad validation with no new implementation",
 		};
-		return this.applyAndRecord(verdict, { ...attempt }, VALIDATION_CHURN_DIRECTIVE, signal);
+		return this.applyAndRecord(verdict, attempt, signal);
 	}
 
 	private async applyControl(
 		verdict: WorkerSupervisionSignal,
 		observation: WorkerProgressObservation,
-		steerDirective: string,
+		cause: WorkerSupervisionCause | undefined,
 	): Promise<void> {
 		const action: WorkerSupervisionAction = verdict.action;
 		if (action === "continue") return;
 
 		// The worker receives the directive; the signal's explanation is the operator's label for it.
 		// The churn correction is the owner's rule verbatim; the others also name the mission they steer toward.
-		const directive =
-			steerDirective === VALIDATION_CHURN_DIRECTIVE
-				? steerDirective
-				: towardMission(steerDirective, observation.mission);
 		if (action === "steer_once") {
+			const directive =
+				cause === "validation_churn"
+					? VALIDATION_CHURN_DIRECTIVE
+					: towardMission(STALL_DIRECTIVE, observation.mission);
 			await this.deps.control.steerWorker(observation.agentId, directive, "queue");
 		} else if (action === "steer_now") {
 			await this.deps.control.steerWorker(
@@ -327,14 +342,16 @@ export class WorkerSupervisionCoordinator {
 		verdict: WorkerSupervisionSignal,
 		observation: WorkerProgressObservation,
 		outcome: SupervisionActionRecord["outcome"],
+		cause: WorkerSupervisionCause | undefined,
 	): void {
 		try {
+			const reasons = verdict.reason_codes ?? [];
 			this.deps.recordAction?.({
 				attemptId: observation.attemptId,
 				role: observation.role,
 				action: verdict.action,
 				outcome,
-				reasonCodes: verdict.reason_codes ?? [],
+				reasonCodes: cause ? [...reasons, `supervision_cause:${cause}`] : reasons,
 				certificateId: verdict.certificate_id,
 				toolCalls: observation.toolCalls,
 				elapsedMs: observation.elapsedMs,
@@ -348,9 +365,9 @@ export class WorkerSupervisionCoordinator {
 	private async applyAndRecord(
 		verdict: WorkerSupervisionSignal,
 		observation: WorkerProgressObservation,
-		steerDirective = STALL_DIRECTIVE,
 		signal?: AbortSignal,
 	): Promise<WorkerSupervisionSignal | undefined> {
+		const cause = workerSupervisionCause(verdict);
 		// An assessment can settle after its attempt. Fence at the shared control boundary so a stale
 		// signal cannot steer or cancel a newer assignment on the same persistent logical agent.
 		if (
@@ -360,20 +377,20 @@ export class WorkerSupervisionCoordinator {
 			signal?.aborted ||
 			(this.deps.isAttemptLive && !this.deps.isAttemptLive(observation.attemptId))
 		) {
-			this.recordAction(verdict, observation, "stale");
+			this.recordAction(verdict, observation, "stale", cause);
 			return undefined;
 		}
 		try {
-			await this.applyControl(verdict, observation, steerDirective);
+			await this.applyControl(verdict, observation, cause);
 		} catch (error) {
 			// The command did not cross its authority boundary. It is neither a delivered steer nor a
 			// completed reroute, and identical evidence must remain eligible for a safe retry.
 			this.deps.supervisor.invalidateAssessment(observation.attemptId);
 			this.reportError(observation.attemptId, error);
-			this.recordAction(verdict, observation, "failed");
+			this.recordAction(verdict, observation, "failed", cause);
 			return undefined;
 		}
-		this.recordAction(verdict, observation, "applied");
+		this.recordAction(verdict, observation, "applied", cause);
 		if (verdict.action === "steer_once" || verdict.action === "steer_now") {
 			this.deps.supervisor.noteSteering(observation.attemptId, observation.toolCalls);
 		}

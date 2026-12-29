@@ -9,6 +9,7 @@ import {
 	VALIDATION_CHURN_DIRECTIVE,
 	type WorkerProgressObservation,
 	WorkerSupervisionCoordinator,
+	workerSupervisionCause,
 } from "../src/core/supervision/worker-supervision-coordinator.ts";
 
 const attempt: WorkerProgressObservation = {
@@ -53,9 +54,99 @@ it("skips semantic supervision when System One is off and still steers repeated 
 	const check = { name: "bash", args: { command: "npm run check" } };
 	const verdict = await coordinator.observe({ ...attempt, toolCalls: 6, recentToolCalls: [check, check, check] });
 	expect(verdict?.action).toBe("steer_once");
+	expect(verdict && workerSupervisionCause(verdict)).toBe("validation_churn");
 	expect(steerWorker).toHaveBeenCalledWith(attempt.agentId, VALIDATION_CHURN_DIRECTIVE, "queue");
 	expect(emit).toHaveBeenCalledExactlyOnceWith({ type: "warning", message: verdict?.summaryEvent });
 });
+
+it.each([
+	["stuck", "steer_once", "queue"],
+	["repeating", "steer_once", "queue"],
+	["off_track", "steer_now", "now"],
+] as const)("keeps the accepted %s state through steering and a later reroute", async (state, action, delivery) => {
+	const control = { steerWorker: vi.fn(), cancelWorker: vi.fn() };
+	const recordAction = vi.fn();
+	const coordinator = new WorkerSupervisionCoordinator({
+		supervisor: new WorkerSemanticSupervisor({
+			debounceMs: 0,
+			steering: {
+				requireCertificate: async () => ({
+					certificate_id: "semantic",
+					answers: { worker_state: state, needs_intervention: 0.9 },
+				}),
+			},
+		}),
+		control,
+		recordAction,
+	});
+	const steer = await coordinator.observe(attempt);
+	expect(steer).toMatchObject({ action, worker_state: state });
+	expect(steer?.reason_codes).toContain(`worker_${state}_${action}`);
+	const reroute = await coordinator.observe({ ...attempt, toolCalls: 8, isStalled: true });
+	expect(reroute?.action).toBe("stop_and_reroute");
+	expect(reroute?.reason_codes).toContain("worker_stalled_repeated_reroute");
+	for (const [index, verdict] of [steer, reroute].entries()) {
+		expect(verdict && workerSupervisionCause(verdict)).toBe(state);
+		expect(recordAction.mock.calls[index]?.[0].reasonCodes).toContain(`supervision_cause:${state}`);
+	}
+	expect(control.steerWorker).toHaveBeenCalledExactlyOnceWith(
+		attempt.agentId,
+		expect.stringContaining(attempt.mission),
+		delivery,
+	);
+	expect(control.cancelWorker).toHaveBeenCalledExactlyOnceWith(attempt.agentId, "worker_supervision_rerouted");
+});
+
+it("keeps an inconclusive off-track choice out of control attribution and immediate steering", async () => {
+	const control = { steerWorker: vi.fn(), cancelWorker: vi.fn() };
+	const coordinator = new WorkerSupervisionCoordinator({
+		supervisor: new WorkerSemanticSupervisor({
+			steering: {
+				requireCertificate: async () => ({
+					certificate_id: "ambiguous",
+					answers: {
+						worker_state: { choice: "off_track", probabilities: { off_track: 0.51, stuck: 0.49 } },
+						needs_intervention: 0.9,
+					},
+				}),
+			},
+		}),
+		control,
+	});
+	const verdict = await coordinator.observe({ ...attempt, isStalled: true });
+	expect(verdict?.action).toBe("steer_once");
+	expect(verdict?.worker_state).toBeUndefined();
+	expect(verdict && workerSupervisionCause(verdict)).toBeUndefined();
+	expect(control.steerWorker).toHaveBeenCalledExactlyOnceWith(attempt.agentId, expect.any(String), "queue");
+});
+
+it.each(["post_steer_no_new_progress", "validation_churn"] as const)(
+	"records %s as a deterministic cancellation without a new steer",
+	async (cause) => {
+		const supervisor = new WorkerSemanticSupervisor({});
+		supervisor.noteSteering(attempt.attemptId, attempt.toolCalls);
+		const control = { steerWorker: vi.fn(), cancelWorker: vi.fn() };
+		const recordAction = vi.fn();
+		const coordinator = new WorkerSupervisionCoordinator({ supervisor, control, recordAction });
+		const check = { name: "bash", args: { command: "npm run check" } };
+		const verdict = await coordinator.observe({
+			...attempt,
+			toolCalls: 12,
+			callsSinceLastChangeOrSteer: 7,
+			recentToolCalls: cause === "validation_churn" ? [check, check, check] : [],
+		});
+		expect(verdict && workerSupervisionCause(verdict)).toBe(cause);
+		expect(recordAction).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				action: "stop_and_reroute",
+				outcome: "applied",
+				reasonCodes: expect.arrayContaining([`supervision_cause:${cause}`]),
+			}),
+		);
+		expect(control.steerWorker).not.toHaveBeenCalled();
+		expect(control.cancelWorker).toHaveBeenCalledTimes(1);
+	},
+);
 
 it("warns when System One is enabled without a worker supervision steering plane", async () => {
 	const { coordinator, emit } = supervisionWithoutPlane(true);
@@ -121,7 +212,12 @@ it.each(["resolves", "rejects"] as const)("drops an assessment that %s after Sys
 	expect(await observation).toBeUndefined();
 	if (settles === "resolves") {
 		expect(recordAction).toHaveBeenCalledExactlyOnceWith(
-			expect.objectContaining({ action: "steer_once", outcome: "stale", certificateId: "late-assessment" }),
+			expect.objectContaining({
+				action: "steer_once",
+				outcome: "stale",
+				certificateId: "late-assessment",
+				reasonCodes: expect.arrayContaining(["supervision_cause:stuck"]),
+			}),
 		);
 	} else {
 		expect(recordAction).not.toHaveBeenCalled();

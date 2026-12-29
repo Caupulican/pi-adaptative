@@ -14,6 +14,7 @@ import {
 } from "../src/core/models/model-capability.ts";
 import { buildSystemPrompt } from "../src/core/system-prompt.ts";
 import { Agent } from "../src/kernel/agent.ts";
+import { estimateTokensFromChars } from "../src/kernel/compaction/token-budget.ts";
 import type {
 	AgentContext,
 	AgentContextPlan,
@@ -31,7 +32,13 @@ import {
 } from "../src/kernel/provider-prompt-contracts.ts";
 import { estimateProviderRequestTokens } from "../src/kernel/provider-request-estimator.ts";
 import { startPlannedAgentProviderRequestWithId } from "../src/kernel/provider-request-planner.ts";
-import { sealedPrefix } from "../src/kernel/sealed-directives.ts";
+import {
+	CRAFT_LAW,
+	METACOGNITIVE_KERNEL,
+	SEALED_DIRECTIVES,
+	sealedBlock,
+	sealedPrefix,
+} from "../src/kernel/sealed-directives.ts";
 import { HOST_REQUEST_ONLY_DETAILS } from "../src/kernel/transient-records.ts";
 
 const model: Model<Api> = {
@@ -132,19 +139,32 @@ function setup(textProtocol = false, withFrame = true) {
 	};
 }
 
-it.each(["chat", "minimal", "lean"] as const)("budgets the sealed %s prompt exactly once", (mode) => {
-	const profile = deriveModelCapabilityProfile({ mode });
-	const base = buildSystemPrompt({ cwd: "/project", modelCapability: profile, selectedTools: [] });
-	expect(base).toContain("YOLO");
-	expect(base).not.toContain(TASK_OWNERSHIP_RULE);
-	expect(base).not.toContain(FOLLOW_THROUGH_RULE);
-	const remaining = profile.systemPromptMaxChars! - sealedPrefix().length - base.length;
-	const body = base + "x".repeat(remaining);
-	for (const prompt of [body, sealedPrefix() + body]) {
-		expect(enforceModelCapabilitySystemPromptBudget(prompt, profile)).toBe(prompt);
-		expect(() => enforceModelCapabilitySystemPromptBudget(`${prompt}x`, profile)).toThrow(/capability budget/);
-	}
+it("keeps the standing kernel under 100 estimated body tokens and accounts for its complete frame", () => {
+	expect(SEALED_DIRECTIVES).toEqual([CRAFT_LAW, METACOGNITIVE_KERNEL]);
+	expect(METACOGNITIVE_KERNEL.id).toBe("metacognitive-kernel");
+	expect(estimateTokensFromChars(METACOGNITIVE_KERNEL.text.length)).toBeLessThan(100);
+	expect(estimateTokensFromChars(sealedBlock(METACOGNITIVE_KERNEL).length)).toBe(106);
+	expect(sealedPrefix().length - sealedPrefix([CRAFT_LAW]).length).toBe(426);
 });
+
+it.each(["chat", "minimal", "lean"] as const)(
+	"preserves the previous %s allowance and budgets the seal once",
+	(mode) => {
+		const profile = deriveModelCapabilityProfile({ mode });
+		const base = buildSystemPrompt({ cwd: "/project", modelCapability: profile, selectedTools: [] });
+		expect(base).toContain("YOLO");
+		expect(base).not.toContain(TASK_OWNERSHIP_RULE);
+		expect(base).not.toContain(FOLLOW_THROUGH_RULE);
+		const previousLimit = { chat: 3_072, minimal: 5_120, lean: 11_264 }[mode];
+		const previousPrefix = sealedPrefix([CRAFT_LAW]);
+		const remaining = previousLimit - previousPrefix.length - base.length;
+		const body = base + "x".repeat(remaining);
+		for (const prompt of [body, previousPrefix + body, sealedPrefix() + body]) {
+			expect(enforceModelCapabilitySystemPromptBudget(prompt, profile)).toBe(prompt);
+			expect(() => enforceModelCapabilitySystemPromptBudget(`${prompt}x`, profile)).toThrow(/capability budget/);
+		}
+	},
+);
 
 it.each(["full", "lean", "minimal", "chat"] as const)(
 	"keeps %s work instructions consistent with the active role",

@@ -212,6 +212,7 @@ export class ProviderRequestRuntimeController {
 				signal,
 				request.wire,
 				request.model && cacheLaneKey(request.model.api, request.model.provider, request.model.id),
+				request.requestOpening,
 			);
 			const opening = request.requestOpening;
 			const reservation =
@@ -239,7 +240,7 @@ export class ProviderRequestRuntimeController {
 				compressionPolicy: history.compressionPolicy,
 				acceptProviderHistory: engine
 					? (count) => {
-							if (!frame || !engine.isCurrent(frame) || signal?.aborted) return;
+							if (!frame || !engine.isCurrent(frame) || signal?.aborted) return release("rejectProviderHistory");
 							history.acceptProviderHistory?.(count);
 							engine.acceptTurn(frame, count);
 							settled = true;

@@ -1,4 +1,4 @@
-/** The decision ledger: one SQLite database per agent directory that retains, for every session, the Decision graph's stage transitions and the semantic (System One) evaluations the session ran. Owner decision (2026-09-20): this data is an analysis asset — accuracy, model usage, model fitness — so it is never erased and lives in one database file rather than many scattered files. Rows are keyed by session id (and carry the cwd), so sessions opened in the same project never clash and per-project queries stay one `WHERE`. Writers append; nothing here deletes. */
+/** Shared SQLite decision ledger for session stages, semantic evaluations, routing and bounded intervention telemetry. */
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { getSessionRole, type SessionRole } from "../../kernel/boundary-ports.ts";
@@ -14,7 +14,7 @@ import {
 import { OBJECTIVE_WAIT_ROUTES } from "../objective-execution/objective-route.ts";
 import type { ObjectiveRouteOrigin } from "../orchestration/dispatch-request-fields.ts";
 import { initializeOrdinaryWorkSchema, OrdinaryWorkStore } from "../orchestration/ordinary-work-store.ts";
-import { constructSqliteDatabase, type SqliteDatabase } from "../storage/sqlite-database.ts";
+import { constructSqliteDatabase, type SqliteDatabase, withSqliteTransaction } from "../storage/sqlite-database.ts";
 import type { SemanticDoubtDecision } from "../system-one/semantic-doubts.ts";
 import type {
 	SemanticDecisionTrace,
@@ -25,7 +25,12 @@ import type {
 } from "../system-one/semantic-evaluation-ledger.ts";
 import { getBoundWorktreeLaneKey } from "../worktree-sync/lane-binding.ts";
 import { cacheObservationRows } from "./cache-observation-row.ts";
-import { DECISION_LEDGER_EXTRA_INDEXES_SQL, scheduleDecisionLedgerMaintenance } from "./decision-ledger-retention.ts";
+import {
+	DECISION_LEDGER_EXTRA_INDEXES_SQL,
+	METACOGNITIVE_INTERVENTION_RETENTION,
+	pruneDecisionLedgerTable,
+	scheduleDecisionLedgerMaintenance,
+} from "./decision-ledger-retention.ts";
 import type {
 	DecisionStage,
 	DecisionStageSink,
@@ -105,6 +110,42 @@ export interface SupervisionActionRow {
 	readonly toolCalls: number;
 	readonly elapsedMs: number;
 }
+type MetacognitiveMetrics = Readonly<Record<string, number | boolean | undefined>>;
+/** A settled request decision. A discarded preview can lack a provider request ID. */
+export interface MetacognitiveInterventionRow {
+	readonly sessionId: string;
+	readonly cwd: string;
+	readonly decidedAt: number;
+	readonly scopeKind: "root" | "worker";
+	readonly attemptId: string;
+	readonly requestId?: string;
+	readonly evidenceRevision: number;
+	readonly policyVersion: string;
+	readonly baselineNoOp: boolean;
+	readonly features: MetacognitiveMetrics;
+	readonly rankedScores: readonly { readonly operator: string; readonly score: number }[];
+	readonly selectedOperators: readonly string[];
+	readonly suppressionReason?: string;
+	readonly deliveryState: "accepted" | "suppressed" | "discarded" | "rejected";
+	readonly tokenOverhead: number;
+	readonly tokenMeasurement: "estimated" | "actual";
+	readonly outcome?: MetacognitiveMetrics;
+}
+
+/** Admit only named scalar measurements, even if a caller spreads richer observations. */
+function metacognitiveMetricsJson(metrics: MetacognitiveMetrics): string {
+	const summary: Record<string, number | boolean> = {};
+	let count = 0;
+	for (const [key, value] of Object.entries(metrics)) {
+		if (!/^[a-z][a-zA-Z0-9_]{0,63}$/.test(key)) continue;
+		if (typeof value !== "boolean" && !(typeof value === "number" && Number.isFinite(value))) continue;
+		summary[key] = value;
+		if (++count === 64) break;
+	}
+	return JSON.stringify(summary);
+}
+const OPERATOR_CODE = /^[A-Z][A-Z_]{0,31}$/;
+
 /** Who wrote a session's rows: the ledger is shared by every session, worker sessions included. */
 export interface DecisionLedgerAttribution {
 	readonly role: SessionRole;
@@ -308,6 +349,19 @@ export class DecisionLedgerStore {
 				elapsed_ms INTEGER NOT NULL
 			);
 			CREATE INDEX IF NOT EXISTS supervision_actions_session ON supervision_actions (session_id, decided_at);
+			CREATE TABLE IF NOT EXISTS metacognitive_interventions (
+				id INTEGER PRIMARY KEY,
+				session_id TEXT NOT NULL, cwd TEXT NOT NULL, decided_at INTEGER NOT NULL,
+				scope_kind TEXT NOT NULL, attempt_id TEXT NOT NULL, request_id TEXT,
+				evidence_revision INTEGER NOT NULL, policy_version TEXT NOT NULL, baseline_no_op INTEGER NOT NULL,
+				features_json TEXT NOT NULL, ranked_scores_json TEXT NOT NULL, selected_operators_json TEXT NOT NULL,
+				suppression_reason TEXT, delivery_state TEXT NOT NULL, token_overhead INTEGER NOT NULL,
+				token_measurement TEXT NOT NULL, outcome_json TEXT,
+				CHECK (delivery_state NOT IN ('accepted', 'suppressed') OR request_id IS NOT NULL)
+			);
+			CREATE INDEX IF NOT EXISTS metacognitive_decided ON metacognitive_interventions (decided_at);
+			CREATE UNIQUE INDEX IF NOT EXISTS metacognitive_settled_request
+				ON metacognitive_interventions (session_id, request_id) WHERE delivery_state IN ('accepted', 'suppressed');
 			CREATE TABLE IF NOT EXISTS session_attribution (
 				session_id TEXT PRIMARY KEY,
 				role TEXT NOT NULL,
@@ -804,6 +858,60 @@ export class DecisionLedgerStore {
 			row.toolCalls,
 			Math.round(row.elapsedMs),
 		);
+	}
+	/** Keep discarded previews apart from the single settled decision for a request. */
+	recordMetacognitiveIntervention(row: MetacognitiveInterventionRow): void {
+		if ((row.deliveryState === "accepted" || row.deliveryState === "suppressed") && !row.requestId) {
+			throw new RangeError(`Metacognitive intervention with deliveryState=${row.deliveryState} requires requestId`);
+		}
+		const ranked = row.rankedScores
+			.slice(0, 20)
+			.filter(({ operator, score }) => OPERATOR_CODE.test(operator) && Number.isFinite(score))
+			.map(({ operator, score }) => ({ operator, score }));
+		const selected = row.selectedOperators.slice(0, 3).filter((operator) => OPERATOR_CODE.test(operator));
+		const insert = this.prepareSessionWrite(
+			row.sessionId,
+			`INSERT INTO metacognitive_interventions
+				(session_id, cwd, decided_at, scope_kind, attempt_id, request_id, evidence_revision, policy_version,
+				 baseline_no_op, features_json, ranked_scores_json, selected_operators_json, suppression_reason,
+				 delivery_state, token_overhead, token_measurement, outcome_json)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+		);
+		withSqliteTransaction(
+			this.database,
+			() => {
+				insert.run(
+					row.sessionId,
+					row.cwd,
+					row.decidedAt,
+					row.scopeKind,
+					row.attemptId,
+					row.requestId ?? null,
+					row.evidenceRevision,
+					row.policyVersion,
+					Number(row.baselineNoOp),
+					metacognitiveMetricsJson(row.features),
+					JSON.stringify(ranked),
+					JSON.stringify(selected),
+					row.suppressionReason ?? null,
+					row.deliveryState,
+					row.tokenOverhead,
+					row.tokenMeasurement,
+					row.outcome ? metacognitiveMetricsJson(row.outcome) : null,
+				);
+				pruneDecisionLedgerTable(this.database, METACOGNITIVE_INTERVENTION_RETENTION, Date.now());
+			},
+			"metacognitive intervention",
+		);
+	}
+	/** Bind the first subsequent observation once. Later callbacks cannot relabel an exposure or a baseline. */
+	recordMetacognitiveOutcome(sessionId: string, requestId: string, outcome: MetacognitiveMetrics): void {
+		this.database
+			.statement(
+				`UPDATE metacognitive_interventions SET outcome_json = ?
+			 WHERE session_id = ? AND request_id = ? AND delivery_state IN ('accepted', 'suppressed') AND outcome_json IS NULL`,
+			)
+			.run(metacognitiveMetricsJson(outcome), sessionId, requestId);
 	}
 	/** Reject incompatible envelope/message counts and legacy micro-compactions that generated more than their input. */
 	private isCorruptedCompactionOutcome(row: CompactionOutcomeRow): boolean {

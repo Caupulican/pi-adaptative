@@ -41,6 +41,7 @@ import type { MemoryRetrievalReport } from "./context/memory-retrieval.ts";
 import type { PathAliasSyncResult } from "./context/path-alias-session.ts";
 import { collectWireTexts, PATH_ALIAS_LEGEND_CUSTOM_TYPE } from "./context/path-alias-table.ts";
 import { frozenPrefixLength } from "./context/prefix-stability.ts";
+import { type MetacognitiveSteering, settledGoalFacts } from "./execution/metacognitive-delivery.ts";
 import {
 	ACTIVE_GOAL_CONTEXT_CUSTOM_TYPE,
 	type GoalTurnContext,
@@ -71,6 +72,7 @@ import {
 
 /** The steps one request's context is planned with. The mechanics every conversation needs (context GC, path aliases, the authority context) are required; the steps that belong to the session's head (its extensions, memory recall, observers, curation, goal, skills, reflection and task context) are optional, so a worker conversation plans with the same controller and simply lacks them. */
 export interface ProviderRequestContextControllerDeps {
+	readonly steering?: MetacognitiveSteering;
 	transformBase?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
 	transformExtensions?(messages: AgentMessage[]): Promise<{
 		messages: AgentMessage[];
@@ -385,6 +387,7 @@ export class ProviderRequestContextController {
 		signal?: AbortSignal,
 		wire: AgentContextWire = {},
 		modelScope?: string,
+		opening?: AgentMessage,
 	): Promise<AgentContextPlan & Pick<ContextGcReport, "sentPrefixRewrite">> {
 		const planSequence = ++this.planSequence;
 		const transformed = this.deps.transformBase ? await this.deps.transformBase(messages, signal) : messages;
@@ -740,7 +743,7 @@ export class ProviderRequestContextController {
 		let committed = false;
 		const rewriteMayEqualSource =
 			compactableMessages !== pathAliasPlan.messages || pathAliasPlan.preservesOriginalIdentity !== false;
-		return {
+		const plan: AgentContextPlan & Pick<ContextGcReport, "sentPrefixRewrite"> = {
 			messages:
 				compactableMessages !== previewGc.messages &&
 				compactableMessages !== messages &&
@@ -795,6 +798,18 @@ export class ProviderRequestContextController {
 				committed = true;
 			},
 		};
+		return (
+			this.deps.steering?.plan(
+				plan,
+				wire,
+				signal,
+				() =>
+					goalTurnContext && goalTurnContext.goalId === goalState?.goalId
+						? settledGoalFacts(goalState, this.deps.getGoalState?.())
+						: undefined,
+				opening,
+			) ?? plan
+		);
 	}
 }
 

@@ -323,6 +323,9 @@ export async function resolveProviderRequestAuthOptions(
 }
 
 export interface StartedAgentProviderRequest {
+	/** The loop validates provider output before accepting an observed response. No message releases it. */
+	finishResponse?: (message?: AssistantMessage) => void;
+	observeSettledTurn?: AgentContextPlan["observeSettledTurn"];
 	responseAccountScope: ProviderResponseAccountScope;
 	activeFailureRecords: readonly ToolFailureMemoryRecord[];
 	requestId: AgentRequestId;
@@ -751,6 +754,7 @@ async function materializeContextPlan(
 		materialized,
 		nonCompactableContext,
 		requestOnlyMessageRange,
+		requestOnly: hostTransients.requestOnly,
 		// Any freshly rendered informational records on a halt request are request-local.
 		// Persisting them would place them behind the already-persisted closing instruction.
 		pendingTransientRecords: sourceContext.instructionTail ? [] : pendingTransientRecords,
@@ -801,6 +805,7 @@ export async function startPlannedAgentProviderRequestWithId(
 	baseConfig: AgentLoopConfig,
 	signal: AbortSignal | undefined,
 	streamFn?: StreamFn,
+	settlesTurn = false,
 ): Promise<StartedAgentProviderRequest> {
 	// The prompt this request sends, projected now: the loop has taken in every message the request carries. The copy shares
 	// the caller's messages array, so `adoptReplannedMessages` below still sees whether the accepted history moved.
@@ -868,6 +873,8 @@ export async function startPlannedAgentProviderRequestWithId(
 			admitCommittedReceiptSource(sourceContext.committedToolReport.receipt, sourceContext.messages);
 		const materializePlan = (targetPlan: AgentContextPlanPayload, history?: AgentContextPlan["providerHistory"]) =>
 			materializeContextPlan(sourceContext, sanitized, ledgerView, targetPlan, config, signal, history);
+		let requestId: AgentRequestId | undefined;
+		const trackTurn = settlesTurn && !sourceContext.instructionTail && responseMode !== "answer_only";
 		const plan = await buildContextPlan(
 			sanitized.messages,
 			sourceContext.requestOpening,
@@ -875,7 +882,7 @@ export async function startPlannedAgentProviderRequestWithId(
 			sentPrefixCount,
 			config,
 			signal,
-			{ texts: trailingTexts },
+			{ texts: trailingTexts, ...(trackTurn ? { requestId: () => requestId } : {}) },
 			async (candidate) => {
 				signal?.throwIfAborted();
 				const result = await materializePlan(candidate);
@@ -1019,24 +1026,11 @@ export async function startPlannedAgentProviderRequestWithId(
 				continue;
 			}
 			assertPromptCurrent();
-			const requestId = uuidv7() as AgentRequestId;
-			// Commit this turn's new-or-changed-or-displaced transient records (empty most turns for
-			// informational kinds, but not while a trailing MUST-protocol kind is live - see
-			// `reconcileTransientRecords`'s doc comment) into DURABLE history before the prefix marks
-			// below capture `sourceContext.messages.length` - they were part of the wire payload just
-			// built above, so they must count as sent, exactly like any other new content this turn.
-			// `commitTransientRecords` (transient-records.ts) is the ONLY place this ever happens - it
-			// folds into `sourceContext.messages` AND announces the commit via
-			// `onTransientRecordsCommitted` in one call, so the two can never be pulled apart the way a
-			// worker-conversation consistency check once caught (see AGENTS.md). It reassigns rather than
-			// mutates in place and returns `sourceContext` unchanged BY REFERENCE on a no-op call:
-			// `sourceContext` and `initialContext` are frequently the SAME array reference (no host
-			// replan occurred this call), and `adoptReplannedMessages` below relies on reference
-			// inequality to know a sync is needed - an in-place `.push` would make that check silently
-			// see "nothing changed" even though it had, corrupting the very caller-owned array
-			// `adoptReplannedMessages` exists to protect. See `nonCompactableProviderContext`'s doc
-			// comment for why these records are safe to fold into durable history with no special
-			// exemption from ordinary compaction/GC once the pack-freeze horizon moves past them.
+			requestId = uuidv7() as AgentRequestId;
+			// Commit durable transient records before advancing prefix marks so the marks cover the full sent history.
+			// `commitTransientRecords` alone both appends and announces records to the host. It keeps
+			// the original reference on a no-op. `adoptReplannedMessages` relies on that identity to
+			// detect changes when the initial and source contexts share the caller's message array.
 			const beforeTransientCommit = sourceContext;
 			const beforeTransientCount = sourceContext.messages.length;
 			const transientAppendCurrent =
@@ -1086,6 +1080,9 @@ export async function startPlannedAgentProviderRequestWithId(
 					context: materialized.context,
 					nonCompactableContext,
 					requestOnlyMessageRange: continued?.requestOnly ?? fresh.requestOnlyMessageRange,
+					requestOnlyCustomTypes: fresh.requestOnly.length
+						? fresh.requestOnly.flatMap((item) => (item.role === "custom" ? [item.customType] : []))
+						: undefined,
 					// The loop appends the provider reply to its live history after this callback.
 					// Freeze the accepted source extent so cache-lane compaction can identify that reply as newer.
 					sourceContext:
@@ -1155,29 +1152,30 @@ export async function startPlannedAgentProviderRequestWithId(
 							)
 						: streamFunction(config.model, providerContext, providerOptions),
 			)) as Awaited<ReturnType<StreamFn>>;
-			if (acceptProjection || plan.acceptProviderHistory || plan.rejectProviderHistory) {
-				// A stream object can also represent a pre-dispatch guard/redaction refusal. Retain only
-				// when this request has a provider result that can be used by the next turn.
-				void stream
-					.result()
-					.then((message) => {
-						if (message.stopReason === "error" || message.stopReason === "aborted" || signal?.aborted) {
-							rejectHistory();
-							return;
-						}
-						acceptProjection?.();
-						plan.acceptProviderHistory?.(sentCount);
-					})
-					.catch(rejectHistory);
-			}
+			const settle = (message?: AssistantMessage) => {
+				if (!message || message.stopReason === "error" || message.stopReason === "aborted" || signal?.aborted)
+					return rejectHistory();
+				try {
+					acceptProjection?.();
+					plan.acceptProviderHistory?.(sentCount);
+				} catch {
+					rejectHistory();
+				}
+			};
+			// An ordinary provider success can still be refused by protocol or obligation checks.
+			const finishResponse = trackTurn && plan.observeSettledTurn ? settle : undefined;
+			if (!finishResponse && (acceptProjection || plan.acceptProviderHistory || plan.rejectProviderHistory))
+				void stream.result().then(settle, rejectHistory);
 			return {
 				requestId,
+				finishResponse,
 				responseAccountScope,
 				activeFailureRecords,
 				stream,
 				usesTextToolProtocol: materialized.usesTextToolProtocol,
 				...(responseMode === "answer_only" ? { responseMode } : {}),
 				observeAssistant: plan.providerHistory?.observeAssistant,
+				observeSettledTurn: trackTurn ? plan.observeSettledTurn : undefined,
 			};
 		} catch (error) {
 			if (keepPlan) rejectHistory();

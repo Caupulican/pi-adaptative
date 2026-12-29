@@ -37,6 +37,7 @@ import type { AutonomyTelemetryEvent } from "../autonomy/telemetry-events.ts";
 import type { ArtifactStore } from "../context/context-artifacts.ts";
 import type { PathAliasTable } from "../context/path-alias-table.ts";
 import type { SharedLaneToolOptions } from "../execution/lane-tool-surface.ts";
+import type { MetacognitiveHost } from "../execution/metacognitive-delivery.ts";
 import type { ReadOnlySkillBroker, SkillAuditToolOptions } from "../execution/runtime-ports.ts";
 import type { RouteChoiceJudge } from "../expert-routing/system-one-choice.ts";
 import type { MachineReader } from "../fleet/capacity/machine-room.ts";
@@ -177,6 +178,7 @@ export interface RunCostBound {
 
 /** The decisions a worker run consults: model availability, System One judges, context planning, memory, skills, edges. */
 export interface ParentExecutionPolicy {
+	readonly metacognition?: MetacognitiveHost;
 	modelUnusableCause(model: Model<Api>): OrchestrationModelUnusableCause | undefined;
 	/** The session's existing System One owner; admission never creates a separate reviewer. */
 	getRouteChoiceJudge?(): RouteChoiceJudge | undefined;

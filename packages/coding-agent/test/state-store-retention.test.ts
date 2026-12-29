@@ -22,7 +22,10 @@ import {
 	maybePruneDecisionLedger,
 	pruneDecisionLedger,
 } from "../src/core/operator-projection/decision-ledger-retention.ts";
-import { DecisionLedgerStore } from "../src/core/operator-projection/decision-ledger-store.ts";
+import {
+	DecisionLedgerStore,
+	type MetacognitiveInterventionRow,
+} from "../src/core/operator-projection/decision-ledger-store.ts";
 import { initializeVerificationCalibrationSchema } from "../src/core/operator-projection/verification-calibration-store.ts";
 import {
 	SESSION_BUNDLE_MAX_REMOVALS_PER_RUN,
@@ -139,6 +142,128 @@ it("bounds verification probability observations and calibration history by age 
 	expect(database.prepare("SELECT COUNT(*) AS count FROM verification_operation_calibrations").get()?.count).toBe(100);
 });
 
+it("persists only summarized steering observations and binds outcomes once per settled request", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-steering-ledger-"));
+	const databasePath = join(dir, "decision-ledger.sqlite");
+	const now = Date.now();
+	const features = {
+		consecutiveFailures: 3,
+		progressing: false,
+		informationGain: undefined,
+		ratio: Number.NaN,
+		"/tmp/example": 1,
+		prompt: "discard this text",
+	};
+	const decision: MetacognitiveInterventionRow = {
+		sessionId: "s",
+		cwd: dir,
+		decidedAt: now,
+		scopeKind: "root",
+		attemptId: "attempt",
+		requestId: "r",
+		evidenceRevision: 4,
+		policyVersion: "v1",
+		baselineNoOp: false,
+		features: features as unknown as MetacognitiveInterventionRow["features"],
+		rankedScores: [{ operator: "ESCAPE", score: 95 }],
+		selectedOperators: ["ESCAPE"],
+		deliveryState: "accepted",
+		tokenOverhead: 18,
+		tokenMeasurement: "actual",
+	};
+	let store: DecisionLedgerStore | undefined;
+	try {
+		store = new DecisionLedgerStore({ databasePath });
+		store.recordMetacognitiveIntervention({
+			...decision,
+			deliveryState: "discarded",
+			requestId: undefined,
+			selectedOperators: [],
+			tokenOverhead: 0,
+		});
+		store.recordMetacognitiveIntervention({ ...decision, deliveryState: "rejected" });
+		store.recordMetacognitiveIntervention(decision);
+		store.recordMetacognitiveIntervention(decision);
+		store.recordMetacognitiveIntervention({
+			...decision,
+			sessionId: "worker:s",
+			scopeKind: "worker",
+			baselineNoOp: true,
+			selectedOperators: [],
+			suppressionReason: "baseline_no_op",
+			deliveryState: "suppressed",
+			tokenOverhead: 0,
+			tokenMeasurement: "estimated",
+		});
+		store.close();
+		store = new DecisionLedgerStore({ databasePath });
+		store.recordMetacognitiveOutcome("s", "r", { progress: true, validationFailures: 0 });
+		store.recordMetacognitiveOutcome("s", "r", { progress: false });
+		store.recordMetacognitiveOutcome("worker:s", "r", { progress: false });
+		using database = constructSqliteDatabase({ databasePath }, (db) => db);
+		const rows = database.prepare("SELECT * FROM metacognitive_interventions ORDER BY id").all();
+		expect(rows).toHaveLength(4);
+		expect(rows[0]).toMatchObject({ delivery_state: "discarded", request_id: null, outcome_json: null });
+		expect(rows[1]).toMatchObject({ delivery_state: "rejected", outcome_json: null });
+		expect(rows[2]).toMatchObject({
+			session_id: "s",
+			cwd: dir,
+			decided_at: now,
+			scope_kind: "root",
+			attempt_id: "attempt",
+			request_id: "r",
+			evidence_revision: 4,
+			policy_version: "v1",
+			baseline_no_op: 0,
+			features_json: JSON.stringify({ consecutiveFailures: 3, progressing: false }),
+			ranked_scores_json: JSON.stringify(decision.rankedScores),
+			selected_operators_json: '["ESCAPE"]',
+			suppression_reason: null,
+			delivery_state: "accepted",
+			token_overhead: 18,
+			token_measurement: "actual",
+			outcome_json: JSON.stringify({ progress: true, validationFailures: 0 }),
+		});
+		expect(rows[3]).toMatchObject({
+			session_id: "worker:s",
+			scope_kind: "worker",
+			request_id: "r",
+			baseline_no_op: 1,
+			ranked_scores_json: JSON.stringify(decision.rankedScores),
+			selected_operators_json: "[]",
+			suppression_reason: "baseline_no_op",
+			delivery_state: "suppressed",
+			token_overhead: 0,
+			token_measurement: "estimated",
+			outcome_json: JSON.stringify({ progress: false }),
+		});
+	} finally {
+		store?.close();
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+	}
+});
+
+it("prunes steering decisions older than 45 days and retains the newest 5,000 with stable ties", () => {
+	const now = 1_800_000_000_000;
+	using database = constructSqliteDatabase({ databasePath: ":memory:" }, (db) => {
+		db.exec("CREATE TABLE metacognitive_interventions (id INTEGER PRIMARY KEY, decided_at INTEGER NOT NULL)");
+		return db;
+	});
+	database
+		.prepare(`
+		WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < 5002)
+		INSERT INTO metacognitive_interventions (id, decided_at)
+		SELECT i, CASE WHEN i = 5002 THEN ? ELSE ? END FROM seq
+	`)
+		.run(now - 45 * 86_400_000 - 1, now - 45 * 86_400_000);
+	expect(pruneDecisionLedger(database, now).perTable.metacognitive_interventions).toBe(2);
+	expect(
+		database
+			.prepare("SELECT MIN(id) AS first, MAX(id) AS last, COUNT(*) AS count FROM metacognitive_interventions")
+			.get(),
+	).toEqual({ first: 2, last: 5001, count: 5000 });
+});
+
 it("prunes expired and over-cap decision ledger rows while preserving recent evidence", () => {
 	const db = constructSqliteDatabase({ databasePath: ":memory:" }, (sqlite) => {
 		sqlite.exec(`
@@ -235,7 +360,7 @@ it("retains bounded DecisionLedgerStore data across store reopens", () => {
 		expect(store.compactionOutcomesSince(0)).toHaveLength(1);
 	} finally {
 		store?.close();
-		rmSync(dir, { recursive: true, force: true });
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 	}
 });
 

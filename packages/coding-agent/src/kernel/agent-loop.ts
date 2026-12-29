@@ -21,10 +21,11 @@ import {
 	snapshotRequestContext,
 } from "./closing-request.ts";
 import { collapseDegenerateAssistantMessage, StreamingDegenerationDetector } from "./degenerate-assistant-text.ts";
+import { harnessLog } from "./harness-log.ts";
 import type {
 	AgentContext,
+	AgentContextPlan,
 	AgentLoopConfig,
-	AgentRunawayStopInfo,
 	BeforeToolCallResult,
 	ProviderRequestPrefixState,
 	StreamFn,
@@ -39,6 +40,7 @@ import {
 	startPlannedAgentProviderRequestWithId,
 } from "./provider-request-planner.ts";
 import { type EmptyTurnTracker, endedOnEmptyReply, nextEmptyTurnStop } from "./reliability/empty-turn-guard.ts";
+import { createToolCycleGuard, type ToolCycleHistory } from "./reliability/tool-cycle-guard.ts";
 import { hasRecalledHistoryMarker, RECALLED_HISTORY_DETAIL_KEY } from "./session/message-retention.ts";
 import {
 	canHandOffToolCalls,
@@ -62,7 +64,6 @@ import {
 	describeOperationOutcome,
 	getToolExecutionKey,
 	getUnresolvedToolFailure,
-	normalizeToolSignature,
 	noteToolFailureInBatch,
 	rememberToolFailure,
 	retainToolFailure,
@@ -107,14 +108,7 @@ import {
 	snapshotBatchToolCalls,
 	type ToolRepairTeachTracker,
 } from "./tool-result-events.ts";
-import {
-	mostRepeatedToolFailure,
-	repeatsToolCallPattern,
-	STAGNANT_RESULT_REPEAT_LIMIT,
-	STALL_WINDOW_PERIODS,
-	ToolResultProgressTracker,
-	toolResultBatchSignature,
-} from "./tool-result-progress.ts";
+import { ToolResultProgressTracker } from "./tool-result-progress.ts";
 import type {
 	AgentEvent,
 	AgentMessage,
@@ -127,8 +121,6 @@ import type {
 } from "./types.ts";
 import {
 	DEFAULT_MAX_PROVIDER_TURNS,
-	DEFAULT_MAX_REPEATED_FAILURES,
-	DEFAULT_MAX_STALL_TURNS,
 	describeThrownToolError,
 	readAgentToolPolicyDeniedError,
 	safeErrorMessage,
@@ -152,13 +144,9 @@ const DEFAULT_TOOL_CONCURRENCY = 4;
 const MIN_TOOL_CONCURRENCY = 1;
 const MAX_TOOL_CONCURRENCY = 16;
 /** Bounded no-progress state retained across host-owned continuations of one logical prompt. */
-export interface AgentLoopContinuationState {
+export interface AgentLoopContinuationState extends ToolCycleHistory {
 	requestOpening?: AgentMessage;
 	providerTurns: number;
-	stallWindow: string[];
-	/** Optional for compatibility with continuation snapshots created before result-aware cycle detection. */
-	stagnantResultWindow?: string[];
-	toolResultProgress?: ToolResultProgressTracker;
 	toolFailureRecoveryGate: ToolFailureRecoveryGate;
 	emptyTurnTracker?: EmptyTurnTracker;
 	/**
@@ -379,25 +367,8 @@ async function runLoop(
 		currentContext.messages = config.workingHistory.refresh(config.getCanonicalMessages());
 	}
 	let firstTurn = true;
-	// Runaway-loop backstop state: a sliding window of recent NORMALIZED tool-call signatures. A model
-	// wedged repeating the same action makes no progress but keeps spending tokens; if one signature
-	// recurs `stallLimit` times within the window we stop gracefully. Signatures are normalized so
-	// volatile args (timestamps/UUIDs/nonces that change every call) can't disguise an otherwise-
-	// identical call (bug #28). The window spans `stallLimit * STALL_WINDOW_PERIODS` turns so periodic
-	// oscillation is caught too, not just back-to-back repeats: a cycle of period P repeats each
-	// signature ~window/P times, so any P up to STALL_WINDOW_PERIODS reaches the threshold before the
-	// window slides past it. Counts only turns that issued tool calls, so varied/long work never trips
-	// it. `0` disables.
-	const stallLimit = config.maxStallTurns ?? DEFAULT_MAX_STALL_TURNS;
+	const observeToolCycle = createToolCycleGuard(continuationState, config.maxStallTurns);
 	const providerTurnLimit = config.maxProviderTurns ?? DEFAULT_MAX_PROVIDER_TURNS;
-	const stallWindow = continuationState.stallWindow;
-	continuationState.toolResultProgress ??= new ToolResultProgressTracker();
-	const toolResultProgress = continuationState.toolResultProgress;
-	let stagnantResultWindow = continuationState.stagnantResultWindow;
-	if (stagnantResultWindow === undefined) {
-		stagnantResultWindow = [];
-		continuationState.stagnantResultWindow = stagnantResultWindow;
-	}
 	let providerRequestPrefixState = continuationState.providerRequestPrefixState;
 	if (providerRequestPrefixState === undefined) {
 		providerRequestPrefixState = {
@@ -655,6 +626,26 @@ async function runLoop(
 			if (verificationBlocksCompletion && !signal?.aborted) hasMoreToolCalls = true;
 			await emit({ type: "turn_end", message, toolResults });
 			openTurnStarted = false;
+			// Closing reports, idle handoffs and empty stops have always bypassed the cycle guard.
+			const cycle =
+				toolCalls.length && (!batchHandoff || batchHandoff === true) && !emptyStop
+					? observeToolCycle(toolCalls, toolResults, config.maxRepeatedFailures)
+					: undefined;
+			if (response.observeSettledTurn && !signal?.aborted) {
+				try {
+					const used = message.usage.totalTokens;
+					response.observeSettledTurn({
+						requestId: response.requestId,
+						assistant: { ...message, content: toolCalls },
+						toolResults,
+						unchangedBatches: cycle?.unchangedBatches,
+						verificationBlocksCompletion,
+						usedTokens: Number.isFinite(used) && used > 0 ? used : undefined,
+					});
+				} catch {
+					harnessLog.warn("context", "Settled turn observation failed");
+				}
+			}
 			if (typeof batchHandoff === "object") {
 				const reportSignal =
 					signal && batchHandoff.signal
@@ -685,43 +676,7 @@ async function runLoop(
 				await emit({ type: "agent_end", messages: newMessages });
 				return;
 			}
-			// One call failing identically N times ends the run, whatever else rode in its batches:
-			// keyed on the ledger's own count, not on batch or result-text repetition.
-			const repeatLimit = config.maxRepeatedFailures ?? DEFAULT_MAX_REPEATED_FAILURES;
-			const repeated = repeatLimit > 0 && toolCalls.length > 0 ? mostRepeatedToolFailure(toolResults) : undefined;
-			let runaway: AgentRunawayStopInfo | undefined;
-			if (repeated && repeated.occurrence >= repeatLimit) {
-				runaway = {
-					reason: "repeated_tool_call",
-					signature: repeated.failureKey,
-					repeats: repeated.occurrence,
-					...(repeated.diagnostic ? { detail: repeated.diagnostic } : {}),
-				};
-			} else if (stallLimit > 0 && toolCalls.length > 0) {
-				const signature = normalizeToolSignature(toolCalls.map((c) => [c.name, c.arguments ?? null]));
-				const stagnantSignature = `${signature}:${toolResultBatchSignature(toolResults)}`;
-				stagnantResultWindow.push(stagnantSignature);
-				if (stagnantResultWindow.length > STAGNANT_RESULT_REPEAT_LIMIT * STALL_WINDOW_PERIODS) {
-					stagnantResultWindow.shift();
-				}
-				const unchangedBatches = toolResultProgress.observe(toolCalls, toolResults);
-				if (
-					repeatsToolCallPattern(stagnantResultWindow, STAGNANT_RESULT_REPEAT_LIMIT) ||
-					unchangedBatches >= STAGNANT_RESULT_REPEAT_LIMIT
-				) {
-					runaway = {
-						reason: "stagnant_tool_cycle",
-						signature,
-						repeats: STAGNANT_RESULT_REPEAT_LIMIT,
-					};
-				} else {
-					// Count only suffix cycles. A recurring check among distinct edits can still make progress.
-					stallWindow.push(signature);
-					if (stallWindow.length > stallLimit * STALL_WINDOW_PERIODS) stallWindow.shift();
-					if (repeatsToolCallPattern(stallWindow, stallLimit))
-						runaway = { reason: "repeated_tool_call", signature, repeats: stallLimit };
-				}
-			}
+			const runaway = cycle?.runaway;
 			if (runaway) {
 				config.onRunawayStop?.(runaway);
 				await streamToollessClosingTurn(
@@ -857,6 +812,7 @@ export async function startAgentProviderRequest(
 	return startPlannedAgentProviderRequest(context, config, signal, streamFn);
 }
 type StartedAssistantResponse = {
+	observeSettledTurn?: AgentContextPlan["observeSettledTurn"];
 	activeFailureRecords: readonly ToolFailureMemoryRecord[];
 	message: AssistantMessage;
 	/** Provider output before degeneration collapse, retained for the next turn comparison. */
@@ -885,6 +841,7 @@ async function streamAssistantResponse(
 	collapseOptions?: { allowToolFreeComparison?: boolean },
 ): Promise<StartedAssistantResponse> {
 	const degenerationAbort = new AbortController();
+	let finishResponse: ((message?: AssistantMessage) => void) | undefined;
 	const onOuterAbort = (): void => degenerationAbort.abort();
 	if (signal?.aborted) degenerationAbort.abort();
 	else signal?.addEventListener("abort", onOuterAbort, { once: true });
@@ -894,7 +851,9 @@ async function streamAssistantResponse(
 			config,
 			degenerationAbort.signal,
 			streamFn,
+			!policy?.rejectToolCalls,
 		);
+		finishResponse = response.finishResponse;
 		let partialMessage: AssistantMessage | null = null;
 		let addedPartial = false;
 		let abortedForDegeneration = false;
@@ -997,6 +956,8 @@ async function streamAssistantResponse(
 			};
 		}
 		finalMessage = response.responseAccountScope.project(providerMessage, finalMessage);
+		finishResponse?.(signal?.aborted ? undefined : finalMessage);
+		finishResponse = undefined;
 		if (addedPartial) {
 			context.messages[context.messages.length - 1] = finalMessage;
 		} else {
@@ -1009,9 +970,11 @@ async function streamAssistantResponse(
 			message: finalMessage,
 			comparisonMessage,
 			requestId: response.requestId,
+			observeSettledTurn: response.observeSettledTurn,
 			activeFailureRecords: response.activeFailureRecords,
 		};
 	} finally {
+		finishResponse?.();
 		signal?.removeEventListener("abort", onOuterAbort);
 	}
 }

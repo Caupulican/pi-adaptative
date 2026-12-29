@@ -12,6 +12,7 @@ import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "./agen
 import { isActiveLaneStatus, type LaneRecord } from "./autonomy/lane-tracker.ts";
 import type { ArtifactStore } from "./context/context-artifacts.ts";
 import { isWorkerReceiptAnchorCurrent } from "./delegation/worker-receipt-origin.ts";
+import { noteClaimContradiction } from "./execution/metacognitive-delivery.ts";
 import type { ExtensionUIContext } from "./extensions/index.ts";
 import type { ForegroundRecoveryController, ForegroundSubmissionLease } from "./foreground-recovery-controller.ts";
 import {
@@ -98,6 +99,7 @@ export function runClaimCorrection(
 ): Promise<void> | undefined {
 	if (signal?.aborted || scope?.isAuthorized?.() === false) return;
 	const message = createCustomMessage("claim_delivery", correction, true, details, new Date().toISOString());
+	noteClaimContradiction(message);
 	return foreground.runAgentPrompt(message, lease, signal, undefined, scope?.isAuthorized, scope?.origin);
 }
 

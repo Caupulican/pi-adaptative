@@ -164,6 +164,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/reliability/provider-signatures.ts` | (no header comment) |
 | `kernel/reliability/retry-controller.ts` | Host-agnostic auto-retry driver. |
 | `kernel/reliability/retry.ts` | Defines the retry backoff policy, computes retry delays from provider retry-after and jitter, and sleeps abortably on an injected timer port. |
+| `kernel/reliability/tool-cycle-guard.ts` | Applies the loop's failure and repetition guards once per eligible batch and exposes the same progress reading. |
 | `kernel/reliability/watchdogs.ts` | Silence/idle watchdogs for the reliability kernel. |
 | `kernel/risk-classifier.ts` | Shared risk classifier module relocated into its owning architectural layer. |
 | `kernel/run-admission.ts` | A session host's refusal of a run at its start (`AgentSessionConfig.admitRun`), and how the session's own loops read it: no turn ran, so a goal's continuation neither counts the pass nor stops the goal on it, and the host that refused takes the work up again once its cause clears. |
@@ -309,7 +310,7 @@ module; `--check` fails when this file is stale. The words used here are defined
 | `kernel/worker-control-stamp.ts` | The typed identity of a message the host wrote into a worker's transcript: a mailbox control message (`steer`, `follow_up`) or the attempt's task prompt (`task`). |
 | `kernel/worker-outcome-contract.ts` | The Outcome contract: one bounded, versioned record of how a unit of delegated work ended, computed by host code from durable facts and never from model prose. |
 
-272 kernel modules, 211 with a header comment.
+273 kernel modules, 212 with a header comment.
 
 ## Controller and session modules (packages/coding-agent/src/core)
 

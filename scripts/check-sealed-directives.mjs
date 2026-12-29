@@ -21,14 +21,14 @@ const module = readFileSync(join(src, "kernel/sealed-directives.ts"), "utf8");
 const planner = readFileSync(join(src, "kernel/provider-request-planner.ts"), "utf8");
 const pinPath = join(root, "scripts/sealed-directives.sha256");
 
-// The canonical text is the array of string literals under `text: [ ... ].join("\n\n")` of each directive.
-const blocks = [...module.matchAll(/id:\s*"([a-z-]+)",\s*text:\s*\[([\s\S]*?)\]\.join\("\\n\\n"\)/g)];
+// Include the exact line or paragraph separator each directive uses on the wire.
+const blocks = [...module.matchAll(/id:\s*"([a-z-]+)",\s*text:\s*\[([\s\S]*?)\]\.join\(("(?:\\n){1,2}")\)/g)];
 const failures = [];
-if (blocks.length === 0) failures.push("no sealed directive could be read from kernel/sealed-directives.ts");
+if (blocks.length !== 2) throw new Error("expected both pinned directives in kernel/sealed-directives.ts");
 const canonical = blocks
-	.map(([, id, body]) => {
+	.map(([, id, body, separator]) => {
 		const paragraphs = [...body.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((match) => JSON.parse(`"${match[1]}"`));
-		return `${id}\n${paragraphs.join("\n\n")}`;
+		return `${id}\n${paragraphs.join(JSON.parse(separator))}`;
 	})
 	.join("\n---\n");
 const digest = hash("sha256", canonical);
@@ -49,7 +49,7 @@ if (pinned && pinned !== digest)
 	failures.push(`the sealed text changed (digest ${digest}) but the pinned digest is ${pinned}; an owner-approved change updates both`);
 if (!/sealSystemPrompt\(\s*composeRequestSystemPrompt\(\s*sanitized\.systemPrompt,\s*plan\.transientSystemPrompt\s*\)\s*\)/.test(planner))
 	failures.push("kernel/provider-request-planner.ts no longer seals, with the default directives, the system prompt it composes for each request");
-if (!/SEALED_DIRECTIVES:\s*readonly SealedDirective\[\]\s*=\s*\[\s*CRAFT_LAW\s*\]/.test(module))
+if (!/SEALED_DIRECTIVES:\s*readonly SealedDirective\[\]\s*=\s*\[\s*CRAFT_LAW,\s*METACOGNITIVE_KERNEL\s*\]/.test(module))
 	failures.push("SEALED_DIRECTIVES must list exactly the pinned directives (an owner-approved change updates this check)");
 const agent = readFileSync(join(src, "kernel/agent.ts"), "utf8");
 if (!/requestSystemPrompt\(\): string \{[\s\S]*?sealSystemPrompt\(/.test(agent))

@@ -1,5 +1,5 @@
 import { type Static, Type } from "typebox";
-import { PEER_PLAN_GUIDANCE } from "../delegation/review-loop.ts";
+import { bindReviewFailureUsage, PEER_PLAN_GUIDANCE } from "../delegation/review-loop.ts";
 import type { PeerReviewController } from "../expert-routing/peer-review.ts";
 import {
 	PEER_DELIVERY_GUIDANCE,
@@ -84,7 +84,7 @@ export function createPeerReviewToolDefinition(controller: PeerReviewController)
 			"For delivery review, supply verbatim evidence and include newlyModifiedFiles on follow-ups. If reviewLoop.reconsiderApproach is true, reassess the design before retrying.",
 		],
 		parameters: schema,
-		async execute(_toolCallId, input: Static<typeof schema>, signal, _onUpdate, context) {
+		async execute(toolCallId, input: Static<typeof schema>, signal, _onUpdate, context) {
 			if (input.action !== "consult" && ("question" in input || "recover" in input)) {
 				const unavailable = {
 					status: "unavailable" as const,
@@ -209,7 +209,17 @@ export function createPeerReviewToolDefinition(controller: PeerReviewController)
 										status: "unavailable" as const,
 										reason: "review is required; use peer options to discover eligible peers",
 									};
-			const { usage, ...payload } = "usage" in result ? result : { ...result, usage: undefined };
+			const { usage: paid, ...payload } = "usage" in result ? result : { ...result, usage: undefined };
+			const usage =
+				paid &&
+				(input.action === "review" || input.action === "consult") &&
+				result.status === "reviewed" &&
+				!result.replayed &&
+				result.reviewId &&
+				result.review.verdict === "findings" &&
+				result.reviewLoop
+					? bindReviewFailureUsage(paid, toolCallId, result.reviewId, result.reviewLoop.failedRounds)
+					: paid;
 			const receipt =
 				"leadMustResolve" in result && result.leadMustResolve
 					? {

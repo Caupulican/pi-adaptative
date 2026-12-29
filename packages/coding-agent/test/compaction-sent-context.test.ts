@@ -16,6 +16,7 @@ import { Type } from "typebox";
 import { expect, it, vi } from "vitest";
 import { PromptPrefixMonitor } from "../src/core/cache-trace.ts";
 import { compactionToolActivationDetails } from "../src/core/compaction/compaction-entry-details.ts";
+import { providerTransient } from "../src/core/context/host-transient.ts";
 import {
 	CompactionSupport,
 	type CompactionSupportDeps,
@@ -23,6 +24,7 @@ import {
 	sessionLaneSummarizerRequest,
 } from "../src/core/models/compaction-support.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
+import { METACOGNITIVE_STEERING_CUSTOM_TYPE } from "../src/core/steering/metacognitive-steering.ts";
 import { Agent } from "../src/kernel/agent.ts";
 import {
 	advanceMessageContentRevision,
@@ -33,6 +35,7 @@ import {
 import { convertToLlm } from "../src/kernel/messages.ts";
 import { toolActivationHistory } from "../src/kernel/provider-tool-projection.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
+import { HOST_REQUEST_ONLY_DETAILS } from "../src/kernel/transient-records.ts";
 import type { AgentMessage } from "../src/kernel/types.ts";
 
 const model: Model<Api> = {
@@ -236,6 +239,18 @@ it("preserves activated grants when a same-lane summarizer loses the activating 
 	).toBeUndefined();
 });
 
+it("excludes one-cycle steering from same-lane compaction while preserving ordinary warm prefixes", () => {
+	const source = { role: "user", content: "Keep this evidence.", timestamp: 1 } as const;
+	const projection = { role: "user", content: "Request-only advice.", timestamp: 2 } as const;
+	const context = { systemPrompt: "Summarize.", messages: [projection, source] };
+	const live = [source];
+	const sent = { model, context, sourceMessages: live };
+	expect(prepare({ ...sent, requestOnlyCustomTypes: ["knowledge"] }, live)).toBe(context);
+	const withSteering = { ...sent, requestOnlyCustomTypes: ["knowledge", METACOGNITIVE_STEERING_CUSTOM_TYPE] };
+	expect(prepare(withSteering, live)).toBeUndefined();
+	expect(prepare(withSteering, [...live, { ...source, timestamp: 3 }])).toBeUndefined();
+});
+
 it("extends the accepted prefix through its immediate immutable source only while the branch and revision match", () => {
 	const raw = { role: "user", content: "Original.", timestamp: 1 } as const;
 	const next = { role: "user", content: "New.", timestamp: 2 } as const;
@@ -296,9 +311,15 @@ it("borrows the source only for the snapshot callback the session installed", as
 		initialState: { model },
 		planContext: async ({ messages }) => {
 			planningSource = messages;
-			return { messages };
+			return {
+				messages,
+				transientMessages: [
+					providerTransient(METACOGNITIVE_STEERING_CUSTOM_TYPE, "Request-only advice.", HOST_REQUEST_ONLY_DETAILS),
+				],
+			};
 		},
-		onProviderRequestSnapshot: ({ sourceContext, sourceBoundary }) => {
+		onProviderRequestSnapshot: ({ sourceContext, sourceBoundary, requestOnlyCustomTypes }) => {
+			expect(requestOnlyCustomTypes).toEqual([METACOGNITIVE_STEERING_CUSTOM_TYPE]);
 			expect(sourceContext.messages).toBe(planningSource);
 			expect(sourceBoundary?.count).toBe(1);
 			expect(sourceBoundary?.last).toBe(sourceContext.messages[0]);

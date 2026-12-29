@@ -4,6 +4,8 @@
  * instructs reviewers to flag similar bugs together in one round.
  */
 
+import type { ToolResultMessage, Usage } from "@caupulican/pi-ai";
+import { ownDataValue } from "../../kernel/verification-obligations.ts";
 import { defaultModelFamilyResolver, sameReviewModel } from "../expert-routing/independence.ts";
 import type { PeerReviewReceipt, PeerReviewScope } from "../expert-routing/peer-review-journal.ts";
 import { formatModelRef } from "../models/model-identity.ts";
@@ -54,6 +56,40 @@ export interface PeerReviewLoopSummary {
 	readonly failedRounds: number;
 	readonly reconsiderApproach: boolean;
 	readonly newlyModifiedFiles?: readonly string[];
+}
+
+// The credential guard copies all details. The paid call's usage receipt survives by identity,
+// so a fresh copy can carry provenance without adding metadata to the result or persisted history.
+const reviewFailures = new WeakMap<Usage, { toolCallId: string; reviewId: string; failedRounds: number }>();
+
+export function bindReviewFailureUsage(
+	usage: Usage,
+	toolCallId: string,
+	reviewId: string,
+	failedRounds: number,
+): Usage {
+	const receipt = { ...usage };
+	reviewFailures.set(receipt, { toolCallId, reviewId, failedRounds });
+	return receipt;
+}
+
+/** Read once after matching the completed invocation. Never use a hook's copy of the streak. */
+export function settledReviewFailures(result: ToolResultMessage): number | undefined {
+	if (result.toolName !== "peer" || result.isError || !result.usage) return undefined;
+	const issued = reviewFailures.get(result.usage);
+	const details: unknown = result.details;
+	if (
+		!issued ||
+		issued.toolCallId !== result.toolCallId ||
+		!details ||
+		typeof details !== "object" ||
+		ownDataValue(details, "reviewId") !== issued.reviewId ||
+		ownDataValue(details, "status") !== "reviewed" ||
+		ownDataValue(details, "replayed") !== undefined
+	)
+		return undefined;
+	reviewFailures.delete(result.usage);
+	return issued.failedRounds;
 }
 
 function normalizeFiles(files: readonly string[] | undefined): string[] {

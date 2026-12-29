@@ -7,7 +7,7 @@ import {
 	TOOL_SCHEMA_SEARCH_NAME,
 } from "@caupulican/pi-ai";
 import type { ModelCapabilityClass } from "../../kernel/capability-tier.ts";
-import { sealSystemPrompt } from "../../kernel/sealed-directives.ts";
+import { METACOGNITIVE_KERNEL, sealedPrefix, sealSystemPrompt } from "../../kernel/sealed-directives.ts";
 import { GOAL_LIFECYCLE_TOOL_NAMES } from "../../kernel/tool-contracts/goal-tool-names.ts";
 import { CODEMODE_PROMPT_TOOL_NAMES } from "../codemode/receipt.ts";
 import type { ToolDecision } from "../operator-projection/tool-manifest.ts";
@@ -39,15 +39,15 @@ export const MODEL_CAPABILITY_LEAN_MIN_CONTEXT = 16_384;
 /** Windows at or above this get the minimal coding set; below is chat-only. */
 export const MODEL_CAPABILITY_MINIMAL_MIN_CONTEXT = 8_192;
 
+// Reserve the new block and its separator once, preserving every previously valid prompt body.
+const METACOGNITIVE_PREFIX_CHARS = sealedPrefix([METACOGNITIVE_KERNEL]).length;
+
 /** Aggregate stable-prompt envelopes. These are deliberately owned beside the classification thresholds so every harness expansion must fit the same profile that owns tools and lanes. Full/off profiles are intentionally unbounded; constrained profiles fail visibly on overflow. */
 export const MODEL_CAPABILITY_SYSTEM_PROMPT_MAX_CHARS: Readonly<Record<ModelCapabilityClass, number | undefined>> = {
 	full: undefined,
-	// 11,264 characters is about 2,750 tokens: 17 % of the 16k window that defines the lean class.
-	// The previous 8,192 left under 100 characters of margin once tool schemas and a Windows temp
-	// path were in place (bug ledger 155), so any guidance change overflowed it.
-	lean: 11_264,
-	minimal: 5_120,
-	chat: 3_072,
+	lean: 11_264 + METACOGNITIVE_PREFIX_CHARS,
+	minimal: 5_120 + METACOGNITIVE_PREFIX_CHARS,
+	chat: 3_072 + METACOGNITIVE_PREFIX_CHARS,
 };
 
 /** Aggregate rendered budget for tool-guideline bullets. Individual tool definitions retain their own prose bound; constrained profiles additionally need one cross-tool ceiling so platform-only guidance cannot overflow the stable system-prompt envelope. The builder admits one rule per tool before lower-priority rules, preserving each tool owner's first-rule priority convention. */

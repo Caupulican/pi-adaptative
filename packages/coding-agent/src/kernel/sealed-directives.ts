@@ -34,8 +34,21 @@ export const CRAFT_LAW: SealedDirective = {
 	].join("\n\n"),
 };
 
+/** The standing reasoning discipline is independent of per-request steering decisions. */
+export const METACOGNITIVE_KERNEL: SealedDirective = {
+	id: "metacognitive-kernel",
+	text: [
+		"Adaptive metacognition. First principles. Nonconvex search.",
+		"Independent judgment. Detect bias, stagnation and local attractors.",
+		"Bayesian updating. Causal falsification. Information gain.",
+		"Invariant preservation. Complexity regularization. Pareto efficiency.",
+		"Adaptive exploration. Closed-loop verification.",
+		"Bound reflection by marginal utility. Preserve intent.",
+	].join("\n"),
+};
+
 /** Every sealed directive, in the order they are written. */
-export const SEALED_DIRECTIVES: readonly SealedDirective[] = [CRAFT_LAW];
+export const SEALED_DIRECTIVES: readonly SealedDirective[] = [CRAFT_LAW, METACOGNITIVE_KERNEL];
 
 function open(id: string): string {
 	return `<sealed-directive id="${id}">`;

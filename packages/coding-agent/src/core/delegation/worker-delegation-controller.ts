@@ -42,6 +42,7 @@ import { type HostEventSubscriptionInput, parseHostEventSubscriptions } from "..
 import { disposeShellExecutionSessionAndWait } from "../execution/bash-execution-port.ts";
 import { mapToolNamesForPlatform, STABLE_SHELL_TOOL_NAME } from "../execution/default-tool-surface.ts";
 import { createLaneToolSurface } from "../execution/lane-tool-surface.ts";
+import { MetacognitiveSteering } from "../execution/metacognitive-delivery.ts";
 import {
 	type CompiledOrchestratorProfile,
 	hasProfileIndependenceConflict,
@@ -4919,6 +4920,7 @@ export class WorkerDelegationController {
 			this.deps.reserveWorkerInitiative,
 		);
 		const executor = createWorkerAttemptExecutor({
+			steering: MetacognitiveSteering.worker(this.deps.metacognition, durableHandle.attemptId, executionPlan.cwd),
 			initiative: initiative.decide,
 			reportCapabilities: reportCapabilitiesOf(prepared.attempt!.dispatch.executionContract?.worker),
 			dispatch: prepared.attempt!.dispatch,
@@ -5007,15 +5009,9 @@ export class WorkerDelegationController {
 			...(this.deps.createWorkerToolSelection
 				? { toolSelection: this.deps.createWorkerToolSelection(model, toolSurface.tools) }
 				: {}),
-			...(this.deps.recordWorkerCompactionOutcome
-				? {
-						recordCompactionOutcome: (outcome: {
-							tokensBefore: number;
-							tokensAfter: number;
-							outputTokens: number;
-						}) => this.deps.recordWorkerCompactionOutcome?.({ agentId, model, ...outcome }),
-					}
-				: {}),
+			recordCompactionOutcome: this.deps.recordWorkerCompactionOutcome
+				? (outcome) => this.deps.recordWorkerCompactionOutcome?.({ agentId, model, ...outcome })
+				: undefined,
 			planRequest: this.deps.planWorkerRequest
 				? (messages, sentPrefixCount, signal, wire) =>
 						this.deps.planWorkerRequest!({

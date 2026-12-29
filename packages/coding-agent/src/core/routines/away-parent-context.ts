@@ -41,6 +41,7 @@ import type { WorkerLifecycle } from "../delegation/worker-lifecycle.ts";
 import { readGoalMailSpentUsd } from "../delegation/worker-mail-ledger.ts";
 import { WorkerNotificationCoordinator } from "../delegation/worker-notification-coordinator.ts";
 import { createAgentSessionViaPort, loadAwayResourcesViaPort } from "../execution/runtime-ports.ts";
+import { SessionSemanticPlaneController } from "../execution/session-semantic-plane-controller.ts";
 import { subscriptionAllowancePort } from "../fleet/capacity/allowance-room.ts";
 import type { MachineFacts } from "../fleet/capacity/machine-room.ts";
 import { awayFleetQueueKey, settleEarlierAwayFleetQueue } from "../fleet/fleet-queue-store.ts";
@@ -67,6 +68,7 @@ import {
 } from "../orchestration/task-runtime-state.ts";
 import { verificationSubjectAttempt } from "../orchestration/verification-identity.ts";
 import { openSubscriptionAllowance } from "../provider-admission/subscription-allowance.ts";
+import { hostMetacognitionSettings } from "../settings/metacognition-settings.ts";
 import type { SettingsManager } from "../settings/settings-manager.ts";
 import { configFile } from "../storage/agent-paths.ts";
 import { AuthStorage } from "../storage/auth-storage.ts";
@@ -391,6 +393,13 @@ export async function openAwayParentContext(input: AwayParentContextInput): Prom
 			return hold === "unread" ? ("away_day_spend_bound_unread" as const) : ("away_day_spend_bound_full" as const);
 		};
 		const settingsSource = awaySettingsSource(settings, () => input.maxUsdPerRun());
+		// An away parent can record deterministic decisions without binding a semantic engine.
+		const diagnostics = new SessionSemanticPlaneController({
+			agentDirForLedger: agentDir,
+			isDisposed: () => closed,
+			getSessionManager: readerNow,
+			getSystemOneSettings: () => ({ enabled: false }),
+		});
 		// The file an earlier build named this controller's fleet queue metadata by is its own only when its ledger claims
 		// every entry: an attempt of that lane its dispatch starts or resumes (the attempt its dispatch token names), with
 		// the entry's flow.
@@ -411,6 +420,12 @@ export async function openAwayParentContext(input: AwayParentContextInput): Prom
 		const workers = new WorkerDelegationController(
 			{
 				...writes,
+				metacognition: {
+					getSessionId: () => parentSessionId,
+					getSettings: () => hostMetacognitionSettings(settings),
+					getLedger: () => diagnostics.getDecisionLedger(),
+					isDisposed: () => closed,
+				},
 				isDisposed: () => closed,
 				getSessionId: () => parentSessionId,
 				getCwd: () => cwd,
@@ -492,6 +507,7 @@ export async function openAwayParentContext(input: AwayParentContextInput): Prom
 				const failures: unknown[] = [];
 				for (const step of [
 					() => workers.abort(),
+					async () => diagnostics.closeDecisionLedger(),
 					async () => notifications.dispose(),
 					() => vehicle.disposeAndWait(),
 					async () => hold.release(),

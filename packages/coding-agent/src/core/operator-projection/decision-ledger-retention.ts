@@ -51,6 +51,12 @@ export const VERIFICATION_CALIBRATION_RETENTION = Object.freeze({
 	maxAgeMs: 180 * DAY_MS,
 	maxRows: 100,
 });
+export const METACOGNITIVE_INTERVENTION_RETENTION = Object.freeze({
+	table: "metacognitive_interventions",
+	timestampColumn: "decided_at",
+	maxAgeMs: 45 * DAY_MS,
+	maxRows: 5_000,
+});
 
 export const DEFAULT_DECISION_LEDGER_RETENTION: DecisionLedgerRetentionPolicy = Object.freeze({
 	defaultMaxAgeMs: 45 * DAY_MS,
@@ -68,6 +74,7 @@ export const DEFAULT_DECISION_LEDGER_RETENTION: DecisionLedgerRetentionPolicy = 
 		{ table: "operation_gate_decisions", timestampColumn: "decided_at", maxAgeMs: 45 * DAY_MS, maxRows: 5_000 },
 		VERIFICATION_OBSERVATION_RETENTION,
 		VERIFICATION_CALIBRATION_RETENTION,
+		METACOGNITIVE_INTERVENTION_RETENTION,
 		{ table: "supervision_actions", timestampColumn: "decided_at", maxAgeMs: 45 * DAY_MS, maxRows: 5_000 },
 		{ table: "account_claim_passes", timestampColumn: "updated_at", maxAgeMs: 45 * DAY_MS, maxRows: 2_000 },
 		{ table: "session_attribution", timestampColumn: "first_seen_at", maxAgeMs: 90 * DAY_MS, maxRows: 2_000 },

@@ -242,10 +242,13 @@ export class RevisionEvidence {
 		return [...this.paths];
 	}
 	get verified(): boolean {
+		return this.changedIn !== undefined && this.verifiesPriorChanges;
+	}
+	/** A check from this fold can cover earlier changes only when no sibling can invalidate it. */
+	get verifiesPriorChanges(): boolean {
 		return (
-			this.changedIn !== undefined &&
 			this.checkedIn !== undefined &&
-			this.checkedIn > this.changedIn &&
+			(this.changedIn === undefined || this.checkedIn > this.changedIn) &&
 			this.checkedIn > (this.invalidatedIn ?? -1) &&
 			!this.failed
 		);

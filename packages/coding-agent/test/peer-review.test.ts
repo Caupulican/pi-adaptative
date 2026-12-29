@@ -13,6 +13,7 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../src/core/agent-session-contracts.ts";
 import { searchCodeModeCatalog } from "../src/core/codemode/catalog.ts";
 import { advisorBadge, codeModePrompt } from "../src/core/codemode/wiring.ts";
+import { settledReviewFailures } from "../src/core/delegation/review-loop.ts";
 import { PeerReviewController, type PeerReviewDependencies } from "../src/core/expert-routing/peer-review.ts";
 import { capturePeerReviewContext, createPeerReviewRuntime } from "../src/core/expert-routing/peer-review-context.ts";
 import {
@@ -43,6 +44,7 @@ import {
 import { ownerSessionStorageRoots } from "../src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "../src/kernel/slash-commands.ts";
+import { stampToolInvocation } from "../src/kernel/tool-invocation-receipt.ts";
 import { sha256Json } from "../src/kernel/utils/sha256.ts";
 import { AdvisorSettingsSubmenu } from "../src/modes/interactive/components/advisor-settings-submenu.ts";
 import { modelPickerOptions } from "../src/modes/interactive/model-picker-options.ts";
@@ -216,6 +218,52 @@ beforeAll(() => {
 });
 
 describe("independent peer review", () => {
+	it("attributes only fresh paid findings through the credential guard and ignores replayed or copied streaks", async () => {
+		const { controller, completion } = reviewHarness();
+		const tool = guardedPeer(controller);
+		const review = async (toolCallId: string, input = request) => {
+			const result = await tool.execute(toolCallId, { action: "review", review: input });
+			return {
+				role: "toolResult" as const,
+				toolName: "peer",
+				toolCallId,
+				content: result.content,
+				details: stampToolInvocation(result.details, {
+					version: 1,
+					requestId: "request",
+					execution: "completed",
+					operationStatus: "success",
+					postprocessingFailures: [],
+				}),
+				usage: result.usage,
+				isError: result.isError ?? false,
+				timestamp: 1,
+			};
+		};
+		const first = await review("first");
+		expect(first.usage).toEqual(completion.usage);
+		expect(settledReviewFailures(structuredClone(first))).toBeUndefined();
+		expect(settledReviewFailures({ ...first, toolCallId: "other" })).toBeUndefined();
+		expect(settledReviewFailures({ ...first, details: { ...first.details, reviewId: "other" } })).toBeUndefined();
+		expect(settledReviewFailures({ ...first, isError: true })).toBeUndefined();
+		const replay = await review("first");
+		expect(replay.details).toMatchObject({ replayed: true });
+		expect(settledReviewFailures(replay)).toBeUndefined();
+		expect(settledReviewFailures({ ...replay, usage: first.usage })).toBeUndefined();
+		const second = await review("second", { ...request, artifact: "persist(record); flush()" });
+		expect(settledReviewFailures({ ...first, details: { ...first.details, reviewLoop: { failedRounds: 99 } } })).toBe(
+			1,
+		);
+		expect(settledReviewFailures(first)).toBeUndefined();
+		expect(settledReviewFailures(second)).toBe(2);
+		const insufficient = await review("insufficient", { ...request, artifact: "flush()", evidence: "flush()" });
+		expect(insufficient.details).toMatchObject({
+			review: { verdict: "insufficient_evidence" },
+			reviewLoop: { failedRounds: 2 },
+		});
+		expect(settledReviewFailures(insufficient)).toBeUndefined();
+	});
+
 	it("expands an empty favorites pool only for peer selection, and admits a pinned peer outside the lead scope", () => {
 		const registry = { getAvailable: () => [lead, peer] };
 		const opts = {
