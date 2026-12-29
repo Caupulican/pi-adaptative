@@ -423,6 +423,8 @@ export interface AgentContextPlanRequest {
  * it.
  */
 export interface AgentContextWire {
+	/** Effective identity after auth and routing, independent of the session's default model. */
+	readonly model?: Pick<Model<Api>, "provider" | "id">;
 	/** Ordinary loop only. Read on acceptance, since discarded previews never acquire an identity. */
 	readonly requestId?: () => AgentRequestId | undefined;
 	/**
@@ -471,7 +473,11 @@ export interface AgentProviderHistoryPlan {
 }
 /** Facts after the loop finishes a usable response and its tool batch, before the next plan. */
 export interface SettledProviderTurn {
+	/** Host declarations for this request, including extensions outside the built-in classifier. */
+	readonly readOnlyTools?: ReadonlySet<string>;
 	readonly requestId: AgentRequestId;
+	/** Semantic serialized request length before dispatch. Omitted for image-bearing requests. */
+	readonly requestChars?: number;
 	/** Only tool calls, for joining receipts without exposing assistant prose or reasoning. */
 	readonly assistant: AssistantMessage;
 	readonly toolResults: readonly ToolResultMessage[];

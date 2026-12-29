@@ -18,6 +18,7 @@ import type { ProgressWindowFacts } from "../supervision/progress-observation-wi
 import type { WorkerAttemptExecutorOptions } from "./worker-attempt-executor.ts";
 import { WorkerConversationOwnershipError } from "./worker-conversation-revision.ts";
 import type { WorkerConversationRetentionPolicy } from "./worker-conversation-store.ts";
+import { WRITE_TOOL_NAMES } from "./worker-execution-policy.ts";
 import { appendWorkerKnowledgeContext } from "./worker-knowledge-context.ts";
 import { WorkerProviderTurnProtocol, workerProviderBilling } from "./worker-provider-turn-protocol.ts";
 import { wrapPlanRequestWithEdgeScope } from "./worker-request-planner.ts";
@@ -303,6 +304,13 @@ export function createWorkerAttemptRequestPlanner(
 						const maximum = options.grant.budget.maxTokens;
 						const remaining = remainingAttemptTokens();
 						return {
+							implementationScope:
+								options.grant.role === "implementer" &&
+								options.executionPlan.readOnly === false &&
+								options.executionPlan.writePaths.length > 0 &&
+								attemptTools.some(
+									(tool) => !tool.readOnly && WRITE_TOOL_NAMES.some((name) => name === tool.name),
+								),
 							progress: requestId === undefined ? undefined : progressFor(requestId),
 							filesChanged: filesChanged() - before,
 							budgetRemaining:

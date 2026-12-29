@@ -25,6 +25,7 @@ import {
 	type ProgressWindowFacts,
 } from "../supervision/progress-observation-window.ts";
 import type { WorkerProgressObservation } from "../supervision/worker-supervision-coordinator.ts";
+import { recordDuplicateReview } from "../system-one/mutation-receipts.ts";
 import { SYSTEM_ONE_TOOL_NAME } from "../system-one/tool-names.ts";
 import { SYSTEM_TIMER_SOURCE, type TimerSource } from "../util/timer-port.ts";
 import type { ParentExecutionPolicy } from "./parent-execution-context.ts";
@@ -881,7 +882,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 											throw error;
 										}
 									},
-									afterToolCall: async ({ toolCall, args, result, isError, requestId }) => {
+									afterToolCall: async ({ toolCall, args, result, isError, requestId }, toolSignal) => {
 										try {
 											requireRequest(requestId);
 											if (callbackBoundarySealed) {
@@ -897,13 +898,13 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 											admittedToolSelectionIds.delete(toolCall.id);
 											const mutation = successfulMutations.get(toolCall.id);
 											successfulMutations.delete(toolCall.id);
-											const duplicateNote =
+											const review =
 												mutation?.kind === "direct" && !isError && options.reviewNewCode
 													? await options.reviewNewCode({
 															toolName: toolCall.name,
 															args,
 															cwd: options.cwd,
-															signal,
+															signal: toolSignal,
 														})
 													: undefined;
 											signal.throwIfAborted();
@@ -924,7 +925,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 											const note = workerToolCompletionNote({
 												toolCallId: toolCall.id,
 												carrierReceipts,
-												duplicateNote,
+												duplicateNote: recordDuplicateReview(toolSignal, toolCall.id, review),
 												receiptNote,
 												mutation,
 												isError,

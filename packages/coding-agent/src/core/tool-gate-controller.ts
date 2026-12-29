@@ -39,7 +39,9 @@ import { detailsWithRuleIds, type RuleHookDelivery } from "./rule-hooks/rule-hoo
 import { fenceToolOutput } from "./security/untrusted-boundary.ts";
 import { SerialCallHints } from "./serial-call-hint.ts";
 import type { SoulController } from "./soul/soul-controller.ts";
+import type { ReviewNewCode } from "./system-one/code-duplicates.ts";
 import type { SystemOneController } from "./system-one/index.ts";
+import { recordDuplicateReview } from "./system-one/mutation-receipts.ts";
 import type { ToolCallFacts } from "./tool-capability-policy.ts";
 import type { ToolSelectionController } from "./tool-selection/tool-selection-controller.ts";
 import { retireToolCall } from "./util/file-mutation-queue.ts";
@@ -202,12 +204,7 @@ export interface ToolGateControllerDeps {
 	/** System One semantic control plane controller, if active for this session/run. */
 	getSystemOneController?(): SystemOneController | undefined;
 	/** Semantic duplicate review for successful edits/writes; returns an appended note. */
-	reviewNewCode?(input: {
-		toolName: string;
-		args: unknown;
-		cwd: string;
-		signal?: AbortSignal;
-	}): Promise<string | undefined>;
+	reviewNewCode?: ReviewNewCode;
 	/** Plan review hook for task_steps set/intake/add. */
 	reviewPlan?(input: { toolName: string; args: unknown }): Promise<string | undefined>;
 	/** Mutation-acceptance rule hook; blocking violations turn the result into an error. */
@@ -938,12 +935,13 @@ export class ToolGateController {
 				if (planSteer) content = [...content, { type: "text", text: planSteer }];
 				if (changedFiles.length > 0) {
 					this.deps.noteOwnedWrites?.(changedFiles, executionCwd);
-					const duplicateNote = await this.deps.reviewNewCode?.({
+					const review = await this.deps.reviewNewCode?.({
 						toolName: toolCall.name,
 						args,
 						cwd: executionCwd,
 						signal: _signal,
 					});
+					const duplicateNote = recordDuplicateReview(_signal, toolCall.id, review);
 					if (duplicateNote) content = [...content, { type: "text", text: duplicateNote }];
 				}
 				// Last, after steps that can error: only standing results carry unfenced rule hooks.

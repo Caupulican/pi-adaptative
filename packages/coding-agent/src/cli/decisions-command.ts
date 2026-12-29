@@ -141,6 +141,31 @@ function paragraph(parts: ReadonlyArray<string | undefined>): string {
 	return parts.filter((part): part is string => part !== undefined && part.length > 0).join("; ");
 }
 
+function metacognitionLines(summary: DecisionReport["metacognition"]): string[] {
+	const lines = [line("Metacognition", `${summary.total}  (${counts(summary.deliveryStates, ", ")})`)];
+	if (!summary.total) return lines;
+	lines.push(
+		detail("suppressions", counts(summary.suppressionReasons, ", ")),
+		detail("measurements", counts(summary.tokenMeasurements, ", ")),
+	);
+	if (!summary.arms.length) return lines;
+	lines.push(detail("matched NO_OP", `${summary.arms.length} arms, minimum ${summary.minSamples} samples per side`));
+	const shown = summary.arms.slice(0, 5);
+	for (const { arm, active, baseline, comparison } of shown) {
+		const deltas = [
+			["reward", comparison.rewardDelta],
+			["progress", comparison.progressRateDelta],
+			["failure", comparison.failureRateDelta],
+		] as const;
+		const measured = deltas.flatMap(([name, delta]) => (delta === undefined ? [] : [`${name} Δ${delta.toFixed(3)}`]));
+		lines.push(
+			`    ${arm}  active ${active.exposures}, NO_OP ${baseline.exposures}, ${[comparison.status, ...measured].join(", ")}`,
+		);
+	}
+	if (shown.length < summary.arms.length) lines.push(`    ${summary.arms.length - shown.length} more arms in --json`);
+	return lines;
+}
+
 function reportLines(path: string, options: DecisionsOptions, report: DecisionReport): string[] {
 	const lines = [line("decision ledger", path), line("scope", scopeLabel(options)), ""];
 	const evaluations = report.evaluations;
@@ -196,12 +221,11 @@ function reportLines(path: string, options: DecisionsOptions, report: DecisionRe
 			])})`,
 		),
 		line("supervision", `${report.supervision.total}  (${counts(report.supervision.actions, ", ")})`),
+		...metacognitionLines(report.metacognition),
 		line("doubts", counts(report.doubts, ", ")),
 		line(
 			"unreadable",
-			report.unreadable === 0
-				? "0"
-				: `${report.unreadable}  (stored JSON did not decode; counted here, left out of the export)`,
+			report.unreadable === 0 ? "0" : `${report.unreadable}  (invalid stored rows excluded from replay)`,
 		),
 	);
 	return lines;

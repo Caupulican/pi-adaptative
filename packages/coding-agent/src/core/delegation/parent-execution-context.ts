@@ -88,6 +88,7 @@ import type {
 } from "../settings/settings-schema.ts";
 import type { ResolvedWorkerOutcomeSettings } from "../settings/worker-outcome-settings.ts";
 import type { WorkerProgressObservation } from "../supervision/worker-supervision-coordinator.ts";
+import type { ReviewNewCode } from "../system-one/code-duplicates.ts";
 import type { SystemOneSessionSource } from "../system-one/session-source.ts";
 import type { ToolkitScript } from "../util/script-registry.ts";
 import type { TimerSource } from "../util/timer-port.ts";
@@ -261,12 +262,7 @@ export interface ParentExecutionPolicy {
 		receipt: WorkerReceiptOrigin | undefined,
 	): BeforeToolCallResult | undefined;
 	/** Parent semantic duplicate review note appended to worker edit/write results. */
-	reviewNewCode?(input: {
-		toolName: string;
-		args: unknown;
-		cwd: string;
-		signal?: AbortSignal;
-	}): Promise<string | undefined>;
+	reviewNewCode?: ReviewNewCode;
 	/** Flags transcript-contradicted worker claims for parent review. */
 	reviewWorkerReport?(input: {
 		summary: string;

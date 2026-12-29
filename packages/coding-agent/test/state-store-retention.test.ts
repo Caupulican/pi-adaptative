@@ -12,12 +12,14 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { expect, it, vi } from "vitest";
+import { runDecisionsEntry } from "../src/cli/decisions-command.ts";
 import { ENV_AGENT_DIR } from "../src/config.ts";
 import { createWorkerRunEnvironment } from "../src/core/autonomy/worker-run-environment.ts";
 import { CoworkBridge } from "../src/core/cowork/bridge.ts";
 import { writeLazygitOverlay } from "../src/core/cowork/lazygit-overlay.ts";
 import { CONTINUOUS_CHAT_SCHEMA_VERSION } from "../src/core/memory/continuous-chat-contracts.ts";
 import { pruneOrphanedChatImagesLocked } from "../src/core/memory/continuous-chat-image-retention.ts";
+import { openDecisionLedgerAnalysis } from "../src/core/operator-projection/decision-ledger-analysis.ts";
 import {
 	maybePruneDecisionLedger,
 	pruneDecisionLedger,
@@ -31,12 +33,14 @@ import {
 	SESSION_BUNDLE_MAX_REMOVALS_PER_RUN,
 	SESSION_BUNDLE_RESUMABLE_MAX_AGE_MS,
 } from "../src/core/session-bundle-retention.ts";
+import { evaluateMetacognitivePolicyCandidates } from "../src/core/steering/metacognitive-calibration.ts";
+import { DEFAULT_METACOGNITION_SETTINGS } from "../src/core/steering/metacognitive-steering.ts";
 import {
 	pruneExpiredAgentWork,
 	pruneInactiveRuntimeGenerations,
 	scheduleTransformCacheRetention,
 } from "../src/core/storage/agent-disk-retention.ts";
-import { coworkRunDir } from "../src/core/storage/agent-paths.ts";
+import { coworkRunDir, decisionLedgerFile } from "../src/core/storage/agent-paths.ts";
 import { constructSqliteDatabase } from "../src/core/storage/sqlite-database.ts";
 import {
 	MAX_TOOL_PERFORMANCE_HOSTS,
@@ -239,6 +243,127 @@ it("persists only summarized steering observations and binds outcomes once per s
 		});
 	} finally {
 		store?.close();
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+	}
+});
+
+it("reads scoped steering episodes and matched controls without changing the ledger", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-steering-report-"));
+	const databasePath = decisionLedgerFile(dir);
+	const now = Date.now();
+	const log = vi.spyOn(console, "log").mockImplementation(() => {});
+	try {
+		vi.stubEnv(ENV_AGENT_DIR, dir);
+		const decision: MetacognitiveInterventionRow = {
+			sessionId: "session",
+			cwd: dir,
+			decidedAt: now,
+			scopeKind: "worker",
+			attemptId: "a",
+			requestId: "1",
+			evidenceRevision: 1,
+			policyVersion: "1",
+			baselineNoOp: false,
+			features: { evidenceRevision: 1, regressionDetected: true },
+			rankedScores: [{ operator: "PRESERVE", score: 100 }],
+			selectedOperators: ["PRESERVE"],
+			deliveryState: "accepted",
+			tokenOverhead: 38,
+			tokenMeasurement: "calibrated",
+			outcome: { progressing: true, failure: false },
+		};
+		const store = new DecisionLedgerStore({ databasePath });
+		try {
+			store.recordMetacognitiveIntervention(decision);
+			store.recordMetacognitiveIntervention({
+				...decision,
+				requestId: "2",
+				sessionId: "control",
+				baselineNoOp: true,
+				suppressionReason: "baseline_no_op",
+				deliveryState: "suppressed",
+				tokenOverhead: 0,
+				outcome: { progressing: false, failure: true },
+			});
+			store.recordMetacognitiveIntervention({ ...decision, requestId: "3", decidedAt: now - 1 });
+			store.recordMetacognitiveIntervention({ ...decision, requestId: "4", cwd: join(dir, "other") });
+			store.recordMetacognitiveIntervention({ ...decision, requestId: "5" });
+		} finally {
+			store.close();
+		}
+		using database = constructSqliteDatabase({ databasePath }, (db) => db);
+		database.exec("UPDATE metacognitive_interventions SET outcome_json = '{' WHERE request_id = '5'");
+		const version = () => database.prepare("PRAGMA data_version").get()?.data_version;
+		const before = version();
+		const analysis = openDecisionLedgerAnalysis(databasePath)!;
+		try {
+			const scope = { cwd: dir, since: now };
+			const rows = analysis.metacognitiveInterventions(scope);
+			expect(rows.map((row) => row.requestId)).toEqual(["1", "2"]);
+			expect(rows[0]).toMatchObject(decision);
+			expect(
+				evaluateMetacognitivePolicyCandidates(rows, { current: DEFAULT_METACOGNITION_SETTINGS }, "current"),
+			).toMatchObject({
+				episodes: 2,
+				cycles: 2,
+				candidates: [{ name: "current", triggers: 2, decisionDivergenceRate: 0 }],
+			});
+			expect(analysis.report(scope)).toMatchObject({
+				sessions: 2,
+				unreadable: 1,
+				metacognition: {
+					total: 3,
+					deliveryStates: { accepted: 2, suppressed: 1 },
+					tokenMeasurements: { calibrated: 3 },
+					suppressionReasons: { baseline_no_op: 1 },
+					arms: [
+						{
+							arm: "PRESERVE",
+							active: { exposures: 1 },
+							baseline: { exposures: 1 },
+							comparison: { status: "insufficient_samples" },
+						},
+					],
+				},
+			});
+			expect(analysis.metacognitiveInterventions({ since: now + 1 })).toEqual([]);
+		} finally {
+			analysis.close();
+		}
+		const args = ["report", "--cwd", dir, "--days", "0"];
+		expect(await runDecisionsEntry(args)).toBe(0);
+		expect(log.mock.lastCall?.[0]).toContain("Metacognition");
+		expect(log.mock.lastCall?.[0]).toContain("PRESERVE  active 2, NO_OP 1, insufficient_samples");
+		expect(await runDecisionsEntry([...args, "--json"])).toBe(0);
+		expect(JSON.parse(String(log.mock.lastCall?.[0]))).toMatchObject({
+			unreadable: 1,
+			metacognition: { total: 4, tokenMeasurements: { calibrated: 4 } },
+		});
+		expect(version()).toBe(before);
+	} finally {
+		log.mockRestore();
+		vi.unstubAllEnvs();
+		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+	}
+});
+
+it("reads a pre-steering ledger as empty without adding its missing table", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-ledger-legacy-"));
+	const databasePath = join(dir, "legacy.sqlite");
+	try {
+		using database = constructSqliteDatabase({ databasePath }, (db) => db);
+		database.exec(
+			"CREATE TABLE ledger_meta (key TEXT PRIMARY KEY, value TEXT); INSERT INTO ledger_meta VALUES ('schema_version', '1')",
+		);
+		const analysis = openDecisionLedgerAnalysis(databasePath)!;
+		try {
+			expect(analysis.report({}).metacognition.total).toBe(0);
+			expect(analysis.metacognitiveInterventions({})).toEqual([]);
+			expect(database.prepare("PRAGMA table_info(metacognitive_interventions)").all()).toEqual([]);
+		} finally {
+			analysis.close();
+		}
+	} finally {
 		rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 	}
 });

@@ -12,7 +12,7 @@ import {
 	replayMetacognitiveTrajectory,
 	type TrajectorySnapshot,
 } from "../src/core/steering/metacognitive-steering.ts";
-import { estimateStringTokens } from "../src/kernel/compaction/token-budget.ts";
+import { estimateStringTokens, TokenBudget } from "../src/kernel/compaction/token-budget.ts";
 
 const defaults = resolveMetacognitionSettings();
 
@@ -317,4 +317,199 @@ it("reads metacognition settings exclusively from host-owned global and director
 			steering: { tokenBudget: 40, cooldownIterations: 4 },
 		},
 	});
+});
+
+it("keeps edit debt outside the rolling slice and replays the recorded totals without folding them again", () => {
+	const window = new RollingTrajectoryWindow(2);
+	const first = window.observe({ evidenceRevision: 1, unverifiedChanges: 2 });
+	for (let revision = 2; revision <= 9; revision++) {
+		expect(window.observe({ evidenceRevision: revision, progressing: true }).unverifiedChanges).toBe(2);
+	}
+	const next = window.observe({ evidenceRevision: 10, unverifiedChanges: 1, progressing: true });
+	expect(next.unverifiedChanges).toBe(3);
+	expect(window.observe({ evidenceRevision: 10, unverifiedChanges: 3 })).toBe(next);
+	const cleared = window.observe({ evidenceRevision: 11, unverifiedChanges: 0, validationFailed: false });
+	expect(cleared.unverifiedChanges).toBe(0);
+	expect(window.observe({ evidenceRevision: 12 }).unverifiedChanges).toBe(0);
+	expect(replayMetacognitiveTrajectory([first, next, cleared]).map((d) => d.selectedOperators)).toEqual([
+		[],
+		["VERIFY"],
+		[],
+	]);
+});
+
+it("clears actionable validation debt on an independent green check while preserving raw validation counts", () => {
+	const window = new RollingTrajectoryWindow(6);
+	window.observe({ evidenceRevision: 1, validationFailed: true });
+	window.observe({ evidenceRevision: 2, validationFailed: true });
+	const edit = window.observe({
+		evidenceRevision: 3,
+		unverifiedChanges: 1,
+		filesChanged: 1,
+		progressing: true,
+		postMutationValidationFailures: 0,
+	});
+	expect(evaluateMetacognitiveSteering(edit).selectedOperators).toEqual(["REPRODUCE"]);
+	const sibling = window.observe({
+		evidenceRevision: 4,
+		unverifiedChanges: 1,
+		validationFailed: false,
+		validationResolved: false,
+	});
+	expect(sibling.unresolvedValidationFailures).toBe(2);
+	const green = window.observe({ evidenceRevision: 5, validationFailed: false, unverifiedChanges: 0 });
+	expect(green).toMatchObject({ validationAttempts: 4, validationFailures: 2, unresolvedValidationFailures: 0 });
+	expect(evaluateMetacognitiveSteering(green).rankedScores).toEqual([]);
+	expect(evaluateMetacognitiveSteering(window.observe({ evidenceRevision: 6 })).selectedOperators).toEqual([]);
+});
+
+it("suppresses impatience alone without crowding out concrete evidence on successful batches", () => {
+	const progressing = {
+		progressing: true,
+		budgetRemaining: 0.02,
+		explorationRatio: 1,
+		informationGain: 0,
+		evidenceCoverage: 0,
+		iterations: 6,
+	};
+	expect(selected(progressing)).toEqual([]);
+	for (const [facts, expected] of [
+		[{ unverifiedChanges: 3 }, "VERIFY"],
+		[{ failedReviewRounds: 2 }, "FALSIFY"],
+		[{ strategyReversals: 2 }, "DAMP"],
+		[{ complexityDelta: 1 }, "SIMPLIFY"],
+		[{ repeatedAttempts: 2 }, "REMODEL"],
+		[{ unchangedProgress: 3 }, "GLOBALIZE"],
+		[{ validationFailures: 2 }, "REPRODUCE"],
+	] as const) {
+		const chosen = selected({ ...progressing, ...facts });
+		expect(chosen[0]).toBe(expected);
+		expect(chosen).not.toContain("STOP");
+		expect(chosen).not.toContain("EXPLOIT");
+	}
+});
+
+it("requires concrete contradiction, repeated failure or brittle mutations for DEBIAS and ROBUST", () => {
+	expect(selected({ repeatedAttempts: 3 })).not.toContain("DEBIAS");
+	expect(selected({ repeatedAttempts: 2, consecutiveFailures: 2 })).toContain("DEBIAS");
+	expect(selected({ failedReviewRounds: 2, repeatedAttempts: 2 })).toContain("DEBIAS");
+	expect(selected({ validationFailures: 2, filesChanged: 1 })).toEqual(["REPRODUCE", "ROBUST"]);
+	expect(selected({ validationFailures: 2, filesChanged: 1, postMutationValidationFailures: 1 })).not.toContain(
+		"ROBUST",
+	);
+	for (const [evidence, operator] of [
+		[regression, "ROBUST"],
+		[{ evidenceRevision: 1, contradictoryEvidence: true }, "DEBIAS"],
+	] as const) {
+		const [first, again] = replayMetacognitiveTrajectory(
+			[evidence, { ...evidence, evidenceRevision: 2 }],
+			defaults,
+			() => 1,
+		);
+		expect(first!.rankedScores.map((entry) => entry.operator)).toContain(operator);
+		expect(again!.selectedOperators).toContain(operator);
+	}
+});
+
+it("weights each call equally and counts each reversal once, even in uneven batches", () => {
+	const window = new RollingTrajectoryWindow(2);
+	window.observe({
+		evidenceRevision: 1,
+		completedCalls: 1,
+		novelCalls: 1,
+		investigativeCalls: 0,
+		strategyReversals: 1,
+	});
+	const next = window.observe({
+		evidenceRevision: 2,
+		completedCalls: 4,
+		novelCalls: 1,
+		investigativeCalls: 4,
+		implementationScope: true,
+		strategyReversals: 1,
+	});
+	expect(next).toMatchObject({ informationGain: 2 / 5, explorationRatio: 4 / 5, strategyReversals: 2 });
+	const expired = window.observe({ evidenceRevision: 3, implementationScope: false });
+	expect(expired).toMatchObject({ informationGain: 1 / 4, strategyReversals: 1 });
+	expect(expired.explorationRatio).toBeUndefined();
+});
+
+it("prices the complete advisory at the recorded ratio and distinguishes calibration from tokenization", () => {
+	const budget = new TokenBudget();
+	expect(evaluateMetacognitiveSteering(regression, {}, defaults, budget).tokenMeasurement).toBe("estimated");
+	budget.anchor(100, 300);
+	const priced = evaluateMetacognitiveSteering(regression, {}, defaults, budget);
+	expect(priced.tokenMeasurement).toBe("calibrated");
+	expect(priced.tokenOverhead).toBe(Math.ceil(framed(priced.rendered).length / 3));
+	expect(priced.selectedOperators.length).toBeLessThan(3);
+	expect(replayMetacognitiveTrajectory([{ ...regression, charsPerToken: 3 }])[0]).toEqual(priced);
+	expect(evaluateMetacognitiveSteering(regression, {}, defaults, () => 3).tokenMeasurement).toBe("actual");
+	for (const invalid of [0, -1, 1.5, Number.NaN, Infinity]) {
+		expect(evaluateMetacognitiveSteering(regression, {}, defaults, () => invalid).suppressionReason).toBe(
+			"token_measurement_failed",
+		);
+	}
+});
+
+it("counts multiple distinct reversals in a single retained batch", () => {
+	const config = resolveMetacognitionSettings({ metacognition: { steering: { rollingWindow: 1 } } });
+	const window = new RollingTrajectoryWindow(1);
+	const snapshot = window.observe({ evidenceRevision: 1, strategyReversals: 2, progressing: true });
+	expect(evaluateMetacognitiveSteering(snapshot, {}, config).selectedOperators).toEqual(["DAMP"]);
+	expect(window.observe({ evidenceRevision: 2 }).strategyReversals).toBeUndefined();
+});
+
+it("does not clear unresolved validation failures on unverifiedChanges: 0 when validation failed", () => {
+	const decision = evaluateMetacognitiveSteering({
+		evidenceRevision: 4,
+		unverifiedChanges: 0,
+		validationFailed: true,
+		validationFailures: 2,
+	});
+	expect(decision.selectedOperators).toContain("REPRODUCE");
+});
+
+it("falls back to estimated pricing when charsPerToken is invalid instead of failing measurement", () => {
+	for (const invalid of [0, -2, Number.NaN, true as unknown as number]) {
+		const decision = evaluateMetacognitiveSteering({ ...regression, charsPerToken: invalid });
+		expect(decision.tokenMeasurement).toBe("estimated");
+		expect(decision.suppressionReason).not.toBe("token_measurement_failed");
+	}
+});
+
+it("fits compatible cue combinations by dropping only a suffix, including the longer VERIFY frame", () => {
+	const signals: Omit<TrajectorySnapshot, "evidenceRevision">[] = [
+		{ consecutiveFailures: 2 },
+		{ consecutiveFailures: 3 },
+		{ repeatedAttempts: 2 },
+		{ strategyReversals: 2 },
+		{ unchangedProgress: 3 },
+		{ contradictoryEvidence: true },
+		{ complexityDelta: 1 },
+		{ unrelatedChanges: 1 },
+		{ regressionDetected: true },
+		{ validationFailures: 2, filesChanged: 1 },
+		{ unverifiedChanges: 3 },
+		{ explorationRatio: 1 },
+		{ evidenceCoverage: 0 },
+		{ informationGain: 0 },
+		{ budgetRemaining: 0 },
+		{ completionRequested: true, acceptanceVerified: false },
+	];
+	for (const [i, first] of signals.entries()) {
+		for (const [j, second] of signals.slice(i).entries()) {
+			for (const third of signals.slice(i + j)) {
+				const snapshot = { ...first, ...second, ...third, iterations: 6, evidenceRevision: 1 };
+				const ranked = selected(snapshot);
+				for (const charsPerToken of [2.2, 4, 6]) {
+					const decision = evaluateMetacognitiveSteering({ ...snapshot, charsPerToken });
+					expect(decision.selectedOperators).toEqual(ranked.slice(0, decision.selectedOperators.length));
+					expect(decision.tokenOverhead).toBeLessThanOrEqual(60);
+					if (decision.rendered) {
+						expect(decision.tokenOverhead).toBe(Math.ceil(framed(decision.rendered).length / charsPerToken));
+					} else expect(decision.suppressionReason).toBe("token_budget");
+				}
+			}
+		}
+	}
 });

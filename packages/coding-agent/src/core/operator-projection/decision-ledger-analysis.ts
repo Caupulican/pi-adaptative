@@ -1,8 +1,8 @@
 /**
  * The decision ledger's analysis reader: read-only aggregate questions over the tables
  * `decision-ledger-store.ts` writes, so an operator can total the ledger and write its settled System
- * One evaluations out as replay cases a person can label. It owns its own queries (the store is over
- * the file-size limit and may not grow) and never writes a row, creates nothing, and changes nothing.
+ * One evaluations out as replay cases a person can label. It also reads retained steering decisions
+ * for offline comparison. It opens the ledger read-only and never migrates an older schema.
  *
  * Every read is paged in `PAGE_ROWS` rows and runs inside one read snapshot, so no statement returns a
  * whole table and no two pages disagree. A stored JSON column that does not decode to the shape the
@@ -15,6 +15,12 @@
  */
 
 import { existsSync } from "node:fs";
+import {
+	analyzeMetacognitiveInterventions,
+	type MetacognitiveAnalysis,
+	type MetacognitiveInterventionRow,
+	type MetacognitiveMetrics,
+} from "../steering/metacognitive-calibration.ts";
 import { openSqliteDatabase, type SqliteDatabase, withSqliteTransaction } from "../storage/sqlite-database.ts";
 import { redactSecrets } from "../system-one/projector.ts";
 import type {
@@ -23,7 +29,13 @@ import type {
 	SemanticEvaluationScope,
 	SemanticQuestionState,
 } from "../system-one/semantic-evaluation-ledger.ts";
-import { DECISION_LEDGER_SCHEMA_VERSION } from "./decision-ledger-store.ts";
+import { isEpochMillis, isNonNegativeSafeInteger, isOneOf, isRecordObject } from "../util/value-guards.ts";
+import {
+	DECISION_LEDGER_SCHEMA_VERSION,
+	isMetacognitiveOperatorCode,
+	metacognitiveMetrics,
+	STEERING_ROW_LIMITS,
+} from "./decision-ledger-store.ts";
 import { sortedMedian } from "./ledger-measurements.ts";
 import { asInteger, asText } from "./semantic-evaluation-row.ts";
 
@@ -99,9 +111,10 @@ export interface DecisionReport {
 	readonly operationGate: DecisionOperationGateReport;
 	readonly routes: DecisionRouteReport;
 	readonly supervision: DecisionSupervisionReport;
+	readonly metacognition: MetacognitiveAnalysis;
 	/** Count per disposition, over the doubts whose evaluation is in scope. */
 	readonly doubts: Readonly<Record<string, number>>;
-	/** Rows whose stored JSON did not decode: counted here, left out of the export, never thrown. */
+	/** Rows with malformed stored data, counted here and excluded from replay. */
 	readonly unreadable: number;
 }
 /**
@@ -131,6 +144,8 @@ export interface DecisionReplayCase {
 }
 export interface DecisionLedgerAnalysis {
 	report(scope: DecisionAnalysisScope): DecisionReport;
+	/** Valid retained decisions in insertion order, including previews and suppressions. */
+	metacognitiveInterventions(scope: DecisionAnalysisScope): MetacognitiveInterventionRow[];
 	/** Settled System One evaluations as replay cases, oldest first, handed to `write` one at a time. */
 	exportCases(scope: DecisionAnalysisScope, write: (replayCase: DecisionReplayCase) => void): number;
 	close(): void;
@@ -154,6 +169,29 @@ function decode<T>(text: string | undefined, accept: (value: unknown) => T | und
 }
 function acceptReasons(value: unknown): readonly string[] | undefined {
 	return Array.isArray(value) && value.every((item) => typeof item === "string") ? value : undefined;
+}
+function acceptMetrics(value: unknown): MetacognitiveMetrics | undefined {
+	if (!isRecordObject(value)) return undefined;
+	const metrics = metacognitiveMetrics(value);
+	return Object.keys(metrics).length === Object.keys(value).length ? metrics : undefined;
+}
+function acceptRankedScores(value: unknown): MetacognitiveInterventionRow["rankedScores"] | undefined {
+	if (!Array.isArray(value) || value.length > STEERING_ROW_LIMITS.ranked) return undefined;
+	const scores = [];
+	for (const entry of value) {
+		if (!isRecordObject(entry) || !isMetacognitiveOperatorCode(entry.operator)) return undefined;
+		const score = asInteger(entry.score);
+		if (score === undefined) return undefined;
+		scores.push({ operator: entry.operator, score });
+	}
+	return scores;
+}
+function acceptOperators(value: unknown): readonly string[] | undefined {
+	return Array.isArray(value) &&
+		value.length <= STEERING_ROW_LIMITS.selected &&
+		value.every(isMetacognitiveOperatorCode)
+		? value
+		: undefined;
 }
 function acceptQuestions(value: unknown): readonly SemanticQuestionState[] | undefined {
 	if (!Array.isArray(value)) return undefined;
@@ -284,6 +322,7 @@ const READ_TABLES = [
 	"route_decisions",
 	"operation_gate_decisions",
 	"supervision_actions",
+	"metacognitive_interventions",
 ] as const;
 function readLayout(database: SqliteDatabase): LedgerLayout {
 	const layout = new Map<string, ReadonlySet<string>>();
@@ -348,6 +387,77 @@ function readEvaluation(row: Record<string, unknown>): AnalyzedEvaluation | unde
 		...(trace.value !== undefined ? { trace: trace.value } : {}),
 	};
 }
+function readIntervention(
+	row: Record<string, unknown>,
+	unreadable?: { rows: number },
+): MetacognitiveInterventionRow | undefined {
+	const {
+		session_id: sessionId,
+		cwd,
+		decided_at: decidedAt,
+		scope_kind: scopeKind,
+		attempt_id: attemptId,
+		evidence_revision: evidenceRevision,
+		policy_version: policyVersion,
+		baseline_no_op: baseline,
+		delivery_state: deliveryState,
+		token_overhead: tokenOverhead,
+		token_measurement: tokenMeasurement,
+	} = row;
+	const requestId = asText(row.request_id);
+	const suppressionReason = asText(row.suppression_reason);
+	if (
+		typeof sessionId !== "string" ||
+		typeof cwd !== "string" ||
+		!isEpochMillis(decidedAt) ||
+		!isOneOf(["root", "worker"], scopeKind) ||
+		typeof attemptId !== "string" ||
+		!isNonNegativeSafeInteger(evidenceRevision) ||
+		typeof policyVersion !== "string" ||
+		(baseline !== 0 && baseline !== 1) ||
+		!isOneOf(["accepted", "suppressed", "discarded", "rejected"], deliveryState) ||
+		((deliveryState === "accepted" || deliveryState === "suppressed") && !requestId) ||
+		(suppressionReason !== undefined && !/^[a-z][a-zA-Z0-9_]{0,63}$/.test(suppressionReason)) ||
+		!isNonNegativeSafeInteger(tokenOverhead) ||
+		!isOneOf(["actual", "calibrated", "estimated"], tokenMeasurement)
+	) {
+		if (unreadable) unreadable.rows++;
+		return undefined;
+	}
+	const features = decode(asText(row.features_json), acceptMetrics).value;
+	const rankedScores = decode(asText(row.ranked_scores_json), acceptRankedScores).value;
+	const selectedOperators = decode(asText(row.selected_operators_json), acceptOperators).value;
+	const outcome = decode(asText(row.outcome_json), acceptMetrics).value;
+	const broken =
+		!features ||
+		!rankedScores ||
+		!selectedOperators ||
+		(row.outcome_json !== null && row.outcome_json !== undefined && !outcome);
+	if (broken) {
+		// Keep scalar totals, but never assign a damaged row to an arm or export it for replay.
+		if (!unreadable) return undefined;
+		unreadable.rows++;
+	}
+	return {
+		sessionId,
+		cwd,
+		decidedAt,
+		scopeKind,
+		attemptId,
+		requestId,
+		evidenceRevision,
+		policyVersion,
+		baselineNoOp: baseline === 1,
+		deliveryState,
+		tokenOverhead,
+		tokenMeasurement,
+		suppressionReason,
+		features: features ?? {},
+		rankedScores: rankedScores ?? [],
+		selectedOperators: broken ? [] : selectedOperators,
+		outcome,
+	};
+}
 class LedgerAnalysis implements DecisionLedgerAnalysis {
 	private readonly database: SqliteDatabase;
 	private readonly layout: LedgerLayout;
@@ -402,13 +512,14 @@ class LedgerAnalysis implements DecisionLedgerAnalysis {
 			["route_decisions", "cwd", "decided_at"],
 			["operation_gate_decisions", "cwd", "decided_at"],
 			["supervision_actions", "cwd", "decided_at"],
+			["metacognitive_interventions", "cwd", "decided_at"],
 		];
 		const parts: string[] = [];
 		const params: unknown[] = [];
 		// The program restriction is the export's alone (`semantic_evaluations.program_id`); sessions are
 		// counted over the whole scope, because a session's rows of other programs are still its rows.
 		for (const [table, cwdColumn, timeColumn] of tables) {
-			if (!this.has(table)) continue;
+			if (!this.has(table, "session_id") || !this.has(table, cwdColumn) || !this.has(table, timeColumn)) continue;
 			const scoped = scopeSql(scope, cwdColumn, timeColumn);
 			parts.push(`SELECT session_id FROM ${table} ${scoped.where}`);
 			params.push(...scoped.params);
@@ -434,10 +545,29 @@ class LedgerAnalysis implements DecisionLedgerAnalysis {
 				operationGate: this.operationGate(scope),
 				routes: this.routes(scope),
 				supervision: this.supervision(scope),
+				metacognition: analyzeMetacognitiveInterventions(this.readInterventions(scope, unreadable)),
 				doubts: this.doubts(scope),
 				unreadable: unreadable.rows,
 			};
 		}, "decision ledger report");
+	}
+	metacognitiveInterventions(scope: DecisionAnalysisScope): MetacognitiveInterventionRow[] {
+		return this.snapshot(() => this.readInterventions(scope), "metacognitive intervention export");
+	}
+	private readInterventions(
+		scope: DecisionAnalysisScope,
+		unreadable?: { rows: number },
+	): MetacognitiveInterventionRow[] {
+		const table = "metacognitive_interventions";
+		if (!this.has(table, "cwd") || !this.has(table, "decided_at")) return [];
+		const { where, params } = scopeSql(scope, "cwd", "decided_at");
+		const rows: MetacognitiveInterventionRow[] = [];
+		// The table retains at most 5,000 decisions. Insertion order survives clock skew and timestamp ties.
+		this.page(`SELECT * FROM metacognitive_interventions ${where} ORDER BY rowid`, params, (row) => {
+			const decision = readIntervention(row, unreadable);
+			if (decision) rows.push(decision);
+		});
+		return rows;
 	}
 	exportCases(scope: DecisionAnalysisScope, write: (replayCase: DecisionReplayCase) => void): number {
 		return this.snapshot(() => {
@@ -652,7 +782,7 @@ function replayCaseOf(row: AnalyzedEvaluation): DecisionReplayCase | undefined {
  */
 export function openDecisionLedgerAnalysis(databasePath: string): DecisionLedgerAnalysis | undefined {
 	if (!existsSync(databasePath)) return undefined;
-	const database = openSqliteDatabase({ databasePath, busyTimeoutMs: BUSY_TIMEOUT_MS });
+	const database = openSqliteDatabase({ databasePath, busyTimeoutMs: BUSY_TIMEOUT_MS, readOnly: true });
 	try {
 		const row = database.prepare("SELECT value FROM ledger_meta WHERE key = 'schema_version'").get();
 		const stored = asText(row?.value);

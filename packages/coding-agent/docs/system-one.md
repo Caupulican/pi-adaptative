@@ -804,8 +804,19 @@ request.
 `pi decisions report` totals the rows of one scope. It prints the ledger path and the scope first. Then it
 prints the session count, the evaluation outcomes, and one entry per program. A program entry holds its
 uncertain and cached counts, its median and p90 duration, its exits and its verdicts. Models, shell gate
-decisions, routes with their executors, supervision actions and doubt dispositions follow. `--json` prints
-the same report as one object.
+decisions, routes with their executors, supervision actions, metacognition and doubt dispositions follow.
+
+The Metacognition section counts deliveries, suppressions and token measurement methods. It shows
+the five most frequent eligible operator combinations. `--json` includes every combination and
+per-operator summaries with outcome coverage. An active intervention is compared only with a silent
+`baseline_no_op` decision for the same operator combination, scope kind and policy version. Each
+delta needs at least 20 matched observations per side. Partial rewards use only measured components
+and compare identical sets of components. A difference is descriptive and cannot establish causality.
+
+For offline policy comparisons, pass the rows from `DecisionLedgerAnalysis.metacognitiveInterventions(scope)`
+to `evaluateMetacognitivePolicyCandidates` with named settings and the baseline name. Replay compares
+decisions on the stored windows. It cannot rebuild a different window or predict outcomes. Historical
+rows without a token ratio use the default estimate. Neither operation changes live policy.
 
 `pi decisions export --out <file.jsonl>` writes settled System One evaluations as replay cases, oldest
 first, one JSON object per line. A case holds the evaluation id, session, working directory, program,

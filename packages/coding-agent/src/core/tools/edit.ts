@@ -23,6 +23,7 @@ import { renderDiff } from "../../presentation/diff.ts";
 import type { Theme } from "../../presentation/theme-model.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import type { InitiativeEdits } from "../models/initiative-proof.ts";
+import { mutationPreimage, recordMutation } from "../system-one/mutation-receipts.ts";
 import {
 	describeFileEncodingSource,
 	type FileEncodingRule,
@@ -556,6 +557,7 @@ function buildEditToolDefinition(
 								baseContent: string;
 								newContent: string;
 								finalContent: string | Buffer;
+								before: string | undefined;
 								encodingRecovery?: EditToolDetails["encodingRecovery"];
 								matchPlanReused: boolean;
 								diffResult: { diff: string; firstChangedLine: number | undefined };
@@ -568,6 +570,7 @@ function buildEditToolDefinition(
 							if (!(await confirmLeaseOrRefresh(opened))) return undefined;
 							assertMutationActive(signal);
 							const buffer = await opened.readFile();
+							const before = mutationPreimage(buffer);
 							const {
 								text: content,
 								bom,
@@ -630,6 +633,7 @@ function buildEditToolDefinition(
 								baseContent: applied.baseContent,
 								newContent: applied.newContent,
 								finalContent,
+								before,
 								...(recovered
 									? {
 											encodingRecovery: {
@@ -658,9 +662,18 @@ function buildEditToolDefinition(
 					} while (completedRound === undefined);
 					const { finalContent, matchPlanReused, diffResult, baseContent, newContent } = completedRound;
 					const contentReference = intentController.rememberContent(absolutePath, finalContent);
+					const digest = intentController.contentDigest(contentReference.contentRef);
 					history?.record(path, edits, baseContent, newContent);
 					if (payloadRef) await intentController.discardMutationPayload(payloadRef);
 					const patch = generateUnifiedPatch(path, baseContent, newContent);
+					recordMutation(
+						signal,
+						"edit",
+						toolCallId,
+						absolutePath,
+						{ byteLength: contentReference.byteLength, digest },
+						completedRound.before,
+					);
 					return {
 						content: [
 							{

@@ -14,11 +14,16 @@ import type { MetacognitiveInterventionRow } from "../src/core/operator-projecti
 import { ProviderRequestContextController } from "../src/core/provider-request-context-controller.ts";
 import type { MetacognitionSettings } from "../src/core/settings/metacognition-settings.ts";
 import { METACOGNITIVE_STEERING_CUSTOM_TYPE } from "../src/core/steering/metacognitive-steering.ts";
+import { recordDuplicateReview, recordMutation } from "../src/core/system-one/mutation-receipts.ts";
 import type { AgentContextPlan, SettledProviderTurn } from "../src/kernel/loop-config.ts";
 import { createCustomMessage } from "../src/kernel/messages.ts";
-import { stampToolInvocation } from "../src/kernel/tool-invocation-receipt.ts";
+import { bindToolCallBatch } from "../src/kernel/tool-call-batch.ts";
+import { retainedToolInvocation, stampToolInvocation } from "../src/kernel/tool-invocation-receipt.ts";
+import { toolResultBatchSignature } from "../src/kernel/tool-result-progress.ts";
 import { adaptHostTransients, HOST_REQUEST_ONLY_DETAILS } from "../src/kernel/transient-records.ts";
 import type { AgentRequestId } from "../src/kernel/types.ts";
+import { sha256Hex } from "../src/kernel/utils/sha256.ts";
+import type { VerificationRecord } from "../src/kernel/verification-obligations.ts";
 
 function fixture(metacognition?: MetacognitionSettings) {
 	const rows: MetacognitiveInterventionRow[] = [];
@@ -212,7 +217,7 @@ it("keeps unchecked edits across cycles until an independent verification settle
 	await batch("independent", ["bash"]);
 	expect(rows.at(-1)?.features.unverifiedChanges).toBe(3);
 	expect(rows.at(-1)?.rankedScores).toContainEqual({ operator: "VERIFY", score: 90 });
-	expect(rows.at(-1)?.suppressionReason).toBe("progressing");
+	expect(rows.at(-1)).toMatchObject({ deliveryState: "accepted", selectedOperators: ["VERIFY"] });
 	await batch("next", ["read"]);
 	expect(rows.at(-1)?.features.unverifiedChanges).toBe(0);
 });
@@ -469,4 +474,304 @@ it("clears one-cycle contradiction provenance under preserve_prefix without poll
 	expect(advice(second)).toEqual([]);
 	accept(second);
 	expect(rows.at(-1)?.features.contradictoryEvidence).toBeUndefined();
+});
+
+/** A completed direct invocation, with the same batch identity the kernel passes to native tools. */
+function invocation(
+	id: string,
+	name: string,
+	options: {
+		path?: string;
+		output?: string;
+		failed?: boolean;
+		check?: VerificationRecord;
+		change?: [string | undefined, string];
+		duplicate?: boolean;
+		details?: Record<string, unknown>;
+	} = {},
+): SettledProviderTurn {
+	const turn = completed(id, 0, options.failed);
+	const path = options.path ?? "source.ts";
+	const call = { type: "toolCall" as const, id, name, arguments: { path } };
+	const signal = bindToolCallBatch(undefined, [call]);
+	if (options.change) {
+		const [before, after] = options.change;
+		recordMutation(
+			signal,
+			"edit",
+			id,
+			path,
+			{ digest: sha256Hex(after), byteLength: after.length },
+			before === undefined ? undefined : sha256Hex(before),
+		);
+		if (options.duplicate) recordDuplicateReview(signal, id, { note: "review", confirmedProductionDuplicates: 1 });
+	}
+	return {
+		...turn,
+		assistant: { ...turn.assistant, content: [call] },
+		toolResults: [
+			{
+				...turn.toolResults[0]!,
+				toolName: name,
+				content: [{ type: "text", text: options.output ?? "same" }],
+				details: {
+					...(turn.toolResults[0]!.details as object),
+					...options.details,
+					...(options.check && { piVerification: options.check }),
+				},
+			},
+		],
+	};
+}
+
+function combineBatch(requestId: AgentRequestId, ...turns: SettledProviderTurn[]): SettledProviderTurn {
+	return {
+		...turns[0]!,
+		requestId,
+		assistant: {
+			...turns[0]!.assistant,
+			content: turns.flatMap((turn) => turn.assistant.content),
+		},
+		toolResults: turns.flatMap((turn) =>
+			turn.toolResults.map((result) => ({
+				...result,
+				details: stampToolInvocation(result.details, {
+					...retainedToolInvocation(result.details)!,
+					requestId,
+				}),
+			})),
+		),
+	};
+}
+
+function sequence() {
+	const { root, rows, move } = fixture();
+	return {
+		move,
+		async settle(turn: SettledProviderTurn) {
+			const plan = await root(turn.requestId);
+			accept(plan);
+			plan.observeSettledTurn?.(turn);
+		},
+		async decision() {
+			accept(await root(`next-${rows.length}`));
+			return rows.at(-1)!;
+		},
+	};
+}
+
+it("counts distinct targets and changed outcomes, including a failed check that later succeeds", async () => {
+	const { settle, decision, move } = sequence();
+	await settle(invocation("a", "read"));
+	await settle(invocation("b", "read"));
+	await settle(invocation("c", "read", { output: "updated" }));
+	await settle(invocation("d", "read", { output: "updated", path: "different" }));
+	await settle(invocation("e", "bash", { failed: true }));
+	await settle(invocation("f", "bash", { failed: true }));
+	const first = await decision();
+	expect(first.features.informationGain).toBe(4 / 6);
+	expect(first.features.explorationRatio).toBeUndefined();
+	await settle(invocation("g", "bash"));
+	expect((await decision()).features.informationGain).toBe(4 / 6);
+	move();
+	await settle(invocation("h", "read"));
+	expect((await decision()).features.informationGain).toBe(1);
+});
+
+it("emits a regression only for an executed check with a pre-mutation pass in this scope", async () => {
+	const { settle, decision, move } = sequence();
+	const check = (
+		callId: string,
+		status: VerificationRecord["status"],
+		outcome: VerificationRecord["outcome"] = "executed",
+		checkId = "suite",
+		repairGroup = "suite",
+	) =>
+		invocation(callId, "bash", {
+			failed: status === "failed",
+			check: { version: 1, id: checkId, repairGroup, outcome, status, evidence: "tests" },
+		});
+	await settle(check("initial", "failed"));
+	expect((await decision()).features.regressionDetected).toBeUndefined();
+	await settle(check("green", "passed"));
+	await settle(check("flaky", "failed"));
+	expect((await decision()).features.regressionDetected).toBeUndefined();
+	await settle(check("again", "passed"));
+	await settle(invocation("mutation", "write"));
+	await settle(check("setup", "failed", "setup_failed"));
+	await settle(check("unknown", "failed", "unconfirmed"));
+	await settle(check("other", "failed", "executed", "packages/coding-agent", "suite"));
+	expect((await decision()).features.regressionDetected).toBeUndefined();
+	await settle(check("red", "failed"));
+	const detected = await decision();
+	expect(detected.features.regressionDetected).toBe(true);
+	expect(detected.selectedOperators[0]).toBe("PRESERVE");
+	await settle(check("recovered", "passed"));
+	expect((await decision()).features.unresolvedValidationFailures).toBe(0);
+	move();
+	await settle(invocation("change", "edit"));
+	await settle(check("isolated", "failed"));
+	expect((await decision()).features.regressionDetected).toBeUndefined();
+});
+
+it("advances pass baselines on mixed edit+check batches without clearing unverified debt on failed sibling checks", async () => {
+	const { settle, decision } = sequence();
+	const editCall = invocation("m1", "edit", { change: ["0", "1"] });
+	const passCall = invocation("p1", "bash", {
+		check: {
+			version: 1,
+			id: "suite",
+			repairGroup: "suite",
+			outcome: "executed",
+			status: "passed",
+			evidence: "tests",
+		},
+	});
+	await settle(combineBatch(passCall.requestId, editCall, passCall));
+	await settle(
+		invocation("f1", "bash", {
+			failed: true,
+			check: {
+				version: 1,
+				id: "suite",
+				repairGroup: "suite",
+				outcome: "executed",
+				status: "failed",
+				evidence: "tests",
+			},
+		}),
+	);
+	expect((await decision()).features.regressionDetected).toBeUndefined();
+	await settle(
+		invocation("p2", "bash", {
+			check: {
+				version: 1,
+				id: "suite",
+				repairGroup: "suite",
+				outcome: "executed",
+				status: "passed",
+				evidence: "tests",
+			},
+		}),
+	);
+	const mixedEdit = invocation("m2", "edit", { change: ["1", "2"] });
+	const mixedPass = invocation("p3", "bash", {
+		check: {
+			version: 1,
+			id: "suite",
+			repairGroup: "suite",
+			outcome: "executed",
+			status: "passed",
+			evidence: "tests",
+		},
+	});
+	await settle(combineBatch(mixedPass.requestId, mixedEdit, mixedPass));
+	await settle(invocation("m3", "edit", { change: ["2", "3"] }));
+	await settle(
+		invocation("f2", "bash", {
+			failed: true,
+			check: {
+				version: 1,
+				id: "suite",
+				repairGroup: "suite",
+				outcome: "executed",
+				status: "failed",
+				evidence: "tests",
+			},
+		}),
+	);
+	expect((await decision()).features.regressionDetected).toBe(true);
+});
+
+it("does not clear unverifiedChanges on a mixed batch containing a passing foreground check and a failed sibling check", async () => {
+	const { settle, decision } = sequence();
+	await settle(invocation("e1", "edit", { change: ["0", "1"] }));
+	const passCall = invocation("p1", "bash", {
+		check: { version: 1, id: "fg", outcome: "executed", status: "passed", evidence: "tests" },
+	});
+	const bgFail = invocation("bg1", "tool_task", {
+		details: { taskId: "task-1", status: "failed" },
+		check: {
+			version: 1,
+			id: "bg",
+			originTaskId: "task-1",
+			outcome: "executed",
+			status: "failed",
+			evidence: "tests",
+		},
+	});
+	await settle(combineBatch(passCall.requestId, passCall, bgFail));
+	const state = await decision();
+	expect(state.features.validationResolved).toBe(false);
+	expect(state.features.unverifiedChanges).toBe(1);
+});
+
+it("breaks reversal continuity when an edit preimage is unmeasured (>256 KiB)", async () => {
+	const { settle, decision } = sequence();
+	await settle(invocation("first", "edit", { change: ["0", "1"] }));
+	await settle(invocation("gap", "edit", { change: [undefined, "0"] }));
+	expect((await decision()).features.strategyReversals).toBeUndefined();
+});
+
+it("counts returns to a prior owned state, isolates intervening writes and consumes only typed duplicate evidence", async () => {
+	const { settle, decision } = sequence();
+	await settle(invocation("first", "edit", { change: ["0", "1"] }));
+	await settle(invocation("next", "edit", { change: ["1", "2"] }));
+	const forward = await decision();
+	expect(forward.features.strategyReversals).toBe(0);
+	expect(forward.features.complexityDelta).toBeUndefined();
+	await settle(invocation("back", "edit", { change: ["2", "0"] }));
+	expect((await decision()).features.strategyReversals).toBe(1);
+	await settle(invocation("return", "edit", { change: ["0", "2"] }));
+	const oscillating = await decision();
+	expect(oscillating.features.strategyReversals).toBe(2);
+	expect(oscillating.selectedOperators).toContain("DAMP");
+	await settle(invocation("external", "edit", { change: ["unrelated", "1"] }));
+	expect((await decision()).features.strategyReversals).toBe(2);
+	const duplicate = invocation("duplicate", "edit", { change: ["1", "3"], duplicate: true });
+	const signature = toolResultBatchSignature(duplicate.toolResults);
+	const original = structuredClone(duplicate.toolResults);
+	await settle(duplicate);
+	const reviewed = await decision();
+	expect(reviewed.features.complexityDelta).toBe(1);
+	expect(reviewed.rankedScores).toContainEqual({ operator: "SIMPLIFY", score: 80 });
+	expect(duplicate.toolResults).toEqual(original);
+	expect(toolResultBatchSignature(duplicate.toolResults)).toBe(signature);
+	expect(JSON.stringify(reviewed)).not.toContain(sha256Hex("3"));
+});
+
+it.each([
+	["implementer", false, "edit", 1],
+	["explorer", false, "write", undefined],
+	["verifier", false, "edit", undefined],
+	["implementer", true, "write", undefined],
+	["implementer", false, "read", undefined],
+] as const)("gates exploration on %s with readOnly=%s and admitted %s", async (role, readOnly, tool, expected) => {
+	const { host, rows } = fixture();
+	const options = {
+		model: { maxTokens: 100 },
+		grant: { role, budget: {} },
+		executionPlan: { readOnly, writePaths: ["."] },
+		toolSurface: {},
+		steering: MetacognitiveSteering.worker(host, "attempt", "."),
+	} as unknown as WorkerAttemptExecutorOptions;
+	const planner = createWorkerAttemptRequestPlanner(options, {
+		attemptTools: [{ name: tool }] as Parameters<typeof createWorkerAttemptRequestPlanner>[1]["attemptTools"],
+		checkpointUsage: vi.fn(),
+		runIsolatedCompletion: vi.fn(),
+		filesChanged: () => 0,
+		progressFor: () => undefined,
+	});
+	const plan = planner.planContext(new AbortController().signal, vi.fn(), { cacheRetention: "short" });
+	for (const id of ["first", "second"]) {
+		const request = await plan({
+			messages: [],
+			attempt: 0,
+			sentPrefixCount: 0,
+			wire: { requestId: () => id as AgentRequestId },
+		});
+		accept(request);
+		request.observeSettledTurn?.(invocation(id, "read"));
+	}
+	expect(rows.at(-1)?.features.explorationRatio).toBe(expected);
 });

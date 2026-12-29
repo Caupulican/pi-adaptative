@@ -768,6 +768,16 @@ export interface CodeDuplicateReviewerDeps {
 	warn(message: string): void;
 	lister?: FileLister;
 }
+export interface CodeDuplicateReview {
+	readonly note: string;
+	readonly confirmedProductionDuplicates: number;
+}
+export type ReviewNewCode = (input: {
+	toolName: string;
+	args: unknown;
+	cwd: string;
+	signal?: AbortSignal;
+}) => Promise<CodeDuplicateReview | undefined>;
 /** Question id for one (new unit, candidate) pair; both ride in the state under `u<i>` and `u<i>c<j>`. */
 export function duplicateQuestionId(unitIndex: number, candidateIndex: number): string {
 	return `same_responsibility_u${unitIndex}c${candidateIndex}`;
@@ -809,7 +819,12 @@ export class CodeDuplicateReviewer {
 		}
 		return { root: cwd, unit };
 	}
-	async review(toolName: string, args: unknown, cwd: string, signal?: AbortSignal): Promise<string | undefined> {
+	async review(
+		toolName: string,
+		args: unknown,
+		cwd: string,
+		signal?: AbortSignal,
+	): Promise<CodeDuplicateReview | undefined> {
 		const controller = this.deps.getController();
 		if (!controller) return undefined;
 		const rawUnits = newCodeUnits(toolName, args, cwd);
@@ -900,7 +915,7 @@ export class CodeDuplicateReviewer {
 			);
 		const decisive = findings.filter((finding) => finding.decisive);
 		if (decisive.length === 0) return undefined;
-		return [
+		const note = [
 			"System One: this change adds logic that already exists.",
 			...decisive.map(
 				(f) =>
@@ -908,6 +923,7 @@ export class CodeDuplicateReviewer {
 			),
 			"Reuse or extend the existing function instead of keeping two implementations of one responsibility.",
 		].join("\n");
+		return { note, confirmedProductionDuplicates: decisive.filter(({ unit }) => !isTestPath(unit.path)).length };
 	}
 }
 export interface SemanticDuplicateVerdict {

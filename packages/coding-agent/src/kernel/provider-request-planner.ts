@@ -55,7 +55,11 @@ import {
 	projectProviderMessages,
 	providerMessageProjectionScope,
 } from "./provider-message-projection.ts";
-import { estimateProviderRequestTokens, markImageFreeProviderMessages } from "./provider-request-estimator.ts";
+import {
+	estimateProviderRequestTokens,
+	markImageFreeProviderMessages,
+	measureProviderRequestChars,
+} from "./provider-request-estimator.ts";
 import { applyProviderRequestImageBudget, imageFreeProviderPrefix } from "./provider-request-image-budget.ts";
 import { projectToolsForProvider, toolActivationHistory } from "./provider-tool-projection.ts";
 import { sealSystemPrompt } from "./sealed-directives.ts";
@@ -875,6 +879,7 @@ export async function startPlannedAgentProviderRequestWithId(
 			materializeContextPlan(sourceContext, sanitized, ledgerView, targetPlan, config, signal, history);
 		let requestId: AgentRequestId | undefined;
 		const trackTurn = settlesTurn && !sourceContext.instructionTail && responseMode !== "answer_only";
+		const wireModel = { provider: config.model.provider, id: config.model.id };
 		const plan = await buildContextPlan(
 			sanitized.messages,
 			sourceContext.requestOpening,
@@ -882,7 +887,7 @@ export async function startPlannedAgentProviderRequestWithId(
 			sentPrefixCount,
 			config,
 			signal,
-			{ texts: trailingTexts, ...(trackTurn ? { requestId: () => requestId } : {}) },
+			{ texts: trailingTexts, ...(trackTurn ? { model: wireModel, requestId: () => requestId } : {}) },
 			async (candidate) => {
 				signal?.throwIfAborted();
 				const result = await materializePlan(candidate);
@@ -1048,11 +1053,8 @@ export async function startPlannedAgentProviderRequestWithId(
 			logToolSchemaDisclosure(prefixState, config.model, materialized.toolDisclosure);
 			// Under a projected plan (`transientReconciliationBase`) these marks still index the durable array: they
 			// over-approximate what the wire carried and only freeze durable messages the wire never held.
-			// Everything in this accepted request is now bytes the provider has seen; later turns may
-			// no longer rewrite them. Monotone within one history; a replan that replaced history has
-			// already lowered both marks to the shared prefix (`lowerPrefixMarksToSharedPrefix`). Both marks
-			// are updated identically here - they diverge only in WHEN they get reset
-			// (see ProviderRequestPrefixState in types.ts), not in how they grow within a run/session.
+			// Both marks grow identically and reset independently. A replan replacing history
+			// has already lowered them to the shared prefix (lowerPrefixMarksToSharedPrefix).
 			const sentCount = sourceContext.messages.length;
 			advancePrefixMarks(config, sentCount);
 			requestAuth.requestGuard?.(config.model, signal);
@@ -1105,6 +1107,11 @@ export async function startPlannedAgentProviderRequestWithId(
 			);
 			throwIfAbortedOrAuthorityRefused(config.model, signal, requestAuth.requestGuard);
 			requestAuth.requestGuard?.(config.model, signal);
+			const observe = trackTurn && plan.observeSettledTurn;
+			const requestChars = observe ? measureProviderRequestChars(materialized.context) : undefined;
+			const readOnlyTools = observe
+				? new Set(sourceContext.tools?.filter((t) => t.readOnly).map((t) => t.name))
+				: undefined;
 			const responseAccountScope = new ProviderResponseAccountScope();
 			const stream = (await startMaterializedProviderStream(
 				config.model,
@@ -1163,7 +1170,7 @@ export async function startPlannedAgentProviderRequestWithId(
 				}
 			};
 			// An ordinary provider success can still be refused by protocol or obligation checks.
-			const finishResponse = trackTurn && plan.observeSettledTurn ? settle : undefined;
+			const finishResponse = observe ? settle : undefined;
 			if (!finishResponse && (acceptProjection || plan.acceptProviderHistory || plan.rejectProviderHistory))
 				void stream.result().then(settle, rejectHistory);
 			return {
@@ -1175,7 +1182,7 @@ export async function startPlannedAgentProviderRequestWithId(
 				usesTextToolProtocol: materialized.usesTextToolProtocol,
 				...(responseMode === "answer_only" ? { responseMode } : {}),
 				observeAssistant: plan.providerHistory?.observeAssistant,
-				observeSettledTurn: trackTurn ? plan.observeSettledTurn : undefined,
+				observeSettledTurn: observe ? (turn) => observe({ ...turn, requestChars, readOnlyTools }) : undefined,
 			};
 		} catch (error) {
 			if (keepPlan) rejectHistory();

@@ -24,7 +24,7 @@ import type { WorkUnitRecord } from "../../kernel/l2b-tool-ports.ts";
 import { SHELL_TOOLS } from "../../kernel/l2b-tool-ports.ts";
 import type { ClaimReceipts, DeliveryReceipt } from "../../kernel/orchestration-contracts.ts";
 import { GOAL_LIFECYCLE_TOOL_NAMES, LEGACY_GOAL_TOOL_NAME } from "../../kernel/tool-contracts/goal-tool-names.ts";
-import { retainedToolInvocation } from "../../kernel/tool-invocation-receipt.ts";
+import { retainedToolInvocation, type ToolInvocationReceipt } from "../../kernel/tool-invocation-receipt.ts";
 import {
 	isPassingTestVerification,
 	ownDataValue,
@@ -258,16 +258,26 @@ export class RevisionEvidence {
 	}
 }
 
+/** Observe only calls joined to their unique assistant block and completed invocation. */
+type CompletedClaimObserver = (
+	call: ToolCall,
+	result: ToolResultMessage,
+	invocation: ToolInvocationReceipt,
+	check?: VerificationRecord,
+) => void;
+
 /** Receipts for the messages a single turn appended. */
 export function collectClaimReceipts(
 	turnMessages: readonly AgentMessage[],
 	verifiedChecks: readonly WorkerCommandReceipt[] = [],
 	revision?: RevisionEvidence,
+	observeCompleted?: CompletedClaimObserver,
 ): ClaimReceipts {
 	return collectClaimReceiptEvents(
 		turnMessages.map((message) => ({ kind: "message", message })),
 		verifiedChecks,
 		revision,
+		observeCompleted,
 	);
 }
 
@@ -276,6 +286,7 @@ export function collectClaimReceiptEvents(
 	events: readonly ClaimReceiptEvent[],
 	verifiedChecks: readonly WorkerCommandReceipt[] = [],
 	revision?: RevisionEvidence,
+	observeCompleted?: CompletedClaimObserver,
 ): ClaimReceipts {
 	const calls = new Map<string, ToolCall | undefined>();
 	const seenRequests = new Map<string, Set<string>>();
@@ -376,6 +387,7 @@ export function collectClaimReceiptEvents(
 		totals.toolCalls += 1;
 		if (ok) totals.succeededToolCalls += 1;
 		const record = retainedVerificationDetails(result.details)?.piVerification;
+		if (invocation) observeCompleted?.(call, result, invocation, record);
 		let checkPassed: boolean | undefined;
 		let counts = nonTestChecks;
 		if (record?.evidence !== undefined && record.outcome === "executed") {

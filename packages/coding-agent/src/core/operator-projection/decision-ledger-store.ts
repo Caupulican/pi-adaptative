@@ -14,6 +14,7 @@ import {
 import { OBJECTIVE_WAIT_ROUTES } from "../objective-execution/objective-route.ts";
 import type { ObjectiveRouteOrigin } from "../orchestration/dispatch-request-fields.ts";
 import { initializeOrdinaryWorkSchema, OrdinaryWorkStore } from "../orchestration/ordinary-work-store.ts";
+import type { MetacognitiveInterventionRow, MetacognitiveMetrics } from "../steering/metacognitive-calibration.ts";
 import { constructSqliteDatabase, type SqliteDatabase, withSqliteTransaction } from "../storage/sqlite-database.ts";
 import type { SemanticDoubtDecision } from "../system-one/semantic-doubts.ts";
 import type {
@@ -43,6 +44,7 @@ import type { RouteDecisionRow } from "./types.ts";
 import * as verificationSqlite from "./verification-calibration-store.ts";
 import { writeRecoveredWorkerRouteStarts } from "./worker-route-starts.ts";
 
+export type { MetacognitiveInterventionRow } from "../steering/metacognitive-calibration.ts";
 export type { RouteDecisionRow } from "./types.ts";
 
 import {
@@ -110,30 +112,12 @@ export interface SupervisionActionRow {
 	readonly toolCalls: number;
 	readonly elapsedMs: number;
 }
-type MetacognitiveMetrics = Readonly<Record<string, number | boolean | undefined>>;
-/** A settled request decision. A discarded preview can lack a provider request ID. */
-export interface MetacognitiveInterventionRow {
-	readonly sessionId: string;
-	readonly cwd: string;
-	readonly decidedAt: number;
-	readonly scopeKind: "root" | "worker";
-	readonly attemptId: string;
-	readonly requestId?: string;
-	readonly evidenceRevision: number;
-	readonly policyVersion: string;
-	readonly baselineNoOp: boolean;
-	readonly features: MetacognitiveMetrics;
-	readonly rankedScores: readonly { readonly operator: string; readonly score: number }[];
-	readonly selectedOperators: readonly string[];
-	readonly suppressionReason?: string;
-	readonly deliveryState: "accepted" | "suppressed" | "discarded" | "rejected";
-	readonly tokenOverhead: number;
-	readonly tokenMeasurement: "estimated" | "actual";
-	readonly outcome?: MetacognitiveMetrics;
-}
+
+/** Shared storage bounds. Readers reject any array the writer would have truncated. */
+export const STEERING_ROW_LIMITS = { ranked: 20, selected: 3 } as const;
 
 /** Admit only named scalar measurements, even if a caller spreads richer observations. */
-function metacognitiveMetricsJson(metrics: MetacognitiveMetrics): string {
+export function metacognitiveMetrics(metrics: Record<string, unknown>): MetacognitiveMetrics {
 	const summary: Record<string, number | boolean> = {};
 	let count = 0;
 	for (const [key, value] of Object.entries(metrics)) {
@@ -142,9 +126,14 @@ function metacognitiveMetricsJson(metrics: MetacognitiveMetrics): string {
 		summary[key] = value;
 		if (++count === 64) break;
 	}
-	return JSON.stringify(summary);
+	return summary;
 }
-const OPERATOR_CODE = /^[A-Z][A-Z_]{0,31}$/;
+function metacognitiveMetricsJson(metrics: MetacognitiveMetrics): string {
+	return JSON.stringify(metacognitiveMetrics(metrics));
+}
+export function isMetacognitiveOperatorCode(value: unknown): value is string {
+	return typeof value === "string" && /^[A-Z][A-Z_]{0,31}$/.test(value);
+}
 
 /** Who wrote a session's rows: the ledger is shared by every session, worker sessions included. */
 export interface DecisionLedgerAttribution {
@@ -865,10 +854,10 @@ export class DecisionLedgerStore {
 			throw new RangeError(`Metacognitive intervention with deliveryState=${row.deliveryState} requires requestId`);
 		}
 		const ranked = row.rankedScores
-			.slice(0, 20)
-			.filter(({ operator, score }) => OPERATOR_CODE.test(operator) && Number.isFinite(score))
+			.slice(0, STEERING_ROW_LIMITS.ranked)
+			.filter(({ operator, score }) => isMetacognitiveOperatorCode(operator) && Number.isFinite(score))
 			.map(({ operator, score }) => ({ operator, score }));
-		const selected = row.selectedOperators.slice(0, 3).filter((operator) => OPERATOR_CODE.test(operator));
+		const selected = row.selectedOperators.slice(0, STEERING_ROW_LIMITS.selected).filter(isMetacognitiveOperatorCode);
 		const insert = this.prepareSessionWrite(
 			row.sessionId,
 			`INSERT INTO metacognitive_interventions

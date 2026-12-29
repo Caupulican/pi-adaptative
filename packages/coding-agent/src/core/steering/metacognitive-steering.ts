@@ -2,10 +2,14 @@
  * Score settled observations and render at most one request's worth of advisory steering.
  * Planning and replay share a pure policy. Only accepted responses advance intervention history.
  */
-import { estimateStringTokens } from "../../kernel/compaction/token-budget.ts";
+import {
+	estimateCalibratedTokens,
+	estimateStringTokens,
+	type TokenBudget,
+} from "../../kernel/compaction/token-budget.ts";
 
 export const METACOGNITIVE_STEERING_CUSTOM_TYPE = "metacognitive_steering";
-export const METACOGNITIVE_STEERING_POLICY_VERSION = "1.0";
+export const METACOGNITIVE_STEERING_POLICY_VERSION = "2.0";
 export const MAX_METACOGNITIVE_OPERATORS = 3;
 export const MAX_METACOGNITIVE_TOKENS = 60;
 export const MAX_TRAJECTORY_WINDOW = 64;
@@ -118,8 +122,20 @@ export interface TrajectorySnapshot {
 	readonly unchangedProgress?: number;
 	readonly progressing?: boolean;
 	readonly validationFailed?: boolean;
+	readonly validationResolved?: boolean;
 	readonly validationAttempts?: number;
 	readonly validationFailures?: number;
+	/** Remaining failures in this window after an independent passing check. */
+	readonly unresolvedValidationFailures?: number;
+	readonly postMutationValidationFailures?: number;
+	readonly completedCalls?: number;
+	readonly investigativeCalls?: number;
+	readonly novelCalls?: number;
+	readonly implementationScope?: boolean;
+	/** The provider-anchored ratio at planning time, for deterministic replay. */
+	readonly charsPerToken?: number;
+	/** A temporary correction suppressed by prefix custody never advanced the live clock. */
+	readonly preservesCorrection?: boolean;
 	readonly unverifiedChanges?: number;
 	readonly filesChanged?: number;
 	readonly unrelatedChanges?: number;
@@ -156,12 +172,19 @@ function normalized(input: TrajectorySnapshot, limit: number): TrajectorySnapsho
 		consecutiveFailures: count(input.consecutiveFailures, limit),
 		failedReviewRounds: count(input.failedReviewRounds, limit),
 		repeatedAttempts: count(input.repeatedAttempts, limit),
-		strategyReversals: count(input.strategyReversals, limit),
+		strategyReversals: count(input.strategyReversals),
 		unchangedProgress: count(input.unchangedProgress, limit),
 		progressing: flag(input.progressing),
 		validationFailed: flag(input.validationFailed),
+		validationResolved: flag(input.validationResolved),
 		validationAttempts: count(input.validationAttempts),
 		validationFailures: count(input.validationFailures),
+		unresolvedValidationFailures: count(input.unresolvedValidationFailures),
+		postMutationValidationFailures: count(input.postMutationValidationFailures),
+		completedCalls: count(input.completedCalls),
+		investigativeCalls: count(input.investigativeCalls),
+		novelCalls: count(input.novelCalls),
+		implementationScope: flag(input.implementationScope),
 		unverifiedChanges: count(input.unverifiedChanges),
 		filesChanged: count(input.filesChanged),
 		unrelatedChanges: count(input.unrelatedChanges),
@@ -178,6 +201,12 @@ function normalized(input: TrajectorySnapshot, limit: number): TrajectorySnapsho
 	};
 }
 
+function validationCleared(batch: TrajectorySnapshot): boolean {
+	// A live observation distinguishes independent checks from a green sibling or a blocked completion.
+	if (batch.validationFailed === true) return false;
+	return batch.validationResolved ?? (batch.validationFailed === false && !batch.unverifiedChanges);
+}
+
 /**
  * Observe each settled batch once. Sum only measured validation and file-change events.
  * Positive unverifiedChanges are newly observed edits. Only a proven later check supplies zero.
@@ -188,6 +217,7 @@ export class RollingTrajectoryWindow {
 	private readonly size: number;
 	private readonly observations: TrajectorySnapshot[] = [];
 	private current?: TrajectorySnapshot;
+	private unverifiedChanges?: number;
 
 	constructor(size: number) {
 		this.size = Number.isFinite(size) ? Math.min(MAX_TRAJECTORY_WINDOW, Math.max(1, Math.trunc(size))) : 1;
@@ -203,7 +233,15 @@ export class RollingTrajectoryWindow {
 		let validationAttempts: number | undefined;
 		let validationFailures: number | undefined;
 		let filesChanged: number | undefined;
-		let unverifiedChanges: number | undefined;
+		let unresolvedValidationFailures: number | undefined;
+		let postMutationValidationFailures: number | undefined;
+		let strategyReversals: number | undefined;
+		let completedCalls = 0;
+		let investigativeCalls = 0;
+		let novelCalls = 0;
+		if (latest.unverifiedChanges !== undefined)
+			this.unverifiedChanges =
+				latest.unverifiedChanges === 0 ? 0 : (this.unverifiedChanges ?? 0) + latest.unverifiedChanges;
 		for (const batch of this.observations) {
 			if (batch.failure === true) consecutiveFailures = (consecutiveFailures ?? 0) + 1;
 			else if (batch.failure === false) consecutiveFailures = 0;
@@ -215,8 +253,21 @@ export class RollingTrajectoryWindow {
 			if (attempts !== undefined) validationAttempts = (validationAttempts ?? 0) + attempts;
 			if (failures !== undefined) validationFailures = (validationFailures ?? 0) + failures;
 			if (batch.filesChanged !== undefined) filesChanged = (filesChanged ?? 0) + batch.filesChanged;
-			if (batch.unverifiedChanges !== undefined)
-				unverifiedChanges = batch.unverifiedChanges === 0 ? 0 : (unverifiedChanges ?? 0) + batch.unverifiedChanges;
+			if (validationCleared(batch)) {
+				unresolvedValidationFailures = 0;
+				postMutationValidationFailures = 0;
+			}
+			if (failures !== undefined) unresolvedValidationFailures = (unresolvedValidationFailures ?? 0) + failures;
+			if (batch.postMutationValidationFailures !== undefined)
+				postMutationValidationFailures =
+					(postMutationValidationFailures ?? 0) + batch.postMutationValidationFailures;
+			if (batch.strategyReversals !== undefined)
+				strategyReversals = (strategyReversals ?? 0) + batch.strategyReversals;
+			if (batch.completedCalls && batch.novelCalls !== undefined && batch.investigativeCalls !== undefined) {
+				completedCalls += batch.completedCalls;
+				investigativeCalls += batch.investigativeCalls;
+				novelCalls += batch.novelCalls;
+			}
 		}
 		this.current = {
 			...latest,
@@ -225,7 +276,19 @@ export class RollingTrajectoryWindow {
 			validationAttempts,
 			validationFailures,
 			filesChanged,
-			unverifiedChanges,
+			unverifiedChanges: this.unverifiedChanges,
+			unresolvedValidationFailures,
+			postMutationValidationFailures,
+			strategyReversals,
+			completedCalls: completedCalls || undefined,
+			novelCalls: completedCalls ? novelCalls : undefined,
+			investigativeCalls: completedCalls ? investigativeCalls : undefined,
+			informationGain: completedCalls ? ratio(novelCalls / completedCalls) : latest.informationGain,
+			explorationRatio: completedCalls
+				? latest.implementationScope
+					? ratio(investigativeCalls / completedCalls)
+					: undefined
+				: latest.explorationRatio,
 		};
 		return this.current;
 	}
@@ -246,18 +309,25 @@ export interface OperatorScore {
 	readonly score: number;
 }
 
+export type TokenMeasurement = "actual" | "calibrated" | "estimated";
+type SteeringTokenCounter = ((wire: string) => number) | Pick<TokenBudget, "calibrated" | "ratio">;
+
 export interface MetacognitiveDecision {
 	readonly rankedScores: readonly OperatorScore[];
 	readonly selectedOperators: readonly Operator[];
 	readonly suppressionReason?: string;
 	readonly rendered?: string;
 	readonly tokenOverhead: number;
-	readonly tokenMeasurement: "actual" | "estimated";
+	readonly tokenMeasurement: TokenMeasurement;
 }
 
 /** A future contextual policy can rank candidates here. Eligibility and delivery remain external. */
 export interface OperatorSelector {
-	rank(snapshot: TrajectorySnapshot, thresholds: ResolvedMetacognitionSettings["detection"]): readonly OperatorScore[];
+	rank(
+		snapshot: TrajectorySnapshot,
+		thresholds: ResolvedMetacognitionSettings["detection"],
+		suppressImpatience: boolean,
+	): readonly OperatorScore[];
 }
 
 function unverifiedCompletion(snapshot: TrajectorySnapshot): boolean {
@@ -278,7 +348,7 @@ function healthyProgress(snapshot: TrajectorySnapshot): boolean {
 }
 
 const deterministicSelector: OperatorSelector = {
-	rank(t, thresholds) {
+	rank(t, thresholds, suppressImpatience) {
 		const scores = new Map<Operator, number>();
 		function score(operator: Operator, value: number) {
 			scores.set(operator, Math.max(scores.get(operator) ?? 0, value));
@@ -297,6 +367,7 @@ const deterministicSelector: OperatorSelector = {
 			}
 		}
 		if (t.repeatedAttempts !== undefined && t.repeatedAttempts >= thresholds.repeatedAttempts) {
+			if ((t.consecutiveFailures ?? 0) >= 2 || (t.failedReviewRounds ?? 0) >= 2) score("DEBIAS", 81);
 			score("REMODEL", 90);
 			score("REFLECT", 70);
 		}
@@ -306,6 +377,7 @@ const deterministicSelector: OperatorSelector = {
 			score("EXPLORE", 75);
 		}
 		if (t.contradictoryEvidence || t.assumptionInvalidated) {
+			score("DEBIAS", 82);
 			score("REMODEL", 98);
 			score("FALSIFY", 95);
 			score("CALIBRATE", 85);
@@ -319,35 +391,44 @@ const deterministicSelector: OperatorSelector = {
 			score("PRESERVE", 100);
 			score("REPRODUCE", 95);
 			score("CAUSAL", 90);
+			score("ROBUST", 85);
 		}
-		if (t.validationFailures !== undefined && t.validationFailures >= 2) score("REPRODUCE", 85);
+		const unresolved = t.unresolvedValidationFailures ?? (validationCleared(t) ? 0 : (t.validationFailures ?? 0));
+		if (unresolved >= 2) {
+			score("REPRODUCE", 85);
+			if ((t.postMutationValidationFailures ?? ((t.filesChanged ?? 0) > 0 ? unresolved : 0)) >= 2)
+				score("ROBUST", 80);
+		}
 		if (t.unverifiedChanges !== undefined && t.unverifiedChanges >= 3) score("VERIFY", 90);
-		if (
-			t.explorationRatio !== undefined &&
-			t.explorationRatio > 0.75 &&
-			t.iterations !== undefined &&
-			t.iterations >= 5
-		) {
-			score("EXPLOIT", 85);
-			score("STOP", 75);
-		}
-		if (
-			t.evidenceCoverage !== undefined &&
-			t.evidenceCoverage < 0.3 &&
-			t.iterations !== undefined &&
-			t.iterations >= 3
-		)
-			score("CALIBRATE", 85);
-		if (
-			t.informationGain !== undefined &&
-			t.informationGain < thresholds.lowInformationGain &&
-			t.iterations !== undefined &&
-			t.iterations >= 5
-		)
-			score("REFLECT", 80);
-		if (t.budgetRemaining !== undefined && t.budgetRemaining < 0.15) {
-			score("STOP", 92);
-			score("EXPLOIT", 85);
+		// Clean forward work suppresses only impatience cues. Concrete triggers retain their own scores.
+		if (!suppressImpatience) {
+			if (
+				t.explorationRatio !== undefined &&
+				t.explorationRatio > 0.75 &&
+				t.iterations !== undefined &&
+				t.iterations >= 5
+			) {
+				score("EXPLOIT", 85);
+				score("STOP", 75);
+			}
+			if (
+				t.evidenceCoverage !== undefined &&
+				t.evidenceCoverage < 0.3 &&
+				t.iterations !== undefined &&
+				t.iterations >= 3
+			)
+				score("CALIBRATE", 85);
+			if (
+				t.informationGain !== undefined &&
+				t.informationGain < thresholds.lowInformationGain &&
+				t.iterations !== undefined &&
+				t.iterations >= 5
+			)
+				score("REFLECT", 80);
+			if (t.budgetRemaining !== undefined && t.budgetRemaining < 0.15) {
+				score("STOP", 92);
+				score("EXPLOIT", 85);
+			}
 		}
 		if (unverifiedCompletion(t)) score("VERIFY", 110);
 
@@ -377,12 +458,24 @@ export function evaluateMetacognitiveSteering(
 	snapshot: TrajectorySnapshot,
 	state: MetacognitiveState = {},
 	config: ResolvedMetacognitionSettings = DEFAULT_METACOGNITION_SETTINGS,
-	tokenCounter?: (wire: string) => number,
+	tokenCounter?: SteeringTokenCounter,
 ): MetacognitiveDecision {
 	const { steering } = config;
-	const tokenMeasurement = tokenCounter ? "actual" : "estimated";
+	const exact = typeof tokenCounter === "function" ? tokenCounter : undefined;
+	const rawRatio =
+		tokenCounter && typeof tokenCounter === "object"
+			? tokenCounter.calibrated
+				? tokenCounter.ratio
+				: undefined
+			: snapshot.charsPerToken;
+	const ratio = typeof rawRatio === "number" && Number.isFinite(rawRatio) && rawRatio > 0 ? rawRatio : undefined;
+	const tokenMeasurement = exact ? "actual" : ratio !== undefined ? "calibrated" : "estimated";
+	const measure =
+		exact ??
+		(ratio === undefined ? estimateStringTokens : (wire: string) => estimateCalibratedTokens(wire.length, ratio));
 	const facts = normalized(snapshot, steering.rollingWindow);
-	const rankedScores = config.enabled ? deterministicSelector.rank(facts, config.detection) : [];
+	const suppressImpatience = steering.suppressWhenProgressing && healthyProgress(facts);
+	const rankedScores = config.enabled ? deterministicSelector.rank(facts, config.detection, suppressImpatience) : [];
 	function suppress(suppressionReason: string, selectedOperators: readonly Operator[] = []): MetacognitiveDecision {
 		return { rankedScores, selectedOperators, suppressionReason, tokenOverhead: 0, tokenMeasurement };
 	}
@@ -390,8 +483,7 @@ export function evaluateMetacognitiveSteering(
 	if (count(facts.evidenceRevision) === undefined) return suppress("insufficient_evidence");
 	if (state.lastEvidenceRevision !== undefined && facts.evidenceRevision <= state.lastEvidenceRevision)
 		return suppress("unchanged_evidence");
-	if (steering.suppressWhenProgressing && healthyProgress(facts)) return suppress("progressing");
-	if (rankedScores.length === 0) return suppress("insufficient_evidence");
+	if (rankedScores.length === 0) return suppress(suppressImpatience ? "progressing" : "insufficient_evidence");
 	if (rankedScores[0]!.score < steering.minimumScore) return suppress("below_minimum");
 
 	const selectedOperators: Operator[] = [];
@@ -421,7 +513,7 @@ export function evaluateMetacognitiveSteering(
 			? "Advisory only. Grants no test permission. Require evidence."
 			: "Advisory only. Keep constraints.";
 		const rendered = [advisory, ...directives].join("\n");
-		const tokenOverhead = measureSteering(rendered, tokenCounter ?? estimateStringTokens);
+		const tokenOverhead = measureSteering(rendered, measure);
 		if (tokenOverhead === undefined) return suppress("token_measurement_failed");
 		if (tokenOverhead <= Math.min(steering.tokenBudget, MAX_METACOGNITIVE_TOKENS)) {
 			if (config.baselineNoOp) return suppress("baseline_no_op", selectedOperators);
@@ -455,16 +547,30 @@ export function acceptMetacognitiveDecision(
 	return { acceptedCycles, lastEvidenceRevision, selectedAt };
 }
 
+/** Continuous chat retains the exact prefix even when a policy would otherwise intervene. */
+export function preserveMetacognitivePrefix(candidate: MetacognitiveDecision): MetacognitiveDecision {
+	return {
+		...candidate,
+		rendered: undefined,
+		selectedOperators: [],
+		suppressionReason: "preserve_prefix",
+		tokenOverhead: 0,
+	};
+}
+
 /** Each input is a recorded, already windowed snapshot at an accepted cycle. */
 export function replayMetacognitiveTrajectory(
 	inputs: readonly TrajectorySnapshot[],
 	config: ResolvedMetacognitionSettings = DEFAULT_METACOGNITION_SETTINGS,
-	tokenCounter?: (wire: string) => number,
+	tokenCounter?: SteeringTokenCounter,
+	preservePrefix?: (index: number) => boolean,
 ): MetacognitiveDecision[] {
 	let state: MetacognitiveState = {};
-	return inputs.map((snapshot) => {
-		const decision = evaluateMetacognitiveSteering(snapshot, state, config, tokenCounter);
-		state = acceptMetacognitiveDecision(state, snapshot, decision);
+	return inputs.map((snapshot, index) => {
+		const candidate = evaluateMetacognitiveSteering(snapshot, state, config, tokenCounter);
+		const decision = preservePrefix?.(index) ? preserveMetacognitivePrefix(candidate) : candidate;
+		if (!(decision.suppressionReason === "preserve_prefix" && snapshot.preservesCorrection))
+			state = acceptMetacognitiveDecision(state, snapshot, decision);
 		return decision;
 	});
 }
@@ -482,11 +588,13 @@ export type TrajectoryOutcome = Readonly<Record<keyof typeof DEFAULT_TRAJECTORY_
 
 /** Offline comparison only. Neither authorization nor acceptance may be decided by a reward. */
 export function computeTrajectoryReward(
-	outcome: TrajectoryOutcome,
+	outcome: Partial<TrajectoryOutcome>,
 	weights: TrajectoryOutcome = DEFAULT_TRAJECTORY_REWARD_WEIGHTS,
+	coverage: "complete" | "observed" = "complete",
 ): number {
 	let reward = 0;
 	for (const key of Object.keys(DEFAULT_TRAJECTORY_REWARD_WEIGHTS) as (keyof TrajectoryOutcome)[]) {
+		if (coverage === "observed" && outcome[key] === undefined) continue;
 		const metric = ratio(outcome[key]);
 		const weight = weights[key];
 		if (metric === undefined || !Number.isFinite(weight))

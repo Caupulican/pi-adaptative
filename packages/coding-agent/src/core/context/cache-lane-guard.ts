@@ -17,6 +17,7 @@ import {
 	compactionVerdictDecision,
 	priceCompaction,
 } from "../compaction/early-compaction-economics.ts";
+import { rememberBoundedValue } from "../util/bounded-map.ts";
 import { CacheCustody, type CustodyRequestFacts } from "./cache-custody.ts";
 import { CacheKnowledge } from "./cache-knowledge.ts";
 import {
@@ -32,12 +33,6 @@ import { type CacheResponsePolicy, cacheExpiryBounds } from "./cache-survival.ts
 const MAX_TRACKED_WORKER_CONVERSATIONS = 128;
 const MAX_SANCTIONED_BREAK_REQUESTS = 64;
 const UNEXPECTED_CACHE_MISS_MIN_TOKENS = 4096;
-
-function rememberBoundedValue<T>(map: Map<string, T>, key: string, value: T, maxSize: number): void {
-	map.delete(key);
-	map.set(key, value);
-	if (map.size > maxSize) map.delete(map.keys().next().value!);
-}
 
 export interface CacheLaneGuardDeps {
 	getSessionId(): string;

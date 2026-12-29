@@ -953,15 +953,21 @@ export function createSessionProviderRequestContext(
 	const controller = new ProviderRequestContextController({
 		steering:
 			owners.metacognition &&
-			new MetacognitiveSteering(owners.metacognition, "root", () => {
-				const epoch = owners.foreground().getCurrentSubmissionEpoch();
-				if (epoch === undefined) return undefined;
-				return {
-					sessionId: owners.sessionManager.getSessionId(),
-					cwd: owners.cwd(),
-					attemptId: `submission:${epoch}`,
-				};
-			}),
+			new MetacognitiveSteering(
+				owners.metacognition,
+				"root",
+				() => {
+					const epoch = owners.foreground().getCurrentSubmissionEpoch();
+					if (epoch === undefined) return undefined;
+					return {
+						sessionId: owners.sessionManager.getSessionId(),
+						cwd: owners.cwd(),
+						attemptId: `submission:${epoch}`,
+					};
+				},
+				undefined,
+				pipeline.steeringBudget,
+			),
 		// A side trip reads its small brief, never the transcript (see ModelRouterController.projectTurnContext).
 		transformBase: async (messages) => owners.modelRouter().projectTurnContext(messages),
 		transformExtensions: memory.createContextProjection(owners.extensionRunner),

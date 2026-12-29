@@ -152,6 +152,33 @@ interface SemanticMessageMeasure {
 	readonly length: number;
 	/** Image blocks the projection replaced, each worth ESTIMATED_IMAGE_CHARS. */
 	readonly images: number;
+	/** Non-text provider signatures or host-only metadata that skew chars/token calibration. */
+	readonly opaqueNonText: boolean;
+}
+
+function hasOpaqueNonText(message: Message): boolean {
+	if (message.role !== "assistant" || !Array.isArray(message.content)) return false;
+	for (const block of message.content) {
+		if (
+			block.type === "thinking" &&
+			(block.redacted === true ||
+				(typeof block.thinkingSignature === "string" && block.thinkingSignature.length > 0))
+		) {
+			return true;
+		}
+		if (block.type === "text" && typeof block.textSignature === "string" && block.textSignature.length > 0) {
+			return true;
+		}
+		if (
+			block.type === "toolCall" &&
+			((typeof block.thoughtSignature === "string" && block.thoughtSignature.length > 0) ||
+				block.rawArguments !== undefined ||
+				(Array.isArray(block.repairNotes) && block.repairNotes.length > 0))
+		) {
+			return true;
+		}
+	}
+	return false;
 }
 
 /**
@@ -173,28 +200,38 @@ function measureSemanticMessage(message: Message): SemanticMessageMeasure {
 		images += 1;
 	});
 	// `undefined` only for values JSON omits; a message is an object, so it serializes as `null` at worst.
-	const measure: SemanticMessageMeasure = { revision, length: measureJsonLength(projected) ?? 4, images };
+	const measure: SemanticMessageMeasure = {
+		revision,
+		length: measureJsonLength(projected) ?? 4,
+		images,
+		opaqueNonText: hasOpaqueNonText(message),
+	};
 	semanticMessageMeasures.set(message, measure);
 	return measure;
 }
 
 /**
- * The `[...]` length and image count of a message array, summed once per appended message: the
- * per-message measure above is memoized, but adding up every message on every request was still
- * a full pass over the transcript, twice per provider call.
+ * The `[...]` length, image count, and opaque non-text count of a message array, summed once per
+ * appended message: the per-message measure above is memoized, but adding up every message on every
+ * request was still a full pass over the transcript, twice per provider call.
  */
-const messagesMeasures = new PrefixFoldByFirstItem<Message, { length: number; imageChars: number }>(
-	() => ({ length: 2, imageChars: 0 }),
+const messagesMeasures = new PrefixFoldByFirstItem<
+	Message,
+	{ length: number; imageChars: number; opaqueCount: number }
+>(
+	() => ({ length: 2, imageChars: 0, opaqueCount: 0 }),
 	(state, message, index) => {
 		const measure = measureSemanticMessage(message);
 		state.length += measure.length + (index > 0 ? 1 : 0);
 		state.imageChars += measure.images * ESTIMATED_IMAGE_CHARS;
+		state.opaqueCount += Number(measure.opaqueNonText);
 	},
 );
 
 interface CertifiedMessageMeasure {
 	readonly lengths: number[];
 	readonly imageSizes: number[];
+	readonly opaqueCounts: number[];
 }
 
 const certifiedMessageMeasures = new WeakMap<readonly Message[], CertifiedMessageMeasure>();
@@ -205,7 +242,7 @@ export function markImageFreeProviderMessages(messages: readonly Message[]): voi
 	imageFreeProviderMessages.add(messages);
 }
 
-function measureProviderMessages(messages: Message[]): { length: number; imageChars: number } {
+function measureProviderMessages(messages: Message[]): { length: number; imageChars: number; opaqueCount: number } {
 	const proof = providerMessagePrefix(messages);
 	if (!proof) return messagesMeasures.fold(messages);
 
@@ -216,17 +253,23 @@ function measureProviderMessages(messages: Message[]): { length: number; imageCh
 		const canExtend = earlier?.lengths.length === shared + 1;
 		const lengths = canExtend ? earlier.lengths : (earlier?.lengths.slice(0, shared + 1) ?? [2]);
 		const imageSizes = canExtend ? earlier.imageSizes : (earlier?.imageSizes.slice(0, shared + 1) ?? [0]);
+		const opaqueCounts = canExtend ? earlier.opaqueCounts : (earlier?.opaqueCounts.slice(0, shared + 1) ?? [0]);
 		if (earlier && !canExtend) countHistoryWork(messages, "copiedRows", shared);
 		if (!earlier) countHistoryWork(messages, "oldRowsRead", proof.count);
 		for (let index = shared; index < messages.length; index++) {
 			const measure = measureSemanticMessage(messages[index]!);
 			lengths.push(lengths[index]! + measure.length + Number(index > 0));
 			imageSizes.push(imageSizes[index]! + measure.images * ESTIMATED_IMAGE_CHARS);
+			opaqueCounts.push(opaqueCounts[index]! + Number(measure.opaqueNonText));
 		}
-		measured = { lengths, imageSizes };
+		measured = { lengths, imageSizes, opaqueCounts };
 		certifiedMessageMeasures.set(messages, measured);
 	}
-	return { length: measured.lengths[messages.length]!, imageChars: measured.imageSizes[messages.length]! };
+	return {
+		length: measured.lengths[messages.length]!,
+		imageChars: measured.imageSizes[messages.length]!,
+		opaqueCount: measured.opaqueCounts[messages.length]!,
+	};
 }
 
 const MESSAGES_FIELD_LENGTH = jsonStringUtf16Length("messages") + 1;
@@ -275,7 +318,7 @@ function toolsLength(tools: readonly unknown[]): number {
  * is byte-identical to measuring the assembled object -- pinned by test -- without walking messages
  * measured on an earlier request.
  */
-export function estimateProviderRequestTokens(context: Context, model?: Model<Api>): number {
+function measureProviderRequest(context: Context, model?: Model<Api>) {
 	const imageAwareMessages =
 		model && !imageFreeProviderMessages.has(context.messages)
 			? projectMessagesForModelImageSupport(context.messages, model)
@@ -296,5 +339,21 @@ export function estimateProviderRequestTokens(context: Context, model?: Model<Ap
 	if (context.tools !== undefined) {
 		serializedLength += 1 + TOOLS_FIELD_LENGTH + toolsLength(context.tools);
 	}
+	return { serializedLength, imageChars, opaqueNonText: measured.opaqueCount > 0 };
+}
+
+export function estimateProviderRequestTokens(context: Context, model?: Model<Api>): number {
+	const { serializedLength, imageChars } = measureProviderRequest(context, model);
 	return estimateTokensFromChars(serializedLength + imageChars);
+}
+
+/** Measure the materialized text frame only. Images, opaque provider signatures, and host-only metadata skew chars/token calibration. */
+export function measureProviderRequestChars(context: Context): number | undefined {
+	try {
+		const { serializedLength, imageChars, opaqueNonText } = measureProviderRequest(context);
+		return imageChars || opaqueNonText ? undefined : serializedLength;
+	} catch {
+		// Optional calibration must never turn an otherwise usable request into a failed dispatch.
+		return undefined;
+	}
 }

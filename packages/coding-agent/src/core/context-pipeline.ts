@@ -5,7 +5,7 @@ import type { Api, AssistantMessage, Model, Usage } from "@caupulican/pi-ai";
 import { isWorkerSession } from "../kernel/boundary-ports.ts";
 import { getEffectiveContextWindow } from "../kernel/compaction/compaction.ts";
 import { MessageTokenTotals } from "../kernel/compaction/message-tokens.ts";
-import { TokenBudget } from "../kernel/compaction/token-budget.ts";
+import { ModelTokenBudget, TokenBudget } from "../kernel/compaction/token-budget.ts";
 import { harnessLog } from "../kernel/harness-log.ts";
 import type { AgentContextPlan, AgentContextWire } from "../kernel/index.ts";
 import { PrefixFold } from "../kernel/prefix-fold.ts";
@@ -216,6 +216,8 @@ export class ContextPipeline {
 	private _latestPromptPolicyGcCorrelation: PromptPolicyGcCorrelationReport | undefined = undefined;
 	private _latestPromptEnforcementReport: PromptEnforcementReport | undefined = undefined;
 	private readonly _tokenBudget = new TokenBudget();
+	/** Input frames can calibrate before compaction. The checkpoint budget also counts output and transcript text. */
+	readonly steeringBudget = new ModelTokenBudget();
 	private readonly _sessionToolResultEntries = new SessionToolResultEntries();
 	private readonly _auditHistory = new ContextAuditHistory();
 	private _acceptedPromptPreviews = new AcceptedPromptPreviews();

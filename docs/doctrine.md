@@ -2024,17 +2024,24 @@ Enforced by: prose only
 
 **Jev steering expires after one usable response.** The sealed kernel remains in the stable
 prefix. Root submissions and worker attempts score their own settled evidence without extra
-inference. A healthy trajectory receives no advice, even near its budget. Each request may carry
-up to three compatible operators in a single request-only message of at most 60 tokens, estimated
-when a tokenizer is unavailable. Preserved continuous-chat frames omit it. Discarded and rejected
+inference. Progress suppresses advice about budget and exploration. Unverified edits survive
+window eviction until an independent check clears them. A passing check retires active validation
+failures while preserving the rolling counts. Regressions require a prior pass, a later mutation
+and a failed execution of the same check. Reversals require a return to known file bytes.
+Only decisive production duplicate findings count toward incidental complexity.
+Each request may carry up to three compatible operators in one request-only message capped
+at 60 tokens. An exact tokenizer measures the framed message when supplied. Otherwise each lane
+uses its own provider and model's calibrated text ratio, falling back to four characters per token
+before the first reading. Preserved continuous-chat frames omit it. Discarded and rejected
 plans leave the evidence available. Only an accepted response advances cooldowns. Advice
 cannot grant authority, permit tests, certify acceptance or replace an outstanding obligation.
 The optional `metacognition.baselineNoOp` setting records eligible decisions without sending them.
 `metacognition` settings are read exclusively from host-owned `global` and `directoryProfile`
 layers, never repo-local `.pi/settings.json`.
 The decision ledger retains scalar evidence and subsequent outcomes for up to 45 days and
-5,000 rows. Learning stays disabled. The thresholds are experimental.
-Enforced by: scripts/check-sealed-directives.mjs, packages/coding-agent/test/metacognitive-steering.test.ts, packages/coding-agent/test/metacognitive-steering-delivery.test.ts, packages/coding-agent/test/metacognitive-steering-loop.test.ts, packages/coding-agent/test/state-store-retention.test.ts, packages/coding-agent/test/compaction-sent-context.test.ts
+5,000 rows. Offline comparisons use eligible silent controls with matching operator combinations,
+scope kind and policy version. Learning stays disabled. The thresholds are experimental.
+Enforced by: scripts/check-sealed-directives.mjs, packages/coding-agent/test/metacognitive-calibration.test.ts, packages/coding-agent/test/metacognitive-token-budget.test.ts, packages/coding-agent/test/metacognitive-receipts.test.ts, packages/coding-agent/test/metacognitive-steering.test.ts, packages/coding-agent/test/metacognitive-steering-delivery.test.ts, packages/coding-agent/test/metacognitive-steering-loop.test.ts, packages/coding-agent/test/state-store-retention.test.ts, packages/coding-agent/test/compaction-sent-context.test.ts
 
 **Memory and skill admission preserve ownership.** Bounded OKF discovery visits the selected
 project first without crossing symlink boundaries. External memory edits remain protected by

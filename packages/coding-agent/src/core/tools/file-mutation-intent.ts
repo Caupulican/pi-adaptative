@@ -561,6 +561,11 @@ export class FileMutationIntentController {
 		return this.rememberContentDigest(sourcePath, digest, Buffer.byteLength(content, "utf8"));
 	}
 
+	/** Read the existing witness for a completed mutation without extending reference retention. */
+	contentDigest(contentRef: string): string | undefined {
+		return this.contentReferences.get(contentRef)?.digest;
+	}
+
 	/** True when this session's own earlier mutation produced exactly this content at this path. */
 	hasProducedContent(sourcePath: string, content: string | Buffer): boolean {
 		this.pruneExpired();

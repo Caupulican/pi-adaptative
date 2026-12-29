@@ -113,6 +113,9 @@ async function repeatedWork(baselineNoOp: boolean) {
 	// The tool-free closing request has no observation, intervention or outcome.
 	const ordinary = dispatched.slice(0, -1);
 	expect(settled.map((turn) => turn.requestId)).toEqual(ordinary);
+	expect(settled.every((turn) => turn.readOnlyTools?.has(inspect.name))).toBe(true);
+	expect(decisions.at(-1)?.features.investigativeCalls).toBe(4);
+	expect(decisions.at(-1)?.features.explorationRatio).toBeUndefined();
 	expect(settled.map((turn) => turn.usedTokens)).toEqual([12, 12, 12, 12, 12]);
 	expect(settled.map((turn) => turn.unchangedBatches)).toEqual([0, 0, 1, 2, 3]);
 	expect(decisions.map((row) => row.requestId)).toEqual(ordinary);
@@ -181,4 +184,90 @@ it("releases an observed request when a successful stream fails the loop's proto
 	);
 	expect(messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "error" });
 	expect(events).toEqual(["rejected"]);
+});
+
+it("keeps unverified writes through eight subsequent reads and prices the next advisory from settled usage", async () => {
+	const rows: MetacognitiveInterventionRow[] = [];
+	const steering = new MetacognitiveSteering(
+		{
+			getSessionId: () => "session",
+			getSettings: () => ({}),
+			isDisposed: () => false,
+			getLedger: () => ({
+				recordMetacognitiveIntervention: (row) => rows.push(row),
+				recordMetacognitiveOutcome: () => {},
+			}),
+		},
+		"root",
+		() => ({ sessionId: "session", attemptId: "work", cwd: "/project" }),
+	);
+	const parameters = Type.Object({ path: Type.String() });
+	const tools = [
+		{ ...inspect, name: "read", parameters },
+		{ ...inspect, name: "write", readOnly: false, parameters },
+	];
+	const calls = [
+		{ name: "read", path: "overview" },
+		...["first", "second", "third"].map((path) => ({ name: "write", path })),
+		...["north", "east", "south", "west", "south", "above", "below", "center"].map((path) => ({
+			name: "read",
+			path,
+		})),
+	];
+	let turn = 0;
+	const projected: boolean[] = [];
+	await runAgentLoop(
+		[{ role: "user", content: "Make the changes and review the surrounding files.", timestamp: 1 }],
+		{ systemPrompt: "Report the result.", messages: [], tools },
+		{
+			model,
+			convertToLlm,
+			maxProviderTurns: calls.length + 3,
+			planContext: async ({ messages, wire }, signal) => steering.plan({ messages }, wire, signal),
+			onProviderRequestSnapshot: (snapshot) => {
+				projected.push(snapshot.requestOnlyCustomTypes?.includes(METACOGNITIVE_STEERING_CUSTOM_TYPE) ?? false);
+			},
+		},
+		() => {},
+		undefined,
+		() => {
+			const call = calls[turn++];
+			const input = 350 + 40 * turn;
+			const reason = call ? "toolUse" : "stop";
+			const stream = new AssistantMessageEventStream();
+			stream.push({
+				type: "done",
+				reason,
+				message: {
+					role: "assistant",
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					stopReason: reason,
+					usage: { ...createEmptyUsage(), input, output: 12, totalTokens: input + 12 },
+					timestamp: turn + 1,
+					content: call
+						? [{ type: "toolCall", id: `step-${turn}`, name: call.name, arguments: { path: call.path } }]
+						: [{ type: "text", text: "The changes still need verification." }],
+				},
+			});
+			return stream;
+		},
+	);
+	expect(rows).toHaveLength(calls.length + 1);
+	expect(rows[0]?.tokenMeasurement).toBe("estimated");
+	expect(rows[1]?.tokenMeasurement).toBe("calibrated");
+	expect(rows[1]?.features.explorationRatio).toBeUndefined();
+	expect(rows[4]?.selectedOperators).toContain("VERIFY");
+	// The six retained calls are all reads, including one unchanged repeat of the same target.
+	const final = rows.at(-1)!;
+	expect(final).toMatchObject({
+		deliveryState: "accepted",
+		tokenMeasurement: "calibrated",
+		selectedOperators: ["VERIFY"],
+		features: { unverifiedChanges: 3, explorationRatio: 1, informationGain: 5 / 6, progressing: true },
+	});
+	expect(final.tokenOverhead).toBeGreaterThan(0);
+	expect(final.tokenOverhead).toBeLessThanOrEqual(60);
+	expect(projected.at(-1)).toBe(true);
 });

@@ -13,6 +13,7 @@ import type { AgentTool } from "../../kernel/types.ts";
 import { keyHint } from "../../presentation/keybinding-hints.ts";
 import { getLanguageFromPath, highlightCode, type Theme } from "../../presentation/theme-model.ts";
 import type { ToolDefinition, ToolRenderResultOptions } from "../extensions/types.ts";
+import { recordMutation } from "../system-one/mutation-receipts.ts";
 import {
 	assertMutationActive,
 	bindFileMutation,
@@ -325,6 +326,10 @@ function buildWriteToolDefinition(
 						assertMutationActive(signal);
 
 						const byteCount = contentReference.byteLength;
+						recordMutation(signal, "write", toolCallId, absolutePath, {
+							byteLength: byteCount,
+							digest: intentController.contentDigest(contentReference.contentRef),
+						});
 						return {
 							content: [
 								{
