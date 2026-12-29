@@ -710,7 +710,11 @@ it("breaks reversal continuity when an edit preimage is unmeasured (>256 KiB)", 
 	const { settle, decision } = sequence();
 	await settle(invocation("first", "edit", { change: ["0", "1"] }));
 	await settle(invocation("gap", "edit", { change: [undefined, "0"] }));
-	expect((await decision()).features.strategyReversals).toBeUndefined();
+	expect((await decision()).features.strategyReversals).toBe(0);
+	await settle(invocation("after-gap", "edit", { change: ["0", "1"] }));
+	expect((await decision()).features.strategyReversals).toBe(0);
+	await settle(invocation("return-after-gap", "edit", { change: ["1", "0"] }));
+	expect((await decision()).features.strategyReversals).toBe(1);
 });
 
 it("counts returns to a prior owned state, isolates intervening writes and consumes only typed duplicate evidence", async () => {
