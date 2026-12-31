@@ -555,17 +555,6 @@ export const IMAGE_MODELS = {
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			costDefaulted: true,
 		} satisfies ImagesModel<"openrouter-images">,
-		"recraft/recraft-v2": {
-			id: "recraft/recraft-v2",
-			name: "Recraft: Recraft V2",
-			api: "openrouter-images",
-			provider: "openrouter",
-			baseUrl: "https://openrouter.ai/api/v1",
-			input: ["text"],
-			output: ["image"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			costDefaulted: true,
-		} satisfies ImagesModel<"openrouter-images">,
 		"recraft/recraft-v3": {
 			id: "recraft/recraft-v3",
 			name: "Recraft: Recraft V3",
