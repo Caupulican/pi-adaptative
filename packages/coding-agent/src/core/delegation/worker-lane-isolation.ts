@@ -69,6 +69,7 @@ import { sameWorkerApartFromPlace } from "./worker-authority-resolver.ts";
 import type { WorkerDelegationRequest } from "./worker-delegation-request.ts";
 import type { WorkerLaneMove } from "./worker-parent-ceiling.ts";
 
+export type IsolatedWorkerLane = Extract<WorkerLaneCreation, { kind: "isolated" }>;
 export type WorkerLaneReleaseOutcome =
 	| Exclude<ReleaseOutcome, { kind: "abandoned" }>
 	| { readonly kind: "abandoned"; readonly cause: string; readonly reaper: string; readonly laneKey?: string };
@@ -88,7 +89,7 @@ export interface WorkerLaneIsolationDeps {
 	engineDeps(cwd: string): WorktreeSyncEngineDeps | undefined;
 	/** Whether a fresh writing worker gets a lane when its request does not ask for one (worktree-sync is enabled). */
 	isolateByDefault(): boolean;
-	/** Tell the parent session about a lane that was kept because it holds work, as a write of the worker's attempt. */
+	/** Tell the parent session about a lane as a write of its worker's attempt. */
 	notifyParent(text: string, origin?: ParentWriteOrigin): void;
 	warn(message: string): void;
 }
@@ -171,26 +172,26 @@ export class WorkerLaneIsolation {
 			this.deps.warn(`Worker lane isolation unavailable: ${message}`);
 			return { kind: "shared", reason: "git_error", message };
 		}
-		if (created.kind === "isolated") {
-			if (created.buildRequired?.length) {
-				const notice = `Isolated lane ${quotedSpan(created.laneKey)} needs the repository's normal authorized build before commands that use generated workspace outputs. Missing paths are diagnostic data ${JSON.stringify(created.buildRequired.map((path) => path.slice(0, 256)))}. Build in that lane before invoking the affected commands.`;
-				try {
-					this.deps.notifyParent(notice);
-				} catch {
-					// A failed notice must preserve the valid lane and its structured build requirements.
-					try {
-						this.deps.warn(notice);
-					} catch {}
-				}
-			}
-			return created;
-		}
+		if (created.kind === "isolated") return created;
 		if (!EXPECTED_SHARED_REASONS.has(created.reason)) {
 			this.deps.warn(
 				`Worker lane isolation unavailable [${created.reason}]: ${created.message}.${requested === "worktree" ? " The explicit worktree request is refused." : " The worker runs in the shared checkout."}`,
 			);
 		}
 		return created;
+	}
+	/** A prepared lane may still be discarded. Only the admitted attempt owns a build notice. */
+	notifyBuildRequired(lane: IsolatedWorkerLane, attemptId: string): void {
+		if (!lane.buildRequired?.length) return;
+		const notice = `Isolated lane ${quotedSpan(lane.laneKey)} needs the repository's normal authorized build before commands that use generated workspace outputs. Missing paths are diagnostic data ${JSON.stringify(lane.buildRequired.map((path) => path.slice(0, 256)))}. Build in that lane before invoking the affected commands.`;
+		try {
+			this.deps.notifyParent(notice, { attemptId });
+		} catch {
+			// A failed notice must preserve the valid lane and its structured build requirements.
+			try {
+				this.deps.warn(notice);
+			} catch {}
+		}
 	}
 	/** Remove an unused lane created for a failed start; never removes a lane bound to a worker. */
 	async discard(worktreePath: string): Promise<void> {

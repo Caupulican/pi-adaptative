@@ -16,7 +16,7 @@ import {
 	skillBodyDigest,
 } from "../../packages/coding-agent/src/core/learning/skill-comparison.ts";
 import { planTrials, summarize } from "./comparison.mjs";
-import { planSwarmTrials, summarizeSwarm, withSwarmSourceEvidence } from "./swarm-sizing.mjs";
+import { planSwarmTrials, summarizeSwarm, swarmStudyScope, withSwarmSourceEvidence } from "./swarm-sizing.mjs";
 import { caseCatalog, cases, corpusVersion, skillSafetyCase } from "./corpus.mjs";
 import { saveJson, supervise } from "./driver.mjs";
 
@@ -166,6 +166,7 @@ async function main() {
 		config,
 		cases: selected.map(({ id, kind, prompt }) => ({ id, kind, prompt })),
 		trials,
+		...(config.swarmSizing ? { scope: swarmStudyScope(trials.length) } : {}),
 		...(skillMode
 			? {
 					studyId: randomUUID(),
@@ -217,6 +218,7 @@ async function main() {
 			finalSourceSha256,
 			...(skillComparison ? { skillComparison } : {}),
 		});
+		return summary;
 	};
 	try {
 		report();
@@ -295,8 +297,8 @@ async function main() {
 					"Every planned arm must finish grading with the selected body present, positive settled token usage, and a complete observation of zero worker attempts.",
 			};
 		}
-		report();
-		console.log(JSON.stringify(summarize(trials, rows).arms, null, 2));
+		const finalSummary = report();
+		console.log(JSON.stringify(finalSummary.arms, null, 2));
 		console.log(join(out, "report.json"));
 		process.exitCode = controller.signal.aborted ? 130 : rows.some((r) => r.status !== "accepted") ? 1 : 0;
 	} finally {

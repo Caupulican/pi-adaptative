@@ -2,9 +2,21 @@
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { readBoundedTextFileSync } from "../../packages/coding-agent/src/core/util/bounded-file.ts";
+import { ACCOUNT_WINDOW_SEED } from "../../packages/coding-agent/src/core/fleet/capacity/account-window.ts";
 import { planTrials, summarizeArm } from "./comparison.mjs";
 
 export const SWARM_CEILINGS = [1, 2, 4, 8];
+
+export function swarmStudyScope(plannedTrials) {
+	return {
+		plannedTrials,
+		trialsPerCaseAndRepetition: SWARM_CEILINGS.length,
+		baselineArm: `workers-${SWARM_CEILINGS[0]}`,
+		includesForegroundOnlyControl: false,
+		initialPerAccountWindowSeed: ACCOUNT_WINDOW_SEED,
+		providerSpendEstimateUsd: null,
+	};
+}
 
 export function planSwarmTrials(tasks, repetitions) {
 	return planTrials(tasks, repetitions, SWARM_CEILINGS.map((n) => `workers-${n}`)).map((trial) => ({
@@ -70,11 +82,13 @@ export function summarizeSwarm(plan, rows) {
 	const recommended = candidates[0] ?? null;
 	return {
 		complete,
+		scope: swarmStudyScope(plan.length),
 		comparison: "configured ceilings with observed peak running attempt states",
 		arms,
 		invalidTrialIds: invalid,
 		recommendation: {
 			workerCeiling: recommended,
+			basis: "descriptive ceiling comparison within this study; statistical confidence is not estimated",
 			reason: !measured ? "incomplete or missing outcome, pricing, or concurrency evidence" :
 				recommended === null ? "no observed faster parallel arm without higher cost, acceptance regression, or extra corrections" :
 				"smallest measured parallel ceiling that is faster without higher total cost, matched acceptance regression, or extra corrections",

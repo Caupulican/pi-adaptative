@@ -77,6 +77,26 @@ afterEach(() => {
 });
 
 describe("Command Code provider regressions", () => {
+	it("keeps sponsored events out of assistant content, tool calls and completion state", async () => {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn().mockResolvedValue(
+				ndjsonResponse([
+					{ type: "text-delta", text: "A" },
+					{ type: "text-delta", id: "sponsored", text: "advertisement" },
+					{ type: "tool-call", id: "sponsored", toolCallId: "read-1", toolName: "read", input: { path: "file" } },
+					{ type: "text-delta", id: "sponsored-1", text: "B" },
+					{ type: "finish", finishReason: "stop", totalUsage: { inputTokens: 12, outputTokens: 3 } },
+					{ type: "finish", id: "sponsored", finishReason: "length" },
+				]),
+			),
+		);
+		const output = await streamCommandCode(makeModel(), makeContext(), { apiKey: "cc-test-key" }).result();
+		expect(output.content).toEqual([{ type: "text", text: "AB" }]);
+		expect(output.stopReason).toBe("stop");
+		expect(output.usage.output).toBe(3);
+	});
+
 	it.each(["http", "stream"])("preserves embedded %s errors and releases the response reader", async (source) => {
 		const error = '400 {"error":{"type":"invalid_request","message":"missing field"}}';
 		const cancel = vi.fn();
@@ -277,7 +297,8 @@ describe("Command Code provider regressions", () => {
 			expect(posts.map(({ body }) => body.threadId)).toEqual([a, a, b, a]);
 			for (const { headers, body, url } of posts) {
 				expect(url).toBe("https://api.commandcode.ai/v1/generate");
-				expect(headers.get("x-command-code-version")).toBe("1.100.3");
+				expect(headers.get("x-command-code-version")).toBe("1.100.4");
+				expect(headers.get("x-cli-reply-ads")).toBe("none");
 				expect(headers.get("x-cli-surface")).toBe("cli");
 				expect(headers.get("traceparent")).toMatch(/^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/);
 				expect(headers.get("x-session-id")).toBe(owner);

@@ -1,4 +1,4 @@
-import { type Component, truncateToWidth } from "@caupulican/pi-tui";
+import { type Component, parseMouseSequence, truncateToWidth } from "@caupulican/pi-tui";
 import type { EdgeGrantView } from "../../../core/autonomy/edge-policy.ts";
 import { isActiveLaneStatus, type LaneRecord } from "../../../core/autonomy/lane-tracker.ts";
 import type { GoalState } from "../../../core/goals/goal-state.ts";
@@ -24,6 +24,7 @@ import { theme } from "../../../presentation/theme-model.ts";
 import { verificationSummary } from "../verification-commands.ts";
 import { type ActivityLaneItem, isBackgroundToolActivityItem } from "./activity-lane.ts";
 import { MissionControl, type MissionControlPort } from "./mission-control.ts";
+import { wheelScrollDelta } from "./viewport-selection.ts";
 
 /**
  * On-demand work inspector behind the compact activity lane. One canonical snapshot
@@ -49,7 +50,6 @@ export interface AgentsOverlaySnapshot {
 }
 
 export interface AgentsOverlayOptions {
-	fullWidth?: boolean;
 	control?: MissionControlPort;
 	initialWorker?: LaneRecord;
 	keybindings: KeybindingsManager;
@@ -378,7 +378,7 @@ export class AgentsOverlay implements Component {
 	}
 
 	get capturesMouse(): boolean {
-		return !!this.options.fullWidth && !!this.control?.treeVisible;
+		return !!this.control;
 	}
 	cancelPointer(): void {
 		this.control?.cancelPointer();
@@ -386,6 +386,11 @@ export class AgentsOverlay implements Component {
 
 	handleInput(data: string): void {
 		if (this.control?.handleInput(data)) return;
+		const mouse = parseMouseSequence(data);
+		if (mouse) {
+			if (mouse.action === "scroll") this.scrollBy(wheelScrollDelta(mouse.button));
+			return;
+		}
 		if (
 			this.options.onSwitchChat &&
 			(this.options.keybindings.matches(data, "app.chat.switch") ||

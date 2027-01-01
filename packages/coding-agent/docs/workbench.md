@@ -61,7 +61,7 @@ For a native in-process worker, details show its available read and write scope,
 | `Left`, `Right` | Read the previous or next conversation page when available |
 | `U` | Refresh the current conversation page |
 | `M` | Compose a worker message, then `Enter` to send or `Escape` to discard |
-| `I` | Request an interrupt for running or queued work, then `Enter` to confirm |
+| `I` | Request an interrupt for running or leased work, then `Enter` to confirm |
 | `R` | Resume a suspended worker, then `Enter` to confirm |
 | `F` | Focus an available managed Herdr worker pane |
 | `B` | Request the recorded caller pane from Pi when a return binding is available |

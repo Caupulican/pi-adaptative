@@ -254,6 +254,7 @@ export function piCollaborationExtension(pi: ExtensionAPI, options: Collaboratio
 				controls: CollaborationControlHandoffs;
 				readyJobs: Set<string>;
 				closeNavigation(): void;
+				refreshProjection(): CollaborationJob[];
 				cancelRuntimeRetry(): void;
 				recover(fresh?: boolean): Promise<void>;
 		  }
@@ -323,6 +324,12 @@ export function piCollaborationExtension(pi: ExtensionAPI, options: Collaboratio
 		});
 		const navigation = new CollaborationNavigation(store, backend);
 		const closeNavigation = registerCollaborationNavigation(store.parentSessionId, navigation);
+		const refreshProjection = () => {
+			const jobs = store.list();
+			navigation.refresh(jobs);
+			coordinator.refresh();
+			return jobs;
+		};
 		const deadlines = new CollaborationDeadlines(
 			(jobId, agentId, turnId) => coordinator.stopAgent(jobId, agentId, turnId, { kind: "deadline" }),
 			(turn, error) => {
@@ -351,10 +358,8 @@ export function piCollaborationExtension(pi: ExtensionAPI, options: Collaboratio
 				// A job of this session whose controller is gone is taken back first, so publication, peer delivery
 				// and deadlines below run on it.
 				store.reclaimSessionJobs();
-				coordinator.refresh();
+				const jobs = refreshProjection();
 				controls.flush();
-				const jobs = store.list();
-				navigation.refresh(jobs);
 				if (recovered)
 					void coordinator
 						.drainPeerMessages(readyJobs)
@@ -443,6 +448,7 @@ export function piCollaborationExtension(pi: ExtensionAPI, options: Collaboratio
 			controls,
 			readyJobs,
 			closeNavigation,
+			refreshProjection,
 			cancelRuntimeRetry,
 			recover,
 		};
@@ -646,7 +652,7 @@ export function piCollaborationExtension(pi: ExtensionAPI, options: Collaboratio
 				throw new Error(
 					"A knowledge grant belongs to a new task (fire_task or send_followup); an answer continues its task without one.",
 				);
-			const { store, coordinator, readyJobs, recover } = bind(ctx);
+			const { store, coordinator, readyJobs, recover, refreshProjection } = bind(ctx);
 			// A job of this session whose controller exited since the last refresh (no file changed) is taken back first.
 			store.reclaimSessionJobs();
 			let details: unknown;
@@ -849,7 +855,7 @@ export function piCollaborationExtension(pi: ExtensionAPI, options: Collaboratio
 					details = { key, value };
 				} else throw new Error(`Unsupported collaboration action: ${action}`);
 			}
-			coordinator.refresh();
+			refreshProjection();
 			const encoded = JSON.stringify(details);
 			return {
 				content: [

@@ -22,6 +22,11 @@ test("the normal command plans swarm comparisons offline and rejects incompatibl
 	const manifest = JSON.parse(execFileSync(process.execPath, args, { encoding: "utf8" }));
 	assert.equal(manifest.config.swarmSizing, true);
 	assert.equal(manifest.trials.length, 4);
+	assert.equal(manifest.scope.plannedTrials, manifest.trials.length);
+	assert.equal(manifest.scope.trialsPerCaseAndRepetition, 4);
+	assert.equal(manifest.scope.includesForegroundOnlyControl, false);
+	assert.equal(manifest.scope.initialPerAccountWindowSeed, 4);
+	assert.equal(manifest.scope.providerSpendEstimateUsd, null);
 	assert.deepEqual(manifest.trials.map((p) => p.workerCeiling), [1, 2, 4, 8]);
 	assert.throws(() => execFileSync(process.execPath, [...args, "--probe-worker", "fixture/model"], { stdio: "pipe" }));
 });
@@ -38,6 +43,8 @@ test("the smallest observed improving ceiling is advisory and includes total fai
 	assert.equal(result.complete, true);
 	assert.equal(result.recommendation.workerCeiling, 2);
 	assert.equal(result.recommendation.applied, false);
+	assert.match(result.recommendation.basis, /statistical confidence is not estimated/);
+	assert.equal(result.scope.baselineArm, "workers-1");
 	const rows = observations().map((r) => r.repetition === 2 ? { ...r, status: "rejected" } : r);
 	assert.equal(summarizeSwarm(plan, rows).arms["workers-2"].costUsdPerAccepted, 0.2);
 });

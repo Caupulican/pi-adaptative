@@ -1,5 +1,14 @@
 ## [Unreleased]
 
+### Changed
+
+- Updated the packaged Antigravity CLI profile to 1.6.7 and Command Code requests to 1.100.4.
+- Refreshed model availability and pricing, including Kimi K3.2 Flash on Amazon Bedrock. Retired direct Moonshot routes for Kimi K2.6, K2.7 Code and K2.7 Code High Speed.
+
+### Fixed
+
+- Command Code sponsored events can no longer appear in assistant replies, trigger tool calls or change how a turn finishes.
+
 ## [0.105.56] - 2026-12-29
 
 ### Fixed

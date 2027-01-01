@@ -4,6 +4,7 @@ import {
 	inspectOperatorWorker,
 	type WorkerOperatorPort,
 	type WorkerOperatorTarget,
+	workerOperatorActions,
 } from "../src/core/delegation/worker-operator.ts";
 import type { LiveWorkerLaneRecord } from "../src/core/delegation/worker-queue-view.ts";
 import type { TaskRuntimeProjection } from "../src/core/orchestration/task-runtime.ts";
@@ -164,6 +165,29 @@ it("inspects an intended queued native agent without displaying the preceding at
 	expect(inspectOperatorWorker(port, target).changedFiles).toEqual([]);
 });
 
+it("keeps queued workers messageable without advertising or dispatching an unsupported interrupt", () => {
+	const { port, snapshot, workers } = fixture();
+	snapshot.attempts.attempt!.status = "queued";
+	expect(workerOperatorActions({ status: "queued", agentStatus: "registered" })).toEqual(["steer"]);
+	expect(controlOperatorWorker(port, target, { action: "interrupt" }).accepted).toBe(false);
+	expect(workers.interruptWorkerAgent).not.toHaveBeenCalled();
+	expect(controlOperatorWorker(port, target, { action: "steer", message: "Use the recorded scope" }).accepted).toBe(
+		true,
+	);
+	expect(workers.followUpSessionRootWorkerAgent).toHaveBeenCalledWith("worker", "Use the recorded scope", {
+		ownerDirect: true,
+		agentWords: {},
+	});
+});
+
+it("offers suspended workers resume without offering a message that their control owner would refuse", () => {
+	const { port, snapshot, workers } = fixture();
+	snapshot.attempts.attempt!.status = "suspended";
+	expect(workerOperatorActions({ status: "suspended", agentStatus: "suspended" })).toEqual(["resume"]);
+	expect(controlOperatorWorker(port, target, { action: "steer", message: "Continue" }).accepted).toBe(false);
+	expect(workers.followUpSessionRootWorkerAgent).not.toHaveBeenCalled();
+});
+
 it("uses the existing root message and interrupt controls and preserves their refusals", () => {
 	const { port, workers } = fixture();
 	expect(controlOperatorWorker(port, target, { action: "steer", message: "Check cancellation" })).toEqual({
@@ -171,7 +195,10 @@ it("uses the existing root message and interrupt controls and preserves their re
 		reason: undefined,
 		record: undefined,
 	});
-	expect(workers.followUpSessionRootWorkerAgent).toHaveBeenCalledWith("worker", "Check cancellation");
+	expect(workers.followUpSessionRootWorkerAgent).toHaveBeenCalledWith("worker", "Check cancellation", {
+		ownerDirect: true,
+		agentWords: {},
+	});
 	expect(controlOperatorWorker(port, target, { action: "interrupt", force: true })).toEqual({
 		accepted: true,
 		reason: undefined,
@@ -179,8 +206,9 @@ it("uses the existing root message and interrupt controls and preserves their re
 	expect(workers.interruptWorkerAgent).toHaveBeenCalledWith("worker", undefined, { action: "interrupt", force: true });
 	expect(controlOperatorWorker(port, target, { action: "resume" })).toMatchObject({
 		accepted: false,
-		reason: "agent_not_suspended",
+		reason: "The worker cannot accept this command in its current state.",
 	});
+	expect(workers.resumeWorkerAgent).not.toHaveBeenCalled();
 });
 
 it("blocks disposed sessions and retired workers without dispatching commands", () => {

@@ -1,7 +1,11 @@
 import { rmSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { resolve } from "node:path";
+import { describe, expect, it, vi } from "vitest";
 import { WorkerDelegationController } from "../src/core/delegation/worker-delegation-controller.ts";
+import type { WorkerDelegationRequest } from "../src/core/delegation/worker-delegation-request.ts";
+import { WorkerLaneIsolation } from "../src/core/delegation/worker-lane-isolation.ts";
 import type { WorkerLifecycle } from "../src/core/delegation/worker-lifecycle.ts";
+import type { WorkerStartAdmission } from "../src/core/delegation/worker-start-phases.ts";
 import {
 	executionContract,
 	lifecycleFor,
@@ -75,6 +79,73 @@ const startInternal = Reflect.get(WorkerDelegationController.prototype, "startIn
 ) => unknown;
 
 describe("worker tree attempt admission at materialization", () => {
+	it.each(["outside", "refused", "replayed", "accepted"])(
+		"posts a lane build notice only for the materialized worker attempt (%s)",
+		async (result) => {
+			const notifyParent = vi.fn();
+			const discard = vi.fn();
+			const worktreePath = resolve("fixture-lane");
+			const isolation = new WorkerLaneIsolation({
+				engineDeps: () => undefined,
+				isolateByDefault: () => false,
+				notifyParent,
+				warn: () => {},
+			});
+			vi.spyOn(isolation, "create").mockResolvedValue({
+				kind: "isolated",
+				laneKey: "example",
+				worktreePath,
+				buildRequired: ["dist/cli.js"],
+			});
+			vi.spyOn(isolation, "placeRequest").mockResolvedValue({});
+			vi.spyOn(isolation, "carriesSameWorker").mockReturnValue(true);
+			vi.spyOn(isolation, "discard").mockImplementation(discard);
+			const admission = {
+				ok: true,
+				executionPlan: { cwd: worktreePath, writePaths: result === "outside" ? [resolve("other")] : [] },
+				shipment: {},
+			};
+			const controller = Object.create(WorkerDelegationController.prototype) as WorkerDelegationController;
+			Object.assign(controller, {
+				deps: { getCwd: () => process.cwd() },
+				workerAbort: new AbortController(),
+				projectSelections: new WeakMap(),
+				lifecycle: { getTaskRuntimeSnapshot: () => ({ attempts: {} }) },
+				laneIsolation: isolation,
+				admitWorkerDirectory: () => admission,
+				resolveSpecialistReuse: () => ({ outcome: "fresh" }),
+				selectFreshWorkerRoute: () => admission,
+				fitRoute: { check: () => undefined, revalidateFreshStart: () => admission },
+			});
+			const prepare = Reflect.get(WorkerDelegationController.prototype, "prepareWorkerStart") as (
+				this: WorkerDelegationController,
+				request: WorkerDelegationRequest,
+			) => Promise<WorkerStartAdmission<unknown>>;
+			const selected = await prepare.call(controller, { instructions: "Build", isolation: "worktree" });
+			expect(notifyParent).not.toHaveBeenCalled();
+			if (result === "outside") {
+				expect(selected).toMatchObject({ kind: "refused", skipReason: expect.stringContaining("outside") });
+			} else {
+				if (selected.kind !== "fresh") throw new Error("Expected a fresh preparation");
+				const record = { laneId: "task", attemptId: "attempt", type: "worker", status: "queued" } as const;
+				await selected.release(
+					result === "refused"
+						? { started: false, skipReason: "full" }
+						: { started: true, record, ...(result === "replayed" ? { replayed: true } : {}) },
+				);
+			}
+			if (result === "accepted") {
+				expect(notifyParent).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("dist/cli.js"), {
+					attemptId: "attempt",
+				});
+				expect(discard).not.toHaveBeenCalled();
+			} else {
+				expect(notifyParent).not.toHaveBeenCalled();
+				expect(discard).toHaveBeenCalledExactlyOnceWith(worktreePath);
+			}
+		},
+	);
+
 	it("does not relabel a closed delegation's queued work as session work", () => {
 		const { lifecycle, directory } = lifecycleFor(2);
 		try {

@@ -1,4 +1,5 @@
 /** Materializes bounded, private Node dependencies for explicitly isolated worker lanes. */
+import { createHash } from "node:crypto";
 import {
 	type BigIntStats,
 	closeSync,
@@ -169,35 +170,34 @@ async function settleCopies(pending: Promise<void>[]): Promise<void> {
 	for (const result of results) if (result.status === "rejected") throw result.reason;
 }
 
-async function verifyCopy(
-	original: number,
-	copied: number,
-	expected: BigIntStats,
-	signal?: AbortSignal,
-): Promise<void> {
-	const before = fstatSync(copied, { bigint: true });
-	if (before.size !== expected.size || before.nlink !== 1n)
-		throw new Error("Worker dependency copy size or ownership changed");
+async function fingerprintFile(file: number, expected: BigIntStats, signal?: AbortSignal): Promise<string> {
+	if (version(fstatSync(file, { bigint: true })) !== version(expected))
+		throw new Error("Worker dependency changed before fingerprinting");
 	const size = Number(expected.size);
-	const sourceBytes = Buffer.allocUnsafe(Math.min(size, 64 * 1024));
-	const copiedBytes = Buffer.allocUnsafe(sourceBytes.length);
+	const bytes = Buffer.allocUnsafe(Math.min(size, 64 * 1024));
+	const digest = createHash("sha256");
 	for (let offset = 0; offset < size; ) {
 		signal?.throwIfAborted();
-		const length = Math.min(sourceBytes.length, size - offset);
-		if (
-			readSync(original, sourceBytes, 0, length, offset) !== length ||
-			readSync(copied, copiedBytes, 0, length, offset) !== length ||
-			!sourceBytes.subarray(0, length).equals(copiedBytes.subarray(0, length))
-		)
-			throw new Error("Worker dependency copy bytes changed");
+		const length = Math.min(bytes.length, size - offset);
+		if (readSync(file, bytes, 0, length, offset) !== length)
+			throw new Error("Worker dependency size changed while fingerprinting");
+		digest.update(bytes.subarray(0, length));
 		offset += length;
 		if (offset % (8 * 1024 * 1024) === 0) await setImmediate();
 	}
-	if (
-		version(fstatSync(original, { bigint: true })) !== version(expected) ||
-		version(fstatSync(copied, { bigint: true })) !== version(before)
-	)
-		throw new Error("Worker dependency changed during copy verification");
+	if (version(fstatSync(file, { bigint: true })) !== version(expected))
+		throw new Error("Worker dependency changed while fingerprinting");
+	return digest.digest("hex");
+}
+
+async function verifyCopy(copied: number, expected: BigIntStats, fingerprint: string): Promise<BigIntStats> {
+	const completed = fstatSync(copied, { bigint: true });
+	if (completed.size !== expected.size || completed.nlink !== 1n)
+		throw new Error("Worker dependency copy size or ownership changed");
+	// Finish this proof after cancellation so rollback can distinguish our completed write from an external edit.
+	if ((await fingerprintFile(copied, completed)) !== fingerprint)
+		throw new Error("Worker dependency copy bytes changed");
+	return completed;
 }
 
 function relocatedTargetMissing(destination: string, target: string): boolean {
@@ -338,6 +338,8 @@ export async function snapshotWorkerDependencies(
 				try {
 					if (version(fstatSync(original, { bigint: true })) !== version(entry.stat))
 						throw new Error(`Worker dependency changed during capture: ${entry.path}`);
+					const fingerprint = await fingerprintFile(original, entry.stat, deps.signal);
+					deps.signal?.throwIfAborted();
 					copied = openSync(
 						to,
 						constants.O_CREAT | constants.O_EXCL | constants.O_RDWR | constants.O_NOFOLLOW,
@@ -351,10 +353,29 @@ export async function snapshotWorkerDependencies(
 						version: version(created),
 					};
 					receipt.entries.push(owned);
-					await copyFile(`/proc/self/fd/${original}`, `/proc/self/fd/${copied}`, constants.COPYFILE_FICLONE);
-					if (dependencyEntryIdentity(lstatSync(to, { bigint: true })) !== owned.identity)
-						throw new Error(`Worker dependency copy was replaced: ${entry.path}`);
-					await verifyCopy(original, copied, entry.stat, deps.signal);
+					let copyFailed = false;
+					let copyFailure: unknown;
+					try {
+						await copyFile(`/proc/self/fd/${original}`, `/proc/self/fd/${copied}`, constants.COPYFILE_FICLONE);
+					} catch (error) {
+						copyFailed = true;
+						copyFailure = error;
+					}
+					try {
+						if (dependencyEntryIdentity(lstatSync(to, { bigint: true })) !== owned.identity)
+							throw new Error(`Worker dependency copy was replaced: ${entry.path}`);
+						const verified = await verifyCopy(copied, entry.stat, fingerprint);
+						if (version(lstatSync(to, { bigint: true })) !== version(verified))
+							throw new Error(`Worker dependency copy was changed: ${entry.path}`);
+						owned.version = version(verified);
+					} catch (verificationError) {
+						if (copyFailed)
+							throw new AggregateError(
+								[copyFailure, verificationError],
+								"Worker dependency copy failed before a verified result",
+							);
+						throw verificationError;
+					}
 					fchmodSync(copied, Number(entry.stat.mode) & 0o777);
 					const completed = fstatSync(copied, { bigint: true });
 					if (
@@ -363,6 +384,10 @@ export async function snapshotWorkerDependencies(
 					)
 						throw new Error(`Worker dependency copy was changed: ${entry.path}`);
 					owned.version = version(completed);
+					if (copyFailed) throw copyFailure;
+					if (version(fstatSync(original, { bigint: true })) !== version(entry.stat))
+						throw new Error(`Worker dependency changed during capture: ${entry.path}`);
+					deps.signal?.throwIfAborted();
 				} finally {
 					if (copied !== undefined) closeSync(copied);
 					closeSync(original);
@@ -430,8 +455,10 @@ async function removeSnapshot(
 			const child = join(`/proc/self/fd/${parent}`, name);
 			const stat = lstatSync(child, { bigint: true, throwIfNoEntry: false });
 			if (!stat) return;
-			if (!entry || dependencyEntryIdentity(stat) !== entry.identity)
-				throw new Error(`Worker dependencies contain an unowned entry: ${path}`);
+			if (!entry || dependencyEntryIdentity(stat) !== entry.identity) {
+				if (path === "node_modules") throw new Error("Worker dependency root was replaced");
+				throw new WorkerDependencyChanges(`Worker dependencies contain an unowned entry: ${path}`);
+			}
 			seen.add(path);
 			if (entry.kind === "directory" && stat.isDirectory()) {
 				const directory = openSync(child, DIRECTORY_FLAGS);
@@ -458,7 +485,7 @@ async function removeSnapshot(
 				(entry.kind === "link" && stat.isSymbolicLink() && readlinkSync(child) === entry.target)
 			) {
 				if (remove) unlinkSync(child);
-			} else throw new Error(`Worker dependency was changed: ${path}`);
+			} else throw new WorkerDependencyChanges(`Worker dependency was changed: ${path}`);
 		};
 		// Validate the complete tree before deleting any copied file.
 		await visit(root, "node_modules", "node_modules", false);
@@ -468,6 +495,9 @@ async function removeSnapshot(
 		closeSync(root);
 	}
 }
+
+/** Changes inside an intact private tree require the same discard decision as dirty Git files. */
+export class WorkerDependencyChanges extends Error {}
 
 /** Refuses interrupted captures and preserves additions or modified dependencies. */
 export async function unlinkWorkerDependencySnapshot(

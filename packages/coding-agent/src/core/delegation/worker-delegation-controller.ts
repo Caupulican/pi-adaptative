@@ -261,7 +261,7 @@ import {
 } from "./worker-fit-route.ts";
 import { buildWorkerHostExecutionPlan, workerToolAdapterNames } from "./worker-host-execution-plan.ts";
 import { assertInitialPeerRecipient, retainInitialPeerFence } from "./worker-initial-peer.ts";
-import type { WorkerLaneIsolation, WorkerLaneReleaseOutcome } from "./worker-lane-isolation.ts";
+import type { IsolatedWorkerLane, WorkerLaneIsolation, WorkerLaneReleaseOutcome } from "./worker-lane-isolation.ts";
 import { attemptVerification, latestTaskAttempt, projectWorkerAttemptLaneRecord } from "./worker-lane-projection.ts";
 import { WorkerLeaseHeartbeat } from "./worker-lease-heartbeat.ts";
 import { type PendingVerificationRecovery, WorkerLifecycle } from "./worker-lifecycle.ts";
@@ -3640,7 +3640,7 @@ export class WorkerDelegationController {
 		request: WorkerDelegationRequest,
 		shared: FreshWorkerAdmission,
 		signal?: AbortSignal,
-	): Promise<WorkerAdmission & { createdWorktree?: string }> {
+	): Promise<WorkerAdmission & { createdWorktree?: IsolatedWorkerLane }> {
 		const requested = request.isolation === "worktree";
 		const isolation = this.laneIsolation;
 		const plan = shared.executionPlan;
@@ -3686,7 +3686,7 @@ export class WorkerDelegationController {
 				failure = "the worker's workspace or granted write roots are outside the lane";
 			} else {
 				Object.assign(request, moved);
-				return { ...preserveWorkerAdmissionRoute(admitted, shared), createdWorktree: lane.worktreePath };
+				return { ...preserveWorkerAdmissionRoute(admitted, shared), createdWorktree: lane };
 			}
 		} catch (error) {
 			failure = causeHeadline(error);
@@ -3778,12 +3778,13 @@ export class WorkerDelegationController {
 		if (replay.kind === "conflict") return { kind: "refused", skipReason: replay.skipReason };
 		if (replay.kind === "replay") return { kind: "existing", record: replay.record, replayed: true };
 		let reuse: WorkerSpecialistReuseDecision | undefined = await this.resolveSpecialistReuse(request, shared, signal);
-		let createdWorktree: string | undefined;
+		let createdWorktree: IsolatedWorkerLane | undefined;
 		let handedOff = false;
 		// Until a fresh start takes ownership, every refusal, exception and candidate change gives back its selection.
 		const release = (outcome?: WorkerStartMaterialized, mode?: "sync"): Promise<void> | undefined => {
 			const allocation = reuse?.outcome === "fresh" ? reuse.releaseAllocation : undefined;
-			const unused = !outcome?.started || outcome.replayed ? createdWorktree : undefined;
+			const lane = createdWorktree;
+			const admitted = outcome?.started && !outcome.replayed ? outcome.record : undefined;
 			reuse = undefined;
 			createdWorktree = undefined;
 			this.projectSelections.delete(request);
@@ -3794,7 +3795,8 @@ export class WorkerDelegationController {
 				failure = { error };
 			}
 			// Cancellation may settle a partly persisted attempt. Check for live owners only afterwards.
-			const removal = unused ? this.discardUnclaimedWorktree(unused) : undefined;
+			const removal = lane && !admitted ? this.discardUnclaimedWorktree(lane.worktreePath) : undefined;
+			if (lane && admitted?.attemptId) this.laneIsolation?.notifyBuildRequired(lane, admitted.attemptId);
 			if (!failure) return removal;
 			const { error } = failure;
 			if (!removal || mode === "sync") throw error;

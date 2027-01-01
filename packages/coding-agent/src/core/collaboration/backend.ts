@@ -105,7 +105,7 @@ export interface CollaborationBackend {
 	/** Owner navigation only. Revalidate the host binding immediately before changing focus. Sends no input. */
 	focusPane?(expected: CollaborationPane, revalidate: () => void, signal?: AbortSignal): Promise<void>;
 	startAgent(input: CollaborationStart): Promise<CollaborationAgent>;
-	getAgent(target: string): Promise<CollaborationAgent>;
+	getAgent(target: string, signal?: AbortSignal): Promise<CollaborationAgent>;
 	listAgents(): Promise<CollaborationAgent[]>;
 	prompt(input: CollaborationPrompt, signal?: AbortSignal): Promise<CollaborationAgent>;
 	answerQuestion(input: CollaborationQuestionAnswer, signal?: AbortSignal): Promise<CollaborationAgent>;

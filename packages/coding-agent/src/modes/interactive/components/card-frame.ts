@@ -1,8 +1,11 @@
-import { getKeybindings, Key, matchesKey, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
+import { getKeybindings, Key, matchesKey, parseMouseSequence, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
 import { theme } from "../../../presentation/theme-model.ts";
+import { wheelScrollDelta } from "./viewport-selection.ts";
 
 /** The scroll step a key asks for, or undefined when the key does not scroll. `vim` also accepts j and k. */
 function scrollDelta(data: string, pageRows: number, vim: boolean): number | undefined {
+	const mouse = parseMouseSequence(data);
+	if (mouse?.action === "scroll") return wheelScrollDelta(mouse.button);
 	const keys = getKeybindings();
 	if (keys.matches(data, "tui.select.up") || (vim && matchesKey(data, "k"))) return -1;
 	if (keys.matches(data, "tui.select.down") || (vim && matchesKey(data, "j"))) return 1;

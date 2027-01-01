@@ -13,6 +13,21 @@ The OAuth registry and the packaged version sources are separate:
 See the [login registry](../packages/ai/src/utils/oauth/index.ts) for the adapters and
 [provider guide](../packages/coding-agent/docs/providers.md#subscriptions) for checking local sign-in state.
 
+## Public client review, January 1, 2027
+
+BinaryAnalysis reviewed the Linux x86-64 clients. Antigravity CLI 1.6.7 retains
+the existing request identity format, sign-in scopes and refresh protocol. Pi
+recognizes the reviewed build and packages its version. Claude Code 2.1.358
+matches the previously reviewed image and generated configuration.
+
+Command Code 1.100.4 sends sponsored replies on a separate stream channel.
+Pi follows the noninteractive client by requesting `x-cli-reply-ads: none`
+and excluding events with the exact ID `sponsored` from model output, tool
+calls and completion accounting. The 119 visible models match Pi's catalog.
+
+These checks cover static client behavior and local fixtures. They do not
+establish account entitlement or live provider acceptance.
+
 ## Public client review, December 29, 2026
 
 Static analysis through the pinned REA workspace reviewed Command Code 1.100.3,

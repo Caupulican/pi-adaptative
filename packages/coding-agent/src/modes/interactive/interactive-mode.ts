@@ -1603,11 +1603,7 @@ export class InteractiveMode {
 		}
 		const session = this.session;
 		const sessionId = this.sessionManager.getSessionId();
-		const fullWidth =
-			!!initialWorker ||
-			session.getLaneRecords().some((lane) => lane.type === "worker" || lane.type === "managed-worker");
 		const overlay = new AgentsOverlay({
-			fullWidth,
 			initialWorker,
 			control: {
 				sessionId,
@@ -1629,7 +1625,8 @@ export class InteractiveMode {
 		});
 		this.agentsOverlay = overlay;
 		this.agentsOverlayHandle = this.ui.showOverlay(overlay, {
-			...(fullWidth ? { width: "100%" as const, anchor: "top-left" as const } : { width: "90%" as const }),
+			width: "100%",
+			anchor: "top-left",
 			maxHeight: "100%",
 			onRemove: () => this.handleAgentsOverlayRemoved(overlay),
 		});

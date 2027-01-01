@@ -43,6 +43,24 @@ function staysInsideDependencyRoot(root: string, path: string, target: string): 
 	return true;
 }
 
+async function linuxMountRows() {
+	return (await readFile("/proc/self/mountinfo", "utf8"))
+		.trimEnd()
+		.split("\n")
+		.map((line, order) => {
+			const [mount = "", superblock = ""] = line.split(" - ", 2);
+			const fields = mount.split(" ");
+			return {
+				order,
+				target: (fields[4] ?? "").replace(/\\([0-7]{3})/gu, (_, octal: string) =>
+					String.fromCharCode(Number.parseInt(octal, 8)),
+				),
+				readonly: fields[5]?.split(",").includes("ro") || superblock.split(" ")[2]?.split(",").includes("ro"),
+			};
+		})
+		.filter(({ target }) => target.startsWith("/"));
+}
+
 export async function readOnlyDependencies(
 	root: string,
 	names: readonly string[],
@@ -51,21 +69,7 @@ export async function readOnlyDependencies(
 	// shortcut: require kernel mount evidence on Linux; add another platform's equivalent before allowing its links.
 	if (process.platform !== "linux") return false;
 	try {
-		const mountRows = (await readFile("/proc/self/mountinfo", "utf8"))
-			.trimEnd()
-			.split("\n")
-			.map((line, order) => {
-				const [mount = "", superblock = ""] = line.split(" - ", 2);
-				const fields = mount.split(" ");
-				return {
-					order,
-					target: (fields[4] ?? "").replace(/\\([0-7]{3})/gu, (_, octal: string) =>
-						String.fromCharCode(Number.parseInt(octal, 8)),
-					),
-					readonly: fields[5]?.split(",").includes("ro") || superblock.split(" ")[2]?.split(",").includes("ro"),
-				};
-			})
-			.filter(({ target }) => target.startsWith("/"));
+		const mountRows = await linuxMountRows();
 		// A later overmount hides both the earlier mount at its target and its older descendants.
 		const mounts = mountRows
 			.filter(({ order, target }) => !mountRows.some((cover) => cover.order > order && covers(cover.target, target)))
@@ -253,7 +257,12 @@ export async function unlinkWorkerDependencies(worktreePath: string, receiptFile
 				worktreeIdentity: string;
 				directories: DependencyDirectory[];
 		  };
-	if (receipt.mode === "snapshot") await unlinkWorkerDependencySnapshot(worktreePath, receipt);
-	else await removeRecordedDirectories(worktreePath, receipt.worktreeIdentity, receipt.directories);
+	if (receipt.mode === "snapshot") {
+		const root = await realpath(worktreePath);
+		const mounts = await linuxMountRows();
+		if (!mounts.length || mounts.some(({ target }) => covers(root, target)))
+			throw new Error("Cannot release a dependency snapshot with unknown or nested mounts");
+		await unlinkWorkerDependencySnapshot(worktreePath, receipt);
+	} else await removeRecordedDirectories(worktreePath, receipt.worktreeIdentity, receipt.directories);
 	await unlink(receiptFile);
 }

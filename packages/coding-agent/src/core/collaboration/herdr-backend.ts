@@ -278,8 +278,8 @@ export class HerdrBackend implements CollaborationBackend {
 			return malformed();
 		return result;
 	}
-	async getAgent(value: string): Promise<CollaborationAgent> {
-		const result = agentReply(await this.request(["agent", "get", target(value)], "agent_info"));
+	async getAgent(value: string, signal?: AbortSignal): Promise<CollaborationAgent> {
+		const result = agentReply(await this.request(["agent", "get", target(value)], "agent_info", 30000, signal));
 		if (!matchesAgentTarget(result, value)) return malformed();
 		return result;
 	}

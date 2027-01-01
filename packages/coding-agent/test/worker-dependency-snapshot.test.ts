@@ -18,6 +18,7 @@ import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { WorkerLaneIsolation } from "../src/core/delegation/worker-lane-isolation.ts";
 import {
 	createDefaultWorktreeSyncExec,
+	releaseLane,
 	runGit,
 	type WorktreeSyncEngineDeps,
 } from "../src/core/worktree-sync/git-engine.ts";
@@ -57,6 +58,60 @@ async function fixture() {
 }
 
 describe.skipIf(process.platform !== "linux")("private worker dependency snapshots", () => {
+	it.each(["abort", "source-change", "copy-error", "copy-before"])(
+		"rolls back owned copies after %s without retaining the lane dependencies",
+		async (failure) => {
+			const { source, lane, receipt, dependency, deps } = await fixture();
+			const sibling = join("node_modules", "dep", "package.json");
+			await writeFile(join(source, sibling), "{}");
+			const controller = new AbortController();
+			deps.signal = controller.signal;
+			let failed = false;
+			await vi.mocked(copyFile).withImplementation(
+				async (from, to, flags) => {
+					const target = (await realpath(from)) === join(source, dependency);
+					if (target && failure === "copy-before") {
+						failed = true;
+						throw new Error("copy refused");
+					}
+					await fs.copyFile(from, to, flags);
+					if (!target) return;
+					failed = true;
+					if (failure === "abort") controller.abort(new Error("cancel at copy completion"));
+					else if (failure === "source-change") await writeFile(join(source, dependency), "source changed");
+					else if (failure === "copy-error") throw new Error("copy completion failed");
+				},
+				async () => {
+					await expect(snapshotWorkerDependencies(deps, source, lane, receipt)).rejects.toThrow();
+				},
+			);
+			expect(failed).toBe(true);
+			await expect(lstat(join(lane, "node_modules"))).rejects.toMatchObject({ code: "ENOENT" });
+			await expect(lstat(receipt)).rejects.toMatchObject({ code: "ENOENT" });
+			expect(await readFile(join(source, dependency), "utf8")).toBe(
+				failure === "source-change" ? "source changed" : "original",
+			);
+			expect(await readFile(join(source, sibling), "utf8")).toBe("{}");
+		},
+	);
+
+	it("preserves partial output when a failed copy cannot prove its contents", async () => {
+		const { source, lane, receipt, dependency, deps } = await fixture();
+		await vi.mocked(copyFile).withImplementation(
+			async (from, to, flags) => {
+				if ((await realpath(from)) !== join(source, dependency)) return fs.copyFile(from, to, flags);
+				await writeFile(to, "partial");
+				throw new Error("copy interrupted before completion");
+			},
+			async () => {
+				await expect(snapshotWorkerDependencies(deps, source, lane, receipt)).rejects.toThrow(/rollback failed/);
+			},
+		);
+		expect(await readFile(join(lane, dependency), "utf8")).toBe("partial");
+		expect(await readFile(join(source, dependency), "utf8")).toBe("original");
+		expect(JSON.parse(await readFile(receipt, "utf8")).complete).toBe(false);
+	});
+
 	it.each(["replace", "modify"])("refuses a %s race before recording a copied file", async (change) => {
 		const { source, lane, receipt, dependency, deps } = await fixture();
 		const copied = join(lane, dependency);
@@ -124,7 +179,7 @@ describe.skipIf(process.platform !== "linux")("private worker dependency snapsho
 			expect(result.code, result.stderr).toBe(0);
 		};
 		await git("init", "-q", "-b", "main");
-		await writeFile(join(source, ".gitignore"), "node_modules/\n");
+		await writeFile(join(source, ".gitignore"), "node_modules/\ndist/\n");
 		await mkdir(join(source, "packages", "workspace"), { recursive: true });
 		await writeFile(join(source, "packages", "workspace", "index.js"), "workspace");
 		await git("add", ".gitignore", "packages");
@@ -146,10 +201,15 @@ describe.skipIf(process.platform !== "linux")("private worker dependency snapsho
 		await symlink("../../packages/workspace", join(modules, "@scope", "workspace"));
 		await mkdir(join(modules, ".bin"));
 		await symlink(join(source, dependency), join(modules, ".bin", "example"));
+		const output = join("packages", "workspace", "dist", "cli.js");
+		await mkdir(join(source, "packages", "workspace", "dist"));
+		await writeFile(join(source, output), "source build");
+		await symlink(join(source, output), join(modules, ".bin", "workspace"));
+		const notifyParent = vi.fn();
 		const isolation = new WorkerLaneIsolation({
 			engineDeps: () => deps,
 			isolateByDefault: () => true,
-			notifyParent: () => {},
+			notifyParent,
 			warn: () => {},
 		});
 		const fallback = { kind: "shared", reason: "dependencies_installed_in_checkout" };
@@ -179,6 +239,8 @@ describe.skipIf(process.platform !== "linux")("private worker dependency snapsho
 		deps.exec = realExec;
 		const created = await isolation.create(source, "worktree");
 		if (created.kind !== "isolated") throw new Error(created.message);
+		expect(created.buildRequired).toEqual([output]);
+		expect(notifyParent).not.toHaveBeenCalled();
 		const path = created.worktreePath;
 		expect(await realpath(join(path, "node_modules", "@scope", "workspace"))).toBe(
 			join(path, "packages", "workspace"),
@@ -187,6 +249,36 @@ describe.skipIf(process.platform !== "linux")("private worker dependency snapsho
 		expect(await readFile(join(path, dependency), "utf8")).toBe("original");
 		await expect(discardUnusedWorkerLane(deps, path)).resolves.toMatchObject({ code: "released" });
 		await expect(lstat(path)).rejects.toMatchObject({ code: "ENOENT" });
+		expect(await readFile(join(source, dependency), "utf8")).toBe("original");
+
+		const dirty = await isolation.create(source, "worktree");
+		if (dirty.kind !== "isolated") throw new Error(dirty.message);
+		const cache = join(dirty.worktreePath, "node_modules", ".cache");
+		await writeFile(cache, "tool output");
+		const laneKey = dirty.laneKey;
+		await expect(isolation.release(dirty.worktreePath, "worker", "attempt")).resolves.toMatchObject({
+			kind: "abandoned",
+			laneKey,
+			cause: expect.stringContaining("yes-discard-lane"),
+		});
+		expect(await readFile(cache, "utf8")).toBe("tool output");
+		await writeFile(join(dirty.worktreePath, dependency), "private change");
+		await expect(releaseLane(deps, { laneKey, confirm: "yes" })).resolves.toMatchObject({
+			code: "lane_unlanded_work",
+		});
+		const discard = { laneKey, confirm: "yes-discard-lane" };
+		const modulesPath = join(dirty.worktreePath, "node_modules");
+		const saved = join(dirty.worktreePath, "node_modules.saved");
+		await rename(modulesPath, saved);
+		await symlink(modules, modulesPath);
+		await expect(releaseLane(deps, discard)).resolves.toMatchObject({
+			code: "git_error",
+			message: expect.stringContaining("root was replaced"),
+		});
+		await rm(modulesPath);
+		await rename(saved, modulesPath);
+		await expect(releaseLane(deps, discard)).resolves.toMatchObject({ code: "released" });
+		await expect(lstat(dirty.worktreePath)).rejects.toMatchObject({ code: "ENOENT" });
 		expect(await readFile(join(source, dependency), "utf8")).toBe("original");
 	});
 

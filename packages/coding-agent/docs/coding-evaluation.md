@@ -45,9 +45,20 @@ The command prints its plan offline unless `--run` is supplied. For example, ins
 The live runner uses the existing fleet scheduler and account windows. It changes only each trial's
 isolated settings. Each arm can choose to delegate or solve the task directly.
 
+A live sizing study runs four paid trials per case and repetition, compared with two in the usual
+direct-versus-automatic study. This describes trial count, not a spend forecast. The plan records the
+total trial count and leaves the provider spend estimate unknown. Inspect it before using `--run`.
+The existing small cases often favor direct work, as the measurements below show. Free-choice arms
+may use no workers and produce no parallel sizing advice.
+
 These are ceiling comparisons. The report records the peak number of durable attempts in the running
 state through runtime events. It does not infer simultaneous provider requests from the ceiling.
 Account limits, machine capacity and the task's dependency graph can keep observed concurrency lower.
+Each fresh trial begins with the account window seed recorded in the plan and report, currently four
+workers per account. The scheduler clamps that window to the configured ceiling and can grow or
+reduce it from provider outcomes. An eight-worker ceiling does not establish eight-worker capacity.
+The corpus offers few independent edits, so additional capacity may stay unused. The sizing mode
+keeps the evaluator's existing tool surface, including its absence of `plan` and shell tools.
 An arm that never runs more than one worker cannot support parallel sizing advice.
 Higher ceilings that achieve no more concurrency than lower ceilings receive no additional scaling credit.
 
@@ -55,6 +66,11 @@ The report recommends the smallest observed parallel ceiling with lower total el
 total cost, no lost acceptance on any matched task and no extra correction turns. Missing pricing,
 incomplete outcomes, duplicate trial identities, failed concurrency observations or an unconfirmed
 source fingerprint withhold advice. The recommendation is provisional and applies no settings.
+Its baseline is `workers-1`, which can delegate serially or work directly. This study contains no
+foreground-only control and cannot establish a benefit over direct execution. It reports descriptive
+differences without a statistical confidence estimate, so a small timing advantage in one repetition
+is weak evidence. The cost rule accepts no increase in total API-equivalent cost and does not infer
+the owner's willingness to pay for a speedup.
 Repeat comparable live studies before changing a standing policy. Provider congestion continues to
 use the fleet's existing account windows independently of this task-quality comparison.
 

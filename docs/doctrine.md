@@ -1096,8 +1096,10 @@ Enforced by: prose only
 
 **A requested worktree must keep writable dependencies private.** A worker editing an installed
 package could otherwise change a sibling's environment. Reject unsafe dependencies and keep an
-incomplete checkout unavailable for binding or removal. Cleanup may remove only the copied entries
-that still match their ownership records. Report missing workspace build outputs to the parent.
+incomplete checkout unavailable for binding or removal. Automatic cleanup may remove only copied
+entries that still match their ownership records. Changes inside a completed snapshot count as
+unlanded work and require explicit whole-lane discard. A replaced root still blocks removal.
+Report missing workspace build outputs to the parent only after worker admission.
 Enforced by: packages/coding-agent/test/worker-dependency-snapshot.test.ts
 
 **Worker controls follow the inspected assignment.** A specialist may move to another task while
@@ -2091,7 +2093,9 @@ because a stalled body can leave the reader waiting indefinitely after the first
 Enforced by: packages/ai/test/command-code.test.ts
 
 **Command Code keeps conversation identity independent of cache retention.** Account and
-generation requests use the same reviewed protocol version. Native generation
+generation requests use the same reviewed protocol version. The model transport requests no
+reply advertisements. Events with the exact reserved ID `sponsored` belong to a separate display
+channel and must never contribute model text, tool execution, usage or completion. Native generation
 sends the owner in `x-session-id` and a UUID in `threadId`. Workers share their parent's transport
 owner and retain their own thread across retries, follow-ups and model changes. Each anonymous
 call owns one thread through all continuations. A session without an id starts with a UUIDv4, as the

@@ -113,7 +113,8 @@ export class MissionControl {
 		const press = this.press;
 		this.cancelPointer();
 		if (mouse) {
-			if (!this.treeVisible) return true;
+			if (this.detail) return this.detail.handleInput(data);
+			if (!this.treeVisible) return false;
 			if (mouse.action === "scroll") this.index += wheelScrollDelta(mouse.button);
 			else if (mouse.button === "left") {
 				// The top-left anchored frame paints its title, root and separator before the first item.

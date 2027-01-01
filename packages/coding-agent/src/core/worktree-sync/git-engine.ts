@@ -14,6 +14,7 @@
  */
 
 import { existsSync, readFileSync } from "node:fs";
+import { unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { judgeOwner } from "../../kernel/reliability/owner-identity.ts";
@@ -67,6 +68,7 @@ import {
 	writeLane,
 } from "./store.ts";
 import { unlinkWorkerDependencies, workerDependencyReceipt } from "./worker-dependency-links.ts";
+import { WorkerDependencyChanges } from "./worker-dependency-snapshot.ts";
 export type WorktreeSyncExec = (
 	command: string,
 	args: string[],
@@ -454,6 +456,7 @@ export async function releaseLane(deps: WorktreeSyncEngineDeps, args: ReleaseLan
 			landed = ancestry.code === 0;
 		}
 		const unlandedWork = (facts.branchSha !== undefined && !landed) || facts.dirty;
+		let discardSnapshot = false;
 		const discardConfirmed = args.confirm === "yes-discard-lane";
 		if (unlandedWork && !discardConfirmed) {
 			return {
@@ -465,14 +468,23 @@ export async function releaseLane(deps: WorktreeSyncEngineDeps, args: ReleaseLan
 			};
 		}
 		if (facts.worktreePresent) {
-			const cleanupError = await unlinkWorkerDependencies(
-				lane.worktreePath,
-				workerDependencyReceipt(ctx.paths.lanesDir, lane),
-			).catch(String);
-			if (cleanupError) return { code: "git_error", message: cleanupError };
+			const receipt = workerDependencyReceipt(ctx.paths.lanesDir, lane);
+			try {
+				await unlinkWorkerDependencies(lane.worktreePath, receipt);
+			} catch (error) {
+				if (!(error instanceof WorkerDependencyChanges)) return { code: "git_error", message: String(error) };
+				if (!discardConfirmed)
+					return {
+						code: "lane_unlanded_work",
+						message: `${error.message}. Inspect the private dependencies or pass confirm:"yes-discard-lane" to discard the lane`,
+					};
+				// Git owns whole-lane discard. Retain the receipt if Git fails so retries still see the changes.
+				discardSnapshot = true;
+			}
 			const removeArgs = ["worktree", "remove", ...(unlandedWork ? ["--force"] : []), lane.worktreePath];
 			const remove = await runGit(deps, ctx.topLevel, removeArgs);
 			if (remove.code !== 0) return gitError(`git worktree remove failed for lane '${lane.laneKey}'`, remove);
+			if (discardSnapshot) await unlink(receipt);
 		}
 		if (facts.branchSha) {
 			const del = await runGit(deps, ctx.topLevel, ["branch", unlandedWork ? "-D" : "-d", lane.branch]);
@@ -483,7 +495,11 @@ export async function releaseLane(deps: WorktreeSyncEngineDeps, args: ReleaseLan
 		await writeLane(ctx.paths, { ...lane, status: "released", updatedAt: at }, ctx.write);
 		await appendAuditEvent(
 			ctx.paths,
-			{ event: "lane_released", laneKey: lane.laneKey, ...(unlandedWork ? { discarded: true } : {}) },
+			{
+				event: "lane_released",
+				laneKey: lane.laneKey,
+				...(unlandedWork || discardSnapshot ? { discarded: true } : {}),
+			},
 			at,
 		);
 		return { code: "released", laneKey: lane.laneKey };

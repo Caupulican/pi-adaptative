@@ -173,7 +173,7 @@ export class CollaborationNavigation {
 		const { job, agent } = this.current(binding);
 		const backend = await this.backend(job, false);
 		if (!backend.focusPane) throw new Error("This collaboration backend cannot navigate terminals.");
-		const actual = await backend.getAgent(binding.backendName);
+		const actual = await backend.getAgent(binding.backendName, signal);
 		assertCollaborationNativeIdentity(agent, actual);
 		this.current(binding);
 		if (!(await backend.verifyCallerPane?.(binding.caller, signal)))
@@ -185,7 +185,7 @@ export class CollaborationNavigation {
 		try {
 			await backend.focusPane(actual, () => this.current(binding), signal);
 			focused = true;
-			assertCollaborationNativeIdentity(agent, await backend.getAgent(binding.backendName));
+			assertCollaborationNativeIdentity(agent, await backend.getAgent(binding.backendName, signal));
 			this.current(binding);
 		} catch (error) {
 			if (!focused && error instanceof CollaborationBackendError && error.delivery === "not-submitted")

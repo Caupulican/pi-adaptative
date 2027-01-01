@@ -1,16 +1,24 @@
-import { resolve } from "node:path";
+import { EventEmitter } from "node:events";
+import { type FSWatcher, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { expect, it, vi } from "vitest";
+import { piCollaborationExtension } from "../src/core/collaboration/extension.ts";
 import { HerdrBackend } from "../src/core/collaboration/herdr-backend.ts";
 import { type CollaborationJob, collaborationLaneId } from "../src/core/collaboration/job-record.ts";
+import { CollaborationJobStore } from "../src/core/collaboration/job-store.ts";
 import {
 	CollaborationNavigation,
 	collaborationNavigationForSession,
 	registerCollaborationNavigation,
 } from "../src/core/collaboration/navigation.ts";
 
+import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "../src/core/extensions/types.ts";
+
 const lane = collaborationLaneId("job", "review");
 
-function fixture() {
+function fixture(onAgentRead?: (signal?: AbortSignal) => void) {
 	const caller = { pane_id: "root", terminal_id: "t1", workspace_id: "ws", tab_id: "tab" };
 	const worker = { ...caller, pane_id: "worker", terminal_id: "t2" };
 	const native = { ...worker, name: "reviewer", agent: "codex", agent_status: "working", revision: 1 };
@@ -64,8 +72,10 @@ function fixture() {
 		shared: true,
 		socketPath: job.socketPath,
 		executable: "herdr",
-		run: async (_, args) => {
+		run: async (_, args, options) => {
 			expect(args).toEqual(["agent", "get", "reviewer"]);
+			onAgentRead?.(options.signal);
+			if (options.signal?.aborted) return { code: null, reason: "aborted", stdout: "", stderr: "" };
 			const result = { type: "agent_info", agent: native };
 			return { code: 0, reason: "exited", stdout: JSON.stringify({ result }), stderr: "" };
 		},
@@ -223,4 +233,64 @@ it("does not confirm focus from a reply naming a different terminal or an unfocu
 		await expect(nav.focusLane(lane)).rejects.toMatchObject({ delivery: "unknown" });
 		expect(focused).toEqual(["worker"]);
 	}
+});
+
+it.each([1, 2])("passes inspector cancellation into native read %i without replaying focus", async (cancelAt) => {
+	const lifetime = new AbortController();
+	let reads = 0;
+	const { nav, focused } = fixture((signal) => {
+		if (++reads === cancelAt) {
+			lifetime.abort();
+			expect(signal?.aborted).toBe(true);
+		}
+	});
+	const focus = nav.focusLane(lane, lifetime.signal);
+	await expect(focus).rejects.toMatchObject({ code: "aborted" });
+	expect(reads).toBe(cancelAt);
+	expect(focused).toEqual(cancelAt === 1 ? [] : ["worker"]);
+	expect(nav.canReturn).toBe(cancelAt === 2);
+});
+
+it("publishes the current pane list before synchronous tool completion without a watcher event", async () => {
+	const { job } = fixture();
+	const stateDirectory = mkdtempSync(join(tmpdir(), "navigation-"));
+	const ctx = {
+		sessionManager: { getSessionId: () => job.parentSessionId },
+		ui: { notify: vi.fn() },
+	} as unknown as ExtensionContext;
+	let dispose: (() => void) | undefined;
+	let execute!: ToolDefinition["execute"];
+	const pi = {
+		on: vi.fn(),
+		onDispose: (close: () => void) => {
+			dispose = close;
+		},
+		registerCommand: vi.fn(),
+		registerTool: (tool: ToolDefinition) => {
+			execute = tool.execute;
+		},
+	} as unknown as ExtensionAPI;
+	const list = () => execute("list", { action: "list_jobs" }, undefined, undefined, ctx);
+	try {
+		piCollaborationExtension(pi, {
+			stateDirectory,
+			watch: () => Object.assign(new EventEmitter(), { close: vi.fn() }) as unknown as FSWatcher,
+			backend: async () => {
+				throw new Error("Listing must never launch or contact a backend.");
+			},
+		});
+		await list();
+		await setImmediate(); // Let startup recovery settle with the original empty store.
+		const nav = collaborationNavigationForSession(job.parentSessionId);
+		expect(nav?.targets).toEqual([]);
+		new CollaborationJobStore(stateDirectory, job.parentSessionId).create(job);
+		expect(nav?.targets).toEqual([]);
+		const result = list();
+		expect(nav?.targets).toMatchObject([{ laneId: lane, label: "Reviewer" }]);
+		await result;
+	} finally {
+		dispose?.();
+		rmSync(stateDirectory, { recursive: true, force: true });
+	}
+	expect(collaborationNavigationForSession(job.parentSessionId)).toBeUndefined();
 });

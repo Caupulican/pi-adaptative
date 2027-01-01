@@ -5,6 +5,7 @@ import { formatModelBinding } from "../models/model-identity.ts";
 import { nativeAgentIdForAttempt } from "../orchestration/attempt-agent-identity.ts";
 import { latestAgentAttemptByDurableOrder, selectedTaskAttempt } from "../orchestration/attempt-ordering.ts";
 import type { AttemptRuntimeState, TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
+import { isLeasedOrRunningAttemptStatus } from "../orchestration/task-runtime-state.ts";
 import { attemptVerification } from "../orchestration/verification-identity.ts";
 import type { WorkerAgentControlPort, WorkerAgentTranscriptPage } from "./worker-agent-control.ts";
 import { sameOutcomeAttempt } from "./worker-outcome-words.ts";
@@ -48,6 +49,17 @@ export type WorkerOperatorCommand =
 	| { readonly action: "steer"; readonly message: string }
 	| { readonly action: "interrupt"; readonly message?: string; readonly force?: boolean }
 	| { readonly action: "resume" };
+
+/** Available commands follow the existing worker lifecycle, including its registered idle specialists. */
+export function workerOperatorActions(
+	node: Pick<WorkerOperatorNode, "status" | "agentStatus">,
+): readonly WorkerOperatorCommand["action"][] {
+	if (node.agentStatus === "retired") return [];
+	if (node.status === "suspended") return ["resume"];
+	if (isLeasedOrRunningAttemptStatus(node.status)) return ["steer", "interrupt"];
+	if (node.status === "queued" || node.agentStatus === "registered") return ["steer"];
+	return [];
+}
 
 export interface WorkerOperatorControlResult {
 	readonly accepted: boolean;
@@ -97,7 +109,10 @@ function workerNode(
 	};
 }
 
-function requireCurrent(port: WorkerOperatorPort, target: WorkerOperatorTarget): AttemptRuntimeState {
+function requireCurrent(
+	port: WorkerOperatorPort,
+	target: WorkerOperatorTarget,
+): { attempt: AttemptRuntimeState; snapshot: TaskRuntimeProjection } {
 	if (port.isDisposed() || port.getSessionId() !== target.sessionId)
 		throw new Error("The worker belongs to a different or closed session. Select it again.");
 	const snapshot = port.workers.getTaskRuntimeSnapshot();
@@ -111,7 +126,7 @@ function requireCurrent(port: WorkerOperatorPort, target: WorkerOperatorTarget):
 		!isCurrent(snapshot, target)
 	)
 		throw new Error("The worker assignment changed. Select its current attempt again.");
-	return attempt;
+	return { attempt, snapshot };
 }
 
 /** Transcript access is explicit and bounded, and never substitutes another attempt's conversation. */
@@ -120,8 +135,7 @@ export function inspectOperatorWorker(
 	target: WorkerOperatorTarget,
 	cursor = 0,
 ): WorkerOperatorInspection {
-	const attempt = requireCurrent(port, target);
-	const snapshot = port.workers.getTaskRuntimeSnapshot()!;
+	const { attempt, snapshot } = requireCurrent(port, target);
 	const authority = attempt.dispatch.executionContract?.worker.authority;
 	const lane = port.workers.getLaneRecords().find((item) => item.attemptId === target.attemptId) as
 		| LiveWorkerLaneRecord
@@ -156,11 +170,17 @@ export function controlOperatorWorker(
 	target: WorkerOperatorTarget,
 	command: WorkerOperatorCommand,
 ): WorkerOperatorControlResult {
-	requireCurrent(port, target);
+	const { attempt, snapshot } = requireCurrent(port, target);
+	const agent = snapshot.agents[target.agentId];
+	if (!agent || !workerOperatorActions({ status: attempt.status, agentStatus: agent.status }).includes(command.action))
+		return { accepted: false, reason: "The worker cannot accept this command in its current state." };
 	switch (command.action) {
 		case "steer": {
 			if (!command.message.trim()) throw new Error("A worker message cannot be empty.");
-			const result = port.workers.followUpSessionRootWorkerAgent(target.agentId, command.message);
+			const result = port.workers.followUpSessionRootWorkerAgent(target.agentId, command.message, {
+				ownerDirect: true,
+				agentWords: {},
+			});
 			return { accepted: result.started || result.steering, reason: result.skipReason, record: result.record };
 		}
 		case "interrupt": {

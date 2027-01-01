@@ -1,10 +1,11 @@
 /** One bounded worker conversation page and commands pinned to the inspected assignment. */
-import { Input, isKeyRepeat, matchesKey, wrapTextWithAnsi } from "@caupulican/pi-tui";
+import { Input, isKeyRepeat, matchesKey, parseMouseSequence, wrapTextWithAnsi } from "@caupulican/pi-tui";
 import type { LaneRecord } from "../../../core/autonomy/lane-tracker.ts";
-import type {
-	WorkerOperatorCommand,
-	WorkerOperatorInspection,
-	WorkerOperatorTarget,
+import {
+	type WorkerOperatorCommand,
+	type WorkerOperatorInspection,
+	type WorkerOperatorTarget,
+	workerOperatorActions,
 } from "../../../core/delegation/worker-operator.ts";
 import type { LiveWorkerLaneRecord } from "../../../core/delegation/worker-queue-view.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
@@ -76,12 +77,12 @@ function revision(lane: LiveWorkerLaneRecord): string {
 
 type Prompt = { kind: "compose"; input: Input } | { kind: "confirm"; command: WorkerOperatorCommand };
 export class WorkerInspector {
-	readonly lane: LaneRecord;
+	lane: LaneRecord;
 	private readonly port: MissionControlPort;
 	private readonly keys: KeybindingsManager;
 	private readonly redraw: () => void;
-	private readonly target?: WorkerOperatorTarget;
-	private readonly bindingId?: string;
+	private target?: WorkerOperatorTarget;
+	private bindingId?: string;
 	private readonly lifetime = new AbortController();
 	private frame = new CardFrame();
 	private page?: WorkerOperatorInspection;
@@ -98,8 +99,7 @@ export class WorkerInspector {
 		this.lane = lane;
 		this.keys = keys;
 		this.redraw = redraw;
-		if (lane.type === "managed-worker")
-			this.bindingId = port.navigation()?.targets.find((t) => t.laneId === lane.laneId)?.bindingId;
+		this.bindNavigation();
 		if (lane.type === "worker" && lane.agentId && lane.attemptId) {
 			this.target = {
 				sessionId: port.sessionId,
@@ -108,11 +108,12 @@ export class WorkerInspector {
 				attemptId: lane.attemptId,
 			};
 			this.load(0);
-			const selected = workerTargetKey(lane);
 			let seen = revision(lane);
 			this.unsubscribe = port.subscribe?.((records) => {
 				if (this.lifetime.signal.aborted || this.stale) return;
-				const record = records.find((r) => r.attemptId === lane.attemptId && workerTargetKey(r) === selected);
+				const record = records.find(
+					(r) => r.attemptId === this.target?.attemptId && workerTargetKey(r) === workerTargetKey(this.lane),
+				);
 				if (!record) return this.redraw();
 				const next = revision(record);
 				if (seen === next) return;
@@ -142,6 +143,23 @@ export class WorkerInspector {
 		const text = interfaceText().agentsOverlay.control;
 		try {
 			const result = this.port.command(this.target, command);
+			const record = result.record;
+			if (
+				result.accepted &&
+				command.action === "steer" &&
+				record?.attemptId &&
+				record.agentId === this.target.agentId &&
+				record.attemptId !== this.target.attemptId
+			) {
+				const target = { ...this.target, taskId: record.laneId, attemptId: record.attemptId };
+				const page = this.port.inspect(target, 0);
+				this.target = target;
+				this.lane = record;
+				this.page = page;
+				this.previous = [];
+				this.cached = undefined;
+				this.frame = new CardFrame();
+			}
 			this.note = result.accepted ? text.accepted : (result.reason ?? text.rejected);
 		} catch (error) {
 			this.note = String(error);
@@ -167,10 +185,16 @@ export class WorkerInspector {
 	}
 
 	private get action(): "interrupt" | "resume" | undefined {
-		const status = this.page?.node.status;
-		if (status === "suspended") return "resume";
-		if (status === "running" || status === "leased" || status === "queued") return "interrupt";
-		return undefined;
+		return this.actions.find((action) => action !== "steer");
+	}
+
+	private get actions(): readonly WorkerOperatorCommand["action"][] {
+		return this.page ? workerOperatorActions(this.page.node) : [];
+	}
+
+	private bindNavigation(): void {
+		if (!this.bindingId && !this.stale && !this.lifetime.signal.aborted && this.lane.type === "managed-worker")
+			this.bindingId = this.port.navigation()?.targets.find((t) => t.laneId === this.lane.laneId)?.bindingId;
 	}
 
 	private canFocus(): boolean {
@@ -178,6 +202,10 @@ export class WorkerInspector {
 	}
 
 	handleInput(data: string): boolean {
+		if (parseMouseSequence(data)) {
+			if (this.frame.scroll(data, true)) this.redraw();
+			return true;
+		}
 		const cancel = this.keys.matches(data, "app.agents.close");
 		if (this.prompt && cancel) this.prompt = undefined;
 		else if (cancel || this.keys.matches(data, "app.agents.open")) return false;
@@ -204,7 +232,7 @@ export class WorkerInspector {
 				this.previous.pop();
 				this.frame = new CardFrame();
 			}
-		} else if (matchesKey(data, "m") && this.page) {
+		} else if (matchesKey(data, "m") && this.actions.includes("steer")) {
 			const input = new Input();
 			input.onSubmit = (message) => {
 				if (message.trim()) this.send({ action: "steer", message });
@@ -219,6 +247,7 @@ export class WorkerInspector {
 
 	render(width: number, height: number, live?: LaneRecord): string[] {
 		const text = interfaceText().agentsOverlay.control;
+		if (live) this.bindNavigation();
 		if (!live || (this.bindingId && !this.canFocus())) {
 			this.stale = true;
 			if (this.prompt?.kind === "compose") this.prompt.input.clear();
@@ -258,7 +287,7 @@ export class WorkerInspector {
 		} else {
 			if (this.note) pinned.unshift(theme.fg("accent", botDisplayText(this.note)));
 			if (this.canFocus()) hints.unshift(`F ${text.focus}`);
-			if (this.page) hints.push(`M ${text.steer}`);
+			if (this.actions.includes("steer")) hints.push(`M ${text.steer}`);
 			if (this.action) hints.push(`${this.action === "interrupt" ? "I" : "R"} ${text[this.action]}`);
 			if (this.target) hints.push(`U ${text.refresh}`);
 			if (this.previous.length) hints.push(`← ${text.previous}`);

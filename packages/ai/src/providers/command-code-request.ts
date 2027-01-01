@@ -23,7 +23,7 @@ import { joinTextContent, transformMessages } from "./transform-messages.ts";
 export { COMMAND_CODE_BASE_URL };
 export const COMMAND_CODE_GENERATE_ROUTE = "/v1/generate";
 /** The Command Code client release whose wire protocol this adapter speaks. */
-export const COMMAND_CODE_CLIENT_VERSION = "1.100.3";
+export const COMMAND_CODE_CLIENT_VERSION = "1.100.4";
 
 type WireText = { type: "text"; text: string };
 type WireImage = { type: "image"; image: string; mimeType: string };
@@ -286,6 +286,8 @@ export function commandCodeHeaders(apiKey: string, sessionId: string, extra?: Re
 	// The client sends the project folder's name here; pi sends its own name instead.
 	headers.set("x-project-slug", "pi");
 	headers.set("x-taste-learning", "false");
+	// This transport consumes model events and has no separate sponsored reply surface.
+	headers.set("x-cli-reply-ads", "none");
 	headers.set("x-session-id", sessionId);
 	// The client names its surface (cli, rpc, acp) and traces each generate request; a caller's value stands.
 	if (!headers.has("x-cli-surface")) headers.set("x-cli-surface", "cli");

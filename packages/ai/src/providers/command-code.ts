@@ -382,6 +382,8 @@ class CommandCodeTurn {
 		let cacheWriteSeen: number | undefined;
 		const pendingToolInputs = new Map<string, PendingToolInput>();
 		for await (const event of readEvents(response, signal)) {
+			// Command Code multiplexes a separate presentation channel over the same stream.
+			if (event.id === "sponsored") continue;
 			switch (event.type) {
 				case "text-delta":
 					if (typeof event.text === "string" && event.text) this.blocks.append("text", event.text);

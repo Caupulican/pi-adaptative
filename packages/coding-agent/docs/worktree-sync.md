@@ -180,7 +180,10 @@ before adding those links. This setting retains its strict read-only requirement
 support Python environments or other platforms yet.
 
 Snapshot cleanup verifies the worktree and each copied entry before removing files. Modified files,
-new entries and captures interrupted by process exit preserve the lane for inspection. An explicit
+new entries and captures interrupted by process exit preserve the lane for inspection. After a
+completed snapshot changes, retirement reports the lane as abandoned. Review its contents before
+using `release_lane` with `confirm: "yes-discard-lane"` to discard the entire lane, including
+ignored caches. This confirmation cannot override an interrupted capture or replaced root. An explicit
 worktree request is refused if dependencies cannot be provisioned. An ordinary worker stays in the
 shared checkout when:
 

@@ -336,6 +336,10 @@ async function runSdkStudy(t, { swarmSizing = false } = {}) {
 		JSON.stringify(report.trials),
 	);
 	assert.equal(run.code, undefined, run.stderr);
+	const summaryStart = run.stdout.lastIndexOf("\n{\n") + 1;
+	const summaryEnd = run.stdout.lastIndexOf("\n}") + 2;
+	assert.deepEqual(JSON.parse(run.stdout.slice(summaryStart, summaryEnd)), report.arms,
+		"stdout must print the same arm summaries as report.json");
 	return report;
 }
 
@@ -371,6 +375,9 @@ test("the normal command grades both SDK arms using an in-memory transport and r
 test("swarm ceiling SDK arms observe real worker starts and withhold unexercised scale", async (t) => {
 	const report = await runSdkStudy(t, { swarmSizing: true });
 	assert.equal(report.complete, true);
+	assert.equal(report.scope.plannedTrials, SWARM_CEILINGS.length);
+	assert.equal(report.scope.includesForegroundOnlyControl, false);
+	assert.equal(report.scope.baselineArm, "workers-1");
 	assert.deepEqual(report.trials.map((r) => r.workerCeiling), SWARM_CEILINGS);
 	assert.deepEqual(report.trials.map((r) => r.arm), SWARM_CEILINGS.map((n) => `workers-${n}`));
 	for (const row of report.trials) {
