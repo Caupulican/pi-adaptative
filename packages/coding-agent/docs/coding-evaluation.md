@@ -62,7 +62,7 @@ advance. Existing direct-versus-automatic studies still run two sessions per cas
 
 Use `--case incident-partition` to measure the cost of a requested split separately. This
 diagnostic never recommends a ceiling. `partition.feeds` lists the declared feeds with an
-accepted host outcome and a matching single-file edit receipt. `partition.landedFeeds` counts
+accepted host outcome and a matching single-file edit receipt. `partition.landedFeeds` lists
 additional partial results that the parent later landed through a passing gate in the worker's
 registered lane. Missing lane registrations can undercount that second group. A later parent edit
 can still change the submitted bytes. The grader checks the final checkout independently.
@@ -131,6 +131,76 @@ totals. It cannot support a ceiling recommendation.
 The plan and report carry a SHA-256 fingerprint of the checkout’s package sources, package manifests and lockfile, vendored files, evaluator and grading helpers. This includes new source files visible to Git. The driver compares that fingerprint again at the end of a study and marks a changed checkout with a nonzero exit. Account state, installed dependencies and provider behavior have separate lifetimes.
 
 Four small cases establish a reproducible starting point for comparing coding workflows. They do not establish a whole-product reliability score, a human correction rate, or a stable cross-provider ranking. Interpret differences alongside case mix, repetitions, and observed worker use.
+
+## Incident timeline comparison on 2027-01-01
+
+**Direct execution finished first in all 12 matched comparisons with a requested split.**
+The fastest split by median time had a ceiling of eight. It took 102.49 seconds against
+75.35 seconds direct. Its median time was 36% longer and its median API-equivalent cost
+was 4.12 times as high.
+
+Parallel workers beat serial delegation in all nine matched comparisons. At ceiling
+eight, the median time fell 31% from the single-worker queue's 147.93 seconds.
+Parallelism did not consistently reduce cost against serial delegation. The differences
+ranged from 8% cheaper to 12% more expensive.
+
+Each study ran three repetitions per setting on the same five-file fixture. The second
+repetition reversed the order. All 30 final submissions passed on the first try with
+zero corrections. The table shows medians per setting, with elapsed time including setup
+and teardown. USD values use the recorded model prices for the whole session, including
+its workers. They estimate usage at API rates and do not establish what a subscription
+was billed. The last column reports median response-stream overlap
+(`workerGenerationOverlapMs`), which counts time when at least two workers had open
+response streams at once.
+
+| Worker ceiling | Free choice, seconds | Free choice, USD | Requested split, seconds | Requested split, USD | Split stream overlap, seconds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Direct | 78.49 | 0.0466 | 75.35 | 0.0451 | 0 |
+| 1 | 74.60 | 0.0498 | 147.93 | 0.1851 | 0 |
+| 2 | 74.67 | 0.0536 | 116.84 | 0.1814 | 12.98 |
+| 4 | 74.70 | 0.0518 | 126.46 | 0.1921 | 11.43 |
+| 8 | 77.61 | 0.0497 | 102.49 | 0.1856 | 16.91 |
+
+In the free-choice study, all 12 sessions with delegation available finished without
+starting a worker. Timing differences there cannot establish a benefit from parallelism.
+The worker-enabled sessions used more parent tokens in all 12 matched comparisons
+and had higher API-equivalent costs in 11 of 12.
+
+In the requested split, the parent landed 48 feed edits through passing gates. The
+workers had returned partial work pending integration. Among 60 attempts including 12
+follow-ups, 53 ended partial and seven ended blocked. None had an accepted worker task
+receipt. The grader evaluated the integrated submission separately.
+
+**The parent remained the bottleneck.** In 10 of 12 comparisons, the parent's model
+requests alone occupied more time than the entire matched direct trial. At ceiling
+eight, parent requests occupied a median 86.23 seconds. This measure combines the
+intervals from each assistant request timestamp through stream end, including the
+wait for first content. It can overlap worker activity.
+
+Both ceilings four and eight peaked at four overlapping worker responses. This fixture
+has four independent feeds and provides no evidence about eight simultaneous workers.
+
+These observations cover one task, one model and three repetitions per setting. They
+support keeping the existing defaults. Both reports withheld a ceiling recommendation.
+
+The measured revision was `411a4dbc71f94105d07b1c683d58c2ed5bcb0ac6` on Node 24.20.0.
+Both studies used `openai-codex/gpt-6.1-sol`, low thinking, hosted-only routing, the
+same worker model pin, System One off, a 360-second trial deadline and one available
+correction. Both recorded the same source SHA-256 before and after execution. Offline
+replay reproduced the arm summaries and decisions.
+
+```text
+7ecba6ccf3f7bdaa6378c8c873cb10a7a44007b042c0e38449ae920e00fbf6ed
+```
+
+To preview those plans offline, run each case separately.
+
+```sh
+for task in incident-timeline incident-partition; do
+  npm run eval:coding -- --swarm-sizing --case "$task" --repetitions 3 \
+    --model openai-codex/gpt-6.1-sol --hosted-only --thinking low --timeout-ms 360000
+done
+```
 
 ## Hosted baseline on 2026-11-19
 

@@ -78,7 +78,7 @@ appends an audit event.
 | G7 | A successful land bumps the epoch and broadcasts staleness in the same critical section as the merge, before the lock releases. |
 | G8 | A stale lane under the mandatory policy is refused by the file-mutation tools (edit/write/mutating bash) of a lane-bound `pi` session until it syncs. Hard for `pi` children; cooperative for foreign CLIs. |
 | G9 | Sync completion requires the rebase finished, zero conflict markers (byte-scanned), and freshness passing. Refusals: `conflict_markers_present`, `rebase_in_progress`. |
-| G10 | A lane-bound Pi checks recognized Git invocations in shell command chains. It refuses direct changes to the main ref, destructive main branch commands and checkout redirects on integration commands (`main_mutation_refused`). Arbitrary processes retain host access. |
+| G10 | A lane-bound Pi checks recognized Git invocations in shell command chains. It refuses direct changes to the main ref, destructive main branch commands and explicit `-C`, `--git-dir` or `--work-tree` redirects on staging or integration commands (`main_mutation_refused`). Shell directory changes, Git environment overrides and arbitrary processes retain host access. |
 | G11 | A lane with unlanded commits or dirty state is never auto-deleted; `release_lane` on such a lane requires `confirm: "yes-discard-lane"`. |
 
 ## The `worktree_sync` tool
@@ -514,13 +514,17 @@ lane's worktree root and the target are both resolved through `realpath` (walkin
 nearest EXISTING ancestor when the target itself does not exist yet, so a not-yet-created file
 cannot be smuggled through a symlink that escapes the lane). A target outside the resolved lane root
 is refused (`path_outside_lane`). A session that starts without a registration can still use
-plain tools. Once the session has identified an active lane, loss of its registration, checkout
-or Git evidence blocks further mutations. Recovery commands such as `git add` and `git commit`
-remain available inside that lane. Pi checks the launch directory for `bash` and refuses
-Git commands that redirect staging or integration to another checkout. Every command in
-a chain must qualify for the recovery exception. For
-example, `git status && git add -- file.ts` can run while a lane is stale. Adding a write to
-the chain or redirecting the output to a file requires the usual mutation check.
+plain tools. Once the session has identified an active lane, loss of its registration, checkout,
+branch or the evidence needed to identify them blocks gated mutations, including
+`git add` and `git commit`. An intact but stale lane can still use these recovery commands. Every command in a chain must qualify for that stale-lane recovery
+exception. For example, `git status && git add -- file.ts` can run while a lane is stale, while
+adding a file write or output redirection requires the usual mutation check. For `bash`, Pi
+checks the host execution context's directory and refuses explicit `-C`, `--git-dir` or
+`--work-tree` flags on recognized staging or integration Git commands (`add`, `commit`,
+`merge`, `rebase`, `reset`, `branch`, `update-ref` and `push`). That check does not intercept
+a directory retained in a persistent shell from an earlier `cd`, a command-local `cd` on a
+fresh lane, `GIT_DIR` or `GIT_WORK_TREE` environment overrides, other Git subcommands or
+arbitrary scripts. Treat shell commands as trusted code.
 
 ### Zero state/settings footprint
 
