@@ -137,23 +137,23 @@ export class WorkerStartSettlement {
 	}
 }
 
-/** The settlement's moves, or undefined when `signal` aborts first (the start result then names the admitted model). */
+/** Credential settlement failures propagate. Cancellation alone returns undefined while the admitted lane remains owned. */
 export function awaitWorkerStartSettlement(
 	settled: Promise<readonly WorkerModelMove[]>,
 	signal: AbortSignal,
 ): Promise<readonly WorkerModelMove[] | undefined> {
-	if (signal.aborted) return Promise.resolve(undefined);
-	return new Promise((resolve) => {
+	return new Promise((resolve, reject) => {
 		const onAbort = () => resolve(undefined);
-		signal.addEventListener("abort", onAbort, { once: true });
+		if (signal.aborted) onAbort();
+		else signal.addEventListener("abort", onAbort, { once: true });
 		void settled.then(
 			(moves) => {
 				signal.removeEventListener("abort", onAbort);
 				resolve(moves);
 			},
-			() => {
+			(error) => {
 				signal.removeEventListener("abort", onAbort);
-				resolve(undefined);
+				reject(error);
 			},
 		);
 	});

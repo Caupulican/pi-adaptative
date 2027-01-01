@@ -473,6 +473,12 @@ export function buildCodeModeCatalog(tools: readonly CodeModeSourceTool[]): Code
 	return resolveCodeModeToolBindings(tools).map((binding) => binding.entry);
 }
 
+/** Show a useful exact-name query without advertising tools outside the current grant. */
+export function codeModeBatchQuery(tools: readonly CodeModeSourceTool[]): string {
+	const names = ["read", "edit", "submit_report"].filter((name) => tools.some((tool) => tool.name === name));
+	return names.length >= 2 ? `select:${names.join(",")}` : "select:name1,name2";
+}
+
 function parseSelectNames(query: string): readonly string[] | undefined {
 	const trimmed = query.trim();
 	if (!trimmed.toLowerCase().startsWith("select:")) return undefined;
@@ -600,7 +606,11 @@ export function searchCodeModeCatalog(
 	const matches = filtered.slice(0, limit).map((entry) => toSearchMatch(entry, detail));
 	if (total > 0) return { total, matches, text: formatSearchText(total, matches, detail) };
 	const index = buildBoundedCodeModeIndex(tools, EMPTY_SEARCH_INDEX_CHARS) || "none";
-	return { total, matches, text: `No tool matches every word and filter. Available tools:\n${index}` };
+	return {
+		total,
+		matches,
+		text: `No tool matches every word and filter. Batch exact names in one search without filters, e.g. query "${codeModeBatchQuery(tools)}". Available tools:\n${index}`,
+	};
 }
 
 /**

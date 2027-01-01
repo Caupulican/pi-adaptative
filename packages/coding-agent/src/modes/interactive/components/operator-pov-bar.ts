@@ -24,6 +24,7 @@ import type { ActivityStatusRow } from "./activity-lane.ts";
 import { footerCacheStatus, formatTokens } from "./footer.ts";
 import { formatExtensionStatuses, sanitizeStatusText } from "./footer-status-text.ts";
 import { paintGauge, selfCompactionGauge } from "./self-compaction-gauge.ts";
+import { type WorkerCounts, workerCountLabels } from "./worker-display.ts";
 
 /**
  * Everything the POV bar reads. Each getter is a live read of canonical runtime state — the
@@ -49,7 +50,7 @@ export interface OperatorPovSource {
 	isUsingSubscription(): boolean;
 	getTaskMetrics?(): TaskExecutionMetrics | undefined;
 	getSessionWorkState?(): SessionWorkState;
-	getWorkerCounts?(): { readonly running: number; readonly queued: number };
+	getWorkerCounts?(): WorkerCounts;
 	getRunningBackgroundToolCount?(): number;
 	getSelfCompactionView?(): SelfCompactionView;
 	/** The branch's recorded CI verdict (core/ci-status-view.ts); absent when none is recorded. */
@@ -308,28 +309,25 @@ export function buildOperatorPovSegments(
 		});
 	}
 	const workerCounts = source.getWorkerCounts?.();
-	const runningWorkers = workerCounts?.running ?? 0;
-	const queuedWorkers = workerCounts?.queued ?? 0;
-	if (runningWorkers + queuedWorkers > 0) {
-		let fullText: string;
-		let compactText: string;
-		if (runningWorkers > 0 && queuedWorkers > 0) {
-			fullText = `⚙ ${operator.workersRunningAndQueued(runningWorkers, queuedWorkers)}`;
-			compactText = `⚙ ${runningWorkers}r·${queuedWorkers}q`;
-		} else if (runningWorkers > 0) {
-			fullText = `⚙ ${operator.workersRunning(runningWorkers)}`;
-			compactText = `⚙ ${runningWorkers}w`;
-		} else {
-			fullText = `⚙ ${operator.workersQueued(queuedWorkers)}`;
-			compactText = `⚙ ${queuedWorkers}q`;
-		}
+	const workerLabels = workerCounts && workerCountLabels(workerCounts);
+	if (workerCounts && workerLabels?.length) {
+		const { running, queued, leased, suspended, resuming, verification } = workerCounts;
+		const onlyRunning = running && workerLabels.length === 1;
+		const compact = [
+			running && `${running}${onlyRunning ? "w" : "r"}`,
+			queued && `${queued}q`,
+			leased && `${leased}l`,
+			suspended && `${suspended}Ⅱ`,
+			resuming && `${resuming}↻`,
+			verification && `${verification}v`,
+		].filter(Boolean);
 		segments.push({
 			id: "workers",
 			label: operator.workers,
-			value: fullText,
-			compact: compactText,
+			value: `⚙ ${onlyRunning ? operator.workersRunning(running) : workerLabels.join(" · ")}`,
+			compact: `⚙ ${compact.join("·")}`,
 			dropOrder: 55,
-			tone: runningWorkers > 0 ? "accent" : "warning",
+			tone: running > 0 ? "accent" : "warning",
 			bare: true,
 		});
 	}

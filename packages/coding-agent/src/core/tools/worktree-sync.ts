@@ -1,8 +1,10 @@
-import { isAbsolute, relative } from "node:path";
+import { isAbsolute, relative, sep } from "node:path";
 import { type Static, Type } from "typebox";
 import { workerAuthorIdentity } from "../autonomy/worker-git-identity.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
+import { takeStatusRecords } from "../objective-execution/repo-delivery-fingerprint.ts";
 import type { ResolvedWorktreeSyncSettings } from "../settings/settings-schema.ts";
+import type { ExecResult } from "../util/exec.ts";
 import type { ConflictWorklist, SyncStatus } from "../worktree-sync/codes.ts";
 import {
 	abortSync,
@@ -58,7 +60,10 @@ function createWorktreeSyncSchema() {
 			goalId: Type.Optional(Type.String({ description: "create_lane: goal that scopes the lane key." })),
 			requirementId: Type.Optional(Type.String({ description: "create_lane: requirement this lane will work." })),
 			paths: Type.Optional(
-				Type.Array(Type.String(), { description: "git_diff/git_add: relative paths inside the lane." }),
+				Type.Array(Type.String(), {
+					description:
+						"git_diff/git_add: literal lane-relative paths. git_commit: omit to commit staged changes, or list exact reviewed modified tracked files with a clean index to commit just those files without git_add.",
+				}),
 			),
 			message: Type.Optional(Type.String()),
 			confirm: Type.Optional(
@@ -111,6 +116,25 @@ function formatWorklist(worklist: ConflictWorklist): string[] {
 		'Resolve the zdiff3 hunks in exactly these files (base section included), save, then call {"action":"continue"}. Staging and marker verification are automatic.',
 	);
 	return lines;
+}
+
+/** A path commit takes working-tree bytes. Never let it hide staged edits or expand to a directory. */
+function scopedCommitRefusal(status: ExecResult, branch: string, paths: readonly string[]): string | undefined {
+	if (status.code !== 0 || status.killed || status.errorMessage || status.stdoutTruncated || status.stderrTruncated)
+		return "Could not verify the complete lane index. Check git_status and retry.";
+	const { records, rest } = takeStatusRecords(Buffer.from(status.stdout));
+	if (rest.length || !`\0${status.stdout}`.includes(`\0# branch.head ${branch}\0`))
+		return "Could not verify the registered lane branch. Check worktree_sync status before committing.";
+	const pending = new Set(paths.map((path) => path.split(sep).join("/")));
+	for (const { text, path } of records) {
+		// Porcelain v2 reports the index first. Intent-to-add (.A) also leaves an index entry.
+		if (!text.startsWith("1 .") || text.startsWith("1 .A "))
+			return "git_commit with paths requires a clean index. Review staged changes before committing without paths.";
+		if (path && text.startsWith("1 .M N... 100")) pending.delete(path);
+	}
+	if (pending.size)
+		return "List exact modified tracked files for git_commit. Review new files, then use git_add and git_commit without paths.";
+	return undefined;
 }
 
 function formatStatus(status: SyncStatus): string[] {
@@ -179,10 +203,22 @@ export function createWorktreeSyncToolDefinition(deps: WorktreeSyncToolDeps): To
 						maxBuffer: 1024 * 1024,
 					});
 
+				if (
+					input.paths !== undefined &&
+					(!Array.isArray(input.paths) || (input.action === "git_commit" && !input.paths.length))
+				) {
+					const message = "Supply a non-empty list of relative files. Omit paths to commit staged changes.";
+					return respond([`[path_outside_lane] ${message}`], { code: "path_outside_lane", message });
+				}
 				const requestedPaths = input.paths ?? [];
 				const gitPaths: string[] = [];
 				for (const requestedPath of requestedPaths) {
-					if (!requestedPath || isAbsolute(requestedPath) || requestedPath.includes("\0")) {
+					if (
+						typeof requestedPath !== "string" ||
+						!requestedPath ||
+						isAbsolute(requestedPath) ||
+						requestedPath.includes("\0")
+					) {
 						const message = "git path must be a non-empty relative path without NUL";
 						return respond([`[path_outside_lane] ${message}`], { code: "path_outside_lane", message });
 					}
@@ -203,18 +239,18 @@ export function createWorktreeSyncToolDefinition(deps: WorktreeSyncToolDeps): To
 						break;
 					case "git_diff":
 						command = "git";
-						args = ["diff", "--", ...gitPaths];
+						args = ["--literal-pathspecs", "diff", "--", ...gitPaths];
 						break;
 					case "git_add":
-						if (gitPaths.length === 0) {
-							const message = "git_add requires one or more explicit in-lane paths";
+						if (gitPaths.length === 0 || gitPaths.includes(".")) {
+							const message = "git_add requires explicit paths below the lane root";
 							return respond([`[path_outside_lane] ${message}`], { code: "path_outside_lane", message });
 						}
 						command = "git";
-						args = ["add", "--", ...gitPaths];
+						args = ["--literal-pathspecs", "add", "--", ...gitPaths];
 						break;
 					case "git_commit":
-						if (!input.message?.trim() || input.message.includes("\0")) {
+						if (typeof input.message !== "string" || !input.message.trim() || input.message.includes("\0")) {
 							const message = "git_commit requires a non-empty literal message";
 							return respond([`[git_failed] ${message}`], { code: "git_failed", message });
 						}
@@ -224,6 +260,29 @@ export function createWorktreeSyncToolDefinition(deps: WorktreeSyncToolDeps): To
 						// author; the committer stays the committing session. A worker's own commits already name it.
 						if (lane.boundLaneId && !deps.isWorker())
 							args.push("--author", workerAuthorIdentity(lane.boundLaneId));
+						if (gitPaths.length) {
+							engineDeps.signal?.throwIfAborted();
+							const status = await execInLane(
+								"git",
+								[
+									"--no-optional-locks",
+									"-c",
+									"core.fsmonitor=false",
+									"status",
+									"--porcelain=v2",
+									"--branch",
+									"-z",
+									"--no-renames",
+									"--untracked-files=no",
+									"--ignore-submodules=none",
+								],
+								60_000,
+							);
+							engineDeps.signal?.throwIfAborted();
+							const refusal = scopedCommitRefusal(status, lane.branch, gitPaths);
+							if (refusal) return respond([`[git_failed] ${refusal}`], { code: "git_failed", message: refusal });
+							args = ["--literal-pathspecs", ...args, "--only", "--", ...gitPaths];
+						}
 						break;
 					case "check": {
 						const trustedCommand = settings.gateCommand?.trim();

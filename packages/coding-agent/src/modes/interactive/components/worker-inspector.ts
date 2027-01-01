@@ -17,6 +17,7 @@ import { theme } from "../../../presentation/theme-model.ts";
 import { botDisplayText } from "./bot-state-mark.ts";
 import { CardFrame } from "./card-frame.ts";
 import type { MissionControlPort } from "./mission-control.ts";
+import { workerHold } from "./worker-display.ts";
 
 function inspectionRows(detail: WorkerOperatorInspection, width: number): string[] {
 	const text = interfaceText().agentsOverlay.control;
@@ -66,6 +67,7 @@ function revision(lane: LiveWorkerLaneRecord): string {
 	return JSON.stringify([
 		lane.status,
 		lane.agentStatus,
+		lane.workerWait,
 		lane.waitReason,
 		lane.reasonCode,
 		lane.outcomeText,
@@ -257,8 +259,9 @@ export class WorkerInspector {
 		const back = primaryKeyText("app.agents.close", this.keys, { capitalize: true });
 		const confirm = primaryKeyText("tui.select.confirm", this.keys, { capitalize: true });
 		const hints = [`${back} ${text.back}`];
+		const hold = workerHold(current);
 		const meta = [
-			this.page?.node.status ?? current.status,
+			hold ? interfaceText().agentsOverlay.hold[hold] : (this.page?.node.status ?? current.status),
 			current.modelRef ?? this.page?.node.modelRef,
 			current.costUsd === undefined ? "" : `$${interfaceText().reports.formats.amount(current.costUsd, 2)}`,
 		];

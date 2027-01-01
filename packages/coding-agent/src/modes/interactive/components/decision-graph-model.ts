@@ -6,7 +6,7 @@
  * here is a fixed skeleton.
  */
 
-import { isActiveLaneStatus, type LaneRecord } from "../../../core/autonomy/lane-tracker.ts";
+import { isActiveLaneStatus, type LaneRecord, type WorkerLaneWait } from "../../../core/autonomy/lane-tracker.ts";
 import type { IdlePreparationView } from "../../../core/compaction-controller.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import type { ForegroundRouteSnapshot } from "../../../core/model-router-controller.ts";
@@ -20,6 +20,7 @@ import { formatCompactDuration } from "../../../core/util/format-duration.ts";
 import { harnessLog } from "../../../kernel/harness-log.ts";
 import { plainLabel, workerTitle } from "../../../presentation/plain-text.ts";
 import type { OpenFinding } from "../verification-commands.ts";
+import { visibleWorkerAssignments, workerHold } from "./worker-display.ts";
 
 export type DecisionPlanStepStatus = "done" | "active" | "pending" | "blocked" | "failed" | "cancelled";
 export type DecisionCheckStatus = "pending" | "satisfied" | "failed";
@@ -88,9 +89,15 @@ export interface DecisionParticipant {
 	readonly startedAt?: number;
 	readonly running: boolean;
 	readonly queued?: boolean;
+	readonly hold?: WorkerLaneWait;
 	readonly waitReason?: string;
 	/** The participant executed something in this objective (even if idle now). */
 	readonly acted: boolean;
+}
+
+/** Held assignments still belong to the root, though they have no execution clock. */
+export function isActiveSubagent(p: DecisionParticipant): boolean {
+	return (p.kind === "specialist" || p.kind === "worker") && (p.running || !!p.queued || !!p.hold);
 }
 
 export type DecisionGoalBranch = "pending" | "deliver" | "delivered" | "repair" | "clarify";
@@ -413,9 +420,9 @@ export function buildDecisionGraphModel(input: DecisionGraphInput): DecisionGrap
 	};
 	// The graph shows current work. Finished attempts remain in the transcript and delivery notices.
 	const laneByKey = new Map<string, LaneRecord>();
-	for (const lane of lanes) {
+	for (const lane of visibleWorkerAssignments(lanes)) {
 		if (lane.type !== "research" && lane.type !== "worker" && lane.type !== "managed-worker") continue;
-		if (!isActiveLaneStatus(lane.status) || lane.agentStatus === "retired") continue;
+		if (!isActiveLaneStatus(lane.status)) continue;
 		const key = lane.agentId ?? lane.laneId;
 		const previous = laneByKey.get(key);
 		if (!previous || (lane.startedAt ?? lane.queuedAt ?? "") >= (previous.startedAt ?? previous.queuedAt ?? ""))
@@ -423,7 +430,9 @@ export function buildDecisionGraphModel(input: DecisionGraphInput): DecisionGrap
 	}
 	const laneParticipants = [...laneByKey.entries()]
 		.map(([key, lane]): DecisionParticipant => {
-			const startedAt = lane.status === "running" ? parseTime(lane.startedAt) : undefined;
+			const hold = workerHold(lane);
+			const running = lane.status === "running" && !hold;
+			const startedAt = running ? parseTime(lane.startedAt) : undefined;
 			const routeText = workerRouteText(lane);
 			return {
 				id: key,
@@ -432,7 +441,8 @@ export function buildDecisionGraphModel(input: DecisionGraphInput): DecisionGrap
 				...(lane.modelRef ? { model: shortModelName(lane.modelRef) } : {}),
 				...(routeText ? { routeText } : {}),
 				...(startedAt !== undefined ? { startedAt } : {}),
-				running: lane.status === "running",
+				running,
+				...(hold ? { hold } : {}),
 				queued: lane.status === "queued",
 				...(lane.status === "queued" && lane.waitReason ? { waitReason: plainWaitReason(lane.waitReason) } : {}),
 				acted: true,
@@ -473,7 +483,7 @@ export function buildDecisionGraphModel(input: DecisionGraphInput): DecisionGrap
 			text: lane.label
 				? words.graph.routed.participant(lane.routeText, lane.model, lane.label)
 				: `${lane.routeText} → ${lane.model}`,
-			live: lane.running || lane.queued === true,
+			live: isActiveSubagent(lane),
 		});
 	}
 

@@ -1,9 +1,6 @@
 /**
- * Write gate for one cacheable request prefix. The first request for a prefix holds it until its response starts; an
- * identical prefix that arrives meanwhile waits, so a burst of parallel calls pays for one cache write instead of one
- * per call. The holder releases when the provider confirms the write or the request fails. Its abort releases it as well, so a waiter never
- * outlives the request holding the prefix; an abort wrote nothing, so the first waiter takes the prefix over. Release is
- * idempotent.
+ * One cold writer per exact account and prefix. A confirmed write releases the queue. A failure hands
+ * ownership to its first live waiter. A stalled writer expires without warming or blocking the next burst.
  */
 
 import { SYSTEM_TIMER_PORT, type TimerPort } from "./timer-port.ts";
@@ -12,27 +9,62 @@ export interface PromptCacheWriteReservation {
 	release(written?: boolean): void;
 }
 
-/** How a waiter is woken: the holder released after its write started, or it aborted and handed the prefix on. */
-type PrefixWake = "released" | "handoff";
-
+/** A passing waiter returns true only when it took ownership synchronously. */
+type Wake = (promote: boolean) => boolean;
 interface PrefixFlight {
-	waiters: Array<(wake: PrefixWake) => void>;
+	readonly key: string;
+	readonly waiters: Set<Wake>;
 }
 
+const MAX_WARM_PREFIXES = 1024;
 const heldPrefixes = new Map<string, PrefixFlight>();
 const warmPrefixes = new Map<string, number>();
 const sharedWorkerPrefixes = new WeakSet<object>();
 export const SHARED_PREFIX_WAIT_MS = 5_000;
 export const SHARED_PREFIX_TTL_MS = 4 * 60_000;
 
-/** A waiter never holds the prefix: it proceeds once the holder releases, and the cache then serves it. */
 const notHeld: PromptCacheWriteReservation = { release: () => undefined };
 
-/** Worker requests may share the system prefix even without a marked birth message. */
+/** The marker opts a context into system-prefix matching. Only trusted copies inherit it, never a shared array. */
 export const markSharedWorkerPrefix = (context: object): void => {
 	sharedWorkerPrefixes.add(context);
 };
 export const hasSharedWorkerPrefix = (context: object): boolean => sharedWorkerPrefixes.has(context);
+export const inheritSharedWorkerPrefix = (source: object, target: object): void => {
+	if (source !== target && hasSharedWorkerPrefix(source)) markSharedWorkerPrefix(target);
+};
+
+function holdPrefix(
+	flight: PrefixFlight,
+	signal: AbortSignal | undefined,
+	timers: TimerPort,
+): PromptCacheWriteReservation {
+	let active = true;
+	let alarm: unknown;
+	const settle = (outcome: "written" | "failed" | "expired"): void => {
+		if (!active) return;
+		active = false;
+		timers.clearTimeout(alarm);
+		signal?.removeEventListener("abort", abort);
+		if (outcome === "failed") {
+			// Set iteration preserves arrival order. Each waiter removes itself before it can become the owner.
+			for (const wake of flight.waiters) if (wake(true)) return;
+		}
+		heldPrefixes.delete(flight.key);
+		if (outcome === "written") {
+			// shortcut: bound process-local warmth; the provider is still authoritative after eviction.
+			if (warmPrefixes.size >= MAX_WARM_PREFIXES) warmPrefixes.delete(warmPrefixes.keys().next().value!);
+			warmPrefixes.set(flight.key, timers.now());
+		}
+		for (const wake of flight.waiters) wake(false);
+	};
+	const abort = () => settle("failed");
+	// A stuck client may never release or attract a second request. Its alarm must not keep the process alive.
+	alarm = timers.setTimeout(() => settle("expired"), SHARED_PREFIX_WAIT_MS);
+	if (active) signal?.addEventListener("abort", abort, { once: true });
+	if (signal?.aborted) abort();
+	return { release: (written = true) => settle(written && !signal?.aborted ? "written" : "failed") };
+}
 
 export async function acquirePromptCacheWrite(
 	key: string,
@@ -40,66 +72,41 @@ export async function acquirePromptCacheWrite(
 	timers: TimerPort = SYSTEM_TIMER_PORT,
 ): Promise<PromptCacheWriteReservation> {
 	signal?.throwIfAborted();
-	if ((warmPrefixes.get(key) ?? 0) > Date.now()) return notHeld;
-	warmPrefixes.delete(key);
+	const writtenAt = warmPrefixes.get(key);
+	if (writtenAt !== undefined) {
+		const age = timers.now() - writtenAt;
+		if (age >= 0 && age < SHARED_PREFIX_TTL_MS) return notHeld;
+		warmPrefixes.delete(key);
+	}
 	const flight = heldPrefixes.get(key);
 	if (!flight) {
-		const first = { waiters: [] };
+		const first: PrefixFlight = { key, waiters: new Set() };
 		heldPrefixes.set(key, first);
-		return holdPrefix(key, first, signal);
+		const reservation = holdPrefix(first, signal, timers);
+		signal?.throwIfAborted();
+		return reservation;
 	}
-	const { waiters } = flight;
-	const wake = await new Promise<PrefixWake>((resolve, reject) => {
-		const detach = () => {
-			timers.clearTimeout(timer);
-			signal?.removeEventListener("abort", abort);
-			const index = waiters.indexOf(onWake);
-			if (index !== -1) waiters.splice(index, 1);
+	const reservation = await new Promise<PromptCacheWriteReservation>((resolve, reject) => {
+		let deadline: unknown;
+		const wake: Wake = (promote) => {
+			if (!flight.waiters.delete(wake)) return false;
+			timers.clearTimeout(deadline);
+			signal?.removeEventListener("abort", leave);
+			if (signal?.aborted) {
+				reject(signal.reason);
+				return false;
+			}
+			resolve(promote ? holdPrefix(flight, signal, timers) : notHeld);
+			return promote;
 		};
-		const onWake = (outcome: PrefixWake): void => {
-			detach();
-			resolve(outcome);
-		};
-		const abort = (): void => {
-			detach();
-			reject(signal?.reason);
-		};
-		const timer = timers.setTimeout(() => onWake("released"), SHARED_PREFIX_WAIT_MS);
-		waiters.push(onWake);
-		signal?.addEventListener("abort", abort, { once: true });
-		// Close the race between the initial throwIfAborted() and listener registration.
-		if (signal?.aborted) abort();
+		const leave = () => wake(false);
+		flight.waiters.add(wake);
+		// A handoff resets the new holder's watchdog, never an existing waiter's personal deadline.
+		deadline = timers.setTimeout(leave, SHARED_PREFIX_WAIT_MS, { keepAlive: true });
+		if (flight.waiters.has(wake)) signal?.addEventListener("abort", leave, { once: true });
+		if (signal?.aborted) leave();
 	});
-	return wake === "released" ? notHeld : holdPrefix(key, flight, signal);
-}
-
-/** The hold lasts until release or until `signal` aborts; whichever comes first settles it once. */
-function holdPrefix(
-	key: string,
-	{ waiters }: PrefixFlight,
-	signal: AbortSignal | undefined,
-): PromptCacheWriteReservation {
-	let settled = false;
-	const settle = (written: boolean): void => {
-		if (settled) return;
-		settled = true;
-		signal?.removeEventListener("abort", onAbort);
-		// Nothing was written on abort: the first waiter takes the prefix and the rest keep waiting behind it.
-		if (!written && waiters.length > 0) {
-			waiters.shift()?.("handoff");
-			return;
-		}
-		heldPrefixes.delete(key);
-		if (written) {
-			// shortcut: bound process-local warmth; the provider is still authoritative after eviction.
-			if (warmPrefixes.size >= 1024) warmPrefixes.delete(warmPrefixes.keys().next().value!);
-			warmPrefixes.set(key, Date.now() + SHARED_PREFIX_TTL_MS);
-		}
-		for (const wake of [...waiters]) wake("released");
-	};
-	const onAbort = (): void => settle(false);
-	signal?.addEventListener("abort", onAbort, { once: true });
-	// A handed-off waiter whose signal already fired passes the prefix on at once.
-	if (signal?.aborted) onAbort();
-	return { release: (written = true) => settle(written) };
+	// A promoted owner already has its abort listener, even in the gap before this continuation.
+	signal?.throwIfAborted();
+	return reservation;
 }

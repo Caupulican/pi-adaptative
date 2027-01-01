@@ -1,5 +1,11 @@
 /** Projects credentials and provider-signed fields at the session request boundary. */
-import type { Api, Context, Model, SimpleStreamOptions } from "@caupulican/pi-ai";
+import {
+	type Api,
+	type Context,
+	inheritSharedWorkerPrefix,
+	type Model,
+	type SimpleStreamOptions,
+} from "@caupulican/pi-ai";
 import {
 	countHistoryWork,
 	freezeOwnedJson,
@@ -132,6 +138,8 @@ export class CredentialRequestProjection {
 			projected.tools === context.tools
 				? context
 				: { ...projected, messages };
+
+		inheritSharedWorkerPrefix(context, safeContext);
 
 		return this.finish(model, context, safeContext, projected, prior, from, redactor, redact, scope, hook);
 	}

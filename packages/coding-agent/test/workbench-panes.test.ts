@@ -53,7 +53,12 @@ import {
 	InteractiveLayout,
 	type InteractiveLayoutPort,
 } from "../src/modes/interactive/interactive-layout.ts";
-import { buildWorkbenchSections, WorkbenchController } from "../src/modes/interactive/workbench-controller.ts";
+import {
+	buildWorkbenchSections,
+	renderRoutingRows,
+	WorkbenchController,
+	type WorkbenchTeamFacts,
+} from "../src/modes/interactive/workbench-controller.ts";
 import { WorkspaceObservation } from "../src/modes/interactive/workbench-workspace.ts";
 import { workerTitle } from "../src/presentation/plain-text.ts";
 import { initTheme } from "../src/presentation/theme/theme.ts";
@@ -233,6 +238,75 @@ it("shows source-aware verification counts compactly in overlay and workbench, k
 	expect(retainedOnly.map((section) => section.id)).not.toContain("plan");
 	expect(retainedOnly.some((section) => section.id === "peerFindings")).toBe(false);
 	expect(retainedOnly.find((section) => section.id === "checks")?.meta).toBe("1 failing");
+});
+
+it("shows which workers are waiting without counting them as active execution", () => {
+	const open = {
+		type: "worker",
+		laneId: "Open",
+		status: "running",
+		agentStatus: "suspended",
+		startedAt: new Date(0).toISOString(),
+		waitReason: "capacity: internal scheduler detail",
+	} as const;
+	const snapshot: AgentsOverlaySnapshot = {
+		laneRecords: [
+			open,
+			{ ...open, laneId: "Returning", agentStatus: "resuming" },
+			{ ...open, laneId: "Next", agentStatus: "registered", status: "queued", startedAt: undefined },
+			{ ...open, laneId: "Past", status: "failed", completedAt: new Date(1000).toISOString() },
+		],
+		items: [],
+	};
+	const panel = buildWorkPanelModel(snapshot, 35_000);
+	expect(panel.summary).toEqual(["1 queued", "1 suspended", "1 resuming"]);
+	expect(panel.rows?.map((row) => row.status)).toEqual(["pending", "pending", "queued", "failed"]);
+	expect(panel.rows?.[0].meta).toContain("suspended");
+	expect(panel.rows?.[0].meta).not.toContain("35s");
+	expect(panel.rows?.[2].details).toContain("waiting for a free worker slot");
+	expect(panel.rows?.[3].details).not.toContain("waiting for a free worker slot");
+	expect(panel.rows?.[3].meta).not.toContain("suspended");
+	const team = buildWorkbenchSections(snapshot, 35_000).find((section) => section.id === "orchestration");
+	expect(team?.meta).toBe("1 queued · 1 suspended · 1 resuming");
+	const routing = renderRoutingRows({
+		route: { switched: false, activeModel: "root", rootModel: "root" },
+		lanes: [
+			{
+				type: "worker",
+				laneId: "prior",
+				agentId: "same",
+				status: "running",
+				workerWait: "verification",
+				label: "Prior task",
+				modelRef: "fixture/prior-model",
+				routeSource: "contract",
+			},
+			{
+				type: "worker",
+				laneId: "current",
+				agentId: "same",
+				status: "running",
+				label: "Current task",
+				modelRef: "fixture/current-model",
+				routeSource: "contract",
+			},
+			{
+				type: "worker",
+				laneId: "retired",
+				agentId: "gone",
+				status: "running",
+				agentStatus: "retired",
+				label: "Retired task",
+				modelRef: "fixture/retired-model",
+				routeSource: "contract",
+			},
+		],
+	} as unknown as WorkbenchTeamFacts)
+		.map(stripVTControlCharacters)
+		.join("\n");
+	expect(routing).toContain("current-model");
+	expect(routing).not.toContain("prior-model");
+	expect(routing).not.toContain("retired-model");
 });
 
 it("keeps live subagent titles compact and leaves routing and full details to the inspector", () => {

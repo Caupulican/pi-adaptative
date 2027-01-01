@@ -13,6 +13,7 @@ import {
 	buildBoundedCodeModeIndex,
 	CODEMODE_EXCLUDED_META_TOOLS,
 	type CodeModeSourceTool,
+	codeModeBatchQuery,
 	resolveCodeModeToolByName,
 } from "./catalog.ts";
 import { CODEMODE_EXECUTE_TOOL_NAME, CODEMODE_PROMPT_TOOL_NAMES } from "./receipt.ts";
@@ -56,8 +57,9 @@ export function codeModePrompt(
 	const sections: string[] = [];
 	if (CODEMODE_PROMPT_TOOL_NAMES.every((name) => names.includes(name))) {
 		sections.push(
-			// biome-ignore lint/suspicious/noTemplateCurlyInString: documents JavaScript template syntax inside String.raw
-			"CODE MODE is your primary native tool interface. Use search by query, category or namespace for exact TypeScript signatures. Submit JavaScript directly to execute, calling tools.name(args) or tools.ns.name(args). Batch independent reads, searches, and disjoint-file edits with Promise.allSettled(...) (uncaught Promise.all rejections cancel siblings; same-file mutations auto-serialize). Use shQuote(value) for shell arguments and String.raw`...` inside bash/regex arguments with backslashes (JavaScript still evaluates ${...} and ends at unescaped backticks there; do not escape as \\${ inside String.raw). Wrapping the entire script in a string executes no code. Typed results expose .data and retain their text behavior. Use tools.mapLimit(items, concurrency, fn) for bounded batches. YAML, diff, sha256, shQuote, btoa, and atob are pure local helpers. Return a concise value or log the values you need. Catch ToolRefused, ToolFailed and ToolLimit.",
+			`CODE MODE is your primary native tool interface. Batch exact names in one search with query "${codeModeBatchQuery(tools)}". Keywords must all match one tool. Submit JavaScript directly to execute using the call paths shown by search. Categories are filters. ` +
+				// biome-ignore lint/suspicious/noTemplateCurlyInString: documents JavaScript template syntax inside String.raw
+				"Batch independent reads, searches, and disjoint-file edits with Promise.allSettled(...) (uncaught Promise.all rejections cancel siblings; same-file mutations auto-serialize). Use shQuote(value) for shell arguments and String.raw`...` inside bash/regex arguments with backslashes (JavaScript still evaluates ${...} and ends at unescaped backticks there; do not escape as \\${ inside String.raw). Wrapping the entire script in a string executes no code. Typed results expose .data and retain their text behavior. Use tools.mapLimit(items, concurrency, fn) for bounded batches. YAML, diff, sha256, shQuote, btoa, and atob are pure local helpers. Return a concise value or log the values you need. Catch ToolRefused, ToolFailed and ToolLimit.",
 		);
 		const index = buildBoundedCodeModeIndex(tools, indexBudget);
 		if (index) sections.push(index);

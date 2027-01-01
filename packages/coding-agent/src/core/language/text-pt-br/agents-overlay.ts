@@ -57,6 +57,11 @@ export const AGENTS_OVERLAY = {
 	completed: (time: string) => `concluído: ${time}`,
 	running: (count: number) => `${count} em execução`,
 	queued: (count: number) => `${count} na fila`,
+	hold: { leased: "reservado", suspended: "suspenso", resuming: "retomando", verification: "aguardando verificação" },
+	leased: (count: number) => `${count} ${count === 1 ? "reservado" : "reservados"}`,
+	verification: (count: number) => `${count} aguardando verificação`,
+	suspended: (count: number) => `${count} ${count === 1 ? "suspenso" : "suspensos"}`,
+	resuming: (count: number) => `${count} retomando`,
 	idle: (count: number) => `${count} ${count === 1 ? "ocioso" : "ociosos"}`,
 	backgroundToolCount: (count: number) =>
 		`${count} ${count === 1 ? "ferramenta em segundo plano" : "ferramentas em segundo plano"}`,

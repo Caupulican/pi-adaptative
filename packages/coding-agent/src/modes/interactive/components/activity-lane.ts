@@ -1,7 +1,12 @@
 import { stripVTControlCharacters } from "node:util";
 import { singleLinePreview } from "@caupulican/pi-ai";
 import { truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
-import { isActiveLaneStatus, type LaneRecord } from "../../../core/autonomy/lane-tracker.ts";
+import {
+	isActiveLaneStatus,
+	isWorkerLaneWait,
+	type LaneRecord,
+	type WorkerLaneWait,
+} from "../../../core/autonomy/lane-tracker.ts";
 import { type GoalState, isGoalExecutionActive, isGoalUnfinishedStatus } from "../../../core/goals/goal-state.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import type { PlanView } from "../../../core/plan/plan-view.ts";
@@ -18,6 +23,7 @@ import {
 	renderActivityStatusText,
 } from "./activity-status-animation.ts";
 import { reducedMotionFromEnv } from "./flow-animator.ts";
+import { visibleWorkerAssignments, workerHold } from "./worker-display.ts";
 
 export type ActivityLaneKind = "runtime" | "tool" | "task" | "worker" | "goal" | "queue" | "notice";
 export type ActivityLaneStatus = "active" | "waiting" | "success" | "warning" | "failure" | "neutral";
@@ -36,7 +42,7 @@ export interface ActivityLaneItem {
 	/** Short aggregation key (e.g. "bash", "python", "agent") for the concurrency slot. */
 	tag?: string;
 	toolCallId?: string;
-	phase?: "input" | "worker-wait";
+	phase?: "input" | "worker-wait" | WorkerLaneWait;
 	scope?: "foreground" | "background" | "worker";
 	/** Target view visibility for notices (`"root"` hides Root session warnings while viewing a bot/team chat). */
 	chatScope?: "root" | "global";
@@ -224,26 +230,32 @@ function projectGoalState(state: GoalState | undefined): ActivityLaneProjection 
 	};
 }
 function projectLaneRecords(records: readonly LaneRecord[]): ActivityLaneProjection {
-	const workers = records.filter((record) => record.type === "worker" || record.type === "managed-worker");
+	const workers = visibleWorkerAssignments(records).filter(
+		(record) => record.type === "worker" || record.type === "managed-worker",
+	);
+	const text = interfaceText().frame.activity;
 	const active = workers
 		.filter((record) => isActiveLaneStatus(record.status))
-		.map(
-			(record): ActivityLaneItem => ({
+		.map((record): ActivityLaneItem => {
+			const hold = workerHold(record);
+			const queued = record.status === "queued";
+			return {
 				id: `worker:${record.laneId}`,
 				kind: "worker",
 				label: workerTitle(record.label),
-				status: record.status === "queued" ? "waiting" : "active",
-				tag:
-					record.type === "managed-worker"
-						? record.status === "queued"
-							? interfaceText().frame.activity.managedAgentQueued
-							: interfaceText().frame.activity.managedAgentRunning
-						: record.status === "queued"
-							? interfaceText().frame.activity.agentQueued
-							: interfaceText().frame.activity.agentRunning,
-				...(record.startedAt ? { originAt: record.startedAt } : {}),
-			}),
-		);
+				status: hold || queued ? "waiting" : "active",
+				tag: hold
+					? text.agentHold[hold]
+					: record.type === "managed-worker"
+						? queued
+							? text.managedAgentQueued
+							: text.managedAgentRunning
+						: queued
+							? text.agentQueued
+							: text.agentRunning,
+				...(hold ? { phase: hold } : record.startedAt ? { originAt: record.startedAt } : {}),
+			};
+		});
 	// Terminal workers are projected only after the foreground delivery owner resolves the
 	// observation receipt. This prevents already-read events from flashing in the TUI.
 	return { active, terminal: [] };
@@ -664,7 +676,9 @@ function renderActivityLaneLine(
 			namesSoloTool = soloTool !== undefined && isActivityRunning(soloTool.status);
 			const label =
 				backgroundSubject.status === "waiting"
-					? interfaceText().frame.activity.agentsQueued
+					? isWorkerLaneWait(backgroundSubject.phase)
+						? interfaceText().frame.activity.agentHold[backgroundSubject.phase]
+						: interfaceText().frame.activity.agentsQueued
 					: namesSoloTool
 						? backgroundSubject.label
 						: interfaceText().frame.activity.backgroundWork;
@@ -880,7 +894,9 @@ export class ActivityLaneComponent {
 			const previous = this.canonical.get(item.id);
 			const phaseChanged =
 				previous !== undefined && (previous.status !== item.status || previous.originAt !== item.originAt);
-			const clock = resolveDisplayClock(item, this.now(), phaseChanged ? undefined : previous, true, this.wallNow());
+			const clock = isWorkerLaneWait(item.phase)
+				? {}
+				: resolveDisplayClock(item, this.now(), phaseChanged ? undefined : previous, true, this.wallNow());
 			const next = { ...item, ...clock };
 			if (!sameActivityItem(previous, next)) {
 				this.canonical.set(item.id, next);

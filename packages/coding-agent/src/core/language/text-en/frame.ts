@@ -48,6 +48,12 @@ export const FRAME = {
 		/** What a worker row counts as until it produces work of its own. */
 		managedAgentQueued: "managed agent queued",
 		managedAgentRunning: "managed agent running",
+		agentHold: {
+			leased: "agent leased",
+			suspended: "agent suspended",
+			resuming: "agent resuming",
+			verification: "awaiting verification",
+		},
 		agentQueued: "agent queued",
 		agentRunning: "agent running",
 		/** Clock qualifiers inside the timing parenthesis. */
@@ -117,8 +123,6 @@ export const FRAME = {
 		costSub: (amount: string) => `sub ${amount}`,
 		costIcm: (amount: string) => `ICM ${amount}`,
 		workersRunning: (count: number) => `${count} ${count === 1 ? "worker" : "workers"}`,
-		workersQueued: (count: number) => `${count} queued`,
-		workersRunningAndQueued: (running: number, queued: number) => `${running} running · ${queued} queued`,
 		backgroundToolsRunning: (count: number) => `${count} ${count === 1 ? "tool" : "tools"}`,
 		/** The prompt cache has run out. */
 		cacheCold: "cold",

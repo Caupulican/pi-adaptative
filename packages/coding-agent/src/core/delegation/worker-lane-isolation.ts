@@ -506,8 +506,14 @@ export class WorkerLaneIsolation {
 				...(state.facts.dirty ? ["uncommitted changes"] : []),
 				...(state.facts.aheadOfMain > 0 ? [`${state.facts.aheadOfMain} commit(s) ahead of main`] : []),
 			].join(" and ");
-			const text = `this worker worked in its own worktree lane '${state.laneKey}' (${quotedSpan(state.worktreePath)}, branch ${state.branch}), not the shared checkout; its changes are there: ${holds}. Review with worktree_sync git_diff laneKey=${state.laneKey}; integrate with git_add and git_commit (laneKey), sync, then land; release_lane when done.`;
-			// Avoid cutting inside quoted lane key/path; start kept tail at a path separator when in reach.
+			// The bounded handoff keeps the lane key at the front and actionable steps at the end.
+			const review = state.facts.dirty
+				? `Use worktree_sync git_diff laneKey=${state.laneKey} to review unstaged edits.`
+				: "Review the lane commits before landing.";
+			const commit = state.facts.dirty
+				? "Clean index + reviewed tracked edits: git_commit(paths). Else review, git_add, git_commit. "
+				: "";
+			const text = `this worker worked in its own worktree lane '${state.laneKey}'. ${review} ${quotedSpan(state.worktreePath)}, branch ${state.branch}, its changes are there: ${holds}. Pass laneKey on each action. ${commit}Sync if stale, then land.`;
 			return hostFinding("lane", text);
 		} catch (error) {
 			this.deps.warn(`Worker lane report failed: ${error instanceof Error ? error.message : String(error)}`);

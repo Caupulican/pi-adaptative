@@ -7,11 +7,12 @@ import type { LaneRecord } from "../src/core/autonomy/lane-tracker.ts";
 import { preflightWorkerBatch } from "../src/core/delegation/worker-batch-conflict-guard.ts";
 import type { WorkerDelegationRequest } from "../src/core/delegation/worker-delegation-request.ts";
 import { aggregateWorkerFanout } from "../src/core/delegation/worker-fanout-aggregate.ts";
-import { markWorkerBirthBoundary } from "../src/core/delegation/worker-prefix-warmer.ts";
+import { matchWorkerBirthPrefix } from "../src/core/delegation/worker-prefix-warmer.ts";
 import { assignBatchContext, createAssignBatchBinder } from "../src/core/tools/assign-batch-context.ts";
 import { createDelegateToolDefinition, type DelegateToolDependencies } from "../src/core/tools/delegate.ts";
 import { wrapToolDefinition } from "../src/core/tools/tool-definition-wrapper.ts";
 import { linkWorkerDependencies, unlinkWorkerDependencies } from "../src/core/worktree-sync/worker-dependency-links.ts";
+import { immutableHistoryMessage, isImmutableHistoryMessage } from "../src/kernel/message-revision.ts";
 import { bindToolCallBatch } from "../src/kernel/tool-call-batch.ts";
 import type { AgentToolCall } from "../src/kernel/types.ts";
 
@@ -240,9 +241,15 @@ it("includes every declared status under the aggregate byte cap", () => {
 it("marks the birth row without changing the original history or the unique task", () => {
 	const birth: UserMessage = { role: "user", content: "Pinned view", timestamp: 1 };
 	const task: UserMessage = { role: "user", content: "Task", timestamp: 2 };
-	expect(markWorkerBirthBoundary([birth, task], birth)).toEqual([
-		{ ...birth, content: [{ type: "text", text: "Pinned view", cacheBoundary: true }] },
-		task,
-	]);
-	expect(birth.content).toBe("Pinned view");
+	const history = [birth, task];
+	const prefix = { messages: [birth], view: birth };
+	const matched = matchWorkerBirthPrefix(history, prefix);
+	expect(matched?.head).toEqual([{ ...birth, content: [{ type: "text", text: "Pinned view", cacheBoundary: true }] }]);
+	expect(history.map((row) => row.content)).toEqual(["Pinned view", "Task"]);
+	expect(matchWorkerBirthPrefix([task, birth], prefix)).toBeUndefined();
+	const arrayBirth: UserMessage = { role: "user", content: [{ type: "text", text: "Pinned blocks" }], timestamp: 3 };
+	const immutableSource = immutableHistoryMessage(arrayBirth)!;
+	const arrayMatched = matchWorkerBirthPrefix([immutableSource, task], { messages: [arrayBirth], view: arrayBirth });
+	expect(arrayMatched?.head[0]).toBe(immutableSource);
+	expect(isImmutableHistoryMessage(arrayMatched!.head[0]!)).toBe(true);
 });

@@ -67,6 +67,7 @@ import {
 	selectQuotaWindows,
 } from "./components/usage-window-status.ts";
 import { WorkbenchComponent, type WorkbenchOptions } from "./components/workbench.ts";
+import { countWorkerStates } from "./components/worker-display.ts";
 import type { ExtensionUiHost } from "./extension-ui-host.ts";
 import { WorkbenchController } from "./workbench-controller.ts";
 import type { WorkbenchHistoryPager } from "./workbench-history-pager.ts";
@@ -901,16 +902,7 @@ export class InteractiveLayout {
 				return session.model ? session.modelRegistry.isUsingSubscription(session.model) : false;
 			},
 			getSelfCompactionView: () => port.getSession().getSelfCompactionView(),
-			getWorkerCounts: () => {
-				const records = port.getSession().getLaneRecords();
-				let running = 0;
-				let queued = 0;
-				for (const record of records) {
-					if (record.status === "running") running++;
-					else if (record.status === "queued") queued++;
-				}
-				return { running, queued };
-			},
+			getWorkerCounts: () => countWorkerStates(port.getSession().getLaneRecords()),
 			getRunningBackgroundToolCount: () => port.getSession().getRunningBackgroundToolCount(),
 			getCiStatus: () => port.ciStatus?.readStatus(),
 			getGoalState: () => port.getSession().getGoalStateSnapshot(),

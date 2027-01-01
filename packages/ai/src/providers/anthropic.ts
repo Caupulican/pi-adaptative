@@ -497,16 +497,11 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 				? { client: options.client, isOAuthToken: false as const }
 				: await initClient(apiKey);
 			const sessionHeaders = prepareCommandCodeSessionHeaders(model.api, options, model.headers);
-			const preparePayload = async (prior?: {
-				send: ReturnType<typeof prepareSdkRequest>;
-				sharedWorkerPrefix: boolean;
-			}) => {
+			const preparePayload = async (prior?: ReturnType<typeof prepareSdkRequest>) => {
 				const toolNameMap = createToolNameMap(
 					context.tools ?? [],
 					created.isOAuthToken ? { normalizeName: toClaudeCodeName } : undefined,
 				);
-				cacheWriteReservation?.release(false);
-				cacheWriteReservation = undefined;
 				const built = buildParams(model, context, created, toolNameMap, toolDisclosure, options);
 				const params = await applyProviderPayloadHook(built.params, model, options?.onPayload, {
 					message: output,
@@ -514,24 +509,30 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 					cacheControlFormat: "anthropic",
 					supportsLongCacheRetention: getAnthropicCompat(model).supportsLongCacheRetention,
 				});
-				const send = prior?.send ?? prepareSdkRequest(options);
-				const sharedWorkerPrefix = prior?.sharedWorkerPrefix ?? hasSharedWorkerPrefix(context);
-				const key = cacheBoundaryPrefixKey(
-					model,
-					params,
-					built.cacheBoundary,
-					options?.providerAccountKey,
-					sharedWorkerPrefix,
-				);
+				const send = prior ?? prepareSdkRequest(options);
+				// Injected clients and replacement credentials do not carry a proven binding to the original account.
+				const key =
+					options?.client || prior
+						? undefined
+						: cacheBoundaryPrefixKey(
+								model,
+								params,
+								built.cacheBoundary,
+								options?.providerAccountKey,
+								hasSharedWorkerPrefix(context),
+								created.client.baseURL,
+							);
 				if (key !== undefined) cacheWriteReservation = await acquirePromptCacheWrite(key, options?.signal);
-				return { params, toolNameMap, send, sharedWorkerPrefix };
+				return { params, toolNameMap, send };
 			};
 			let payload = await preparePayload();
 			response = await executeWithAuthRecovery(model.provider, options, async (replacementKey) => {
 				if (replacementKey) {
+					cacheWriteReservation?.release(false);
+					cacheWriteReservation = undefined;
 					apiKey = replacementKey;
 					created = await initClient(apiKey);
-					payload = await preparePayload(payload);
+					payload = await preparePayload(payload.send);
 				}
 				const { client, isOAuthToken } = created;
 				return payload.send((requestOptions) => {

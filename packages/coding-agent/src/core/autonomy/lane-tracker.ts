@@ -33,6 +33,14 @@ type ActiveLaneStatus = (typeof ACTIVE_LANE_STATUSES)[number];
 export type LaneTerminalStatus = (typeof TERMINAL_STATUSES)[number];
 export type LaneStatus = ActiveLaneStatus | LaneTerminalStatus;
 
+/** An open worker lane can retain an attempt while it is not executing. */
+export const WORKER_LANE_WAITS = ["leased", "suspended", "resuming", "verification"] as const;
+export type WorkerLaneWait = (typeof WORKER_LANE_WAITS)[number];
+
+export function isWorkerLaneWait(value: unknown): value is WorkerLaneWait {
+	return WORKER_LANE_WAITS.some((wait) => value === wait);
+}
+
 export interface LaneRecord {
 	laneId: string;
 	type: LaneType;
@@ -70,6 +78,8 @@ export interface LaneRecord {
 	 * for lanes that never had a logical agent.
 	 */
 	agentStatus?: AgentBindingStatus;
+	/** Exact attempt's wait, independent of the shared agent's next assignment. */
+	workerWait?: WorkerLaneWait;
 	/** True when admitted from direct owner chat with a bot or group. */
 	ownerDirect?: true;
 	/**
@@ -119,6 +129,13 @@ export function isLaneRecord(value: unknown): value is LaneRecord {
 	if (typeof value.type !== "string" || !LANE_TYPES.includes(value.type)) return false;
 	const status = value.status;
 	if (!isActiveLaneStatus(status) && !isLaneTerminalStatus(status)) return false;
+	if (
+		value.workerWait !== undefined &&
+		(status !== "running" ||
+			(value.type !== "worker" && value.type !== "managed-worker") ||
+			!isWorkerLaneWait(value.workerWait))
+	)
+		return false;
 	if (!isOptionalString(value.label)) return false;
 	if (!isOptionalString(value.profileId)) return false;
 	if (!isOptionalString(value.modelRef)) return false;

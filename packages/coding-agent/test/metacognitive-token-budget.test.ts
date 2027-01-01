@@ -183,7 +183,12 @@ it("uses independent calibrated frames before compaction in the root and each wo
 				progressFor: () => undefined,
 			},
 		);
-		const plan = planner.planContext(new AbortController().signal, vi.fn(), { cacheRetention: "short" });
+		const { planContext: plan } = planner.completionHooks(
+			new AbortController().signal,
+			vi.fn(),
+			{ cacheRetention: "short" },
+			undefined,
+		);
 		return (id: string, model = first) =>
 			plan({ messages: [], attempt: 0, sentPrefixCount: 0, wire: wire(id, model) });
 	}

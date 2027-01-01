@@ -158,6 +158,47 @@ it("opens the selected child, pages a sanitized transcript, preserves selection 
 	expect(f.onClose).toHaveBeenCalledOnce();
 });
 
+it("keeps the tree and Work tab in agreement through suspension and resume admission", () => {
+	const f = fixture();
+	f.lanes[0].waitReason = "write_reservation: /private/path (since 12:00)";
+	for (const hold of ["suspended", "resuming"] as const) {
+		f.lanes[0].agentStatus = hold;
+		const tree = f.draw();
+		expect(tree).toContain("1 running");
+		expect(tree).toContain(hold);
+		f.press("\r");
+		expect(f.draw()).toContain(hold);
+		f.press("\x1b");
+		f.press("\t");
+		const work = f.draw();
+		expect(work).toContain("1 running");
+		expect(work).toContain(`1 ${hold}`);
+		expect(work).toContain("waiting for files another worker is writing");
+		expect(work).not.toContain("/private/path");
+		f.press("\t");
+	}
+	f.lanes[0].agentStatus = "active";
+	expect(f.draw()).toContain("2 running");
+	f.press("\t");
+	expect(f.draw()).not.toMatch(/suspended|resuming|waiting for files/);
+	f.overlay.dispose();
+});
+
+it("refreshes a leased inspector when execution starts without a binding or lane status change", () => {
+	const f = fixture();
+	f.lanes[0].workerWait = "leased";
+	expect(f.draw()).toContain("1 running");
+	f.press("\r");
+	expect(f.draw()).toContain("leased");
+	delete f.lanes[0].workerWait;
+	f.notify();
+	expect(f.inspect).toHaveBeenCalledTimes(2);
+	expect(f.draw()).not.toContain("leased");
+	f.press("\x1b");
+	expect(f.draw()).toContain("2 running");
+	f.overlay.dispose();
+});
+
 it("offers queued workers messages while keeping unsupported interruption out of the inspector", () => {
 	const f = fixture();
 	f.lanes[0] = { ...f.lanes[0], status: "queued", agentStatus: "registered" };

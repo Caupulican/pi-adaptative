@@ -1104,13 +1104,20 @@ A single-chunk file can reuse its captured bytes for writing. Compare the finish
 those bytes and recheck file identity before treating it as safe to remove.
 Enforced by: packages/coding-agent/test/worker-dependency-snapshot.test.ts
 
+**A scoped lane commit includes only the reviewed files.** Require a clean index and literal
+paths to modified tracked files in the bound lane. A missing, broad or invalid selection must
+stop the operation when paths were supplied. Keep explicit staging available for new files.
+Enforced by: packages/coding-agent/test/worktree-sync-scoped-commit.test.ts
+
 **Worker controls follow the inspected assignment.** A specialist may move to another task while
 an operator reads its conversation. Recheck the session, task, agent and attempt before acting.
 Mission Control messages carry the operator's words and keep the session parent responsible
 for follow-up results, including blockers from a previously idle worker.
+Only an open worker execution can show a wait phase. Keep prior work awaiting verification
+separate from the specialist's current assignment.
 For a managed terminal, verify the collaboration binding and pane occupant around focus. An
 uncertain focus change must never trigger a replay or send terminal input.
-Enforced by: packages/coding-agent/test/worker-operator.test.ts, packages/coding-agent/test/collaboration-navigation.test.ts, packages/coding-agent/test/mission-control.test.ts
+Enforced by: packages/coding-agent/test/worker-operator.test.ts, packages/coding-agent/test/collaboration-navigation.test.ts, packages/coding-agent/test/mission-control.test.ts, packages/coding-agent/test/lane-tracker.test.ts, packages/coding-agent/test/workbench-status.test.ts
 
 **A worker can report progress without exhausting the shared checkpoint store.** A rotation
 records the new checkpoint and releases superseded summaries in one lease-checked ledger event.
@@ -1687,12 +1694,21 @@ Enforced by: packages/coding-agent/test/plan-releases.test.ts, packages/coding-a
 can release its siblings after its real worker identity is recorded, while it finishes startup.
 A refusal leaves the next assignment eligible for reuse. Independent starts must prove their own
 workspace and resource identities even when historical candidates cannot be reused.
-Enforced by: packages/coding-agent/test/work-tree-adapters.test.ts, packages/coding-agent/test/worker-specialist-pool.test.ts, packages/coding-agent/test/worker-swarm.test.ts
+When siblings share a credential, one cancellation leaves the other callers' settlement intact.
+Report a retry only after that assignment durably enters suspension.
+Enforced by: packages/coding-agent/test/work-tree-adapters.test.ts, packages/coding-agent/test/worker-specialist-pool.test.ts, packages/coding-agent/test/worker-swarm.test.ts, packages/coding-agent/test/worker-credential-failover.test.ts
 
 **A worker waiting on a shared prefix can proceed once generation begins.** Ignore framing-only
 events. A first generated token or terminal success releases waiters. Cancellation and failure
-before generation hand the reservation to a waiting worker.
-Enforced by: packages/coding-agent/test/worker-mutation-review.test.ts
+before generation hand the reservation to a live waiter. Bound the wait and expire any recorded
+warmth. Share only an identical wire prefix on the same known account and endpoint. After a
+history replacement, plan the request from the replacement before dispatch.
+Enforced by: packages/ai/test/prompt-cache-reservation.test.ts, packages/coding-agent/test/worker-mutation-review.test.ts, packages/coding-agent/test/worker-request-prefix-fairness.test.ts
+
+**Worker spending includes failed attempts.** Count each settled task once, include the costs of
+its retries and count only accepted outcomes in the denominator. Withhold the price per accepted
+task when spending is incomplete or no task was accepted.
+Enforced by: packages/coding-agent/test/worker-task-spend.test.ts
 
 **The session tree ceiling governs outstanding work.** Count each queued or active native or managed
 attempt once at durable admission. A smaller ceiling preserves existing work, allows exact replays

@@ -177,17 +177,16 @@ it("clears admission observers on closed starts and notifies only live coalesced
 	await expect(secondStart).resolves.toMatchObject({ started: true, record: { agentId: "worker-live" } });
 });
 
-it("resolves cleanly when startSettled rejects after admission", async () => {
+it("surfaces a rejected credential settlement after admission", async () => {
 	const rejecting = Promise.reject(new Error("settlement boom"));
 	const { phases } = local(() => ({
 		started: true,
 		record: { laneId: "lane-rej", agentId: "worker-rej", type: "worker", status: "running" },
 		startSettled: rejecting,
 	}));
-	await expect(phases.start({ instructions: "Read" }, undefined, new Map(), undefined)).resolves.toMatchObject({
-		started: true,
-		record: { agentId: "worker-rej" },
-	});
+	await expect(phases.start({ instructions: "Read" }, undefined, new Map(), undefined)).rejects.toThrow(
+		"settlement boom",
+	);
 });
 
 it("releases a refused local preparation and classifies its tree limit as capacity", async () => {

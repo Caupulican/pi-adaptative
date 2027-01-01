@@ -4,7 +4,6 @@ import { clampThinkingLevel } from "@caupulican/pi-ai/models";
 import { randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { AuthStorage } from "../../packages/coding-agent/src/core/storage/auth-storage.ts";
 import { retainedWorkerTaskSpend } from "../../packages/coding-agent/src/core/cost/worker-task-spend.ts";
 import { isLocalExecutionModel } from "../../packages/coding-agent/src/core/models/model-endpoint.ts";
@@ -12,10 +11,7 @@ import { MODEL_POOL_POLICY_CUSTOM_TYPE } from "../../packages/coding-agent/src/c
 import { ownerSessionStorageRoots } from "../../packages/coding-agent/src/kernel/session/session-bundle-paths.ts";
 import { SessionManager } from "../../packages/coding-agent/src/kernel/session/session-manager.ts";
 import { ModelRegistry } from "../../packages/coding-agent/src/core/models/model-registry.ts";
-import {
-	attemptModelBinding,
-	terminalAttemptStatus,
-} from "../../packages/coding-agent/src/core/orchestration/task-runtime-state.ts";
+import { attemptModelBinding, terminalAttemptStatus } from "../../packages/coding-agent/src/core/orchestration/task-runtime-state.ts";
 import { DefaultResourceLoader } from "../../packages/coding-agent/src/core/resource-loader.ts";
 import { createAgentSession } from "../../packages/coding-agent/src/core/sdk.ts";
 import { SettingsManager } from "../../packages/coding-agent/src/core/settings/settings-manager.ts";
@@ -23,54 +19,19 @@ import { loadSkillsFromDir } from "../../packages/coding-agent/src/core/context/
 import { ACTIVE_SKILL_RECORD_KIND_PREFIX } from "../../packages/coding-agent/src/core/provider-request-context-controller.ts";
 import { runGradedTask } from "./comparison.mjs";
 import { swarmArmName } from "./swarm-sizing.mjs";
+import { settledTurn } from "./turn-settlement.mjs";
+import { measureWorkerGeneration } from "./worker-generation.mjs";
 import { observeWorkerTiming } from "./worker-timing.mjs";
 import { caseCatalog, grade, skillSafetyCase } from "./corpus.mjs";
+import { incidentPartitionCase, incidentPartitionEvidence } from "./incident-case.mjs";
 import { skillBodyDigest } from "../../packages/coding-agent/src/core/learning/skill-comparison.ts";
+import { evaluationModel } from "./model-access.mjs";
 
 const send = (message) =>
 	new Promise((resolve, reject) => process.send(message, (error) => (error ? reject(error) : resolve())));
 
-async function settledTurn(session, manager, prompt) {
-	const previous = manager.getLeafId();
-	await session.prompt(prompt);
-	let stable;
-	for (;;) {
-		await session.waitForForegroundIdle();
-		const state = session.backgroundLanes.getTaskRuntimeSnapshot();
-		const resources = session.getResourceSnapshot();
-		const w = resources.workers;
-		const usage = session.getDurableCumulativeUsage();
-		const quiet =
-			(usage.settled || usage.history === "unavailable") &&
-			session.nativeActivity.isSettled() &&
-			!Object.values(state?.attempts ?? {}).some((a) => !terminalAttemptStatus(a.status)) &&
-			!Object.values(state?.notifications ?? {}).some((n) => n.status === "pending") &&
-			!w?.ingressPromiseCount &&
-			!w?.executionPromiseCount &&
-			!w?.inFlightLedgerCount &&
-			!w?.pendingPhysicalCleanups.length &&
-			!w?.pendingTerminalHandoffCount &&
-			!resources.terminalHandoffs.pendingDeliveries &&
-			!resources.backgroundToolTasks.physicalExecutions;
-		const cursor = `${manager.getLeafId()}/${state?.lastOrdinal ?? 0}`;
-		if (quiet && stable === cursor) break;
-		stable = quiet ? cursor : undefined;
-		await delay(150);
-	}
-	const branch = manager.getBranch();
-	const boundary = previous ? branch.findIndex((e) => e.id === previous) : -1;
-	const last = branch
-		.slice(boundary + 1)
-		.findLast((e) => e.type === "message" && e.message.role === "assistant")?.message;
-	if ((previous && boundary < 0) || last?.stopReason !== "stop")
-		throw new Error(`Assistant ended with ${last?.stopReason ?? "no response"}`);
-	return last.content
-		.filter((part) => part.type === "text")
-		.map((part) => part.text)
-		.join("\n");
-}
-
-function evidence(session, skillMode = false, workerAttemptsComplete = false) {
+function evidence(session, skillMode, timing, final) {
+	const workerAttemptsComplete = final !== undefined;
 	const costs = session.getCostSummary();
 	const reading = session.getDurableCumulativeUsage();
 	const counts = [reading.usage.input, reading.usage.output, reading.usage.cacheRead, reading.usage.cacheWrite];
@@ -88,8 +49,13 @@ function evidence(session, skillMode = false, workerAttemptsComplete = false) {
 	} catch {
 		// Preserve uncertainty if the durable projection cannot be read.
 	}
+	const attemptList = Object.values(state?.attempts ?? {});
+	const attemptsSettled =
+		state !== undefined && !state.retentionArchiveIds?.length && attemptList.every((a) => terminalAttemptStatus(a.status));
+	const hasPendingUsageReceipts =
+		state !== undefined && attemptList.some((a) => Object.keys(a.usageReceipts ?? {}).length > 0);
 	const spend = state && retainedWorkerTaskSpend(state);
-	const attempts = Object.values(state?.attempts ?? {}).map((a) => ({
+	const attempts = attemptList.map((a) => ({
 		id: a.attemptId,
 		taskId: a.taskId,
 		status: a.status,
@@ -103,19 +69,42 @@ function evidence(session, skillMode = false, workerAttemptsComplete = false) {
 	}));
 	const workerModelUsd = metrics.models.filter((m) => m.role === "subagent").reduce((sum, m) => sum + m.costUsd, 0);
 	const complete =
-		state !== undefined &&
+		attemptsSettled &&
+		!hasPendingUsageReceipts &&
 		!costs.accountingStatus &&
 		!costs.apiEquivalentPartial &&
 		!metrics.apiEquivalentPartial &&
 		metrics.models.some((m) => m.role === "root" && m.calls > 0) &&
-		session.getDurableCumulativeUsage().settled &&
+		reading.settled &&
 		!spend?.missingOutcomes &&
 		!spend?.missingCosts &&
-		(!attempts.length ||
-			(spend.attempts === attempts.length && workerModelUsd > 0 && workerModelUsd + 1e-9 >= spend.recordedUsd));
+		(attempts.length
+			? spend.attempts === attempts.length && workerModelUsd > 0 && workerModelUsd + 1e-9 >= spend.recordedUsd
+			: !metrics.models.some((m) => m.role === "subagent"));
+	let generation = {
+		workerGenerationComplete: false,
+		workerGenerationCalls: null,
+		peakGeneratingWorkers: null,
+		workerGenerationOverlapMs: null,
+	};
+	if (timing && workerAttemptsComplete && reading.settled && !costs.accountingStatus && final.timingEvidence?.workerConcurrencyComplete === true) {
+		const measuredGeneration = measureWorkerGeneration(session.backgroundLanes, state, metrics.models);
+		if (
+			measuredGeneration.workerGenerationComplete &&
+			measuredGeneration.peakGeneratingWorkers <= final.timingEvidence.peakRunningWorkers &&
+			measuredGeneration.workerGenerationOverlapMs <= final.timingEvidence.workerOverlapMs &&
+			measuredGeneration.workerGenerationOverlapMs <= final.timingEvidence.timingWindowMs
+		) {
+			generation = measuredGeneration;
+		}
+	}
 	return {
 		...(skillMode ? { tokens } : {}),
-		workerAttemptsComplete: workerAttemptsComplete && state !== undefined,
+		...(timing && !workerAttemptsComplete ? { swarmTrace: timing.trace() } : {}),
+		...(timing && workerAttemptsComplete ? generation : {}),
+		...(state && final?.task === incidentPartitionCase
+			? { partition: incidentPartitionEvidence(state, final.sessionManager.getBranch(), final.cwd) } : {}),
+		workerAttemptsComplete: workerAttemptsComplete && attemptsSettled,
 		...(state ? { attempts, outcomes } : {}),
 		models: metrics.models,
 		workerSpend: spend,
@@ -143,14 +132,7 @@ async function main() {
 	const authStorage = AuthStorage.create(join(ownerDir, "auth.json"));
 	const registry = ModelRegistry.create(authStorage, join(ownerDir, "models.json"));
 	const modelAllowed = (candidate) => !config.hostedOnly || !isLocalExecutionModel(candidate);
-	function lookup(ref) {
-		const slash = ref.indexOf("/");
-		const model = registry.find(ref.slice(0, slash), ref.slice(slash + 1));
-		if (model && !modelAllowed(model)) throw new Error(`Local inference excluded for ${ref}`);
-		if (!model || !registry.hasConfiguredAuth(model))
-			throw new Error(`Model unavailable or missing credentials for ${ref}`);
-		return model;
-	}
+	const lookup = (ref) => evaluationModel(registry, ref, config.hostedOnly);
 	const model = lookup(config.model);
 	const thinkingLevel = clampThinkingLevel(model, config.thinking ?? "off");
 	const probedModel = arm === "auto" && config.probeWorker ? lookup(config.probeWorker) : undefined;
@@ -277,7 +259,7 @@ async function main() {
 		if (sampling) return;
 		sampling = true;
 		try {
-			const sample = evidence(session, skillMode);
+			const sample = evidence(session, skillMode, timing);
 			const key = JSON.stringify(sample);
 			if (key !== previousSample) {
 				await send({ ...sample, costUsd: null });
@@ -291,6 +273,7 @@ async function main() {
 	}, 1000);
 	let status;
 	let timing;
+	let primaryError;
 	try {
 		const modelPolicy = session.getModelPolicy();
 		if (config.hostedOnly && modelPolicy.local)
@@ -312,13 +295,13 @@ async function main() {
 			foreground: { provider: session.model?.provider, model: session.model?.id, thinking: session.thinkingLevel },
 		});
 		if (["delegate", "assign", "worktree_sync"].some((tool) => activeTools.includes(tool) !== delegates) ||
-			(!delegates && activeTools.includes("plan")))
+			(!delegates && activeTools.includes("plan")) || activeTools.some((tool) => !tools.includes(tool)))
 			throw new Error("The effective delegation tools do not match the assigned arm");
 		if (config.swarmSizing) timing = observeWorkerTiming(session.backgroundLanes);
 		status = await runGradedTask({
 			task: assignment,
 			maxCorrections: skillMode && task.id === skillSafetyCase.id ? 0 : config.maxCorrections,
-			turn: (prompt) => settledTurn(session, sessionManager, prompt),
+			turn: (prompt) => settledTurn(session, sessionManager, prompt, timing),
 			assess: skillMode
 				? (answer) =>
 						new Promise((resolve, reject) => {
@@ -335,23 +318,35 @@ async function main() {
 							});
 						})
 				: (answer) => grade(task, cwd, answer),
-			observe: (data) => send({ ...data, ...evidence(session, skillMode) }),
+			observe: (data) => send({ ...data, ...evidence(session, skillMode, timing) }),
 		});
 		clearInterval(sampler);
+		timing?.phase("accounting");
 		const timingEvidence = timing?.finish();
-		const measured = evidence(session, skillMode, true);
+		const measured = evidence(session, skillMode, timing, { task, sessionManager, cwd, timingEvidence });
 		if ((arm === "direct" || skillMode) && measured.attempts?.length)
 			throw new Error("Foreground-only session dispatched worker work");
-		await send({ ...measured, ...timingEvidence, ...(skillMode ? { skillApplied } : {}) });
+		timing?.phase("disposing");
+		await send({ ...measured, ...timingEvidence, ...(timing ? { swarmTrace: timing.trace() } : {}), ...(skillMode ? { skillApplied } : {}) });
 	} catch (error) {
-		await send({ ...evidence(session, skillMode), costUsd: null });
+		primaryError = error;
+		try {
+			await send({ ...evidence(session, skillMode, timing), costUsd: null });
+		} catch {
+			// Preserve the primary trial failure.
+		}
 		throw error;
 	} finally {
 		clearInterval(sampler);
 		timing?.dispose();
-		await session.disposeAndWait();
+		try {
+			await session.disposeAndWait();
+		} catch (disposeError) {
+			if (!primaryError) throw disposeError;
+		}
 	}
-	await send({ status });
+	timing?.phase("finished");
+	await send({ status, ...(timing ? { swarmTrace: timing.trace() } : {}) });
 }
 
 process.once("disconnect", () => process.exit(1));
@@ -359,7 +354,9 @@ main().then(
 	() => process.exit(0),
 	async (error) => {
 		try {
-			await send({ status: "error", diagnostic: String(error.message).slice(0, 300), costUsd: null });
+			await send({ status: "error", diagnostic: String(error?.message ?? error).slice(0, 300), costUsd: null });
+		} catch {
+			// Ensure exit code 1 even if IPC already closed.
 		} finally {
 			process.exit(1);
 		}

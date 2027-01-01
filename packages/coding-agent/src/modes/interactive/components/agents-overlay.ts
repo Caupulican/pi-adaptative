@@ -23,8 +23,10 @@ import { workerTitle } from "../../../presentation/plain-text.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import { verificationSummary } from "../verification-commands.ts";
 import { type ActivityLaneItem, isBackgroundToolActivityItem } from "./activity-lane.ts";
+import { plainWaitReason } from "./decision-graph-model.ts";
 import { MissionControl, type MissionControlPort } from "./mission-control.ts";
 import { wheelScrollDelta } from "./viewport-selection.ts";
+import { countWorkerStates, visibleWorkerAssignments, workerCountLabels, workerHold } from "./worker-display.ts";
 
 /**
  * On-demand work inspector behind the compact activity lane. One canonical snapshot
@@ -111,6 +113,9 @@ function workerRow(record: LaneRecord, nowMs: number, planStep: string | undefin
 		evidence: record.evidenceEntryId,
 	});
 	const text = interfaceText().agentsOverlay;
+	const hold = workerHold(record);
+	const waitReason = (hold || record.status === "queued") && record.waitReason;
+	const reasonCode = hold || record.status !== "running" ? record.reasonCode : undefined;
 	const started = clockTime(record.startedAt);
 	const completed = clockTime(record.completedAt);
 	const meta = [
@@ -118,16 +123,18 @@ function workerRow(record: LaneRecord, nowMs: number, planStep: string | undefin
 		record.profileId,
 		record.modelRef,
 		record.thinkingLevel,
-		workerElapsed(record, nowMs),
+		hold ? text.hold[hold] : workerElapsed(record, nowMs),
 		record.costUsd !== undefined ? `$${interfaceText().reports.formats.amount(record.costUsd, 2)}` : undefined,
 	].filter((value): value is string => value !== undefined && value !== "");
 	const details = [
-		record.outcomeText ?? (record.reasonCode ? text.reason(record.reasonCode.replace(/_/g, " ")) : undefined),
+		waitReason
+			? plainWaitReason(waitReason)
+			: (record.outcomeText ?? (reasonCode ? text.reason(reasonCode.replace(/_/g, " ")) : undefined)),
 		started ? text.started(started) : undefined,
 		completed ? text.completed(completed) : undefined,
 	].filter((value): value is string => value !== undefined);
 	return {
-		status: record.status,
+		status: hold ? "pending" : record.status,
 		label: planStep ?? record.label ?? text.unnamedTask,
 		section: "workers",
 		workerTarget: record,
@@ -182,7 +189,7 @@ export function projectSpecialistLanes(records: readonly LaneRecord[]): Speciali
 		else grouped.set(owner, [record]);
 	}
 	return [...grouped.values()].map((owned) => {
-		const active = owned.find((record) => isActiveLaneStatus(record.status));
+		const active = visibleWorkerAssignments(owned).find((record) => isActiveLaneStatus(record.status));
 		const current = active ?? (owned[0]?.agentId === undefined ? owned[0] : undefined);
 		return {
 			...(owned[0]?.agentId !== undefined ? { agentId: owned[0].agentId } : {}),
@@ -193,10 +200,11 @@ export function projectSpecialistLanes(records: readonly LaneRecord[]): Speciali
 }
 
 interface WorkActivityProjection {
-	specialists: SpecialistLaneProjection[];
+	specialistCount: number;
+	workerLabels: string[];
 	/** One lane per specialist: what it is doing now, never what it finished earlier. */
 	currentLanes: LaneRecord[];
-	activeWorkers: LaneRecord[];
+	workerStatus: "running" | "pending" | "info";
 	rows: OrchestrationPanelRow[];
 	summary: string[];
 }
@@ -213,8 +221,8 @@ function projectWorkActivity(snapshot: AgentsOverlaySnapshot, nowMs: number): Wo
 	const backgroundTools = snapshot.items.filter(
 		(item) => isBackgroundToolActivityItem(item) && ACTIVE_BACKGROUND_TOOL_STATUSES.has(item.status),
 	);
-	const running = activeWorkers.filter((record) => record.status === "running").length;
-	const queued = activeWorkers.length - running;
+	const counts = countWorkerStates(activeWorkers);
+	const workerLabels = workerCountLabels(counts);
 	const row = (record: LaneRecord) =>
 		workerRow(
 			record,
@@ -223,13 +231,13 @@ function projectWorkActivity(snapshot: AgentsOverlaySnapshot, nowMs: number): Wo
 		);
 	const text = interfaceText().agentsOverlay;
 	return {
-		specialists,
+		specialistCount: specialists.length,
+		workerLabels,
 		currentLanes,
-		activeWorkers,
+		workerStatus: counts.running ? "running" : activeWorkers.length ? "pending" : "info",
 		rows: [...activeWorkers.map(row), ...finishedWorkers.map(row), ...backgroundTools.map(backgroundToolRow)],
 		summary: [
-			running > 0 ? text.running(running) : undefined,
-			queued > 0 ? text.queued(queued) : undefined,
+			...workerLabels,
 			idleSpecialists > 0 ? text.idle(idleSpecialists) : undefined,
 			backgroundTools.length > 0 ? text.backgroundToolCount(backgroundTools.length) : undefined,
 		].filter((value): value is string => value !== undefined),
@@ -237,7 +245,10 @@ function projectWorkActivity(snapshot: AgentsOverlaySnapshot, nowMs: number): Wo
 }
 
 /** Complete, bounded projection for the interactive work inspector. */
-export function buildWorkPanelModel(snapshot: AgentsOverlaySnapshot, nowMs: number): OrchestrationPanelModel {
+export function buildWorkPanelModel(
+	snapshot: AgentsOverlaySnapshot,
+	nowMs: number,
+): OrchestrationPanelModel & Pick<WorkActivityProjection, "specialistCount" | "workerLabels"> {
 	const goal = snapshot.goalState;
 	const task = snapshot.taskState;
 	const text = interfaceText().agentsOverlay;
@@ -281,17 +292,17 @@ export function buildWorkPanelModel(snapshot: AgentsOverlaySnapshot, nowMs: numb
 	].filter((value): value is string => value !== undefined);
 	return {
 		label: text.work,
+		specialistCount: activity.specialistCount,
+		workerLabels: activity.workerLabels,
 		status:
 			goal?.status === "blocked" ||
 			goal?.status === "paused" ||
 			activity.currentLanes.some((record) => record.status === "failed") ||
 			shownPlans.some(planNeedsAttention)
 				? "warning"
-				: activity.activeWorkers.length > 0 ||
-						task?.steps.some((step) => step.status === "in_progress") ||
-						shownPlans.some(planIsMoving)
+				: task?.steps.some((step) => step.status === "in_progress") || shownPlans.some(planIsMoving)
 					? "running"
-					: "info",
+					: activity.workerStatus,
 		summary,
 		description: goal?.userGoal,
 		wrapRows: true,
@@ -425,6 +436,7 @@ export class AgentsOverlay implements Component {
 				(record) =>
 					(record.type === "worker" || record.type === "managed-worker") &&
 					record.status === "running" &&
+					!workerHold(record) &&
 					record.startedAt !== undefined &&
 					!Number.isNaN(Date.parse(record.startedAt)),
 			),

@@ -210,7 +210,7 @@ async function writeCollisionWithRetainedPayload(
 ): Promise<Error> {
 	const retargetError = (reference: string): Error =>
 		new Error(
-			`PI_FILE_MUTATION_RETARGET write_collision: ${reference}. write only creates new files; choose a new path (payload retained) or use edit for an existing file.`,
+			`PI_FILE_MUTATION_RETARGET write_collision: ${reference}. write only creates new files. Reuse this ref only with write. For existing files use edit({path,edits:[{oldText,newText}]}).`,
 		);
 	if ("contentRef" in input) {
 		await intentController.assertContentReference(input.contentRef, signal);

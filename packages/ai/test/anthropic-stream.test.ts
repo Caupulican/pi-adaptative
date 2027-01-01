@@ -3,12 +3,19 @@ import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { observeHistoryWork, registerProviderMessagePrefix } from "../src/history-work.ts";
 import { MODELS } from "../src/models.generated.ts";
+import { inheritSharedWorkerPrefix, markSharedWorkerPrefix } from "../src/prompt-cache-reservation.ts";
 import { streamBedrock } from "../src/providers/amazon-bedrock.ts";
 import { streamAnthropic, streamSimpleAnthropic } from "../src/providers/anthropic.ts";
+import { cacheBoundaryPrefixKey } from "../src/providers/anthropic-cache-boundary.ts";
 import { isAnthropicTemperatureUnsupportedModel } from "../src/providers/anthropic-model-family.ts";
 import { registerBuiltInApiProviders } from "../src/providers/register-builtins.ts";
 import { buildBaseOptions } from "../src/providers/simple-options.ts";
-import { getProviderResponseAccount, ProviderResponseAccountScope, stream } from "../src/stream.ts";
+import {
+	getProviderResponseAccount,
+	materializeProviderRequest,
+	ProviderResponseAccountScope,
+	stream,
+} from "../src/stream.ts";
 import type { Message, Model, ToolCall } from "../src/types.ts";
 import { createEmptyUsage } from "../src/usage.ts";
 
@@ -27,6 +34,23 @@ const model: Model<"anthropic-messages"> = {
 const start = { type: "message_start", message: { id: "local", usage: { input_tokens: 2, output_tokens: 0 } } };
 function frame(event: { type: string }): string {
 	return `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+}
+
+/** Return headers immediately, but allow a test to hold back the first provider event. */
+function streamingResponse(ready?: Promise<void>): Response {
+	const body = frame(start) + frame({ type: "message_stop" });
+	return new Response(
+		ready
+			? new ReadableStream({
+					async start(controller) {
+						await ready;
+						controller.enqueue(new TextEncoder().encode(body));
+						controller.close();
+					},
+				})
+			: body,
+		{ headers: { "content-type": "text/event-stream" } },
+	);
 }
 
 afterEach(() => vi.unstubAllGlobals());
@@ -187,7 +211,11 @@ describe("Anthropic wire stream", () => {
 				{ role: "user", timestamp: 1, content: [{ type: "text", text: "shared birth", cacheBoundary: true }] },
 			],
 		};
-		const options = { apiKey: "local-key", cacheRetention: "short" } as const;
+		const options = {
+			apiKey: "local-key",
+			cacheRetention: "short",
+			providerAccountKey: "anthropic#handoff",
+		} as const;
 		const leader = streamAnthropic(model, context, {
 			...options,
 			onResponse: () => {
@@ -396,6 +424,216 @@ describe("Anthropic wire stream", () => {
 		await Promise.resolve();
 		expect(cancelled).toBe(true);
 		expect(body.locked).toBe(false);
+	});
+
+	it("preserves shared worker prefix across materializeProviderRequest and certified message clones", async () => {
+		const headersSeen = Promise.withResolvers<void>();
+		const releaseBody = Promise.withResolvers<void>();
+		const respond = vi
+			.fn(async () => streamingResponse())
+			.mockImplementationOnce(async () => streamingResponse(releaseBody.promise));
+		vi.stubGlobal("fetch", respond);
+		const messages: Message[] = [{ role: "user", timestamp: 1, content: "shared worker task" }];
+		registerProviderMessagePrefix(messages, undefined, 0);
+		const tools = [{ name: "tool_search", description: "Search", parameters: Type.Object({}) }];
+		const workerContext = {
+			systemPrompt: "shared-worker-system-clone-test",
+			tools,
+			messages,
+		};
+		markSharedWorkerPrefix(workerContext);
+		const redactedMessages = [...messages];
+		const redactedContext = { ...workerContext, messages: redactedMessages };
+		inheritSharedWorkerPrefix(workerContext, redactedContext);
+		const followerContext = materializeProviderRequest(redactedContext, undefined, model).context;
+		expect(followerContext).not.toBe(redactedContext);
+
+		const options = {
+			apiKey: "local-key",
+			cacheRetention: "short",
+			providerAccountKey: "anthropic#shared-prefix-clone-test",
+		} as const;
+		const leader = streamAnthropic(model, workerContext, {
+			...options,
+			onResponse: () => headersSeen.resolve(),
+		}).result();
+		await headersSeen.promise;
+		const follower = streamAnthropic(model, followerContext, options).result();
+		try {
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			expect(respond).toHaveBeenCalledTimes(1);
+		} finally {
+			releaseBody.resolve();
+			await Promise.allSettled([leader, follower]);
+		}
+		expect((await leader).stopReason).toBe("stop");
+		expect((await follower).stopReason).toBe("stop");
+		expect(respond).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([
+		["different accounts", "account-a", "account-b", false],
+		["unproven accounts", undefined, undefined, false],
+		["empty accounts", "   ", "   ", false],
+		["caller-owned client", "account-a", "account-a", true],
+	] as const)("avoids sharing cache reservations for %s", async (label, first, second, injected) => {
+		const headers = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const respond = vi
+			.fn(async () => streamingResponse())
+			.mockImplementationOnce(async () => streamingResponse(release.promise));
+		vi.stubGlobal("fetch", respond);
+		const context = { systemPrompt: label, messages: [{ role: "user" as const, timestamp: 1, content: "hello" }] };
+		markSharedWorkerPrefix(context);
+		const leader = streamAnthropic(model, context, {
+			apiKey: "fixture-a",
+			cacheRetention: "short",
+			providerAccountKey: first,
+			onResponse: () => headers.resolve(),
+		}).result();
+		await headers.promise;
+		const follower = streamAnthropic(model, context, {
+			apiKey: "fixture-b",
+			cacheRetention: "short",
+			providerAccountKey: second,
+			client: injected
+				? new Anthropic({ apiKey: "fixture-c", authToken: null, baseURL: model.baseUrl, fetch: respond })
+				: undefined,
+		}).result();
+		try {
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			expect(respond).toHaveBeenCalledTimes(2);
+		} finally {
+			release.resolve();
+			await Promise.allSettled([leader, follower]);
+		}
+		expect((await leader).stopReason).toBe("stop");
+		expect((await follower).stopReason).toBe("stop");
+	});
+
+	it("scopes the same marked prefix by the effective endpoint", () => {
+		const key = (endpoint: string) =>
+			cacheBoundaryPrefixKey(
+				model,
+				{
+					model: model.id,
+					max_tokens: 10,
+					messages: [],
+					stream: true,
+					system: [{ type: "text", text: "same", cache_control: { type: "ephemeral" } }],
+				},
+				undefined,
+				"account",
+				true,
+				endpoint,
+			);
+		expect(key("https://one.invalid")).toBeDefined();
+		expect(key("https://one.invalid")).not.toBe(key("https://two.invalid"));
+	});
+
+	it("releases the original account before retrying a rejected credential", async () => {
+		const retryHeaders = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const respond = vi
+			.fn(async () => streamingResponse())
+			.mockImplementationOnce(async () =>
+				Response.json(
+					{ type: "error", error: { type: "authentication_error", message: "rejected" } },
+					{ status: 401 },
+				),
+			)
+			.mockImplementationOnce(async () => streamingResponse(release.promise));
+		vi.stubGlobal("fetch", respond);
+		const context = {
+			systemPrompt: "retry-account",
+			messages: [{ role: "user" as const, timestamp: 1, content: "hello" }],
+		};
+		markSharedWorkerPrefix(context);
+		const options = {
+			apiKey: "fixture-a",
+			cacheRetention: "short",
+			providerAccountKey: "previous",
+			maxRetries: 0,
+		} as const;
+		const retry = streamAnthropic(model, context, {
+			...options,
+			onAuthRejection: async () => "fixture-b",
+			onResponse: () => retryHeaders.resolve(),
+		}).result();
+		await retryHeaders.promise;
+		const original = streamAnthropic(model, context, options).result();
+		try {
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			expect(respond).toHaveBeenCalledTimes(3);
+		} finally {
+			release.resolve();
+			await Promise.allSettled([retry, original]);
+		}
+		expect((await retry).stopReason).toBe("stop");
+		expect((await original).stopReason).toBe("stop");
+	});
+
+	it("hands off Anthropic reservation when the leader aborts before message_start without marking warm", async () => {
+		const leaderHeaders = Promise.withResolvers<void>();
+		const follower1Headers = Promise.withResolvers<void>();
+		const releaseFollower1 = Promise.withResolvers<void>();
+		let requests = 0;
+		vi.stubGlobal("fetch", async (_input: RequestInfo | URL, init?: RequestInit) => {
+			requests++;
+			const attempt = requests;
+			if (attempt === 1) {
+				return new Response(
+					new ReadableStream({
+						start(controller) {
+							init?.signal?.addEventListener(
+								"abort",
+								() => controller.error(init.signal?.reason ?? new Error("aborted")),
+								{ once: true },
+							);
+						},
+					}),
+					{ headers: { "content-type": "text/event-stream" } },
+				);
+			}
+			return streamingResponse(attempt === 2 ? releaseFollower1.promise : undefined);
+		});
+		const context = {
+			systemPrompt: "abort-handoff-no-warm-test",
+			messages: [{ role: "user" as const, timestamp: 1, content: "hello" }],
+		};
+		markSharedWorkerPrefix(context);
+		const options = {
+			apiKey: "local-key",
+			cacheRetention: "short",
+			providerAccountKey: "anthropic#abort-handoff-test",
+		} as const;
+		const leaderController = new AbortController();
+		const leader = streamAnthropic(model, context, {
+			...options,
+			signal: leaderController.signal,
+			onResponse: () => leaderHeaders.resolve(),
+		}).result();
+		await leaderHeaders.promise;
+		const follower1 = streamAnthropic(model, context, {
+			...options,
+			onResponse: () => follower1Headers.resolve(),
+		}).result();
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		expect(requests).toBe(1);
+		leaderController.abort(new Error("leader cancelled before message_start"));
+		await follower1Headers.promise;
+		const follower2 = streamAnthropic(model, context, options).result();
+		try {
+			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			expect(requests).toBe(2);
+		} finally {
+			releaseFollower1.resolve();
+			await Promise.allSettled([leader, follower1, follower2]);
+		}
+		expect((await leader).stopReason).toBe("aborted");
+		expect((await follower1).stopReason).toBe("stop");
+		expect((await follower2).stopReason).toBe("stop");
+		expect(requests).toBe(3);
 	});
 });
 

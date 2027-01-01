@@ -16,6 +16,7 @@ import {
 	type DecisionParticipant,
 	type DecisionPlanStepStatus,
 	goalClosure,
+	isActiveSubagent,
 } from "./decision-graph-model.ts";
 
 export interface DecisionGraphRows {
@@ -88,9 +89,7 @@ function distinctTask(participant: DecisionParticipant): string | undefined {
 
 /** The root's subtitle names the subagents it is orchestrating while any of them is active. */
 function orchestratingText(model: DecisionGraphModel): string | undefined {
-	const activeSubagents = model.participants.filter(
-		(p) => (p.kind === "specialist" || p.kind === "worker") && (p.running || p.queued),
-	).length;
+	const activeSubagents = model.participants.filter(isActiveSubagent).length;
 	return activeSubagents > 0 ? interfaceText().graph.orchestrating(activeSubagents) : undefined;
 }
 
@@ -100,6 +99,7 @@ export function participantSubText(
 	model: DecisionGraphModel,
 ): { readonly text: string; readonly tone: ThemeColor } | undefined {
 	if (participant.kind === "worker" || participant.kind === "specialist") {
+		if (participant.hold) return { text: interfaceText().agentsOverlay.hold[participant.hold], tone: "warning" };
 		if (participant.queued) return { text: interfaceText().graph.queued(undefined), tone: "warning" };
 		return participant.startedAt !== undefined && participant.running
 			? { text: formatCompactDuration(model.nowMs - participant.startedAt), tone: "muted" }
@@ -349,11 +349,9 @@ export function composeDecisionDiagram(model: DecisionGraphModel): DiagramLevel[
 			})),
 		});
 	}
+	const subagentActive = model.participants.some(isActiveSubagent);
 	const executors: DiagramNode[] = model.participants.map((participant) => {
 		const sub = participantSubText(participant, model);
-		const subagentActive = model.participants.some(
-			(p) => (p.kind === "specialist" || p.kind === "worker") && p.running,
-		);
 		return {
 			text: participantText(participant),
 			tone:

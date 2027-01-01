@@ -63,6 +63,8 @@ export interface IsolatedCompletionOptions {
 	transformContext?: AgentLoopConfig["transformContext"];
 	/** Child-owned replay-safe request plan (retention, then context GC). */
 	planContext?: AgentLoopConfig["planContext"];
+	/** Adopt an isolated conversation's durable compaction through the kernel's normal replan path. */
+	admitProviderRequest?: AgentLoopConfig["admitProviderRequest"];
 	/** Request-local budget/authority check, invoked immediately before every child provider transport. */
 	mapProviderMessages?: (messages: Message[]) => Message[];
 	requestPreflight?: AgentLoopConfig["requestPreflight"];

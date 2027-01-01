@@ -76,6 +76,10 @@ import {
 	SESSION_REPLACEMENT_SHUTDOWN_CASCADES,
 	sessionReplacementShutdownModel,
 } from "../packages/coding-agent/test/models/session-replacement-shutdown-model.ts";
+import {
+	WORKER_START_COALESCING_CASCADES,
+	workerStartCoalescingModel,
+} from "../packages/coding-agent/test/models/worker-start-coalescing-model.ts";
 import { exploreGraph, summarizeModel } from "../packages/coding-agent/src/kernel/machine-model-explore.ts";
 import { checkLiveness, livenessShapeFailures } from "../packages/coding-agent/src/kernel/machine-model-liveness.ts";
 import { crashLabel, modelShapeFailures, projectMachine } from "../packages/coding-agent/src/kernel/machine-model.ts";
@@ -125,6 +129,7 @@ const sourceRoot = join(root, "packages/coding-agent/src");
 
 /** Every model this script checks, with the properties a variant may break beyond its own. */
 const MODELS = [
+	{ spec: workerStartCoalescingModel, cascades: WORKER_START_COALESCING_CASCADES, file: "packages/coding-agent/test/models/worker-start-coalescing-model.ts" },
 	{ spec: remoteJobDeliveryModel, cascades: DELIVERY_CASCADES, file: "packages/coding-agent/src/core/remote/remote-job-delivery-model.ts" },
 	{ spec: ordinaryWorkStopModel, cascades: {}, file: "packages/coding-agent/src/core/ordinary-work-model.ts" },
 	{ spec: outboxIdempotencyModel, cascades: OUTBOX_CASCADES, file: "packages/coding-agent/src/kernel/outbox-model.ts" },

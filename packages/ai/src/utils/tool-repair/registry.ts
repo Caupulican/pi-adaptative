@@ -332,7 +332,7 @@ export const TOOL_EXECUTION_ERROR_CATALOGUE = [
 		attemptMemory: "discard",
 		retainDiagnostic: true,
 		guidance:
-			"Harness retained mutation. Choose corrected target path, reuse exact diagnostic payloadRef; never regenerate content/edits.",
+			"For a corrected path, reuse the exact diagnostic reference with the same tool. Switching from write to edit requires fresh oldText/newText edits.",
 		matches(message: string): boolean {
 			return /\bPI_FILE_MUTATION_RETARGET\b/i.test(message);
 		},

@@ -55,11 +55,7 @@ import { createWorkerHostTools, WORKER_HOST_TOOL_NAMES } from "./worker-host-too
 import type { WorkerLifecycle } from "./worker-lifecycle.ts";
 import { WorkerMutationEvidence } from "./worker-mutation-evidence.ts";
 import { peerTaskPrompt } from "./worker-peer-prompt.ts";
-import {
-	estimateWorkerPrefixTokens,
-	markWorkerBirthBoundary,
-	WorkerPrefixReservation,
-} from "./worker-prefix-warmer.ts";
+import { estimateWorkerPrefixTokens, matchWorkerBirthPrefix, WorkerPrefixReservation } from "./worker-prefix-warmer.ts";
 import { runProviderCompletionWithBackoff } from "./worker-provider-backoff.ts";
 import {
 	callbackEvidencedCompletion,
@@ -649,8 +645,9 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 					const attemptProviderCompletion = async (): Promise<IsolatedCompletionResult> => {
 						const transcriptCommit = options.conversation.beginTranscriptCommit();
 						const { history } = transcriptCommit;
-						const birth = options.conversation.readBirthView();
-						const workerCache = cacheOptions(history, earlierSession !== undefined, birth);
+						const birthPrefix = options.conversation.readBirthPrefix();
+						const activeBirth = matchWorkerBirthPrefix(history, birthPrefix)?.birth;
+						const workerCache = cacheOptions(history, earlierSession !== undefined, activeBirth);
 						const historyLength = history.length;
 						const transcriptCursor = transcriptCommit.cursor;
 						const durableCallbackMessages: WorkerTranscriptMessage[] = [];
@@ -799,7 +796,6 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 									returnMessageSuffix: true,
 									systemPrompt,
 									history,
-									mapProviderMessages: birth ? (rows) => markWorkerBirthBoundary(rows, birth) : undefined,
 									messages: [],
 									model: options.model,
 									thinkingLevel: options.thinkingLevel,
@@ -1070,7 +1066,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 											retainCallbackFailure(error);
 											throw error;
 										}),
-									planContext: requests.planContext(signal, retainCallbackFailure, workerCache),
+									...requests.completionHooks(signal, retainCallbackFailure, workerCache, birthPrefix),
 									signal,
 									...workerCache,
 									laneKind: "worker",

@@ -64,7 +64,14 @@ export async function supervise({
 		arm: config.arm,
 		caseId: config.caseId,
 		repetition: config.repetition,
-		...(config.swarmSizing ? { workerCeiling: config.workerCeiling, workerConcurrencyComplete: false } : {}),
+		...(config.swarmSizing ? {
+			workerCeiling: config.workerCeiling,
+			maxCorrections: config.maxCorrections,
+			timeoutMs: config.timeoutMs,
+			requestedThinking: config.thinking,
+			workerConcurrencyComplete: false,
+			workerGenerationComplete: false,
+		} : {}),
 		startedAt: new Date().toISOString(),
 		corrections: 0,
 		attempts: [],
@@ -111,6 +118,10 @@ export async function supervise({
 			};
 			const abort = () => stop("interrupted");
 			const timeout = setTimeout(() => stop("timeout"), config.timeoutMs);
+			const cleanup = () => {
+				clearTimeout(timeout);
+				signal.removeEventListener("abort", abort);
+			};
 			signal.addEventListener("abort", abort, { once: true });
 			if (signal.aborted) abort();
 			child.on("message", (message) => {
@@ -120,7 +131,13 @@ export async function supervise({
 							typeof message.answer === "string" && message.answer.length <= 1024 * 1024
 								? grade(task, cwd, message.answer)
 								: ["Submission exceeds the grader input bound."];
-						child.send({ kind: "grade-result", request: message.request, findings });
+						if (!child.connected) return;
+						child.send({ kind: "grade-result", request: message.request, findings }, (err) => {
+							if (err) {
+								row.diagnostic ??= err.message;
+								stop("error");
+							}
+						});
 					} catch {
 						row.diagnostic = "Independent grader failed";
 						stop("error");
@@ -135,28 +152,33 @@ export async function supervise({
 					stop("error");
 				}
 			});
-			child.once("error", reject);
-			child.once("close", (code) => {
-				clearTimeout(timeout);
-				signal.removeEventListener("abort", abort);
+			child.once("error", (error) => {
+				cleanup();
+				reject(error);
+			});
+			child.once("close", (code, closeSignal) => {
+				cleanup();
 				if (forced || code !== 0 || !["accepted", "rejected"].includes(row.status)) {
 					row.status = forced ?? "error";
 					row.costUsd = null;
-					row.diagnostic ??= forced ?? `Trial process closed with exit code ${code}`;
+					row.diagnostic ??= forced ?? (closeSignal ? `Trial process terminated by signal ${closeSignal}` : `Trial process closed with exit code ${code}`);
 				}
 				resolve();
 			});
 		});
 	} catch (error) {
 		row.status = "error";
-		row.diagnostic = String(error.message).slice(0, 300);
+		row.diagnostic = String(error?.message ?? error).slice(0, 300);
 		row.costUsd = null;
 	}
 	if (!["accepted", "rejected"].includes(row.status)) {
 		if (Object.hasOwn(row, "workerAttemptsComplete")) row.workerAttemptsComplete = false;
+		if (Object.hasOwn(row, "tokens")) row.tokens = null;
+		if (Object.hasOwn(row, "partition")) delete row.partition;
 		if (config.swarmSizing) {
 			row.workerConcurrencyComplete = false;
-			for (const field of ["timingWindowMs", "firstWorkerRunningMs", "lastWorkerSettledMs", "afterWorkersMs", "workerOverlapMs"]) {
+			row.workerGenerationComplete = false;
+			for (const field of ["timingWindowMs", "firstWorkerRunningMs", "lastWorkerSettledMs", "afterWorkersMs", "peakRunningWorkers", "workerOverlapMs", "workerGenerationCalls", "workerGenerationOverlapMs", "peakGeneratingWorkers"]) {
 				if (Object.hasOwn(row, field)) row[field] = null;
 			}
 		}

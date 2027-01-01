@@ -6,6 +6,7 @@ import { workerBatchHeadroom } from "../src/core/delegation/worker-batch-preflig
 import type { WorkerAdmission } from "../src/core/delegation/worker-fit-route.ts";
 import { projectWorkerLaneRecords } from "../src/core/delegation/worker-lane-projection.ts";
 import { WorkerLifecycle } from "../src/core/delegation/worker-lifecycle.ts";
+import { snapshotHandoff } from "../src/core/delegation/worker-terminal-handoff-coordinator.ts";
 import { GoalCompatibilityAdapter } from "../src/core/objective-execution/goal-compatibility-adapter.ts";
 import { nativeAgentIdForAttempt, workerIdForAttempt } from "../src/core/orchestration/attempt-agent-identity.ts";
 import { EMPTY_ATTEMPT_USAGE } from "../src/core/orchestration/attempt-usage.ts";
@@ -409,6 +410,68 @@ it("prefers a binding over the dispatch and keeps a same-named managed lane out 
 	expect(nativeAgentIdForAttempt(bound)).toBe("bound");
 	expect(workerIdForAttempt(managed)).toBe("bound");
 	expect(nativeAgentIdForAttempt(managed)).toBeUndefined();
+});
+
+it("projects an exact worker wait while preserving the compatibility lane and its final verdict", () => {
+	const project = (status: string, agentStatus: string, taskStatus = "running", accepted = false) => {
+		const attempt = {
+			attemptId: "a",
+			taskId: "task",
+			agentId: "agent",
+			status,
+			dispatch: {},
+			checkpointIds: [],
+			...(status === "completed"
+				? { result: { nextAction: "independent_verification_required", usage: EMPTY_ATTEMPT_USAGE } }
+				: {}),
+			...(accepted ? { verification: { verdict: "accepted" } } : {}),
+		};
+		const snapshot = {
+			...emptyProjection(),
+			tasks: { task: { task: { taskId: "task", title: "Review", status: taskStatus }, attemptIds: ["a"] } },
+			attempts: { a: attempt },
+			agents: { agent: { status: agentStatus, activeAttemptId: status === "completed" ? "other" : "a" } },
+		} as unknown as TaskRuntimeProjection;
+		return projectWorkerLaneRecords(snapshot, "worker")[0]!;
+	};
+	expect(project("leased", "active")).toMatchObject({ status: "running", workerWait: "leased" });
+	expect(project("suspended", "suspended")).toMatchObject({ status: "running", workerWait: "suspended" });
+	expect(project("suspended", "resuming")).toMatchObject({ status: "running", workerWait: "resuming" });
+	expect(project("running", "active").workerWait).toBeUndefined();
+	const handoff = (record: ReturnType<typeof project>) =>
+		snapshotHandoff({ terminalAttemptId: "a", parentAgentId: "parent", childAgentId: "agent", record }).record;
+	const pending = project("completed", "suspended");
+	expect(pending).toMatchObject({ status: "running", workerWait: "verification" });
+	expect(() => handoff(pending)).toThrow("requires a terminal lane record");
+	const accepted = project("completed", "registered", "completed", true);
+	expect(accepted.status).toBe("succeeded");
+	expect(accepted.workerWait).toBeUndefined();
+	expect(handoff(accepted)).toMatchObject({ status: "succeeded", attemptId: "a" });
+	expect(() => handoff({ ...accepted, workerWait: "verification" })).toThrow("requires a valid lane record");
+	const cancelled = project("completed", "resuming", "cancelled");
+	expect(cancelled.status).toBe("canceled");
+	expect(cancelled.workerWait).toBeUndefined();
+	expect(handoff(cancelled)).not.toHaveProperty("workerWait");
+	const suspendedCancelled = {
+		...emptyProjection(),
+		tasks: { task: { task: { taskId: "task", title: "Review", status: "cancelled" }, attemptIds: ["a"] } },
+		attempts: {
+			a: {
+				attemptId: "a",
+				taskId: "task",
+				agentId: "agent",
+				status: "suspended",
+				dispatch: {},
+				checkpointIds: [],
+				result: { nextAction: "independent_verification_required", usage: EMPTY_ATTEMPT_USAGE },
+			},
+		},
+		agents: { agent: { status: "resuming", activeAttemptId: "a" } },
+	} as unknown as TaskRuntimeProjection;
+	const suspendedCancelledRecord = projectWorkerLaneRecords(suspendedCancelled, "worker")[0]!;
+	expect(suspendedCancelledRecord.status).toBe("canceled");
+	expect(suspendedCancelledRecord.workerWait).toBeUndefined();
+	expect(handoff(suspendedCancelledRecord)).not.toHaveProperty("workerWait");
 });
 
 it("keeps native order and uses the first managed tie for display but the last for placement in one snapshot", () => {

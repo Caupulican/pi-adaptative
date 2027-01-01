@@ -10,6 +10,7 @@ export * from "./images-api-registry.ts";
 export * from "./models.ts";
 export {
 	acquirePromptCacheWrite,
+	inheritSharedWorkerPrefix,
 	markSharedWorkerPrefix,
 	type PromptCacheWriteReservation,
 } from "./prompt-cache-reservation.ts";

@@ -29,6 +29,7 @@ import { remoteJobDeliveryModel } from "../packages/coding-agent/src/core/remote
 import { exploreGraph } from "../packages/coding-agent/src/kernel/machine-model-explore.ts";
 import { projectMachine } from "../packages/coding-agent/src/kernel/machine-model.ts";
 import { outboxIdempotencyModel } from "../packages/coding-agent/src/kernel/outbox-model.ts";
+import { workerStartCoalescingModel } from "../packages/coding-agent/test/models/worker-start-coalescing-model.ts";
 import { SEND_NOW_MACHINE } from "../packages/coding-agent/src/modes/interactive/queued-message-controller.ts";
 
 const outputDir = join(root, "docs/machines");
@@ -75,6 +76,10 @@ function chartFiles(projection = projectMachine(remoteJobDeliveryModel, exploreG
 		...projectMachine(outboxIdempotencyModel, exploreGraph(outboxIdempotencyModel)),
 		name: "outbox-idempotency",
 	};
+	const workerStartProjection = {
+		...projectMachine(workerStartCoalescingModel, exploreGraph(workerStartCoalescingModel)),
+		name: "worker-start-coalescing",
+	};
 	const charts = [
 		{ machine: WORKER_OUTCOME_MACHINE, source: "packages/coding-agent/src/core/delegation/worker-outcome-machine.ts" },
 		{ machine: PLAN_NODE_MACHINE, source: "packages/coding-agent/src/core/plan/plan-node-machine.ts" },
@@ -85,6 +90,10 @@ function chartFiles(projection = projectMachine(remoteJobDeliveryModel, exploreG
 		{ machine: POLICY_SURFACE_MACHINE, source: "packages/coding-agent/src/core/extensions/lifecycle.ts" },
 		{ machine: SESSION_REPLACEMENT_MACHINE, source: "packages/coding-agent/src/core/agent-session-runtime.ts" },
 		{ machine: COMPACTION_OPERATION_MACHINE, source: "packages/coding-agent/src/core/compaction/compaction-operation.ts" },
+		{
+			machine: workerStartProjection,
+			source: "packages/coding-agent/test/models/worker-start-coalescing-model.ts (projection)",
+		},
 		{ machine: outboxProjection, source: "packages/coding-agent/src/kernel/outbox-model.ts (projection)" },
 		{
 			machine: projection,

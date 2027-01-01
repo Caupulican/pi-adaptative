@@ -371,7 +371,12 @@ it("applies the same lifecycle before a worker's no-knowledge return, with a mea
 			filesChanged: () => 0,
 			progressFor: () => undefined,
 		});
-		const plan = planner.planContext(new AbortController().signal, vi.fn(), { cacheRetention: "short" });
+		const { planContext: plan } = planner.completionHooks(
+			new AbortController().signal,
+			vi.fn(),
+			{ cacheRetention: "short" },
+			undefined,
+		);
 		return (id: string) =>
 			plan({ messages: [], attempt: 0, sentPrefixCount: 0, wire: { requestId: () => id as AgentRequestId } });
 	}
@@ -766,7 +771,12 @@ it.each([
 		filesChanged: () => 0,
 		progressFor: () => undefined,
 	});
-	const plan = planner.planContext(new AbortController().signal, vi.fn(), { cacheRetention: "short" });
+	const { planContext: plan } = planner.completionHooks(
+		new AbortController().signal,
+		vi.fn(),
+		{ cacheRetention: "short" },
+		undefined,
+	);
 	for (const id of ["first", "second"]) {
 		const request = await plan({
 			messages: [],

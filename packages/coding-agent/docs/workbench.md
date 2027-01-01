@@ -49,6 +49,19 @@ The **Team** block is a hierarchy read from live state on every frame. **Decider
 
 Press `Ctrl+Q` to open Mission Control. With retained workers, it shows one current assignment per specialist under Brain. The hierarchy follows agent parentage. Plan dependency order remains in the work overview. Each worker row shows its task, state, model and recorded spend when available.
 
+Only workers executing an assignment count as **running**. A running worker can be using a tool or waiting for a provider response. The count alone cannot tell you how many models are generating tokens simultaneously.
+
+| State | What it means |
+|---|---|
+| `queued` | The assignment is waiting to start. Press `Tab` to see the reason when available, such as a dependency or a file another worker is writing. |
+| `leased` | The scheduler has reserved the assignment for a worker. Execution has yet to start. |
+| `running` | The worker is executing the assignment. |
+| `suspended` | Execution has paused, possibly until a retry is due. |
+| `resuming` | Pi has received a resume request and is waiting for a fresh lease. |
+| `awaiting verification` | The worker submitted a result and an independent check is pending. |
+
+The Work overview counts retained specialists with no open assignment as `idle`. If a specialist starts another assignment while its previous result awaits verification, the live count includes that specialist once under the new assignment. The earlier result remains in task history.
+
 Use `Up` and `Down` to select a worker, then `Enter` to inspect it. `PageUp`, `PageDown`, `Home` and `End` move through the tree. With Workbench mouse capture enabled, click a worker in the Team block or the Mission Control tree to open that assignment directly. Dragging selects text without opening a worker. A replaced assignment must be selected again.
 
 `Tab` switches between the tree and the full goal, plan, verification and background-work overview. With no retained workers, the overview opens directly. `Escape` returns from worker details to the tree, and another `Escape` closes the inspector. `Ctrl+Q` closes the inspector from either view. `C` or `Alt+A` opens the persistent bot and team chat selector. In the tree, `Enter` inspects the selected worker.
@@ -97,6 +110,7 @@ A single row at the top of the status band combines live activity with operator 
 
 - **Activity** (left): the live subject and clock, plus the current plan step, concurrency and queue controls as space allows. When no activity is visible, the phase takes its place. A blocker or input request takes priority over metrics. At very narrow widths an alert can replace the live clock. A routine build caption is not repeated. A custom working indicator uses the same row: only its first visible line is shown when it wraps.
 - **⇢ route**: shown only when something other than the session's own choice picked the model (`manual:<model>`, `<tier> via model-router`, `escalated→<model> via model-router`); the default (direct) is silence. The model itself is on the status line.
+- **Worker counts** show the [current assignments](#mission-control) by state. For example, `⚙ 2 running · 1 queued` means two workers are executing and one is waiting to start.
 - **peer findings**: `N peer findings` on the warning tone, only when there are some.
 - **◎ n/m**: an unfinished goal, as the count of satisfied requirements over all of them (`◎` alone while it has none), on the accent tone while it runs and the warning tone while it is paused, blocked or usage limited. Nothing else is written; the activity lane names the goal (`goal`, `goal paused`). It is kept as long as a failed CI, the last facts to drop.
 - **System One**: named in words and only when it is doing or needing something: `◆ System One judging` while an evaluation runs, `System One degraded · <reason>` when the last one failed, `System One no engine` when it is configured for the session but no decision engine was supplied, `System One · N uncertain` while uncertain judgments are open. A healthy, idle or off System One says nothing.

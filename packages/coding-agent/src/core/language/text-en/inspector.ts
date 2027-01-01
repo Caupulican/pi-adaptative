@@ -42,7 +42,6 @@ export const INSPECTOR = {
 	more: (count: number) => `+${count} more`,
 	failing: (count: number) => `${count} failing`,
 	checkHint: "rerun the same check, or /verify dismiss",
-	executorsRunning: (count: number) => `${count} running`,
 	executorsIdle: "idle",
 	noWorkersRunning: "No workers running",
 };

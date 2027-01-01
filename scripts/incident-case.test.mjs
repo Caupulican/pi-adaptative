@@ -1,11 +1,16 @@
 // Independently solve the interval fixture minute by minute, then break each integration boundary.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { workerReceiptCandidate } from "../packages/coding-agent/src/core/orchestration/worker-receipt-publication.ts";
+import { captureWorkerReceiptFacts } from "../packages/coding-agent/src/core/orchestration/worker-result-receipts.ts";
+import { syncStorePaths } from "../packages/coding-agent/src/core/worktree-sync/store.ts";
 import { caseCatalog, cases, grade } from "./coding-eval/corpus.mjs";
 import { seedWorkspace } from "./coding-eval/driver.mjs";
+import { incidentPartitionEvidence } from "./coding-eval/incident-case.mjs";
 
 const feed = (name, predicate) => `export function ${name}(rows: any[], end: number) {
 	const intervals: number[][] = [];
@@ -57,6 +62,168 @@ const solution = {
 		return {minutes, uncovered, incidents};
 	}`,
 };
+
+test("the opt-in incident partition changes only the execution instructions and case identity", () => {
+	const free = caseCatalog.find(({ id }) => id === "incident-timeline");
+	const controlled = caseCatalog.find(({ id }) => id === "incident-partition");
+	assert.ok(controlled && !cases.includes(controlled));
+	assert.equal(controlled.files, free.files);
+	assert.equal(controlled.writable, free.writable);
+	assert.equal(controlled.check, free.check);
+	const choice = "Choose your own execution approach.";
+	assert.ok(free.prompt.endsWith(choice));
+	assert.ok(controlled.prompt.startsWith(free.prompt.slice(0, -choice.length)));
+	assert.match(controlled.prompt, /one delegate call.*four independent slices/);
+	assert.match(controlled.prompt, /If delegate is unavailable, implement all five exports yourself/);
+	assert.ok(!controlled.prompt.includes(choice));
+});
+
+test("a single-worker probe cannot override the controlled partition", () => {
+	const result = spawnSync(process.execPath, [
+		"--conditions=pi-source", "scripts/coding-eval/cli.mjs", "--case", "incident-partition",
+		"--probe-worker", "fixture/model",
+	], { encoding: "utf8" });
+	assert.equal(result.status, 2);
+	assert.match(result.stderr, /incident-partition.*--probe-worker/);
+});
+
+function recordFeed(snapshot, taskId, name, changed = [`incident/${name}.ts`]) {
+	const cwd = join(tmpdir(), "private-lane");
+	const attemptId = `${taskId}-attempt`;
+	const delivery = { succeeded: 0, failed: 0 };
+	const receipts = {
+		version: 1,
+		...captureWorkerReceiptFacts({
+			tests: { passed: 0, failed: 0 }, commits: delivery, pushes: delivery, publishes: delivery,
+			filesChanged: changed, toolCalls: 1, succeededToolCalls: 1,
+		}),
+		acceptance: { disposition: "accepted", verificationRequired: false, reasonCode: "worker_receipts_accepted" },
+	};
+	const attempt = {
+		taskId, attemptId, status: "completed",
+		dispatch: {
+			receiptOrigin: { sessionId: "session", leafId: "branch" },
+			executionContract: { worker: { authority: { cwd }, profile: { writePaths: [join(cwd, "incident", name + ".ts")] } } },
+		},
+		result: { taskId, attemptId, resultId: taskId, status: "completed", receipts },
+	};
+	snapshot.tasks[taskId] = {
+		task: { taskId }, attemptIds: [attemptId],
+		outcome: { scope: "lane", taskId, status: "succeeded", attempts: [{ attemptId }], nextAction: { kind: "accept" } },
+	};
+	snapshot.attempts[attemptId] = attempt;
+	return attempt;
+}
+
+test("partition evidence counts accepted single-feed receipts and exposes only known feed names", () => {
+	const snapshot = { tasks: {}, attempts: {} };
+	recordFeed(snapshot, "one", "staffing");
+	recordFeed(snapshot, "two", "pager", [join(tmpdir(), "private-lane", "incident", "pager.ts")]);
+	recordFeed(snapshot, "three", "pager");
+	recordFeed(snapshot, "multi", "maintenance", ["incident/maintenance.ts", "incident/probes.ts"]);
+	recordFeed(snapshot, "other-feed", "maintenance", ["incident/probes.ts"]);
+	recordFeed(snapshot, "unknown-root", "probes", [join(tmpdir(), "outside", "incident", "probes.ts")]);
+	recordFeed(snapshot, "integrator", "impact");
+	recordFeed(snapshot, "stale", "probes");
+	snapshot.tasks.stale.outcome.attempts[0].attemptId = "old";
+	recordFeed(snapshot, "bad-digest", "probes").result.receipts.factsDigest = "0".repeat(64);
+	recordFeed(snapshot, "rejected", "maintenance").result.receipts.acceptance.disposition = "rejected";
+	assert.deepEqual(incidentPartitionEvidence(snapshot), {
+		acceptedSingleFeedTasks: 3, distinctFeeds: 2, feeds: ["pager", "staffing"], distinctLandedFeeds: 0, landedFeeds: [],
+	});
+});
+
+test("a later gated landing of a matching worker lane counts once without changing the partial outcome", (t) => {
+	const checkout = mkdtempSync(join(tmpdir(), "incident-landing-"));
+	t.after(() => rmSync(checkout, { recursive: true, force: true }));
+	const { lanesDir } = syncStorePaths(join(checkout, ".git"));
+	mkdirSync(lanesDir, { recursive: true });
+	const snapshot = { tasks: {}, attempts: {} };
+	const attempt = recordFeed(snapshot, "first", "pager");
+	attempt.agentId = "worker";
+	attempt.status = attempt.result.status = "partial";
+	attempt.result.receipts.acceptance.disposition = "rejected";
+	Object.assign(snapshot.tasks.first.outcome, {
+		status: "partial", blocker: "unverified_result", nextAction: { kind: "ask_owner" },
+		sourceCodes: ["report_matches_receipts", "host_finding:lane"], changedFiles: ["incident/pager.ts"],
+		recordedAt: new Date(100).toISOString(),
+	});
+	const laneKey = "adhoc-1";
+	const lane = {
+		laneKey, status: "active", boundLaneId: "worker", ownerSessionId: "session",
+		sourceCheckout: checkout, worktreePath: attempt.dispatch.executionContract.worker.authority.cwd,
+	};
+	const register = (record) => writeFileSync(join(lanesDir, laneKey + ".json"), JSON.stringify(record));
+	register(lane);
+	const call = { type: "toolCall", name: "worktree_sync", id: "call", arguments: { action: "land", laneKey } };
+	const details = {
+		code: "ok", laneKey, gate: "passed", changedPaths: ["incident/pager.ts"], changedPathsTruncated: false,
+		piToolInvocation: { version: 1, requestId: "request", execution: "completed", operationStatus: "success", postprocessingFailures: [] },
+	};
+	const result = { role: "toolResult", toolCallId: call.id, toolName: call.name, timestamp: 110, details };
+	const project = (reply = result, request = call) => incidentPartitionEvidence(snapshot,
+		[{ role: "assistant", content: [request] }, reply, reply].map((message) => ({ type: "message", message })), checkout);
+	assert.deepEqual(project(), {
+		acceptedSingleFeedTasks: 0, distinctFeeds: 0, feeds: [], distinctLandedFeeds: 1, landedFeeds: ["pager"],
+	});
+	for (const patch of [
+		{ gate: "skipped" }, { code: "gate_failed" }, { changedPaths: ["incident/probes.ts"] },
+		{ changedPathsTruncated: true }, { piToolInvocation: undefined }, { laneKey: "../other" },
+	]) assert.equal(project({ ...result, details: { ...details, ...patch } }).distinctLandedFeeds, 0);
+	assert.equal(project({ ...result, timestamp: 90 }).distinctLandedFeeds, 0);
+	assert.equal(project({ ...result, toolCallId: "unrelated" }).distinctLandedFeeds, 0);
+	assert.equal(project(result, { ...call, arguments: { action: "sync", laneKey } }).distinctLandedFeeds, 0);
+	for (const patch of [{ boundLaneId: "other" }, { ownerSessionId: "other" }, { worktreePath: checkout }]) {
+		register({ ...lane, ...patch });
+		assert.equal(project().distinctLandedFeeds, 0);
+	}
+	// A cleanly released lane retains its landing attribution; orphaned lanes do not.
+	register({ ...lane, status: "released" });
+	assert.equal(project().distinctLandedFeeds, 1);
+	register({ ...lane, status: "orphaned" });
+	assert.equal(project().distinctLandedFeeds, 0);
+	register(lane);
+	// Tool-level isError must reject landing attribution even if details report code ok.
+	assert.equal(project({ ...result, isError: true }).distinctLandedFeeds, 0);
+	// A later landing for the same feed on another lane must not overwrite an earlier worker's landing.
+	const otherLaneKey = "adhoc-2";
+	writeFileSync(join(lanesDir, otherLaneKey + ".json"), JSON.stringify({
+		...lane, laneKey: otherLaneKey, boundLaneId: "other-worker",
+	}));
+	const otherCall = { type: "toolCall", name: "worktree_sync", id: "call-2", arguments: { action: "land", laneKey: otherLaneKey } };
+	const otherResult = {
+		...result,
+		toolCallId: otherCall.id,
+		timestamp: 120,
+		details: { ...details, laneKey: otherLaneKey },
+	};
+	assert.deepEqual(incidentPartitionEvidence(snapshot, [
+		{ role: "assistant", content: [call] }, result,
+		{ role: "assistant", content: [otherCall] }, otherResult,
+	].map((message) => ({ type: "message", message })), checkout), {
+		acceptedSingleFeedTasks: 0, distinctFeeds: 0, feeds: [], distinctLandedFeeds: 1, landedFeeds: ["pager"],
+	});
+	snapshot.tasks.first.outcome.sourceCodes.push("host_finding:conflict");
+	assert.equal(project().distinctLandedFeeds, 0);
+	snapshot.tasks.first.outcome.sourceCodes.pop();
+	recordFeed(snapshot, "replacement", "pager");
+	assert.deepEqual(project(), {
+		acceptedSingleFeedTasks: 1, distinctFeeds: 1, feeds: ["pager"], distinctLandedFeeds: 0, landedFeeds: [],
+	});
+});
+
+test("a parent-review receipt needs acknowledgement of this exact result", () => {
+	const snapshot = { tasks: {}, attempts: {} };
+	const attempt = recordFeed(snapshot, "review", "probes");
+	attempt.result.receipts.acceptance.disposition = "parent_review";
+	attempt.status = attempt.result.status = "partial";
+	assert.equal(incidentPartitionEvidence(snapshot).distinctFeeds, 0);
+	const { receiptId, resultId, factsDigest } = workerReceiptCandidate(snapshot, attempt).publication;
+	attempt.receiptAcknowledgement = { receiptId, resultId, factsDigest, parentEntryId: "entry", parentReviewEntryId: "review" };
+	assert.equal(incidentPartitionEvidence(snapshot).distinctFeeds, 1);
+	attempt.receiptAcknowledgement.resultId = "old";
+	assert.equal(incidentPartitionEvidence(snapshot).distinctFeeds, 0);
+});
 
 test("incident-timeline requires every independent feed and the integrated service report", (t) => {
 	const task = caseCatalog.find(({ id }) => id === "incident-timeline");

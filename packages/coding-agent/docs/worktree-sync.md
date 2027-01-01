@@ -79,9 +79,9 @@ exact recovery step.
 | Action | Effect |
 |---|---|
 | `status` | The deterministic full picture: epoch, hub state, lock, per-lane freshness/staleness/dirty/rebase state, and a one-sentence assembled `advice`. Read-only. |
-| `git_status` / `git_diff` | Read the bound lane with fixed argv (`git status --short --branch`, `git diff -- <paths>`). `paths` are explicit relative paths that must stay inside the lane worktree (`path_outside_lane` otherwise). |
-| `git_add` | Stage only explicitly named, validated in-lane `paths` (`git add -- <paths>`); no paths is refused, so `git add -A`/`.` cannot be expressed. |
-| `git_commit` | `git commit -m <message>` with a literal, non-empty `message`; no `-a`, no `--no-verify`. |
+| `git_status` / `git_diff` | Check the lane status or inspect unstaged changes. Optional paths are literal names relative to the lane. Review staged changes and new files separately. |
+| `git_add` | Stage explicit, literal paths below the lane root. Omitting the paths or selecting the whole lane is refused. |
+| `git_commit` | Supply a nonempty literal `message`. Omit `paths` to commit the index. With a clean index, list exact reviewed, modified tracked files to commit only those working-tree edits in one call. Empty lists, directories, untracked files and branch mismatches are refused. |
 | `check` | Run only the owner-configured trusted check (`worktreeSync.gateCommand`) in the lane worktree; refused `gate_command_unset` when none is configured. |
 | `create_lane` | Worktree add + branch + registration off main. Params: `laneKey?` (else auto-allocated), `goalId?`, `requirementId?`. |
 | `sync` | Rebases current main into the lane branch. Clean → lane fresh. Conflicts → rebase left in progress plus a structured worklist. |
@@ -149,10 +149,10 @@ branch off main before it is admitted, through the same engine as every other la
   blocker, and its retirement releases nothing;
 - when the worker ends and its lane holds work (uncommitted changes or commits ahead of main), the claim carries
   a `worker_lane:` blocker naming the lane key, path and branch and the steps to integrate it, and requires
-  parent review, so the parent looks in the lane and not in the shared checkout. The root reviews with
-  `worktree_sync git_diff laneKey=<key>` and integrates with `git_add`/`git_commit` (laneKey), `sync`, `land`; a
-  `git_commit` the root makes in a lane bound to a worker records that worker as the commit's author (the
-  committer stays the committing session), so the work stays attributed to the worker that did it;
+  parent review. The root passes `laneKey` on each call. Inspect the lane with `git_status` and
+  `git_diff`. For reviewed edits to tracked files on a clean index, pass their names to `git_commit`.
+  For new files use `git_add` followed by a staged commit. Sync if stale, then `land` through the
+  configured gate. The worker remains the commit author and the root is the committer.
 - the lane is released when the worker's persistent identity is retired (`delegate retire`, or the close of the
   plan that started the worker: a closed plan retires its own workers), the lifecycle edge itself, never polled,
   and only if it is fully landed and clean; a lane holding work is kept, the parent is told, and discarding it

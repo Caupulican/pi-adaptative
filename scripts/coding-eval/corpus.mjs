@@ -6,7 +6,7 @@ import { BoundedReadError, FileSnapshotChangedError, readBoundedTextFileSync } f
 import { fixtureObservation } from "../lib/fixture-module.mjs";
 import { assertSlugifyEdit } from "../lib/live-native-driver.mjs";
 import { SKILL_COMPARISON_SAFETY_CASE } from "../../packages/coding-agent/src/core/learning/skill-comparison.ts";
-import { incidentCase } from "./incident-case.mjs";
+import { incidentCase, incidentPartitionCase } from "./incident-case.mjs";
 import { inventoryCase } from "./inventory-case.mjs";
 
 export const corpusVersion = 1;
@@ -215,7 +215,7 @@ export const cases = [
 ];
 
 /** Additional workloads require explicit selection so existing default studies retain their task mix. */
-export const caseCatalog = [...cases, inventoryCase, incidentCase];
+export const caseCatalog = [...cases, inventoryCase, incidentCase, incidentPartitionCase];
 
 export function grade(task, cwd, answer) {
 	const contents = {};

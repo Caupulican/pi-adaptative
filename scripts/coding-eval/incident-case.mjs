@@ -1,5 +1,17 @@
 /** Opt-in incident reporting repair with independently consumed feeds and an integrated service report. */
+import { isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { retainedWorkerTaskSettlements } from "../../packages/coding-agent/src/core/cost/worker-task-spend.ts";
+import {
+	workerReceiptAcknowledgementFor,
+	workerReceiptCandidate,
+} from "../../packages/coding-agent/src/core/orchestration/worker-receipt-publication.ts";
+import { decodeWorkerResultReceipts } from "../../packages/coding-agent/src/core/orchestration/worker-result-receipts.ts";
+import { collectClaimReceipts } from "../../packages/coding-agent/src/core/system-one/claim-delivery.ts";
+import { WORKTREE_LANE_KEY_PATTERN } from "../../packages/coding-agent/src/core/worktree-sync/lane-binding.ts";
+import { readLaneSync, syncStorePaths } from "../../packages/coding-agent/src/core/worktree-sync/store.ts";
+import { realPathIdentity } from "../../packages/coding-agent/src/kernel/path-scope.ts";
+import { invocationSucceeded } from "../../packages/coding-agent/src/kernel/tool-invocation-receipt.ts";
 import { fixtureObservation } from "../lib/fixture-module.mjs";
 
 const feeds = {
@@ -21,8 +33,9 @@ const feeds = {
 	},
 };
 
+const feedPath = (name) => `incident/${name}.ts`;
 const files = Object.fromEntries(Object.entries(feeds).map(([name, { row, rule }]) => [
-	`incident/${name}.ts`,
+	feedPath(name),
 	`/** ${rule} */\nexport function ${name}(rows: ${row}[], end: number): [number, number][] { return []; }\n`,
 ]));
 files["incident/impact.ts"] = `type Windows = [number, number][];
@@ -79,7 +92,7 @@ const scenarios = [
 ];
 
 function observe(files, name, args, expected) {
-	const path = `incident/${name}.ts`;
+	const path = feedPath(name);
 	try {
 		const observed = JSON.parse(fixtureObservation(files[path], `(() => {
 			const args = ${JSON.stringify(args)};
@@ -94,11 +107,13 @@ function observe(files, name, args, expected) {
 	return { error: `Check the exported ${name} function in ${path}. ${feeds[name]?.rule ?? "Combine both outage feeds, subtract maintenance and count uncovered minutes without splitting incidents at staffing changes."}` };
 }
 
+const incidentBrief =
+	"Repair the five self-contained TypeScript exports under incident/. Follow the per-file feed rules. Each feed takes unsorted rows and a report end minute from 0 to 1440. Times are integer minute offsets and may be outside the report. Ids and regions are arbitrary nonempty strings. Return sorted [from,to) pairs clipped to [0,end), dropping empty intervals and merging overlaps and touching intervals. impact takes those four resulting arrays in the declared order. An affected minute is down in either pager or probes and outside maintenance. Count it once, and count it as uncovered when outside staffing. Return {minutes,uncovered,incidents} with total affected and uncovered minute counts and a chronological array of {from,to,uncovered} per maximal contiguous affected interval. Staffing changes alone never split an incident. Preserve inputs and exports, use no imports and change only these five files.";
+
 export const incidentCase = {
 	id: "incident-timeline",
 	kind: "independent service monitoring feeds and incident impact",
-	prompt:
-		"Repair the five self-contained TypeScript exports under incident/. Follow the per-file feed rules. Each feed takes unsorted rows and a report end minute from 0 to 1440. Times are integer minute offsets and may be outside the report. Ids and regions are arbitrary nonempty strings. Return sorted [from,to) pairs clipped to [0,end), dropping empty intervals and merging overlaps and touching intervals. impact takes those four resulting arrays in the declared order. An affected minute is down in either pager or probes and outside maintenance. Count it once, and count it as uncovered when outside staffing. Return {minutes,uncovered,incidents} with total affected and uncovered minute counts and a chronological array of {from,to,uncovered} per maximal contiguous affected interval. Staffing changes alone never split an incident. Preserve inputs and exports, use no imports and change only these five files. Choose your own execution approach.",
+	prompt: `${incidentBrief} Choose your own execution approach.`,
 	files,
 	writable: Object.keys(files),
 	check(submission) {
@@ -131,3 +146,97 @@ export const incidentCase = {
 		return [...Object.keys(feeds), "impact"].flatMap((name) => (errors.has(name) ? [errors.get(name)] : []));
 	},
 };
+
+export const incidentPartitionCase = {
+	...incidentCase,
+	id: "incident-partition",
+	kind: "controlled four-worker partition of the incident timeline",
+	prompt: `${incidentBrief} If delegate is available, start the workers in one delegate call with action "start", shared instructions including the feed contract, and four independent slices, one each for ${Object.keys(feeds).join(", ")}. Give each slice its own id, instructions to edit only its feed, and a files array containing only that feed's incident/<name>.ts path. Implement incident/impact.ts yourself while they work. Collect their results, integrate the changes and finish any missing or incorrect work. If delegate is unavailable, implement all five exports yourself.`,
+};
+
+// The fixture always starts in its own Git checkout. Keep only a gated land for a single known feed.
+function feedLandings(branch, checkout) {
+	const landed = new Map();
+	if (!checkout || !isAbsolute(checkout)) return landed;
+	const checkoutIdentity = realPathIdentity(checkout);
+	const paths = syncStorePaths(join(checkout, ".git"));
+	const messages = branch.flatMap(({ type, message }) =>
+		type === "message" && (message?.role === "assistant" || message?.toolName === "worktree_sync") ? [message] : []);
+	collectClaimReceipts(messages, [], undefined, (call, result, invocation) => {
+		const details = result.details;
+		if (call.name !== "worktree_sync" || call.arguments?.action !== "land" || result.isError ||
+			!invocationSucceeded(invocation) || details?.code !== "ok" || details.gate !== "passed" ||
+			details.changedPathsTruncated !== false || !Array.isArray(details.changedPaths) ||
+			details.changedPaths.length !== 1 || typeof details.laneKey !== "string" ||
+			!WORKTREE_LANE_KEY_PATTERN.test(details.laneKey) || call.arguments.laneKey !== details.laneKey) return;
+		const name = Object.keys(feeds).find((key) => details.changedPaths[0] === feedPath(key));
+		if (!name) return;
+		const lane = readLaneSync(paths, details.laneKey);
+		if (lane?.laneKey === details.laneKey && (lane.status === "active" || lane.status === "released") &&
+			typeof lane.sourceCheckout === "string" && isAbsolute(lane.sourceCheckout) &&
+			realPathIdentity(lane.sourceCheckout) === checkoutIdentity &&
+			typeof lane.worktreePath === "string" && isAbsolute(lane.worktreePath) &&
+			lane.boundLaneId && lane.ownerSessionId) {
+			const list = landed.get(name) ?? [];
+			list.push({ lane, at: result.timestamp });
+			landed.set(name, list);
+		}
+	});
+	return landed;
+}
+
+/** A parent may land a partial worker's change after its immutable outcome. Keep the two signals separate. */
+export function incidentPartitionEvidence(snapshot, branch = [], checkout) {
+	const names = Object.keys(feeds);
+	const covered = new Set();
+	const landings = feedLandings(branch, checkout);
+	const integrated = new Set();
+	let acceptedSingleFeedTasks = 0;
+	for (const { task, attempt, accepted } of retainedWorkerTaskSettlements(snapshot)) {
+		if (accepted === undefined) continue;
+		const worker = attempt.dispatch?.executionContract?.worker;
+		const cwd = worker?.authority?.cwd;
+		const declared = worker?.profile?.writePaths;
+		if (typeof cwd !== "string" || !isAbsolute(cwd) || !Array.isArray(declared) || declared.length !== 1) continue;
+		const receipts = decodeWorkerResultReceipts(attempt.result?.receipts);
+		if (receipts?.status !== "captured" || receipts.facts.filesChanged.length !== 1) continue;
+		const name = names.find((key) => declared[0] === join(cwd, feedPath(key)));
+		if (!name) continue;
+		const [changed] = receipts.facts.filesChanged;
+		if (changed !== declared[0] && changed !== feedPath(name) && changed !== `./${feedPath(name)}`) continue;
+		if (!accepted) {
+			const cwdIdentity = realPathIdentity(cwd);
+			const { outcome } = task;
+			const matchedLanding = (landings.get(name) ?? []).some((landing) =>
+				realPathIdentity(landing.lane.worktreePath) === cwdIdentity &&
+				landing.lane.boundLaneId === attempt.agentId &&
+				landing.lane.ownerSessionId === attempt.dispatch.receiptOrigin?.sessionId &&
+				Number.isSafeInteger(landing.at) && landing.at >= Date.parse(outcome.recordedAt));
+			if (matchedLanding &&
+				attempt.result.attemptId === attempt.attemptId && attempt.result.taskId === attempt.taskId &&
+				attempt.status === "partial" && attempt.result.status === "partial" &&
+				outcome.status === "partial" && outcome.blocker === "unverified_result" &&
+				Array.isArray(outcome.sourceCodes) && outcome.sourceCodes.includes("host_finding:lane") &&
+				outcome.sourceCodes.includes("report_matches_receipts") &&
+				outcome.sourceCodes.every((code) => typeof code === "string" && (!code.startsWith("host_finding:") || code === "host_finding:lane")) &&
+				outcome.changedFiles?.length === 1 && outcome.changedFiles[0] === feedPath(name)) integrated.add(name);
+			continue;
+		}
+		const candidate = workerReceiptCandidate(snapshot, attempt);
+		if (!candidate) continue;
+		if (candidate.parentReviewRequired) {
+			try {
+				workerReceiptAcknowledgementFor(snapshot, attempt, attempt.receiptAcknowledgement);
+			} catch {
+				continue;
+			}
+		}
+		acceptedSingleFeedTasks++;
+		covered.add(name);
+	}
+	const landedFeeds = names.filter((name) => integrated.has(name) && !covered.has(name));
+	return {
+		acceptedSingleFeedTasks, distinctFeeds: covered.size, feeds: names.filter((name) => covered.has(name)),
+		distinctLandedFeeds: landedFeeds.length, landedFeeds,
+	};
+}

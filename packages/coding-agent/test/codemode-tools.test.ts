@@ -341,6 +341,27 @@ it("groups prompt names by category and namespace without reading tool schemas",
 	expect(readSchema).not.toHaveBeenCalled();
 });
 
+it("shows one usable exact-name batch in the prompt and after an all-words miss, scoped to granted tools", () => {
+	const names = ["read", "edit", "submit_report"];
+	const tools = names.map((name) => fixtureTool(name, (path) => path));
+	const prompt = codeModePrompt(["search", "execute"], tools);
+	const query = "select:read,edit,submit_report";
+	expect(prompt).toContain(query);
+	const miss = searchCodeModeCatalog(tools, { query: names.join(" ") });
+	expect(miss.total).toBe(0);
+	expect(miss.text).toContain(query);
+	const batch = searchCodeModeCatalog(tools, { query });
+	expect(batch.matches.map((tool) => tool.callPath).sort()).toEqual([
+		"tools.edit",
+		"tools.read",
+		"tools.submit_report",
+	]);
+	const narrower = tools.slice(0, 2);
+	expect(codeModePrompt(["search", "execute"], narrower)).not.toContain("submit_report");
+	expect(searchCodeModeCatalog(narrower, { query: "absent" }).text).toContain('"select:read,edit"');
+	expect(codeModePrompt(["search", "execute"], tools.slice(0, 1))).not.toContain("select:read,edit");
+});
+
 it("discovers exact TS signatures and detached full schemas by query, category and namespace", async () => {
 	const names = ["read", "edit", "mcp_github__issue", "notes.get"];
 	const tools = names.map((name) => fixtureTool(name, (path) => path));
@@ -2793,10 +2814,12 @@ it("explains write create-only collision clearly while preserving PI_FILE_MUTATI
 		const message = caught instanceof Error ? caught.message : String(caught);
 		expect(message).toMatch(/^PI_FILE_MUTATION_RETARGET write_collision: payloadRef \S+/);
 		expect(message).toMatch(/only creates new files/i);
-		expect(message).toMatch(/use edit/i);
+		expect(message).toContain("Reuse this ref only with write");
+		expect(message).toContain("use edit({path,edits:[{oldText,newText}]})");
 		expect(assessToolFailure(message, "failed", "Error")).toMatchObject({
 			failureCode: "mutation_retarget_required",
-			diagnostic: expect.stringContaining("use edit"),
+			diagnostic: message,
+			guidance: expect.stringMatching(/reference with the same tool.*write to edit requires fresh oldText\/newText/),
 		});
 	} finally {
 		await rm(dir, { recursive: true, force: true });

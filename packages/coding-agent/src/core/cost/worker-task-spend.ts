@@ -37,6 +37,20 @@ function hasUnpricedGeneration(attempt: AttemptRuntimeState): boolean {
 	return first !== undefined && tokensWithoutRecordedCost(EMPTY_ATTEMPT_USAGE, first.baseline);
 }
 
+/** One current terminal attempt per retained task. Missing or stale outcomes carry unknown acceptance. */
+export function* retainedWorkerTaskSettlements(snapshot: TaskRuntimeProjection) {
+	for (const task of Object.values(snapshot.tasks)) {
+		const attempt = selectedTaskAttempt(snapshot, task.task.taskId);
+		if (!attempt || !terminalAttemptStatus(attempt.status)) continue;
+		const outcome = sameOutcomeAttempt(task.outcome, attempt.attemptId);
+		const accepted =
+			outcome?.scope === "lane" && outcome.taskId === task.task.taskId
+				? outcome.status === "succeeded" && outcome.nextAction.kind === "accept"
+				: undefined;
+		yield { task, attempt, accepted };
+	}
+}
+
 export function retainedWorkerTaskSpend(snapshot: TaskRuntimeProjection) {
 	let recordedUsd = 0;
 	let settledTasks = 0;
@@ -44,13 +58,10 @@ export function retainedWorkerTaskSpend(snapshot: TaskRuntimeProjection) {
 	let attempts = 0;
 	let missingCosts = 0;
 	let missingOutcomes = 0;
-	for (const task of Object.values(snapshot.tasks)) {
-		const latest = selectedTaskAttempt(snapshot, task.task.taskId);
-		if (!latest || !terminalAttemptStatus(latest.status)) continue;
+	for (const { task, accepted } of retainedWorkerTaskSettlements(snapshot)) {
 		settledTasks++;
-		const outcome = sameOutcomeAttempt(task.outcome, latest.attemptId);
-		if (outcome?.scope !== "lane" || outcome.taskId !== task.task.taskId) missingOutcomes++;
-		else if (outcome.status === "succeeded" && outcome.nextAction.kind === "accept") acceptedTasks++;
+		if (accepted === undefined) missingOutcomes++;
+		else if (accepted) acceptedTasks++;
 		for (const id of task.attemptIds) {
 			attempts++;
 			const attempt = snapshot.attempts[id];

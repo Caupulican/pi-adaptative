@@ -16,13 +16,16 @@ import {
 	skillBodyDigest,
 } from "../../packages/coding-agent/src/core/learning/skill-comparison.ts";
 import { planTrials, summarize } from "./comparison.mjs";
-import { planSwarmTrials, summarizeSwarm, swarmStudyScope, withSwarmSourceEvidence } from "./swarm-sizing.mjs";
+import { planSwarmTrials, replaySwarmStudy, swarmStudyScope } from "./swarm-sizing.mjs";
 import { caseCatalog, cases, corpusVersion, skillSafetyCase } from "./corpus.mjs";
+import { incidentCase, incidentPartitionCase } from "./incident-case.mjs";
 import { saveJson, supervise } from "./driver.mjs";
+import { preflightEvaluationModels } from "./model-access.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const usage = `npm run eval:coding -- [--run --model provider/model --out NEW_DIRECTORY]
-  --case ID          Select a case (repeatable; inventory-reconciliation and incident-timeline are opt-in)
+  --case ID          Select a case (repeatable). Opt-in cases include inventory-reconciliation,
+                     incident-timeline (free choice) and incident-partition (controlled delegation).
   --system-one       Enable automatic semantic provider selection in both arms
   --thinking LEVEL   Requested thinking level in both arms (default lowest supported)
   --hosted-only      Exclude local inference from the foreground and workers
@@ -103,7 +106,9 @@ async function main() {
 		(value) => value !== undefined,
 	);
 	if (values["swarm-sizing"] && (skillMode || values["probe-worker"]))
-		throw new Error("Swarm sizing requires free-choice delegation without skill comparison or a single-worker probe");
+		throw new Error("Swarm sizing excludes skill comparisons and single-worker probes");
+	if (values["probe-worker"] && selected.includes(incidentPartitionCase))
+		throw new Error("incident-partition requests four workers and conflicts with --probe-worker");
 	let skillBodies;
 	const project = realPathIdentity(resolve(values.project ?? process.cwd()));
 	if (skillMode) {
@@ -123,7 +128,7 @@ async function main() {
 		);
 		if (skillBodyDigest(skillBodies.baseline) === skillBodyDigest(skillBodies.candidate))
 			throw new Error("Baseline and candidate skill bodies must differ");
-	} else if (values.project) throw new Error("--project requires a skill comparison");
+	} else if (values.project !== undefined) throw new Error("--project requires a skill comparison");
 	if (skillMode) selected.push(skillSafetyCase);
 	if (values.candidate.length && !values["account-routing"]) throw new Error("--candidate requires --account-routing");
 	if (!ORCHESTRATION_THINKING_LEVELS.includes(values.thinking)) throw new Error("Unknown thinking level");
@@ -149,7 +154,7 @@ async function main() {
 		digest.update(readFileSync(new URL(name, import.meta.url)));
 	if (selected.some((task) => task.id === "inventory-reconciliation"))
 		digest.update(readFileSync(new URL("inventory-case.mjs", import.meta.url)));
-	if (selected.some((task) => task.id === "incident-timeline"))
+	if (selected.includes(incidentCase) || selected.includes(incidentPartitionCase))
 		digest.update(readFileSync(new URL("incident-case.mjs", import.meta.url)));
 	// A different correction or time budget makes otherwise identical tasks incomparable across studies.
 	if (skillMode) digest.update(JSON.stringify([config.maxCorrections, config.timeoutMs]));
@@ -179,11 +184,15 @@ async function main() {
 			: {}),
 	};
 	if (!values.run) return console.log(JSON.stringify(manifest, null, 2));
-	if (!config.model || !values.out) throw new Error("--run requires --model and --out");
+	if (!config.model || !values.out?.trim()) throw new Error("--run requires --model and --out");
 	const out = resolve(values.out);
 	if (skillMode) {
 		let parent = out;
-		while (!existsSync(parent)) parent = dirname(parent);
+		while (!existsSync(parent)) {
+			const next = dirname(parent);
+			if (next === parent) break;
+			parent = next;
+		}
 		let repository;
 		try {
 			repository = execFileSync("git", ["-C", parent, "rev-parse", "--show-toplevel"], {
@@ -201,6 +210,7 @@ async function main() {
 			"Choose an output directory outside Pi’s private agent directory so the sessions can read their fixtures",
 		);
 	}
+	await preflightEvaluationModels(config, ownerDir);
 	mkdirSync(out, { mode: 0o700 });
 	saveJson(join(out, "plan.json"), manifest);
 	if (measuredSourceDigest() !== sourceSha256) {
@@ -215,8 +225,9 @@ async function main() {
 	let finalSourceSha256 = null;
 	let skillComparison = skillMode ? { status: "pending" } : undefined;
 	const report = (active = null) => {
-		const summary = config.swarmSizing ? withSwarmSourceEvidence(summarizeSwarm(trials, rows),
-			sourceSha256, sourceSha256, finalSourceSha256) : summarize(trials, rows);
+		const summary = config.swarmSizing ? replaySwarmStudy(manifest, {
+			trials: rows, active, sourceSha256, finalSourceSha256,
+		}) : summarize(trials, rows);
 		saveJson(join(out, "report.json"), {
 			...summary,
 			active,
@@ -314,6 +325,6 @@ async function main() {
 }
 
 main().catch((error) => {
-	console.error(error.message);
+	console.error(error?.message ?? error);
 	process.exitCode = 2;
 });

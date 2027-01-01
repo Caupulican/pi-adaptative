@@ -22,12 +22,13 @@ const FOLLOW_UP_EXAMPLE = '{"action":"follow_up","agentId":"<returned agentId>",
 export function delegateCallGuidance(actions: readonly string[]): string {
 	return [
 		actions.includes("start") &&
-			`Start ${START_EXAMPLE}. ${WORKER_BRIEF_GUIDANCE} Set readPaths to confine reads, writePaths for extra write roots. Omit toolNames to inherit. For a favorite use ${MODEL_START_EXAMPLE}, for an exact model use "model":{"provider":"<provider>","modelId":"<modelId>"}.`,
+			`Start ${START_EXAMPLE}. ${WORKER_BRIEF_GUIDANCE} Limit reads with readPaths, add write roots with writePaths. Omit toolNames to inherit. Use ${MODEL_START_EXAMPLE} or "model":{"provider":"<provider>","modelId":"<modelId>"}.`,
 		actions.includes("handoff") &&
-			'Move task and workspace to a background successor with {"action":"handoff","agentId":"<source agentId>","model":"<favorite or provider/modelId>"}. Check status on the source agentId.',
+			'Transfer task and workspace via {"action":"handoff","agentId":"<source agentId>","model":"<favorite or provider/modelId>"}. Check source agentId status.',
 		actions.includes("review") &&
-			'Review changes with {"action":"review","laneId":"<laneId>"} or agentId. Only start takes profileId or brief fields like note.',
-		actions.includes("follow_up") && `Continue ${FOLLOW_UP_EXAMPLE}.`,
+			'Review via {"action":"review","laneId":"<laneId>"} or agentId. Only start takes profileId and brief fields.',
+		actions.includes("follow_up") &&
+			`Continue ${FOLLOW_UP_EXAMPLE}. Reuse keeps checkout and grants. Review parent edits in the parent checkout.`,
 	]
 		.filter(Boolean)
 		.join(" ");

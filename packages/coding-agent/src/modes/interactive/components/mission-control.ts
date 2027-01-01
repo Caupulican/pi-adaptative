@@ -20,6 +20,7 @@ import type { SpecialistLaneProjection } from "./agents-overlay.ts";
 import { botDisplayText } from "./bot-state-mark.ts";
 import { CardFrame } from "./card-frame.ts";
 import { wheelScrollDelta } from "./viewport-selection.ts";
+import { workerHold } from "./worker-display.ts";
 import { WorkerInspector } from "./worker-inspector.ts";
 
 export interface MissionControlPort {
@@ -182,9 +183,9 @@ export class MissionControl {
 		const rows = this.rows.slice(offset, offset + this.page).map(({ lane, prefix }, index) => {
 			const selected = index + offset === this.index;
 			const name = workerTitle(describe(lane));
-			const suspended = lane.agentStatus === "suspended";
+			const hold = workerHold(lane);
 			const meta = [
-				suspended ? lane.agentStatus : lane.status,
+				hold ? text.hold[hold] : lane.status,
 				lane.modelRef,
 				lane.costUsd === undefined ? "" : `$${interfaceText().reports.formats.amount(lane.costUsd, 2)}`,
 			]
@@ -195,7 +196,7 @@ export class MissionControl {
 			const suffix = truncateToWidth(botDisplayText(meta), Math.max(0, Math.floor(available / 2)), "…");
 			const [label] = renderOrchestrationPanelRows(
 				theme,
-				{ rows: [{ status: suspended ? "pending" : lane.status, label: name }] },
+				{ rows: [{ status: hold ? "pending" : lane.status, label: name }] },
 				Math.max(1, available - visibleWidth(suffix) - 1),
 			);
 			const title = selected ? theme.bold(label!) : label!;
@@ -216,10 +217,7 @@ export class MissionControl {
 					"  " +
 					theme.fg(
 						"muted",
-						text.running(
-							this.rows.filter(({ lane }) => lane.status === "running" && lane.agentStatus !== "suspended")
-								.length,
-						),
+						text.running(this.rows.filter(({ lane }) => lane.status === "running" && !workerHold(lane)).length),
 					),
 			],
 			rows,

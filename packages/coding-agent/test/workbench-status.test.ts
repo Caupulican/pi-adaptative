@@ -10,6 +10,8 @@ import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { deriveSessionWorkState } from "../src/kernel/session-work-state.ts";
 import { ActivityLaneComponent, RUNTIME_TURN_ACTIVITY_ID } from "../src/modes/interactive/components/activity-lane.ts";
 import { ACTIVITY_FRAME_MS } from "../src/modes/interactive/components/activity-status-animation.ts";
+import { renderDecisionList } from "../src/modes/interactive/components/decision-graph-list.ts";
+import { buildDecisionGraphModel } from "../src/modes/interactive/components/decision-graph-model.ts";
 import { FooterComponent } from "../src/modes/interactive/components/footer.ts";
 import {
 	buildOperatorPovSegments,
@@ -18,6 +20,7 @@ import {
 	type OperatorPovSource,
 } from "../src/modes/interactive/components/operator-pov-bar.ts";
 import { WorkbenchComponent } from "../src/modes/interactive/components/workbench.ts";
+import { countWorkerStates } from "../src/modes/interactive/components/worker-display.ts";
 import { QueuedMessageController, type QueuedMessageHost } from "../src/modes/interactive/queued-message-controller.ts";
 import { RuntimeStatusController } from "../src/modes/interactive/runtime-status-controller.ts";
 import { WorkbenchViewProjection } from "../src/modes/interactive/workbench-view-projection.ts";
@@ -193,6 +196,97 @@ it.each(["stacked", "columns"] as const)("uses one status row in the %s layout",
 	expect(rows[editorIndex - 2]).toMatch(/^[─┴]+$/);
 	expect(view.hitTest(1, editorIndex - 2)).toBe("other");
 	expect(rows.join("\n")).not.toContain(interfaceText().status.operatorTurn);
+});
+
+it("releases worker clocks through a hold and clears the wait on admission and termination", () => {
+	const worker = {
+		laneId: "parse",
+		type: "worker",
+		label: "Parser",
+		status: "running",
+		agentStatus: "active",
+		startedAt: new Date(now).toISOString(),
+	} as const;
+	lane.updateCanonical("root", { laneRecords: [worker] });
+	expect(lane.getItems()[0].startedAt).toBe(now);
+	for (const hold of ["suspended", "resuming", "leased", "verification"] as const) {
+		now += 10_000;
+		const label = hold === "verification" ? "awaiting verification" : hold;
+		const lanes = [
+			hold === "suspended" || hold === "resuming"
+				? { ...worker, agentStatus: hold }
+				: { ...worker, workerWait: hold },
+		];
+		lane.updateCanonical("root", { laneRecords: lanes });
+		expect(lane.getItems()[0]).toMatchObject({ status: "waiting", phase: hold });
+		expect(lane.getItems()[0].startedAt).toBeUndefined();
+		const source = makePovSource({}, { getWorkerCounts: () => countWorkerStates(lanes) });
+		const badge = buildOperatorPovSegments(source).find((segment) => segment.id === "workers");
+		expect(badge).toMatchObject({ value: `⚙ 1 ${label}`, tone: "warning" });
+		const [line] = statusBar().render(100).map(stripVTControlCharacters);
+		expect(line).toContain(label);
+		expect(line).not.toMatch(/queued|running|\(\d+s\)/i);
+		const graph = buildDecisionGraphModel({
+			projection: source.getProjection(),
+			route: source.getRouteSnapshot(),
+			health: source.getSemanticPlaneHealth(),
+			// A closed dispatch gives the graph work to display without adding an open stage clock.
+			stageLog: {
+				loop: 1,
+				entries: [{ stage: "dispatch", enteredAt: 500, endedAt: 1000, loop: 1 }],
+				stages: [{ stage: "dispatch", passes: 1, elapsedMs: 500, loop: 1 }],
+			},
+			receipts: { actions: 0, fileEffects: 0, failures: 0 },
+			evaluations: [],
+			lanes,
+			plan: [],
+			checks: [],
+			backgroundTools: [],
+			nowMs: now,
+		});
+		expect(graph.hasRunningClock).toBe(false);
+		expect(graph.participants.find((p) => p.id === "parse")).toMatchObject({ running: false, queued: false, hold });
+		const graphText = renderDecisionList(graph, 70).rows.map(stripVTControlCharacters).join("\n");
+		expect(graphText).toContain(label);
+		expect(graphText).toContain("orchestrating 1 subagent");
+		expect(graphText).toContain("◌");
+	}
+	lane.updateCanonical("root", { laneRecords: [{ ...worker, startedAt: new Date(now).toISOString() }] });
+	expect(lane.getItems()[0]).toMatchObject({ status: "active", tag: "agent running", startedAt: now });
+	expect(lane.getItems()[0].phase).toBeUndefined();
+	lane.updateCanonical("root", { laneRecords: [{ ...worker, status: "succeeded", agentStatus: "registered" }] });
+	expect(lane.getItems()).toEqual([]);
+});
+
+it("uses the current assignment once while a previous result awaits independent verification", () => {
+	const prior = {
+		type: "worker",
+		laneId: "prior",
+		agentId: "same",
+		status: "running",
+		agentStatus: "suspended",
+		workerWait: "verification",
+	} as const;
+	const next = { ...prior, laneId: "next", workerWait: "suspended" } as const;
+	const retired = { ...next, laneId: "retired", agentStatus: "retired" } as const;
+	for (const laneRecords of [
+		[prior, next],
+		[next, prior],
+		[retired, prior, next],
+	]) {
+		lane.updateCanonical("root", { laneRecords });
+		expect(lane.getItems().map((item) => item.id)).toEqual(["worker:next"]);
+		expect(countWorkerStates(laneRecords)).toMatchObject({ running: 0, suspended: 1, verification: 0 });
+	}
+	lane.updateCanonical("root", { laneRecords: [prior, retired] });
+	expect(lane.getItems().map((item) => item.id)).toEqual(["worker:prior"]);
+	expect(lane.getItems()[0].phase).toBe("verification");
+	lane.updateCanonical("root", { laneRecords: [retired] });
+	expect(lane.getItems()).toEqual([]);
+	const legacy = makePovSource({}, { getWorkerCounts: () => ({ running: 1, queued: 2 }) });
+	expect(buildOperatorPovSegments(legacy).find((segment) => segment.id === "workers")?.value).toBe(
+		"⚙ 1 running · 2 queued",
+	);
 });
 
 it("names the single foreground tool without replacing the turn clock or repeating the tool count", () => {

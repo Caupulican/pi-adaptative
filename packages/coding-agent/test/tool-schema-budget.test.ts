@@ -174,6 +174,7 @@ function checkCatalog(tools: Tool[], source: Tool, eager: number, deferred: numb
 	check("resident schemas including tool_search", eager, 9_300);
 
 	const costs = new Map(included.map((name) => [name, characters(byName.get(name)!)]));
+	expect(get("delegate").description).toContain("Review parent edits in the parent checkout.");
 	const delegate = delegateBudget(get("delegate"), source);
 	costs.set("delegate", delegate.base + delegate.web + delegate.slices);
 	const goal = get("goal");

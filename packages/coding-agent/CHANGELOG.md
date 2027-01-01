@@ -1,10 +1,26 @@
 ## [Unreleased]
 
+### Added
+
+- The opt-in `incident-partition` evaluation asks workers to repair four separate files. Reports separate worker response overlap, accepted task receipts and later parent landings. Live runs check known model restrictions before starting.
+- `worktree_sync git_commit` accepts exact reviewed tracked files on a clean index. Omitting `paths` keeps the staged commit workflow.
+
 ### Changed
 
 - Parallel assignments can start preparing siblings while the first admitted worker waits for credentials. Independent workers skip lookups for specialists they cannot reuse.
 - Isolated Linux workers reuse verified file bytes for small dependencies. Workers waiting on a shared prompt prefix can proceed when generation begins.
 - Swarm sizing adds a direct control, worker overlap measurements and an opt-in incident timeline task. Live studies now run five sessions per case and repetition. Advice requires repeated improvement over both direct and single-worker execution.
+- Code Mode shows how to look up multiple available tools in one search.
+
+### Fixed
+
+- Worker startup reports credential settlement failures and keeps a shared start alive for other callers when one caller cancels.
+- Worker request planning keeps the shared initial context ahead of worker-specific steering and knowledge. Cache reservations require a known account.
+- Worker views separate queued, leased, suspended, resuming and verification waits from active execution. Suspended workers no longer advance execution clocks.
+- Workers adopt compacted history before dispatch and stop if they cannot verify it. A forked parent’s token count no longer triggers premature worker compaction.
+- Worktree paths are literal, and `git_add` refuses the lane root.
+- Worker follow-up guidance now makes the existing checkout and read grants explicit. An isolated worker cannot review uncommitted edits in the parent checkout by relative path.
+- Coding evaluations wait for usage, worker handoffs and background delivery before grading. Saved swarm reports with mismatched trial budgets withhold advice.
 
 ## [0.105.57] - 2027-01-01
 

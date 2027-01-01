@@ -2,7 +2,9 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import path, { join, sep } from "node:path";
 import { describe, expect, it } from "vitest";
+import { hostFindingBlockerLine } from "../src/core/autonomy/host-findings.ts";
 import type { SessionConfinement } from "../src/core/autonomy/session-confinement.ts";
+import { handoffClaimValue } from "../src/core/delegation/worker-claim.ts";
 import type { WorkerDelegationRequest } from "../src/core/delegation/worker-delegation-request.ts";
 import { authorityDigest, placementOf } from "../src/core/delegation/worker-escalation.ts";
 import { buildWorkerExecutionPlan } from "../src/core/delegation/worker-execution-policy.ts";
@@ -370,7 +372,12 @@ describe("worker lane lookup from a nested workspace", () => {
 			});
 			await isolation.bind(nested, "worker-a");
 			expect((await readLane(syncStorePaths(common), lane.laneKey))?.boundLaneId).toBe("worker-a");
-			expect((await isolation.claimFinding(nested, "worker-a"))?.text).toContain(lane.worktreePath);
+			const finding = await isolation.claimFinding(nested, "worker-a");
+			expect(finding?.text).toContain(lane.worktreePath);
+			const handoff = handoffClaimValue(hostFindingBlockerLine(finding!), false);
+			expect(handoff).toContain(`worktree_sync git_diff laneKey=${lane.laneKey}`);
+			expect(handoff).toContain("Clean index + reviewed tracked edits: git_commit(paths)");
+			expect(handoff).toContain("Sync if stale, then land.");
 			expect(await isolation.release(nested, "worker-a", "attempt-a")).toMatchObject({ kind: "abandoned" });
 			expect((await readLane(syncStorePaths(common), lane.laneKey))?.status).toBe("active");
 			expect(notices).toHaveLength(1);

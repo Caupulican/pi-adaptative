@@ -21,13 +21,14 @@ export interface WorkerTerminalHandoff {
  * bound the orchestration codec already enforced on the state the record is projected from. Bounding the
  * snapshot in the same unit as its source means every terminal the durable state admits fits here. A
  * byte ceiling on the serialized record could not promise that: the codec bounds characters, and one
- * character can serialize to six JSON bytes. `waitReason` is process-local queue state that a terminal
- * record never carries, `outcomeText` is display text re-derived from the recorded outcome at each
- * projection (never retained), and `costUsd` is a number. With the three handoff identities, one entry holds at
+ * character can serialize to six JSON bytes. `waitReason` is process-local queue state. `workerWait` is
+ * valid only on an open lane, even when execution finished and a verdict is pending. The terminal gate
+ * below rejects both open lanes and terminal records carrying a wait phase. Each projection regenerates
+ * `outcomeText`, and `costUsd` is a number. With the three handoff identities, one entry holds at
  * most 11,513 code units, so the durable attempt cap bounds the outbox to about 5.7 MiB of string data.
  */
 const LANE_RECORD_FIELD_MAX_CHARS: Readonly<
-	Record<Exclude<keyof LaneRecord, "waitReason" | "costUsd" | "outcomeText" | "ownerDirect">, number>
+	Record<Exclude<keyof LaneRecord, "workerWait" | "waitReason" | "costUsd" | "outcomeText" | "ownerDirect">, number>
 > = Object.freeze({
 	laneId: MAX_ORCHESTRATION_IDENTIFIER_LENGTH,
 	type: MAX_ORCHESTRATION_IDENTIFIER_LENGTH,

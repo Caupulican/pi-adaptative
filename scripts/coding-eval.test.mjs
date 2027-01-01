@@ -209,7 +209,7 @@ test("the external deadline retains checkpoints from a stalled synthetic session
 	const entry = join(dir, "fake.mjs");
 	writeFileSync(
 		entry,
-		"process.send({ costUsd: 0.12, recordedApiEquivalentUsd: 0.12, corrections: 1, workerAttemptsComplete: true, workerConcurrencyComplete: true, timingWindowMs: 100, firstWorkerRunningMs: 10, lastWorkerSettledMs: 80, afterWorkersMs: 20, workerOverlapMs: 50 }); setInterval(() => {}, 1000);",
+		"process.send({ costUsd: 0.12, recordedApiEquivalentUsd: 0.12, corrections: 1, workerAttemptsComplete: true, workerConcurrencyComplete: true, workerGenerationComplete: true, workerGenerationCalls: 3, workerGenerationOverlapMs: 10, peakGeneratingWorkers: 2, peakRunningWorkers: 2, swarmTrace: { phase: \"settling\", waitingFor: [\"ledger\"] }, timingWindowMs: 100, firstWorkerRunningMs: 10, lastWorkerSettledMs: 80, afterWorkersMs: 20, workerOverlapMs: 50 }); setInterval(() => {}, 1000);",
 	);
 	const config = { ...planTrials(cases, 1)[0], timeoutMs: 1500, swarmSizing: true, workerCeiling: 0 };
 	const checkpoints = [];
@@ -226,6 +226,12 @@ test("the external deadline retains checkpoints from a stalled synthetic session
 	assert.equal(row.recordedApiEquivalentUsd, 0.12);
 	assert.equal(row.workerAttemptsComplete, false);
 	assert.equal(row.workerConcurrencyComplete, false);
+	assert.equal(row.workerGenerationComplete, false);
+	assert.equal(row.workerGenerationCalls, null);
+	assert.equal(row.peakGeneratingWorkers, null);
+	assert.equal(row.peakRunningWorkers, null);
+	assert.equal(row.workerGenerationOverlapMs, null);
+	assert.deepEqual(row.swarmTrace.waitingFor, ["ledger"]);
 	assert.equal(row.timingWindowMs, null);
 	assert.equal(row.firstWorkerRunningMs, null);
 	assert.equal(row.lastWorkerSettledMs, null);
@@ -310,10 +316,23 @@ async function runSdkStudy(t, { swarmSizing = false } = {}) {
 		const body = JSON.parse(options?.body ?? await request.text());
 		const delegate = !dispatched && JSON.stringify(body.messages?.at(-1)).includes("A scheduled job configured") && body.tools?.some((tool) => tool.function?.name === "delegate");
 		if (delegate) dispatched = true;
-		// Simulate provider latency so both slices have time to enter the running state.
-		else if (${swarmSizing} && dispatched) await new Promise(resolve => setTimeout(resolve, 650));
 		const chunk = delegate ? ${JSON.stringify(workerCall)} : ${JSON.stringify(chunk)};
-		return new Response("data: " + JSON.stringify(chunk) + "\\n\\ndata: [DONE]\\n\\n", { headers: { "Content-Type": "text/event-stream" } });
+		const headers = { "Content-Type": "text/event-stream" };
+		const event = (value) => "data: " + JSON.stringify(value) + "\\n\\n";
+		const end = (value) => event(value) + "data: [DONE]\\n\\n";
+		if (delegate || !${swarmSizing} || !dispatched) return new Response(end(chunk), { headers });
+		// Stream a real content delta before the delay so generation windows can overlap.
+		const content = chunk.choices[0].delta.content;
+		const first = { ...chunk, usage: undefined, choices: [{ index: 0, delta: { role: "assistant", content: content[0] }, finish_reason: null }] };
+		chunk.choices[0].delta = { content: content.slice(1) };
+		return new Response(new ReadableStream({
+			async start(controller) {
+				controller.enqueue(Buffer.from(event(first)));
+				await new Promise(resolve => setTimeout(resolve, 1200));
+				controller.enqueue(Buffer.from(end(chunk)));
+				controller.close();
+			},
+		}), { headers });
 	};`,
 	);
 	const env = {
@@ -409,6 +428,15 @@ test("swarm SDK runs two slices serially at one and observes their overlap at hi
 		assert.equal(row.workerAttemptsComplete, true);
 		assert.equal(row.workerConcurrencyComplete, true, JSON.stringify(row));
 		assert.equal(row.attempts.length, workers);
+		assert.equal(row.swarmTrace.phase, "finished");
+		assert.equal(row.swarmTrace.truncated, false);
+		assert.ok(row.swarmTrace.transitions.some((e) => e.phase === "grading"));
+		assert.equal(row.swarmTrace.transitions.filter((e) => e.status === "completed").length, workers);
+		assert.equal(row.workerGenerationComplete, true, JSON.stringify(row));
+		assert.equal(row.workerGenerationCalls, workers);
+		assert.equal(row.peakGeneratingWorkers, peak, JSON.stringify(row));
+		if (peak === 2) assert.ok(row.workerGenerationOverlapMs > 0, JSON.stringify(row));
+		else assert.equal(row.workerGenerationOverlapMs, 0);
 		assert.equal(row.peakRunningWorkers, peak, JSON.stringify(row));
 		if (peak === 2) assert.ok(row.workerOverlapMs > 0, JSON.stringify(row));
 		else assert.equal(row.workerOverlapMs, 0);
@@ -604,4 +632,68 @@ test("summarize reports pass@k, pass^k, incomplete-case passAllK null, and paire
 	assert.equal(oneFailSummary.arms.candidate.caseReliability.byCase[singleId].passAtK, null);
 	assert.equal(oneFailSummary.arms.candidate.caseReliability.byCase[singleId].passAllK, false);
 	assert.deepEqual(oneFailSummary.pairedSummary.arms, { baseline: "baseline", candidate: "candidate" });
+});
+
+test("live evaluation rejects known unavailable account models before launching any trial", async () => {
+	const { evaluationModel, preflightEvaluationModels } = await import("./coding-eval/model-access.mjs");
+	const model = { provider: "openai-codex", id: "offered" };
+	let authed = true;
+	const registry = { find: (provider, id) => provider === model.provider && id === model.id ? model : undefined, hasConfiguredAuth: () => authed };
+	let availability = "unavailable";
+	const calls = [];
+	const accounts = {
+		ready: async (...args) => { calls.push(args); },
+		availability: () => availability,
+		unavailableReason: () => "private provider diagnostic",
+	};
+	const config = { model: "openai-codex/offered", candidates: ["openai-codex/offered"], hostedOnly: true };
+	await assert.rejects(preflightEvaluationModels(config, "unused", registry, accounts), (error) => {
+		assert.match(error.message, /unavailable on the configured account/);
+		assert.equal(error.message.includes("private provider diagnostic"), false);
+		return true;
+	});
+	assert.deepEqual(calls, [[undefined, "openai-codex", true]]);
+	for (availability of ["unknown", "available"]) await preflightEvaluationModels(config, "unused", registry, accounts);
+	assert.throws(() => evaluationModel(registry, "openai-codex/missing", false), /missing credentials/);
+	assert.throws(() => evaluationModel(registry, "malformed-without-slash", false), /provider\/model/);
+	assert.throws(() => evaluationModel(registry, "", false), /provider\/model/);
+	authed = false;
+	const before = calls.length;
+	await assert.rejects(preflightEvaluationModels(config, "unused", registry, accounts), /missing credentials/);
+	assert.equal(calls.length, before);
+});
+
+test("an unavailable route leaves the evaluation output absent while its preview stays offline", async (t) => {
+	const home = temporary(t);
+	const owner = join(home, "owner");
+	mkdirSync(owner);
+	const out = join(home, "results");
+	const mock = join(home, "reject-network.mjs");
+	writeFileSync(mock, 'globalThis.fetch = () => { throw new Error("Unexpected network access"); };');
+	const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, SystemRoot: process.env.SystemRoot,
+		[ENV_AGENT_DIR]: owner, NODE_OPTIONS: "--import=" + pathToFileURL(mock).href };
+	const args = ["--conditions=pi-source", "scripts/coding-eval/cli.mjs", "--model", "fixture/missing", "--case", "trace-override", "--out", out];
+	const { stdout } = await promisify(execFile)(process.execPath, args, { env });
+	assert.equal(JSON.parse(stdout).config.model, "fixture/missing");
+	await assert.rejects(promisify(execFile)(process.execPath, [...args, "--run"], { env }), (error) => {
+		assert.match(error.stderr, /Model unavailable or missing credentials/);
+		assert.equal(error.stderr.includes("Unexpected network access"), false);
+		return true;
+	});
+	assert.throws(() => readFileSync(join(out, "plan.json")), { code: "ENOENT" });
+});
+
+test("cli rejects empty --project without skill mode and whitespace --out with --run", async () => {
+	await assert.rejects(promisify(execFile)(process.execPath, [
+		"--conditions=pi-source", "scripts/coding-eval/cli.mjs", "--project", "",
+	]), (error) => {
+		assert.match(error.stderr, /--project requires a skill comparison/);
+		return true;
+	});
+	await assert.rejects(promisify(execFile)(process.execPath, [
+		"--conditions=pi-source", "scripts/coding-eval/cli.mjs", "--run", "--model", "fixture/model", "--out", "   ",
+	]), (error) => {
+		assert.match(error.stderr, /--run requires --model and --out/);
+		return true;
+	});
 });

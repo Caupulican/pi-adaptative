@@ -2,6 +2,7 @@ import { getApiProvider } from "./api-registry.ts";
 import { getEnvApiKey, getEnvAuthHeaders } from "./env-api-keys.ts";
 import { freezeOwnedJson } from "./history-work.ts";
 import { retiredDaybreakModelError } from "./model-capabilities.ts";
+import { inheritSharedWorkerPrefix } from "./prompt-cache-reservation.ts";
 import { dispatchGuardedProviderRequest } from "./provider-request-guard.ts";
 import { createAssistantMessage } from "./providers/provider-runtime.ts";
 import {
@@ -181,6 +182,7 @@ export function materializeProviderRequest(
 					textGuard: guard?.role === "user" ? guard : undefined,
 				}
 			: undefined;
+	inheritSharedWorkerPrefix(context, providerContext);
 	return {
 		context: providerContext,
 		toolSurface,

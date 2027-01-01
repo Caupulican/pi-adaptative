@@ -1,9 +1,13 @@
 // Matched ceiling comparisons over observed coding trials. No provider calls or setting changes.
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { readBoundedTextFileSync } from "../../packages/coding-agent/src/core/util/bounded-file.ts";
+import { isPlainRecord } from "../../packages/coding-agent/src/core/util/value-guards.ts";
+import { ORCHESTRATION_THINKING_LEVELS } from "../../packages/coding-agent/src/core/orchestration/contracts.ts";
 import { ACCOUNT_WINDOW_SEED } from "../../packages/coding-agent/src/core/fleet/capacity/account-window.ts";
 import { planTrials, summarizeArm } from "./comparison.mjs";
+import { incidentPartitionCase } from "./incident-case.mjs";
 
 export const SWARM_CEILINGS = [1, 2, 4, 8];
 export const SWARM_ARMS = ["direct", ...SWARM_CEILINGS.map(swarmArmName)];
@@ -18,6 +22,71 @@ export function swarmArmName(ceiling) {
 
 function ceilingForArm(arm) {
 	return arm === "direct" ? 0 : Number(arm.slice("workers-".length));
+}
+
+const DELEGATION_TOOLS = new Set(["delegate", "assign", "worktree_sync", "plan"]);
+const baseTools = (tools) => [...new Set(tools.filter((tool) => !DELEGATION_TOOLS.has(tool)))].sort();
+
+function observedConcurrency(row) {
+	return ["accepted", "rejected"].includes(row?.status) &&
+		row.workerConcurrencyComplete === true && Array.isArray(row.attempts) &&
+		Number.isFinite(row.elapsedMs) && row.elapsedMs > 0 &&
+		Number.isSafeInteger(row.peakRunningWorkers) && row.peakRunningWorkers >= 0 &&
+		row.peakRunningWorkers <= row.workerCeiling && row.peakRunningWorkers <= row.attempts.length &&
+		Number.isFinite(row.timingWindowMs) && row.timingWindowMs > 0 && row.timingWindowMs <= row.elapsedMs &&
+		Number.isFinite(row.workerOverlapMs) && row.workerOverlapMs >= 0 && row.workerOverlapMs <= row.timingWindowMs &&
+		(row.peakRunningWorkers >= 2 || row.workerOverlapMs === 0) &&
+		(row.arm !== "direct" || (row.attempts.length === 0 && row.peakRunningWorkers === 0));
+}
+
+function observedGeneration(row) {
+	const { workerGenerationCalls: calls, peakGeneratingWorkers: peak, workerGenerationOverlapMs: overlap } = row;
+	return observedConcurrency(row) && row.workerGenerationComplete === true &&
+		Number.isSafeInteger(calls) && calls >= row.attempts.length &&
+		(calls === 0 || row.attempts.length > 0) &&
+		Number.isSafeInteger(peak) && peak >= 0 && peak <= row.peakRunningWorkers && peak <= calls &&
+		Number.isSafeInteger(overlap) && overlap >= 0 && overlap <= row.timingWindowMs && overlap <= row.workerOverlapMs &&
+		(peak >= 2 ? overlap > 0 && row.workerOverlapMs > 0 : overlap === 0);
+}
+
+function observedTasks(row) {
+	const spend = row.workerSpend;
+	return ["accepted", "rejected"].includes(row?.status) &&
+		row.workerAttemptsComplete === true && Array.isArray(row.attempts) &&
+		spend?.attempts === row.attempts.length && spend.missingOutcomes === 0 &&
+		Number.isSafeInteger(spend.settledTasks) && spend.settledTasks >= 0 && spend.settledTasks <= spend.attempts &&
+		Number.isSafeInteger(spend.acceptedTasks) && spend.acceptedTasks >= 0 && spend.acceptedTasks <= spend.settledTasks &&
+		(row.arm !== "direct" || (spend.attempts === 0 && spend.settledTasks === 0 && spend.acceptedTasks === 0));
+}
+
+// A descriptive total can survive a missing receipt. Advice requires final, reconcilable evidence.
+function observedTrialEvidence(row) {
+	const { pricing, models, costUsd, workerSpend, swarmTrace, submissions, corrections } = row;
+	if (!isPlainRecord(pricing) || pricing.partial !== false || pricing.history ||
+		!Number.isFinite(costUsd) || costUsd < 0 || row.recordedApiEquivalentUsd !== costUsd ||
+		!Array.isArray(models) || !models.some((m) => m?.role === "root") ||
+		!isPlainRecord(swarmTrace) || swarmTrace.truncated !== false || swarmTrace.phase !== "finished" ||
+		!Array.isArray(swarmTrace.waitingFor) || swarmTrace.waitingFor.length ||
+		!Array.isArray(swarmTrace.transitions) || swarmTrace.transitions.at(-1)?.phase !== "finished" ||
+		!swarmTrace.transitions.some((t) => t?.phase === "grading") ||
+		!Array.isArray(submissions) || submissions.length !== corrections + 1 ||
+		!submissions.every((s, i) => s?.corrections === i && Array.isArray(s.findings) &&
+			(s.findings.length === 0) === (i === corrections && row.status === "accepted"))) return false;
+	let total = 0;
+	let workerUsd = 0;
+	let calls = 0;
+	for (const model of models) {
+		if (typeof model?.role !== "string" || !model.role || !Number.isSafeInteger(model.calls) ||
+			model.calls < 1 || model.unpricedCalls !== 0 || !Number.isFinite(model.costUsd) || model.costUsd < 0) return false;
+		total += model.costUsd;
+		if (model.role === "subagent") {
+			calls += model.calls;
+			workerUsd += model.costUsd;
+		}
+	}
+	return Math.abs(total - costUsd) <= 1e-9 && calls === row.workerGenerationCalls &&
+		workerSpend.missingCosts === 0 && Number.isFinite(workerSpend.recordedUsd) &&
+		(calls ? workerSpend.recordedUsd > 0 && workerSpend.recordedUsd <= workerUsd + 1e-9 : workerSpend.recordedUsd === 0);
 }
 
 export function swarmStudyScope(plannedTrials, includesForegroundOnlyControl = true) {
@@ -73,9 +142,11 @@ export function summarizeSwarm(plan, rows) {
 		const ceiling = ceilingForArm(name);
 		const planned = plan.filter((p) => p.arm === name);
 		const finished = planned.map((p) => byId.get(p.id)).filter(Boolean);
-		const observed = finished.filter((r) => r.workerConcurrencyComplete === true &&
-			Number.isSafeInteger(r.peakRunningWorkers) && r.peakRunningWorkers >= 0);
+		const observed = finished.filter(observedConcurrency);
 		const allObserved = complete && planned.length > 0 && observed.length === planned.length;
+		const generation = finished.filter(observedGeneration);
+		const allGenerated = allObserved && generation.length === planned.length;
+		const allTasks = complete && planned.length > 0 && finished.every(observedTasks);
 		arms[name] = {
 			...summarizeArm(planned, byId, complete),
 			workerCeiling: ceiling,
@@ -83,6 +154,11 @@ export function summarizeSwarm(plan, rows) {
 			peakRunningWorkers: observed.length ? Math.max(...observed.map((r) => r.peakRunningWorkers)) : null,
 			workerOverlapMs: allObserved && observed.every((r) => Number.isFinite(r.workerOverlapMs) && r.workerOverlapMs >= 0)
 				? observed.reduce((sum, r) => sum + r.workerOverlapMs, 0) : null,
+			generationObservedTrials: generation.length,
+			peakGeneratingWorkers: allGenerated ? Math.max(...generation.map((r) => r.peakGeneratingWorkers)) : null,
+			workerGenerationOverlapMs: allGenerated ? generation.reduce((sum, r) => sum + r.workerGenerationOverlapMs, 0) : null,
+			settledWorkerTasks: allTasks ? finished.reduce((sum, r) => sum + r.workerSpend.settledTasks, 0) : null,
+			acceptedWorkerTasks: allTasks ? finished.reduce((sum, r) => sum + r.workerSpend.acceptedTasks, 0) : null,
 		};
 		const lowerCeilings = SWARM_CEILINGS.filter((n) => n < ceiling);
 		const lowerArms = lowerCeilings.map((n) => arms[`workers-${n}`]);
@@ -93,15 +169,19 @@ export function summarizeSwarm(plan, rows) {
 			arms[name].peakRunningWorkers > Math.max(...lowerCeilings, ...lowerArms.map((arm) => arm.peakRunningWorkers));
 	}
 	const directTrials = plan.filter((p) => p.arm === "direct");
+	const controlled = plan.some((p) => p.caseId === incidentPartitionCase.id);
 	const repetitionsByCase = new Map();
 	for (const p of directTrials) repetitionsByCase.set(p.caseId, (repetitionsByCase.get(p.caseId) ?? 0) + 1);
 	const repeated = repetitionsByCase.size > 0 && [...repetitionsByCase.values()].every((n) => n >= SWARM_MIN_REPETITIONS);
 	const reference = rows[0];
-	const measured = complete && reference !== undefined && rows.every((r) =>
-		["accepted", "rejected"].includes(r.status) && Number.isFinite(r.costUsd) && r.costUsd >= 0 &&
-		Number.isFinite(r.elapsedMs) && r.elapsedMs > 0 && Number.isSafeInteger(r.corrections) && r.corrections >= 0 &&
-		r.workerAttemptsComplete === true && Array.isArray(r.attempts) && r.workerConcurrencyComplete === true &&
-		Array.isArray(r.activeTools) &&
+	const refBaseTools = Array.isArray(reference?.activeTools) && reference.activeTools.every((tool) => typeof tool === "string")
+		? baseTools(reference.activeTools) : undefined;
+	const measured = complete && reference !== undefined && refBaseTools !== undefined && rows.every((r) =>
+		Number.isSafeInteger(r.corrections) && r.corrections >= 0 &&
+		r.probeWorker === undefined && r.probePrompt === undefined &&
+		observedTasks(r) && observedGeneration(r) && observedTrialEvidence(r) &&
+		Array.isArray(r.activeTools) && r.activeTools.every((tool) => typeof tool === "string") &&
+		isDeepStrictEqual(baseTools(r.activeTools), refBaseTools) &&
 		typeof r.foreground?.provider === "string" && r.foreground.provider.length > 0 &&
 		typeof r.foreground?.model === "string" && r.foreground.model.length > 0 &&
 		typeof r.foreground?.thinking === "string" && r.foreground.thinking.length > 0 &&
@@ -113,28 +193,33 @@ export function summarizeSwarm(plan, rows) {
 		r.foreground.thinking === reference.foreground?.thinking &&
 		r.settings.systemOne.enabled === reference.settings?.systemOne?.enabled &&
 		r.settings.workerDelegation.account === reference.settings?.workerDelegation?.account &&
+		isDeepStrictEqual(r.settings?.workerDelegation?.modelPins, reference.settings?.workerDelegation?.modelPins) &&
+		isDeepStrictEqual(r.settings?.workerDelegation?.routeProviders, reference.settings?.workerDelegation?.routeProviders) &&
+		isDeepStrictEqual(r.settings?.orchestrator?.delegationGate, reference.settings?.orchestrator?.delegationGate) &&
+		isDeepStrictEqual(r.settings?.worktreeSync?.gate, reference.settings?.worktreeSync?.gate) &&
+		isDeepStrictEqual(r.settings?.modelRouter?.enabled, reference.settings?.modelRouter?.enabled) &&
 		r.modelPolicy.local === reference.modelPolicy?.local &&
-		Number.isSafeInteger(r.peakRunningWorkers) && r.peakRunningWorkers >= 0 &&
-		r.peakRunningWorkers <= r.workerCeiling && r.peakRunningWorkers <= r.attempts.length &&
-		Number.isFinite(r.timingWindowMs) && r.timingWindowMs > 0 && r.timingWindowMs <= r.elapsedMs &&
-		Number.isFinite(r.workerOverlapMs) && r.workerOverlapMs >= 0 && r.workerOverlapMs <= r.timingWindowMs &&
-		(r.peakRunningWorkers >= 2 || r.workerOverlapMs === 0) &&
 		(r.arm === "direct"
-			? r.attempts.length === 0 && r.peakRunningWorkers === 0 &&
-				!r.activeTools.some((tool) => ["delegate", "assign", "worktree_sync", "plan"].includes(tool)) &&
+			? r.settings?.fleet === undefined &&
+				!r.activeTools.some((tool) => DELEGATION_TOOLS.has(tool)) &&
 				r.settings?.workerDelegation?.enabled === false
 			: ["delegate", "assign", "worktree_sync"].every((tool) => r.activeTools.includes(tool)) &&
 				r.settings?.workerDelegation?.enabled === true &&
 				r.settings?.fleet?.ceiling?.running === r.workerCeiling &&
 				r.settings?.fleet?.ceiling?.writers === r.workerCeiling));
-	const candidates = measured && repeated ? SWARM_CEILINGS.slice(1).filter((ceiling) => {
+	const candidates = measured && repeated && !controlled ? SWARM_CEILINGS.slice(1).filter((ceiling) => {
 		const arm = arms[`workers-${ceiling}`];
 		if (!arm.observedMoreConcurrencyThanLowerCeilings ||
 			![...repetitionsByCase.keys()].every((caseId) => (arm.caseReliability.byCase[caseId]?.accepted ?? 0) >= SWARM_MIN_REPETITIONS))
 			return false;
+		const lower = SWARM_CEILINGS[SWARM_CEILINGS.indexOf(ceiling) - 1];
 		return directTrials.every((p) => {
 			const candidate = byId.get(`${p.caseId}-${p.repetition}-workers-${ceiling}`);
-			return candidate?.workerOverlapMs > 0 && ["direct", "workers-1"].every((name) => {
+			const serial = byId.get(`${p.caseId}-${p.repetition}-workers-1`);
+			if (serial.peakGeneratingWorkers !== 1 || serial.workerSpend.acceptedTasks < 1 ||
+				candidate.peakGeneratingWorkers <= lower || candidate.workerSpend.acceptedTasks <= lower ||
+				candidate.workerSpend.acceptedTasks !== candidate.workerSpend.settledTasks) return false;
+			return ["direct", "workers-1"].every((name) => {
 				const base = byId.get(`${p.caseId}-${p.repetition}-${name}`);
 				return base && !(base.status === "accepted" && candidate.status !== "accepted") &&
 					candidate.corrections <= base.corrections && candidate.costUsd <= base.costUsd &&
@@ -147,13 +232,15 @@ export function summarizeSwarm(plan, rows) {
 	return {
 		complete,
 		scope: swarmStudyScope(plan.length, directTrials.length > 0),
-		comparison: "direct control and worker ceilings with measured running-state overlap",
+		comparison: "direct control and worker ceilings with running and response-stream overlap",
+		includesControlledPartition: controlled,
 		arms,
 		invalidTrialIds: invalid,
 		recommendation: {
 			workerCeiling: recommended,
 			basis: "consistent matched descriptive improvements over direct and workers-1; statistical confidence is not estimated",
-			reason: !measured ? "incomplete, inconsistent, or missing outcome, pricing, policy, or concurrency evidence" :
+			reason: controlled ? "explicit partitioning is diagnostic and cannot establish a free-choice ceiling" :
+				!measured ? "incomplete, inconsistent, or missing outcome, pricing, policy, or concurrency evidence" :
 				!repeated ? "at least three matched repetitions per case are required for advice" :
 				recommended === null ? "no consistently faster overlapping arm without higher matched cost or quality regression against both controls" :
 				"smallest overlapping ceiling with at least 5% faster completion and no cost or quality regression in every matched trial against both controls",
@@ -172,20 +259,61 @@ export function withSwarmSourceEvidence(summary, expectedSourceSha256, sourceSha
 	};
 }
 
+export function replaySwarmStudy(plan, report) {
+	if (!isPlainRecord(plan) || !isPlainRecord(report) || !isPlainRecord(plan.config) ||
+		plan.config.swarmSizing !== true || plan.config.skillMode || plan.config.probeWorker ||
+		!Array.isArray(plan.trials) || !plan.trials.length || !Array.isArray(report.trials))
+		throw new Error("A swarm-sizing plan and report are required.");
+	let result = withSwarmSourceEvidence(summarizeSwarm(plan.trials, report.trials),
+		plan.sourceSha256, report.sourceSha256, report.finalSourceSha256);
+	const ids = new Set(plan.trials.map((trial) => trial.caseId));
+	const caseIds = new Set(Array.isArray(plan.cases) ? plan.cases.map((entry) => entry?.id) : []);
+	const casesControlled = caseIds.has(incidentPartitionCase.id);
+	if (casesControlled) {
+		return {
+			...result,
+			includesControlledPartition: true,
+			recommendation: {
+				...result.recommendation,
+				workerCeiling: null,
+				reason: "explicit partitioning is diagnostic and cannot establish a free-choice ceiling",
+			},
+		};
+	}
+	const cfg = plan.config;
+	const matchesPlan = Array.isArray(plan.cases) && caseIds.size === plan.cases.length &&
+		caseIds.size === ids.size && [...ids].every((id) => caseIds.has(id)) &&
+		report.active == null && typeof cfg.model === "string" && cfg.model.length > 0 &&
+		ORCHESTRATION_THINKING_LEVELS.includes(cfg.thinking) && Array.isArray(cfg.candidates) &&
+		Number.isSafeInteger(cfg.timeoutMs) && cfg.timeoutMs > 0 &&
+		Number.isSafeInteger(cfg.maxCorrections) && cfg.maxCorrections >= 0 &&
+		typeof cfg.systemOne === "boolean" && typeof cfg.accountRouting === "boolean" &&
+		typeof cfg.hostedOnly === "boolean" && report.trials.every((r) =>
+			isPlainRecord(r) && `${r.foreground?.provider}/${r.foreground?.model}` === cfg.model &&
+			r.requestedThinking === cfg.thinking && r.timeoutMs === cfg.timeoutMs &&
+			r.settings?.systemOne?.enabled === cfg.systemOne &&
+			isDeepStrictEqual(r.settings?.workerDelegation?.routeProviders, cfg.candidates) &&
+			r.settings?.workerDelegation?.account === (cfg.accountRouting ? "other" : "same") &&
+			(!cfg.hostedOnly || r.modelPolicy?.local === false) &&
+			r.maxCorrections === cfg.maxCorrections && r.corrections <= cfg.maxCorrections);
+	if (!matchesPlan) {
+		result = {
+			...result,
+			recommendation: { ...result.recommendation, workerCeiling: null, reason: "saved report does not match its study plan" },
+		};
+	}
+	return result;
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
 	try {
-		if (process.argv.length !== 3) throw new Error("Supply a coding-eval swarm study directory.");
+		if (process.argv.length !== 3 || !process.argv[2]?.trim()) throw new Error("Supply a coding-eval swarm study directory.");
 		const directory = process.argv[2];
 		const read = (name) => JSON.parse(readBoundedTextFileSync(join(directory, name), 16 * 1024 * 1024, name));
-		const plan = read("plan.json");
-		const report = read("report.json");
-		if (!plan?.config?.swarmSizing || plan.config.skillMode || plan.config.probeWorker || !Array.isArray(plan.trials) || !Array.isArray(report?.trials))
-			throw new Error("A swarm-sizing plan and report are required.");
-		const result = withSwarmSourceEvidence(summarizeSwarm(plan.trials, report.trials),
-			plan.sourceSha256, report.sourceSha256, report.finalSourceSha256);
+		const result = replaySwarmStudy(read("plan.json"), read("report.json"));
 		console.log(JSON.stringify(result, null, 2));
 	} catch (error) {
-		console.error(error.message);
+		console.error(error?.message ?? error);
 		process.exitCode = 1;
 	}
 }

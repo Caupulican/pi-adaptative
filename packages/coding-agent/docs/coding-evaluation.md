@@ -10,6 +10,10 @@ Print the cases, prompts, and execution order offline.
 npm run eval:coding
 ```
 
+Before starting a live study Pi checks the requested routes against the configured models and
+credentials. It also checks account availability for Codex. A known refusal stops the study before
+the output directory is created. An inconclusive catalog lookup leaves the route eligible.
+
 A live run uses provider quota. Supply the exact foreground model and a fresh output directory outside Pi’s private agent directory whose parent exists. For example, with an environment variable containing your chosen provider/model reference, run three repetitions of the cross-module repair.
 
 ```sh
@@ -30,6 +34,7 @@ System One is disabled by default to isolate the effect of offering workers. `--
 | `event-adapters` | Exercise two event adapters, feed their results through the reducer in opposing arrival orders, and check ties, replay, and empty input. |
 | `inventory-reconciliation` (opt-in) | Grade stock, reservation and shipment totals separately, then reconcile the three outputs. Check revised SKU assignments, ties, replay, cancellations, zero quantities, missing totals, unusual keys and input preservation. |
 | `incident-timeline` (opt-in) | Grade pager outages, regional probe failures, maintenance revisions and on-call shifts independently. Combine all four feeds and check the resulting outages and uncovered minutes. |
+| `incident-partition` (opt-in) | Use the same inputs and grader. Ask for four separate worker assignments when delegation is available. The parent owns integration. |
 
 The default study uses the first four cases. Select `--case inventory-reconciliation` to give
 Pi three independent streams and a shared balance calculation. Both arms receive the same
@@ -41,9 +46,9 @@ Every arm gets its own Git repository, session, and agent directory. Its worktre
 ## Compare swarm ceilings
 
 Use `--swarm-sizing` to compare a foreground-only control with worker ceilings of 1, 2, 4 and 8.
-The control has delegation disabled and must finish without a worker attempt. The other arms have
-the same task and grader and can choose to work directly. The one-worker arm measures the cost
-of delegating without parallel workers. It can also finish without delegating.
+The control has delegation disabled and must finish without a worker attempt. All arms have
+the same task and grader. On free-choice tasks, a worker-enabled session can finish entirely
+on its own. A ceiling of one measures serial delegation only when it starts a worker.
 
 Preview a study with four independent modules and a fifth integration step.
 
@@ -55,6 +60,13 @@ This produces a **15-trial offline plan**. With `--run`, each case and repetitio
 provider-backed sessions, up from four in the previous sizing format. Total spend is unknown in
 advance. Existing direct-versus-automatic studies still run two sessions per case and repetition.
 
+Use `--case incident-partition` to measure the cost of a requested split separately. This
+diagnostic never recommends a ceiling. `partition.feeds` lists the declared feeds with an
+accepted host outcome and a matching single-file edit receipt. `partition.landedFeeds` counts
+additional partial results that the parent later landed through a passing gate in the worker's
+registered lane. Missing lane registrations can undercount that second group. A later parent edit
+can still change the submitted bytes. The grader checks the final checkout independently.
+
 Read `firstWorkerRunningMs`, `lastWorkerSettledMs` and `afterWorkersMs` alongside full elapsed
 time. They locate the first running worker, the last transition out of running and the remaining
 time in the grading window. `workerOverlapMs` counts wall time with at least two running workers
@@ -63,9 +75,25 @@ They cannot establish simultaneous network calls. Missing transitions or unsettl
 timing incomplete. The initial account window is four and provider outcomes can change it.
 Even a ceiling of eight may yield few workers on a small task.
 
+The bounded `swarmTrace` records attempt transitions, grading phases and outstanding settlement
+work. During a timeout the last checkpoint retains the observed phase and `waitingFor` reasons.
+The grader waits for a repeated quiet cursor across foreground, usage receipts, parent writes,
+attempts, scheduling, notifications, worker execution, cleanup and delivery. If a background
+delivery is parked and no other work can resume it, the trial reports the blocker and ends
+without a grade. A missing transition or truncated trace withholds advice.
+
+`workerGenerationOverlapMs` counts time when at least two distinct workers had open response
+streams from first content through stream completion. `peakGeneratingWorkers` is the peak over
+positive-duration intervals. The evaluator reconciles those windows with recorded worker call
+counts and attempt times. A failed read, transcript gap or inconsistent clock leaves the result
+unknown. A stream can finish while its edit still awaits parent review. Inspect
+`acceptedWorkerTasks` and `settledWorkerTasks` alongside the final grade.
+
 Advice requires at least three matched repetitions and three accepted candidate results per
-case. A candidate must show actual overlap in every trial. Its peak must exceed the next lower
-worker limit, so a four-worker run that peaks at two earns no credit for extra capacity. Every matched trial
+case. In every matched trial, the serial control must produce accepted work and the candidate
+must show overlapping responses and accepted worker tasks beyond the next lower limit. Every
+settled candidate task must be accepted. A four-worker run that peaks at two earns no credit for
+extra capacity. Every matched trial
 must finish at least 5% faster than **both** the direct and one-worker controls without losing
 an acceptance, spending more or requiring more corrections. The 5% threshold is a decision rule
 for small timing differences. It provides no statistical confidence estimate. Missing prices,
@@ -75,6 +103,9 @@ advice. Reports never change settings.
 To recompute a saved study offline, run
 `node --conditions=pi-source scripts/coding-eval/swarm-sizing.mjs /path/to/study`.
 It reads the study's `plan.json` and `report.json` without opening a provider session.
+Both paths check each trial's requested thinking level, routing, deadline and correction budget
+against the recorded plan. A study that lacks the required evidence can still show descriptive
+totals. It cannot support a ceiling recommendation.
 
 ## Read the report
 

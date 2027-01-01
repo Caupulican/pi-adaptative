@@ -47,12 +47,7 @@ import { workerTitle } from "../../presentation/plain-text.ts";
 import { theme } from "../../presentation/theme-model.ts";
 import { stripAnsi } from "../../utils/ansi.ts";
 import type { ActivityLaneItem } from "./components/activity-lane.ts";
-import {
-	type AgentsOverlaySnapshot,
-	buildWorkPanelModel,
-	compactWorkPanel,
-	projectSpecialistLanes,
-} from "./components/agents-overlay.ts";
+import { type AgentsOverlaySnapshot, buildWorkPanelModel, compactWorkPanel } from "./components/agents-overlay.ts";
 import { type DecisionGraphModel, workerRouteText } from "./components/decision-graph-model.ts";
 import { SYSTEM_ONE_TONE } from "./components/decision-graph-render.ts";
 import { fullConversationText } from "./components/question-conversation.ts";
@@ -76,6 +71,7 @@ import {
 	type PreviewAttribution,
 	type RowRole,
 } from "./components/workbench-tool-preview.ts";
+import { countWorkerStates, visibleWorkerAssignments } from "./components/worker-display.ts";
 import { WorkspaceObservation } from "./workbench-workspace.ts";
 
 const HEADER_HITS: ReadonlySet<WorkbenchHit> = new Set([
@@ -401,7 +397,7 @@ export class WorkbenchController {
 		this.fileEffects += count;
 		// Current workspace evidence, not an agent-only diff: it is attributed to the root plus whoever
 		// else was running in the tree at the time, with no model claimed for it.
-		const workers = (this.snapshot?.laneRecords ?? []).filter((record) => isActiveLaneStatus(record.status)).length;
+		const workers = countWorkerStates(this.snapshot?.laneRecords ?? []).running;
 		const body = [
 			...shownPaths.map((path) => `${theme.fg("dim", "•")} ${theme.fg("text", path)}`),
 			...(result.paths.length > shownPaths.length
@@ -1027,7 +1023,7 @@ export function renderRoutingRows(facts: WorkbenchTeamFacts): string[] {
 	if (facts.route.switched && facts.route.activeModel !== facts.route.rootModel) {
 		rows.push(`    ${formatRouteValue(facts.route)} → ${shortModelName(facts.route.activeModel)} ${text.forRoot}`);
 	}
-	for (const lane of facts.lanes) {
+	for (const lane of visibleWorkerAssignments(facts.lanes)) {
 		if (!isActiveLaneStatus(lane.status)) continue;
 		const route = workerRouteText(lane);
 		if (!route || !lane.modelRef) continue;
@@ -1122,22 +1118,20 @@ export function buildWorkbenchSections(
 	const findings = rows.find((row) => row.section === "peerFindings");
 	if (findings) sections.push({ id: "peerFindings", meta: "", body: [`  ${theme.fg("warning", findings.label)}`] });
 	// Edge grants stay armed in the host; they are not a workbench inspector section.
-	// The team is its specialists, not its task history: a specialist with three finished tasks and
-	// nothing running is one idle agent, and it keeps its section even though it contributes no row.
-	const specialists = projectSpecialistLanes(snapshot.laneRecords);
+	// The same projection supplies the rows and counts. Idle specialists keep a section without a row.
+	const { specialistCount, workerLabels } = model;
 	// The panel is what runs the work (brain, decider, workers); the teams and bots to talk to are the Chats roster's.
-	if (teamRows.length || specialists.length || team) {
+	if (teamRows.length || specialistCount || team) {
 		const panel = compactWorkPanel({ ...model, rows: teamRows }, 4);
 		const shown = panel.rows ?? [];
-		const active = specialists.filter(({ current }) => isActiveLaneStatus(current?.status)).length;
-		const executors = active ? text.executorsRunning(active) : text.executorsIdle;
+		const executors = workerLabels.join(" · ") || text.executorsIdle;
 		const idle = [`  ${theme.fg("muted", text.noWorkersRunning)}`];
 		const lanePanel = { ...panel, rows: shown.map((row) => ({ ...row, section: undefined })) };
 		const workerTargets = new Map<number, OrchestrationPanelWorkerTarget>();
 		const executorTargets = new Map<number, OrchestrationPanelWorkerTarget>();
 		const executor = rowsComponent(lanePanel, executorTargets);
 		const executorRows = (w: number) => (shown.length ? executor.render(w) : idle);
-		const hasSpecialists = shown.length > 0 || specialists.length > 0;
+		const hasSpecialists = shown.length > 0 || specialistCount > 0;
 		const group = (label: string) => `  ${theme.fg("dim", label.toUpperCase())}`;
 		const clampLines = (lines: string[], w: number) => lines.map((line) => truncateToWidth(line, Math.max(1, w), ""));
 		if (!team) {
@@ -1146,7 +1140,7 @@ export function buildWorkbenchSections(
 				meta: executors,
 				body: shown.length ? rowsComponent(lanePanel, workerTargets) : idle,
 				workerTargets,
-				quiet: !shown.length && !specialists.length,
+				quiet: !shown.length && !specialistCount,
 			});
 			return sections;
 		}

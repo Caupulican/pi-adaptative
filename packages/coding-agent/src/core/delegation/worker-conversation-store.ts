@@ -8,7 +8,7 @@ import {
 	type CompactionResult,
 	createDeterministicCompaction,
 	estimateCharacterTokens,
-	estimateContextTokens,
+	type estimateContextTokens,
 	prepareCompaction,
 } from "../../kernel/compaction/compaction.ts";
 import { harnessLog } from "../../kernel/harness-log.ts";
@@ -118,7 +118,8 @@ import {
 } from "./worker-claim.ts";
 import {
 	openWorkerBirthContext,
-	readWorkerBirthView,
+	readWorkerBirthPrefix,
+	type WorkerBirthPrefix,
 	type WorkerContextForkSnapshot,
 } from "./worker-context-fork-store.ts";
 import {
@@ -136,6 +137,7 @@ import {
 	type WorkerMailboxContextReference,
 	workerMailboxPath,
 } from "./worker-mailbox-record.ts";
+import { estimateWorkerContextTokens } from "./worker-prefix-warmer.ts";
 import { type WorkerCommandHistory, workerReceiptReader } from "./worker-receipts.ts";
 import { WorkerRequestPrefix } from "./worker-request-prefix.ts";
 import { equalWorkerTranscriptValues } from "./worker-transcript-equality.ts";
@@ -240,6 +242,8 @@ export interface WorkerConversationRetentionPolicy {
 	/** Shared compaction's retained recent-context target. Must be lower than the maximum. */
 	keepRecentTokens: number;
 	toolActivationSurface?: CompactionToolSurface;
+	/** Pre-loaded birth prefix so token sizing excludes forked parent assistant usage without re-reading disk. */
+	birthPrefix?: WorkerBirthPrefix | null;
 	/**
 	 * Below the maximum, whether an early compaction pays for itself now (the same priced early band
 	 * root's session lane has); the history the next request would carry is passed.
@@ -809,8 +813,8 @@ export class WorkerConversation {
 		const reference = this.core.metadataState?.birthContextForkReference;
 		return reference ? structuredClone(reference) : undefined;
 	}
-	readBirthView() {
-		return readWorkerBirthView(this.roots?.orchestrationHome, this.core.metadataState);
+	readBirthPrefix(): WorkerBirthPrefix | undefined {
+		return readWorkerBirthPrefix(this.roots?.orchestrationHome, this.core.metadataState);
 	}
 	private get providerHistory(): WorkerTranscriptProviderHistory {
 		if (!this.core.providerHistory) this.core.providerHistory = new WorkerTranscriptProviderHistory();
@@ -1423,7 +1427,14 @@ export class WorkerConversation {
 		signal?.throwIfAborted();
 		const preparationEntryCount = this.withCanonicalSessionLock((sessionManager) => sessionManager.getEntryCount());
 		const before = this.getProviderContext();
-		const beforeUsage = estimateContextTokens(before.messages);
+		const birthPrefix =
+			policy.birthPrefix !== undefined
+				? (policy.birthPrefix ?? undefined)
+				: this.core.metadataState?.birthContextForkReference &&
+						before.messages.some((message) => message.role === "assistant")
+					? this.readBirthPrefix()
+					: undefined;
+		const beforeUsage = estimateWorkerContextTokens(before.messages, birthPrefix);
 		if (
 			beforeUsage.tokens <= policy.maxContextTokens &&
 			policy.admitEarlyCompaction?.(beforeUsage.tokens, before.messages) !== true
@@ -1496,7 +1507,7 @@ export class WorkerConversation {
 		return {
 			status,
 			context,
-			contextUsage: estimateContextTokens(context.messages),
+			contextUsage: estimateWorkerContextTokens(context.messages, birthPrefix),
 			compacted: { tokensBefore, tokensAfter: estimateCharacterTokens(context.messages), usage: result.usage },
 		};
 	}

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { retainedWorkerTaskSpend } from "../src/core/cost/worker-task-spend.ts";
+import { retainedWorkerTaskSettlements, retainedWorkerTaskSpend } from "../src/core/cost/worker-task-spend.ts";
 import { EMPTY_ATTEMPT_USAGE, recordedAttemptCostUsd } from "../src/core/orchestration/attempt-usage.ts";
 import { emptyProjection } from "../src/core/orchestration/task-runtime-projection.ts";
 import type { AttemptRuntimeState, TaskRuntimeState } from "../src/core/orchestration/task-runtime-state.ts";
@@ -99,6 +99,13 @@ describe("retained worker cost per accepted task", () => {
 				open: task([open]),
 			},
 		};
+		expect(
+			[...retainedWorkerTaskSettlements(snapshot)].map(({ attempt, accepted }) => [attempt.attemptId, accepted]),
+		).toEqual([
+			["retried", true],
+			["part", false],
+			["cancel", false],
+		]);
 		expect(retainedWorkerTaskSpend(snapshot)).toEqual({
 			recordedUsd: 10,
 			settledTasks: 3,

@@ -802,13 +802,18 @@ export function openWorkerBirthContext(
 	return new WorkerContextForkStore({ orchestrationHome, parentSessionId }).open({ logicalAgentId, reference });
 }
 
-/** Read the fork's immutable leading ICM view when the declaration pins one. */
-export function readWorkerBirthView(
+export interface WorkerBirthPrefix {
+	readonly messages: readonly SanitizedContextForkMessage[];
+	readonly view?: UserMessage;
+}
+
+/** Read the fork's immutable leading birth messages, plus its pinned ICM view when declared. */
+export function readWorkerBirthPrefix(
 	orchestrationHome: OrchestrationHome | undefined,
 	state:
 		| { parentSessionId?: string; logicalAgentId: string; birthContextForkReference?: WorkerContextForkReference }
 		| undefined,
-) {
+): WorkerBirthPrefix | undefined {
 	if (!orchestrationHome || !state?.parentSessionId || !state.birthContextForkReference) return undefined;
 	const snapshot = openWorkerBirthContext(
 		orchestrationHome,
@@ -816,6 +821,8 @@ export function readWorkerBirthView(
 		state.logicalAgentId,
 		state.birthContextForkReference,
 	);
+	if (snapshot.messages.length === 0) return undefined;
 	const first = snapshot.messages[0];
-	return snapshot.declaration?.view && first?.role === "user" ? first : undefined;
+	const view = snapshot.declaration?.view && first?.role === "user" ? first : undefined;
+	return { messages: snapshot.messages, ...(view ? { view } : {}) };
 }

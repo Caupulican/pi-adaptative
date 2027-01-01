@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { describeWorkerModelMoves } from "../src/core/delegation/worker-credential-health.ts";
+import {
+	awaitWorkerStartSettlement,
+	describeWorkerModelMoves,
+	type WorkerModelMove,
+	WorkerStartSettlement,
+} from "../src/core/delegation/worker-credential-health.ts";
 import { WorkerModelFailover, type WorkerModelFailoverPorts } from "../src/core/delegation/worker-model-failover.ts";
 import { evaluateWorkerRetry } from "../src/core/delegation/worker-retry-policy.ts";
 import type { OrchestrationProfile } from "../src/core/orchestration/contracts.ts";
@@ -68,14 +73,14 @@ function setup(mode: OrchestrationProfile["modelPolicy"]["mode"]) {
 		resolver: () => ({ resolveContract }),
 		snapshot: emptyProjection,
 		unfitFor: () => undefined,
-		activeAttempt: () => ({
-			attemptId: "attempt-1",
-			taskId: "worker-1",
+		activeAttempt: (laneId) => ({
+			attemptId: `attempt-${laneId}`,
+			taskId: laneId,
 			status: "running",
 			createdAt: now,
 			updatedAt: now,
 			dispatch: {
-				taskId: "worker-1",
+				taskId: laneId,
 				profileId: "reader",
 				instructions: request.request.instructions,
 				resourcePointerIds: [],
@@ -92,6 +97,32 @@ function setup(mode: OrchestrationProfile["modelPolicy"]["mode"]) {
 }
 
 describe("worker start credential failure", () => {
+	it("reports only durably scheduled sibling retries when a shared primary credential fails", () => {
+		const { failover, scheduleRetry } = setup("ordered-fallback");
+		scheduleRetry.mockImplementation(({ laneId }) =>
+			laneId === "worker-b"
+				? { scheduled: false, reason: "lease lost" }
+				: {
+						scheduled: true,
+						record: { laneId, type: "worker", status: "running" },
+						retriesUsed: 1,
+						notBefore: now,
+					},
+		);
+		const lanes = ["worker-c", "worker-b", "worker-a"];
+		const retries = lanes.map((laneId) =>
+			failover.schedule("credential", first, { ...request, laneId, agentId: laneId }),
+		);
+		expect(scheduleRetry.mock.calls.map(([input]) => [input.laneId, input.agentId, input.failover])).toEqual(
+			lanes.map((id) => [id, id, "login_expired"]),
+		);
+		expect(retries.map((r) => r && [r.record.laneId, r.move?.to])).toEqual([
+			["worker-c", `${second.provider}/worker-b`],
+			undefined,
+			["worker-a", `${second.provider}/worker-b`],
+		]);
+	});
+
 	it("schedules a candidate for fresh admission and reports the candidate only after durable suspension", () => {
 		const { failover, scheduleRetry } = setup("ordered-fallback");
 		const result = failover.schedule("credential", first, request);
@@ -129,4 +160,42 @@ describe("worker start credential failure", () => {
 		expect(ordered.failover.schedule("credential", second, request)).toBeUndefined();
 		expect(ordered.scheduleRetry).not.toHaveBeenCalled();
 	});
+});
+
+it("keeps shared credential settlement alive when one waiting caller cancels", async () => {
+	const settlement = new WorkerStartSettlement();
+	const cancelled = new AbortController();
+	const removeCancelled = vi.spyOn(cancelled.signal, "removeEventListener");
+	const live = new AbortController();
+	const removeLive = vi.spyOn(live.signal, "removeEventListener");
+	const firstWaiter = awaitWorkerStartSettlement(settlement.settled, cancelled.signal);
+	const secondWaiter = awaitWorkerStartSettlement(settlement.settled, live.signal);
+	cancelled.abort();
+	await expect(firstWaiter).resolves.toBeUndefined();
+	const move: WorkerModelMove = { from: "fixture/first", to: "fixture/next", reason: "login_expired" };
+	settlement.moves.push(move);
+	settlement.settle();
+	settlement.moves.push({ ...move, to: "fixture/later" });
+	settlement.settle();
+	await expect(secondWaiter).resolves.toEqual([move]);
+	expect(removeCancelled).toHaveBeenCalledWith("abort", expect.any(Function));
+	expect(removeLive).toHaveBeenCalledWith("abort", expect.any(Function));
+});
+
+it("reports rejected settlement and consumes later rejection for cancelled callers", async () => {
+	const failure = new Error("credential resolution failed");
+	const live = new AbortController();
+	const remove = vi.spyOn(live.signal, "removeEventListener");
+	await expect(awaitWorkerStartSettlement(Promise.reject(failure), live.signal)).rejects.toBe(failure);
+	expect(remove).toHaveBeenCalledWith("abort", expect.any(Function));
+	for (const alreadyAborted of [true, false]) {
+		const pending = Promise.withResolvers<readonly WorkerModelMove[]>();
+		const caller = new AbortController();
+		if (alreadyAborted) caller.abort();
+		const wait = awaitWorkerStartSettlement(pending.promise, caller.signal);
+		caller.abort();
+		await expect(wait).resolves.toBeUndefined();
+		pending.reject(failure);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+	}
 });

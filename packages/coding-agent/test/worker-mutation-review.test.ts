@@ -153,8 +153,9 @@ it("releases a waiting worker prefix on real output before the isolated tool loo
 		systemPrompt: agentDir,
 		messages: [{ role: "user", content: "Check cancellation", timestamp: 0 }],
 		onProviderRequestSnapshot: async (context) => {
-			holder = await reserveWorkerPrefix(context, signal, timers);
-			void reserveWorkerPrefix(context, signal, timers)?.then(admitted);
+			const bound = { ...context, providerAccountKey: "fixture#isolated" };
+			holder = await reserveWorkerPrefix(bound, signal, timers);
+			void reserveWorkerPrefix(bound, signal, timers)?.then(admitted);
 		},
 		onFirstAssistantToken: release,
 	});
@@ -168,13 +169,14 @@ it("releases a waiting worker prefix on real output before the isolated tool loo
 		stream.push({ type: "start", partial });
 		stream.push({ type: "text_delta", contentIndex: 0, delta: "", partial });
 		await setImmediate();
-		expect(timers.setTimeout).toHaveBeenCalledTimes(1);
+		// The cold owner's expiry and its follower's personal deadline are independent.
+		expect(timers.setTimeout).toHaveBeenCalledTimes(2);
 		expect(admitted).not.toHaveBeenCalled();
 		for (const delta of ["a", "b"]) stream.push({ type: "text_delta", contentIndex: 0, delta, partial });
 		await setImmediate();
 		expect(release).toHaveBeenCalledTimes(1);
 		expect(admitted).toHaveBeenCalledTimes(1);
-		expect(timers.clearTimeout).toHaveBeenCalledTimes(1);
+		expect(timers.clearTimeout).toHaveBeenCalledTimes(2);
 	} finally {
 		// Also release a waiter that inherited the reservation if an assertion failed early.
 		reservations.abort();
@@ -302,6 +304,19 @@ it("clears first-token notification after an empty Turn 1 and aborts the stream 
 	}
 });
 
+it("skips prefix coordination without a proven account identity", () => {
+	const context = {
+		model: workerModel,
+		context: { systemPrompt: "unbound test", tools: [], messages: [] },
+		reasoning: undefined,
+	};
+	const timers = { now: Date.now, setTimeout: vi.fn(), clearTimeout: vi.fn() };
+	const signal = new AbortController().signal;
+	for (const providerAccountKey of [undefined, "", " "])
+		expect(reserveWorkerPrefix({ ...context, providerAccountKey }, signal, timers)).toBeUndefined();
+	expect(timers.setTimeout).not.toHaveBeenCalled();
+});
+
 it("reacquires a failed prefix on provider retry and cancels a blocked request before recording it", async () => {
 	const context = {
 		model: workerModel,
@@ -332,7 +347,8 @@ it("reacquires a failed prefix on provider retry and cancels a blocked request b
 					throw new Error("503 Service Unavailable");
 				}
 				const owner = await sibling;
-				expect(timers.setTimeout).toHaveBeenCalledTimes(2);
+				expect(timers.setTimeout).toHaveBeenCalledTimes(4);
+				expect(timers.clearTimeout).toHaveBeenCalledTimes(2);
 				const aborted = new AbortController();
 				const waiting = new WorkerPrefixReservation().acquire(context, aborted.signal, timers).then(recorded);
 				aborted.abort(new Error("cancelled before dispatch"));
@@ -350,7 +366,8 @@ it("reacquires a failed prefix on provider retry and cancels a blocked request b
 	});
 	expect(attempt).toBe(2);
 	expect(recorded).toHaveBeenCalledTimes(2);
-	expect(timers.clearTimeout).toHaveBeenCalledTimes(3);
+	expect(timers.setTimeout).toHaveBeenCalledTimes(6);
+	expect(timers.clearTimeout).toHaveBeenCalledTimes(6);
 });
 
 describe("worker mutation review", () => {

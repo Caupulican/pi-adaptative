@@ -1,4 +1,4 @@
-import type { Context, Message, Model } from "@caupulican/pi-ai";
+import { type Context, type Message, type Model, markSharedWorkerPrefix } from "@caupulican/pi-ai";
 import {
 	acceptsReadOnlyProviderInput,
 	observeHistoryWork,
@@ -6,7 +6,9 @@ import {
 } from "@caupulican/pi-ai/history-work";
 import { getModel } from "@caupulican/pi-ai/models";
 import { createEmptyUsage } from "@caupulican/pi-ai/usage";
+import { Type } from "typebox";
 import { expect, it } from "vitest";
+import { hasSharedWorkerPrefix } from "../../ai/src/prompt-cache-reservation.ts";
 import { convertResponsesMessages } from "../../ai/src/providers/openai-responses-shared.ts";
 import { BitwardenCredentialStorage } from "../src/core/secrets/bitwarden-credential-storage.ts";
 import { CredentialManager } from "../src/core/secrets/credential-manager.ts";
@@ -212,3 +214,37 @@ it.each([model, codexModel])(
 		expect(JSON.stringify(input)).toContain("unchanged");
 	},
 );
+
+it.each(["unchanged", "messages", "systemPrompt", "tools", "credential-frame"])(
+	"preserves explicit worker prefix identity through %s credential projection",
+	(change) => {
+		const messages: Message[] = [
+			{ role: "user", content: change === "messages" ? "test-secret" : "public", timestamp: 1 },
+		];
+		const context: Context = {
+			messages,
+			systemPrompt: change === "systemPrompt" ? "test-secret" : "public",
+			tools: change === "tools" ? [{ name: "lookup", description: "test-secret", parameters: Type.Object({}) }] : [],
+		};
+		if (change === "credential-frame") registerProviderMessagePrefix(messages, [], 0);
+		markSharedWorkerPrefix(context);
+		const projected = new CredentialRequestProjection().prepare(model, context, hide, hide).context;
+		expect(hasSharedWorkerPrefix(projected)).toBe(true);
+		if (change === "unchanged") expect(projected).toBe(context);
+		else expect(projected).not.toBe(context);
+		if (change === "messages") expect(projected.messages[0]).toMatchObject({ content: "[masked]" });
+		if (change === "systemPrompt") expect(projected.systemPrompt).toBe("[masked]");
+		if (change === "tools") expect(projected.tools?.[0].description).toBe("[masked]");
+		if (change === "credential-frame") expect(projected.messages).not.toBe(messages);
+	},
+);
+
+it("keeps an unmarked context unmarked even when it shares certified worker messages", () => {
+	const messages: Message[] = [{ role: "user", content: "public", timestamp: 1 }];
+	registerProviderMessagePrefix(messages, undefined, 0);
+	markSharedWorkerPrefix({ messages });
+	const independent: Context = { messages };
+	const projected = new CredentialRequestProjection().prepare(model, independent, hide, hide).context;
+	expect(hasSharedWorkerPrefix(independent)).toBe(false);
+	expect(hasSharedWorkerPrefix(projected)).toBe(false);
+});

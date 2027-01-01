@@ -3,9 +3,17 @@ import { ATTEMPT_STATUSES } from "../../packages/coding-agent/src/core/orchestra
 import { terminalAttemptStatus } from "../../packages/coding-agent/src/core/orchestration/task-runtime-state.ts";
 import { isPlainRecord } from "../../packages/coding-agent/src/core/util/value-guards.ts";
 
+// Keep incident evidence in the checkpoint even when the trial never returns from a turn.
+const MAX_TRANSITIONS = 256;
+
 export function observeWorkerTiming(lanes, now = () => performance.now()) {
 	const runtime = lanes.taskRuntime;
 	const start = now();
+	const statuses = new Map();
+	const transitions = [];
+	let phase = "starting";
+	let waitingFor = [];
+	let truncated = false;
 	let ordinal;
 	let projected;
 	let running = 0;
@@ -17,12 +25,20 @@ export function observeWorkerTiming(lanes, now = () => performance.now()) {
 	let complete = true;
 	let finished = false;
 	let disposed = false;
+	const record = (elapsed, change) => {
+		if (transitions.length >= MAX_TRANSITIONS) {
+			truncated = true;
+			return;
+		}
+		transitions.push({ atMs: Math.floor(elapsed), ...change });
+	};
+	const trace = () => ({ phase, waitingFor, truncated, transitions: [...transitions] });
 	const sample = (event, final = false) => {
 		if (finished) return;
 		try {
 			const state = runtime.getSnapshot();
 			const elapsed = now() - start;
-			if (!isPlainRecord(state.attempts) || !Number.isFinite(elapsed) || elapsed < previous || !Number.isSafeInteger(state.lastOrdinal) ||
+			if (!isPlainRecord(state.attempts) || state.retentionArchiveIds?.length || !Number.isFinite(elapsed) || elapsed < previous || !Number.isSafeInteger(state.lastOrdinal) ||
 				state.lastOrdinal < 0) complete = false;
 			// The store publishes every commit in order, after a host transaction has updated the
 			// projection. Only coalesce host notifications that cannot change attempt lifetimes.
@@ -33,11 +49,19 @@ export function observeWorkerTiming(lanes, now = () => performance.now()) {
 					(batched && !/^host_(event|source)\./.test(event.type))) complete = false;
 			} else if (final && state.lastOrdinal !== ordinal) complete = false;
 			let count = 0;
+			let seen = 0;
 			for (const [id, attempt] of Object.entries(state.attempts)) {
 				if (ordinal === undefined || !id || attempt.attemptId !== id || !ATTEMPT_STATUSES.includes(attempt.status) ||
 					(final && !terminalAttemptStatus(attempt.status))) complete = false;
+				if (statuses.get(id) !== attempt.status) {
+					if (final || batched || (statuses.has(id) && terminalAttemptStatus(statuses.get(id)))) complete = false;
+					record(elapsed, { attemptId: id, status: attempt.status });
+					if (!truncated) statuses.set(id, attempt.status);
+				}
+				seen++;
 				if (attempt.status === "running") count++;
 			}
+			if (seen !== statuses.size) complete = false;
 			if ((final || batched) && count !== running) complete = false;
 			if (running >= 2) overlap += elapsed - previous;
 			if (count > 0) first ??= elapsed;
@@ -61,14 +85,22 @@ export function observeWorkerTiming(lanes, now = () => performance.now()) {
 	sample();
 	return {
 		dispose,
+		phase(next, blockers = []) {
+			if (phase === next && waitingFor.length === blockers.length && blockers.every((b, i) => b === waitingFor[i])) return;
+			phase = next;
+			waitingFor = [...blockers];
+			record(now() - start, { phase, waitingFor });
+		},
+		trace,
 		finish() {
 			sample(undefined, true);
 			finished = true;
 			dispose();
+			if (truncated) complete = false;
 			const end = Math.floor(previous);
 			const settled = last === null ? null : Math.floor(last);
 			return {
-				peakRunningWorkers,
+				peakRunningWorkers: complete ? peakRunningWorkers : null,
 				workerConcurrencyComplete: complete,
 				timingWindowMs: complete ? end : null,
 				firstWorkerRunningMs: complete && first !== null ? Math.floor(first) : null,

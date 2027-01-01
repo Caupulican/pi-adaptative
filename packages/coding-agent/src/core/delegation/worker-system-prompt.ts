@@ -4,7 +4,6 @@ import {
 	type Model,
 	planToolSchemaDisclosure,
 	TOOL_SCHEMA_SEARCH_NAME,
-	type UserMessage,
 } from "@caupulican/pi-ai";
 import { estimateCharacterTokens } from "../../kernel/compaction/compaction.ts";
 import { estimateTokensFromChars } from "../../kernel/compaction/token-budget.ts";
@@ -25,6 +24,7 @@ import {
 } from "../models/adaptation-store.ts";
 import { enforceModelCapabilitySystemPromptBudget, type ModelCapabilityProfile } from "../models/model-capability.ts";
 import { formatModelBinding } from "../models/model-identity.ts";
+import type { WorkerBirthPrefix } from "./worker-context-fork-store.ts";
 
 export interface WorkerModelGuidance {
 	rules: ModelAdaptationRule[];
@@ -266,6 +266,14 @@ type WorkerPromptInput = Pick<
 	verificationSubjectTaskId?: string;
 };
 
+function workerBirthCacheKey(base: string, birth?: WorkerBirthPrefix): string {
+	if (!birth || birth.messages.length === 0) return base;
+	if (birth.messages.length === 1 && birth.view && typeof birth.view.content === "string") {
+		return sha256Json([base, birth.view.content]);
+	}
+	return sha256Json([base, Boolean(birth.view), birth.messages.map(({ role, content }) => ({ role, content }))]);
+}
+
 export function prepareWorkerAttemptPrompt(
 	input: WorkerPromptInput,
 	rolePrompt: string,
@@ -295,10 +303,9 @@ export function prepareWorkerAttemptPrompt(
 	return {
 		systemPrompt,
 		promptCacheKey,
-		cacheOptions(history: readonly AgentMessage[], reused: boolean, birth?: UserMessage) {
+		cacheOptions(history: readonly AgentMessage[], reused: boolean, birth?: WorkerBirthPrefix) {
 			return {
-				promptCacheKey:
-					typeof birth?.content !== "string" ? promptCacheKey : sha256Json([promptCacheKey, birth.content]),
+				promptCacheKey: workerBirthCacheKey(promptCacheKey, birth),
 				cacheRetention: workerCacheRetention(systemPrompt, tools, history, reused),
 			};
 		},

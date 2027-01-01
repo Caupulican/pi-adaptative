@@ -1,10 +1,18 @@
 /** Plans each worker request against its lane, retaining bounded history before fitting steering and task knowledge. */
 
 import type { Api, AssistantMessage, Model, Usage } from "@caupulican/pi-ai";
-import { compact, estimateContextTokens } from "../../kernel/compaction/compaction.ts";
-import type { AgentContextPlan, AgentContextPlanRequest } from "../../kernel/index.ts";
+import { countHistoryWork, inheritHistoryWork } from "@caupulican/pi-ai/history-work";
+import { compact } from "../../kernel/compaction/compaction.ts";
+import type { AgentContextPlan, AgentContextPlanRequest, AgentContextWire } from "../../kernel/index.ts";
 import type { IsolatedCompletionOptions, IsolatedCompletionResult } from "../../kernel/isolated-completion.ts";
 import type { ProviderRequestSnapshotContext, RequestPreflightContext } from "../../kernel/loop-config.ts";
+import {
+	createVersionedMessageHistory,
+	isImmutableHistoryMessage,
+	type MessageHistoryVersion,
+	messageHistoryVersion,
+	unchangedMessagePrefix,
+} from "../../kernel/message-revision.ts";
 import { RANKED_THINKING_LEVELS } from "../../kernel/thinking-level.ts";
 import { raceAbort } from "../../kernel/tool-contracts/abortable-queue-wait.ts";
 import { sanitizeToolFailureContext } from "../../kernel/tool-failure-memory.ts";
@@ -16,16 +24,105 @@ import { resolveWorkerOutputTokenCeiling } from "../models/model-capability.ts";
 import type { ProviderBudgetReservation } from "../orchestration/capability-gateway.ts";
 import type { ProgressWindowFacts } from "../supervision/progress-observation-window.ts";
 import type { WorkerAttemptExecutorOptions } from "./worker-attempt-executor.ts";
-import { WorkerConversationOwnershipError } from "./worker-conversation-revision.ts";
+import type { WorkerBirthPrefix } from "./worker-context-fork-store.ts";
 import type { WorkerConversationRetentionPolicy } from "./worker-conversation-store.ts";
 import { WRITE_TOOL_NAMES } from "./worker-execution-policy.ts";
 import { appendWorkerKnowledgeContext } from "./worker-knowledge-context.ts";
+import {
+	estimateWorkerContextTokens,
+	type MatchedWorkerBirthPrefix,
+	matchWorkerBirthPrefix,
+} from "./worker-prefix-warmer.ts";
 import { WorkerProviderTurnProtocol, workerProviderBilling } from "./worker-provider-turn-protocol.ts";
 import { wrapPlanRequestWithEdgeScope } from "./worker-request-planner.ts";
 import { workerCompletionCallbackFailure } from "./worker-runner.ts";
 import { projectWorkerTaskMessages } from "./worker-task-provider-projection.ts";
 
 type WorkerCache = Pick<IsolatedCompletionOptions, "cacheRetention" | "promptCacheKey">;
+
+interface VersionedHistoryProjectionState {
+	readonly prefix: readonly AgentMessage[];
+	readonly sourceOffset: number;
+	readonly sourceVersion: MessageHistoryVersion;
+	readonly sourceLength: number;
+	readonly rows: AgentMessage[];
+	readonly rowsVersion: MessageHistoryVersion;
+}
+
+function syncVersionedHistory(
+	state: VersionedHistoryProjectionState | undefined,
+	work: readonly AgentMessage[],
+	prefix: readonly AgentMessage[],
+	source: AgentMessage[],
+	sourceOffset: number,
+): { rows: AgentMessage[]; state: VersionedHistoryProjectionState | undefined } {
+	const sourceVersion = messageHistoryVersion(source);
+	const immutablePrefix = sourceVersion !== undefined && prefix.every(isImmutableHistoryMessage);
+	const samePrefix =
+		state !== undefined &&
+		state.sourceOffset === sourceOffset &&
+		state.prefix.length === prefix.length &&
+		state.prefix.every((row, index) => row === prefix[index]);
+	if (
+		immutablePrefix &&
+		samePrefix &&
+		state &&
+		unchangedMessagePrefix(state.sourceVersion, sourceVersion) >= state.sourceLength &&
+		messageHistoryVersion(state.rows) === state.rowsVersion
+	) {
+		if (source.length > state.sourceLength) {
+			const added = source.length - state.sourceLength;
+			for (let index = state.sourceLength; index < source.length; index++) {
+				state.rows.push(source[index]!);
+			}
+			countHistoryWork(work, "copiedRows", added);
+		}
+		inheritHistoryWork(work, state.rows);
+		return {
+			rows: state.rows,
+			state: {
+				prefix,
+				sourceOffset,
+				sourceVersion,
+				sourceLength: source.length,
+				rows: state.rows,
+				rowsVersion: messageHistoryVersion(state.rows)!,
+			},
+		};
+	}
+	const items =
+		prefix.length === 0 && sourceOffset === 0
+			? source.slice()
+			: prefix.length === 0
+				? source.slice(sourceOffset)
+				: [...prefix, ...(sourceOffset === 0 ? source : source.slice(sourceOffset))];
+	if (immutablePrefix) {
+		let predecessor: { version: MessageHistoryVersion; prefix: number } | undefined;
+		if (samePrefix && state && messageHistoryVersion(state.rows) === state.rowsVersion) {
+			const unchanged = unchangedMessagePrefix(state.sourceVersion, sourceVersion);
+			const carried = prefix.length + Math.max(0, unchanged - sourceOffset);
+			if (carried > 0) {
+				predecessor = {
+					version: state.rowsVersion,
+					prefix: Math.min(carried, items.length, state.rows.length),
+				};
+			}
+		}
+		const rows = createVersionedMessageHistory(items, predecessor);
+		countHistoryWork(work, "copiedRows", rows.length);
+		inheritHistoryWork(work, rows);
+		const rowsVersion = messageHistoryVersion(rows);
+		return {
+			rows,
+			state: rowsVersion
+				? { prefix, sourceOffset, sourceVersion, sourceLength: source.length, rows, rowsVersion }
+				: undefined,
+		};
+	}
+	countHistoryWork(work, "copiedRows", items.length);
+	inheritHistoryWork(work, items);
+	return { rows: items, state: undefined };
+}
 
 export function createWorkerAttemptRequestPlanner(
 	options: WorkerAttemptExecutorOptions,
@@ -48,6 +145,10 @@ export function createWorkerAttemptRequestPlanner(
 	let lastSent: LastSentRequest | undefined;
 	/** The durable history the request being planned carries (what the last sent request is checked against). */
 	let planningMessages: readonly AgentMessage[] = [];
+	// A provider completion gets a fresh planContext. Keep the two versioned projections with the
+	// attempt so the next completion can prove which rows survived. No match resets both below.
+	let tailProjection: VersionedHistoryProjectionState | undefined;
+	let combinedProjection: VersionedHistoryProjectionState | undefined;
 	const remainingAttemptTokens = (): number | undefined => options.toolSurface.gateway?.remainingAttemptTokenBudget();
 	// Cap worker turns at the model's output limit, not the 2048-token lane summary cap.
 	const workerOutputTokenCeiling = resolveWorkerOutputTokenCeiling(options.model);
@@ -70,11 +171,13 @@ export function createWorkerAttemptRequestPlanner(
 	const createRetentionPolicy = (
 		completeSignal: AbortSignal,
 		workerCache: WorkerCache,
+		birthPrefix: WorkerBirthPrefix | undefined,
 	): WorkerConversationRetentionPolicy | undefined => {
 		if (!options.retentionPolicy) return undefined;
 		let failedCompactionUsage: Usage | undefined;
 		return {
 			...options.retentionPolicy,
+			birthPrefix: birthPrefix ?? null,
 			toolActivationSurface: { model: options.model, tools: attemptTools },
 			generateVerifiedCompaction: async (preparation: Parameters<typeof compact>[0]) => {
 				const compactionUsage = createEmptyUsage();
@@ -225,14 +328,42 @@ export function createWorkerAttemptRequestPlanner(
 		};
 	};
 
-	function planContext(
+	function completionHooks(
 		signal: AbortSignal,
 		retainCallbackFailure: (error: unknown) => void,
 		workerCache: WorkerCache,
-	) {
-		const retentionPolicy = createRetentionPolicy(signal, workerCache);
+		birthPrefix: WorkerBirthPrefix | undefined,
+	): Required<Pick<IsolatedCompletionOptions, "planContext" | "admitProviderRequest">> {
+		const retentionPolicy = createRetentionPolicy(signal, workerCache, birthPrefix);
 		const planRequest = wrapPlanRequestWithEdgeScope(options);
-		return async ({
+		let matchedHeadCache:
+			| {
+					source: readonly AgentMessage[];
+					matched: MatchedWorkerBirthPrefix;
+			  }
+			| undefined;
+		// A durable compaction must replace the loop's history through kernel admission. Keep
+		// only the pending replacement until the kernel takes it, even across discarded plans.
+		let replacement: AgentMessage[] | undefined;
+		const resolveBirthHead = (retained: readonly AgentMessage[]): MatchedWorkerBirthPrefix | undefined => {
+			if (
+				matchedHeadCache &&
+				retained.length >= matchedHeadCache.source.length &&
+				matchedHeadCache.source.every((row, index) => retained[index] === row)
+			) {
+				return matchedHeadCache.matched;
+			}
+			const matched = matchWorkerBirthPrefix(retained, birthPrefix);
+			if (!matched) {
+				matchedHeadCache = undefined;
+				return undefined;
+			}
+			const source = retained.slice(0, matched.count);
+			matchedHeadCache = source.every(isImmutableHistoryMessage) ? { source, matched } : undefined;
+			return matched;
+		};
+		const planContext = async ({
+			attempt,
 			model: requestModel,
 			messages,
 			sentPrefixCount,
@@ -240,6 +371,9 @@ export function createWorkerAttemptRequestPlanner(
 			measureRequest,
 		}: AgentContextPlanRequest) => {
 			planningMessages = messages;
+			const preview = (compacted: AgentMessage[]) =>
+				sanitizeToolFailureContext(compacted, "", frozenPrefixLength(messages, sentPrefixCount, compacted))
+					.messages;
 			const retain = async (
 				policy: WorkerConversationRetentionPolicy,
 				fallback: AgentMessage[],
@@ -264,39 +398,71 @@ export function createWorkerAttemptRequestPlanner(
 							outputTokens: retained.compacted.usage?.output ?? 0,
 						});
 					}
-					const compacted = retained.context.messages;
-					return sanitizeToolFailureContext(
-						compacted,
-						"",
-						frozenPrefixLength(messages, sentPrefixCount, compacted),
-					).messages;
+					replacement = retained.context.messages;
+					return preview(replacement);
 				} catch (error) {
-					if (signal.aborted) {
-						retainCallbackFailure(error);
-						signal.throwIfAborted();
-					}
-					if (error instanceof WorkerConversationOwnershipError) {
-						retainCallbackFailure(error);
-						throw error;
-					}
-					if (!retentionWarningEmitted) {
-						retentionWarningEmitted = true;
-						options.warn(
-							`Worker context retention failed: ${error instanceof Error ? error.message : String(error)}`,
-						);
-					}
-					return fallback;
+					// The store may have persisted a checkpoint before a read failed. The old
+					// loop array cannot prove what is still authorized for the next dispatch.
+					retainCallbackFailure(error);
+					signal.throwIfAborted();
+					throw error;
 				}
 			};
-			let retained = retentionPolicy ? await retain(retentionPolicy, messages) : messages;
+			let retained = replacement
+				? preview(replacement)
+				: retentionPolicy && attempt === 0
+					? await retain(retentionPolicy, messages)
+					: messages;
 			let capacityPolicy = retentionPolicy;
 			let previousTokens = Number.POSITIVE_INFINITY;
 			for (let recovery = 0; ; recovery++) {
 				signal.throwIfAborted();
 				const frozenBelow = frozenPrefixLength(messages, sentPrefixCount, retained);
-				const basePlan: AgentContextPlan = planRequest
-					? await planRequest(retained, frozenBelow, signal, wire)
-					: { messages: projectWorkerTaskMessages(retained) };
+				const birthHead = resolveBirthHead(retained);
+				let basePlan: AgentContextPlan;
+				if (!birthHead) {
+					matchedHeadCache = undefined;
+					tailProjection = undefined;
+					combinedProjection = undefined;
+					basePlan = planRequest
+						? await planRequest(retained, frozenBelow, signal, wire)
+						: { messages: projectWorkerTaskMessages(retained) };
+					if (replacement && !basePlan.transientReconciliationBase)
+						basePlan = { ...basePlan, transientReconciliationBase: retained };
+				} else {
+					const tail = syncVersionedHistory(tailProjection, retained, [], retained, birthHead.count);
+					tailProjection = tail.state;
+					const tailFrozenBelow = Math.max(0, frozenBelow - birthHead.count);
+					const tailWire: AgentContextWire = {
+						...wire,
+						messages: [...birthHead.head, ...(wire?.messages ?? [])],
+						frameReused: wire?.frameReused ?? frozenBelow >= birthHead.count,
+					};
+					const tailPlan: AgentContextPlan = planRequest
+						? await planRequest(tail.rows, tailFrozenBelow, signal, tailWire)
+						: { messages: projectWorkerTaskMessages(tail.rows) };
+					const combined = syncVersionedHistory(
+						combinedProjection,
+						retained,
+						birthHead.head,
+						tailPlan.messages,
+						0,
+					);
+					combinedProjection = combined.state;
+					basePlan = {
+						...tailPlan,
+						messages: combined.rows,
+						nonCompactableHead: birthHead.count + (tailPlan.nonCompactableHead ?? 0),
+						...(tailPlan.acceptProviderHistory
+							? {
+									acceptProviderHistory: (count) =>
+										tailPlan.acceptProviderHistory!(
+											count === undefined ? undefined : Math.max(0, count - birthHead.count),
+										),
+								}
+							: {}),
+					};
+				}
 				const before = filesChanged();
 				const plan =
 					options.steering?.plan(basePlan, wire, signal, () => {
@@ -345,7 +511,10 @@ export function createWorkerAttemptRequestPlanner(
 				const deficit = fitted.promptTokens - fitted.limitTokens;
 				const target = Math.max(
 					2,
-					Math.min(capacityPolicy.maxContextTokens - 1, estimateContextTokens(retained).tokens - deficit),
+					Math.min(
+						capacityPolicy.maxContextTokens - 1,
+						estimateWorkerContextTokens(retained, birthPrefix).tokens - deficit,
+					),
 				);
 				capacityPolicy = {
 					...capacityPolicy,
@@ -356,9 +525,18 @@ export function createWorkerAttemptRequestPlanner(
 				retained = await retain(capacityPolicy, retained);
 			}
 		};
+		return {
+			planContext,
+			admitProviderRequest: ({ sourceContext }) => {
+				if (!replacement) return { action: "send" };
+				const messages = replacement;
+				replacement = undefined;
+				return { action: "replan", context: { ...sourceContext, messages } };
+			},
+		};
 	}
 	return {
-		planContext,
+		completionHooks,
 		remainingAttemptTokens,
 		workerOutputTokenCeiling,
 		reserveCompletion: (signal: AbortSignal, request?: RequestPreflightContext) =>

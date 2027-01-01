@@ -1,5 +1,10 @@
 ## [Unreleased]
 
+### Fixed
+
+- Cache reservations now hand off on cancellation, expire even without waiting requests and preserve worker markers through trusted request copies. Anthropic skips shared reservations when the effective account cannot be established.
+- File repair guidance now distinguishes reusing a retained operation at a corrected path from preparing an edit for an existing file.
+
 ## [0.105.57] - 2027-01-01
 
 ### Changed

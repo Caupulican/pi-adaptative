@@ -142,6 +142,8 @@ export interface BackgroundToolTaskResourceSnapshot {
 	readonly queuedNotifications: number;
 	readonly activeNotificationRecords: number;
 	readonly notificationDrainActive: boolean;
+	/** Delivery exhausted retries and awaits task activity or session resume. */
+	readonly notificationsParked: boolean;
 	readonly notificationRetryActive: boolean;
 }
 
@@ -813,6 +815,7 @@ export class BackgroundToolTaskController {
 			queuedNotifications: this.queuedNotifications.length,
 			activeNotificationRecords: this.activeNotificationRecords.size,
 			notificationDrainActive: this.notificationDrain !== undefined,
+			notificationsParked: this.notificationsParked,
 			notificationRetryActive:
 				this.notificationRetryTimer !== undefined || this.notificationRetryCompletion !== undefined,
 		};

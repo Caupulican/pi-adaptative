@@ -14,7 +14,12 @@ import type { DecisionStage } from "../../../core/operator-projection/decision-s
 import { formatCompactDuration } from "../../../core/util/format-duration.ts";
 import type { ThemeColor } from "../../../presentation/theme-model.ts";
 import { verificationSummary } from "../verification-commands.ts";
-import { type DecisionGraphModel, type DecisionStageRow, goalClosure } from "./decision-graph-model.ts";
+import {
+	type DecisionGraphModel,
+	type DecisionStageRow,
+	goalClosure,
+	isActiveSubagent,
+} from "./decision-graph-model.ts";
 import {
 	type DecisionGraphRows,
 	formatLastEvaluation,
@@ -206,8 +211,8 @@ function listRows(model: DecisionGraphModel, selected: DecisionStage | undefined
 		const detail = participantSubText(participant, model);
 		item(
 			ITEM_INDENT,
-			participant.running ? "●" : participant.queued ? "◌" : "○",
-			participant.running ? "success" : participant.queued ? "warning" : "dim",
+			participant.running ? "●" : participant.queued || participant.hold ? "◌" : "○",
+			participant.running ? "success" : participant.queued || participant.hold ? "warning" : "dim",
 			participantText(participant),
 			participant.running ? "accent" : "muted",
 			{ meta: detail },
@@ -216,9 +221,7 @@ function listRows(model: DecisionGraphModel, selected: DecisionStage | undefined
 
 	head(text.head.brain);
 	const brain = model.participants.filter((p) => p.kind === "root");
-	const subagents = model.participants.filter(
-		(p) => (p.kind === "worker" || p.kind === "specialist") && (p.running || p.queued),
-	);
+	const subagents = model.participants.filter(isActiveSubagent);
 	const tools = model.participants.filter((p) => p.kind === "tool" && p.running);
 	for (const participant of brain) {
 		participantItem(participant);

@@ -135,6 +135,18 @@ export function projectWorkerAttemptLaneRecord(
 							: isInFlightAttemptStatus(attempt.status)
 								? "running"
 								: terminalStatus(attempt);
+	const workerWait =
+		status !== "running"
+			? undefined
+			: awaitingVerification
+				? "verification"
+				: attempt.status === "leased"
+					? "leased"
+					: attempt.status === "suspended"
+						? agent?.activeAttemptId === attemptId && agent.status === "resuming"
+							? "resuming"
+							: "suspended"
+						: undefined;
 	const reasonCode = verification?.reasonCode ?? attempt.result?.reasonCode ?? attempt.reasonCode;
 	const genericTitle = `Delegated ${task.task.role} work`;
 	const label = deriveWorkerTaskLabel(
@@ -155,6 +167,7 @@ export function projectWorkerAttemptLaneRecord(
 		attemptId: attempt.attemptId,
 		...(agentId ? { agentId } : {}),
 		status,
+		...(workerWait ? { workerWait } : {}),
 		label,
 		profileId: attempt.dispatch.profileId,
 		...(model ? { modelRef: formatModelBinding(model), thinkingLevel: model.thinkingLevel } : {}),

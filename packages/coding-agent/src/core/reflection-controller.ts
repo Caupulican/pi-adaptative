@@ -1143,6 +1143,7 @@ export class ReflectionController {
 				getHaltRequest: opts.getHaltRequest,
 				transformContext: opts.transformContext,
 				planContext: opts.planContext,
+				admitProviderRequest: opts.admitProviderRequest,
 				...opts.historyState,
 				providerMessageProjectionOwner: opts.prefixState,
 				requestPreflight: opts.requestPreflight,

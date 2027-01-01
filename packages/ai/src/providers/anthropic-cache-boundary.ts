@@ -128,8 +128,10 @@ export function cacheBoundaryPrefixKey(
 	boundary: AnthropicCacheBoundary | undefined,
 	accountScope?: string,
 	fallbackToSystem = false,
+	baseUrl?: string,
 ): string | undefined {
-	const providerScope = JSON.stringify([model.provider, model.api, model.id, model.baseUrl, accountScope ?? ""]);
+	if (!accountScope?.trim()) return undefined;
+	const providerScope = JSON.stringify([model.provider, model.api, model.id, baseUrl ?? model.baseUrl, accountScope]);
 	if (boundary === undefined) {
 		if (!fallbackToSystem || !Array.isArray(params.system) || !params.system.some((block) => block.cache_control))
 			return undefined;
