@@ -16,6 +16,7 @@ import {
 	rmdirSync,
 	symlinkSync,
 	unlinkSync,
+	writeSync,
 } from "node:fs";
 import { copyFile, readFile, statfs, unlink } from "node:fs/promises";
 import { dirname, join, relative, sep } from "node:path";
@@ -102,7 +103,10 @@ async function snapshotSources(source: string, signal?: AbortSignal): Promise<{ 
 	const visit = async (parent: number, name: string, path: string, depth: number): Promise<SourceEntry> => {
 		signal?.throwIfAborted();
 		if (++entries > MAX_ENTRIES || depth > 64) throw new Error("Worker dependencies exceed the entry or depth limit");
-		if (entries % 256 === 0) await setImmediate();
+		if (entries % 256 === 0) {
+			await setImmediate();
+			signal?.throwIfAborted();
+		}
 		const anchored = join(`/proc/self/fd/${parent}`, name);
 		const stat = lstatSync(anchored, { bigint: true });
 		const entry: SourceEntry = { path, stat };
@@ -147,7 +151,10 @@ async function validateSources(tree: SourceEntry, parent: number, signal?: Abort
 	let checked = 0;
 	const visit = async (entry: SourceEntry, directory: number): Promise<void> => {
 		signal?.throwIfAborted();
-		if (++checked % 256 === 0) await setImmediate();
+		if (++checked % 256 === 0) {
+			await setImmediate();
+			signal?.throwIfAborted();
+		}
 		const path = join(`/proc/self/fd/${directory}`, entry.path.split(sep).at(-1)!);
 		if (version(lstatSync(path, { bigint: true })) !== version(entry.stat))
 			throw new Error(`Worker dependency changed during capture: ${entry.path}`);
@@ -170,32 +177,57 @@ async function settleCopies(pending: Promise<void>[]): Promise<void> {
 	for (const result of results) if (result.status === "rejected") throw result.reason;
 }
 
-async function fingerprintFile(file: number, expected: BigIntStats, signal?: AbortSignal): Promise<string> {
+// Keep a single chunk as its own exact fingerprint so small copies can use the bytes already read.
+async function fingerprintFile(file: number, expected: BigIntStats, signal?: AbortSignal): Promise<string | Buffer> {
 	if (version(fstatSync(file, { bigint: true })) !== version(expected))
 		throw new Error("Worker dependency changed before fingerprinting");
 	const size = Number(expected.size);
 	const bytes = Buffer.allocUnsafe(Math.min(size, 64 * 1024));
-	const digest = createHash("sha256");
+	const digest = size > bytes.length ? createHash("sha256") : undefined;
 	for (let offset = 0; offset < size; ) {
 		signal?.throwIfAborted();
 		const length = Math.min(bytes.length, size - offset);
-		if (readSync(file, bytes, 0, length, offset) !== length)
-			throw new Error("Worker dependency size changed while fingerprinting");
-		digest.update(bytes.subarray(0, length));
+		for (let filled = 0; filled < length; ) {
+			signal?.throwIfAborted();
+			const remaining = length - filled;
+			const read = readSync(file, bytes, filled, remaining, offset + filled);
+			if (!Number.isSafeInteger(read) || read <= 0 || read > remaining)
+				throw new Error("Worker dependency size changed while fingerprinting");
+			filled += read;
+		}
+		digest?.update(bytes.subarray(0, length));
 		offset += length;
-		if (offset % (8 * 1024 * 1024) === 0) await setImmediate();
+		if (offset % (8 * 1024 * 1024) === 0) {
+			await setImmediate();
+			signal?.throwIfAborted();
+		}
 	}
 	if (version(fstatSync(file, { bigint: true })) !== version(expected))
 		throw new Error("Worker dependency changed while fingerprinting");
-	return digest.digest("hex");
+	return digest?.digest("hex") ?? bytes;
 }
 
-async function verifyCopy(copied: number, expected: BigIntStats, fingerprint: string): Promise<BigIntStats> {
+function writeAllSync(file: number, bytes: Buffer): void {
+	for (let offset = 0; offset < bytes.length; ) {
+		const remaining = bytes.length - offset;
+		const written = writeSync(file, bytes, offset, remaining, offset);
+		if (!Number.isSafeInteger(written) || written <= 0 || written > remaining)
+			throw new Error("Incomplete worker dependency write");
+		offset += written;
+	}
+}
+
+async function verifyCopy(copied: number, expected: BigIntStats, fingerprint: string | Buffer): Promise<BigIntStats> {
 	const completed = fstatSync(copied, { bigint: true });
 	if (completed.size !== expected.size || completed.nlink !== 1n)
 		throw new Error("Worker dependency copy size or ownership changed");
 	// Finish this proof after cancellation so rollback can distinguish our completed write from an external edit.
-	if ((await fingerprintFile(copied, completed)) !== fingerprint)
+	const actual = await fingerprintFile(copied, completed);
+	if (
+		typeof actual === "string"
+			? actual !== fingerprint
+			: typeof fingerprint === "string" || !actual.equals(fingerprint)
+	)
 		throw new Error("Worker dependency copy bytes changed");
 	return completed;
 }
@@ -292,7 +324,11 @@ export async function snapshotWorkerDependencies(
 			destinationParent: number,
 		): Promise<void> => {
 			deps.signal?.throwIfAborted();
-			if (++materialized % 256 === 0) await setImmediate();
+			// Tiny files do not yield to the filesystem pool. Bound each run of synchronous writes.
+			if (++materialized % 16 === 0) {
+				await setImmediate();
+				deps.signal?.throwIfAborted();
+			}
 			const name = entry.path.split(sep).at(-1)!;
 			const from = join(`/proc/self/fd/${sourceParent}`, name);
 			const to = join(`/proc/self/fd/${destinationParent}`, name);
@@ -356,15 +392,18 @@ export async function snapshotWorkerDependencies(
 					let copyFailed = false;
 					let copyFailure: unknown;
 					try {
-						await copyFile(`/proc/self/fd/${original}`, `/proc/self/fd/${copied}`, constants.COPYFILE_FICLONE);
+						if (typeof fingerprint === "string") {
+							await copyFile(`/proc/self/fd/${original}`, `/proc/self/fd/${copied}`, constants.COPYFILE_FICLONE);
+						} else writeAllSync(copied, fingerprint);
 					} catch (error) {
 						copyFailed = true;
 						copyFailure = error;
 					}
+					let verified: BigIntStats;
 					try {
 						if (dependencyEntryIdentity(lstatSync(to, { bigint: true })) !== owned.identity)
 							throw new Error(`Worker dependency copy was replaced: ${entry.path}`);
-						const verified = await verifyCopy(copied, entry.stat, fingerprint);
+						verified = await verifyCopy(copied, entry.stat, fingerprint);
 						if (version(lstatSync(to, { bigint: true })) !== version(verified))
 							throw new Error(`Worker dependency copy was changed: ${entry.path}`);
 						owned.version = version(verified);
@@ -380,6 +419,9 @@ export async function snapshotWorkerDependencies(
 					const completed = fstatSync(copied, { bigint: true });
 					if (
 						dependencyEntryIdentity(completed) !== owned.identity ||
+						completed.size !== verified.size ||
+						completed.mtimeNs !== verified.mtimeNs ||
+						completed.nlink !== 1n ||
 						version(lstatSync(to, { bigint: true })) !== version(completed)
 					)
 						throw new Error(`Worker dependency copy was changed: ${entry.path}`);

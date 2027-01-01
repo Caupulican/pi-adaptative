@@ -51,6 +51,8 @@ export interface IsolatedCompletionOptions {
 	afterToolCall?: AgentLoopConfig["afterToolCall"];
 	/** Durable child transcript sink. */
 	onMessage?: (message: Message, origin?: AgentMessageOrigin) => Promise<void> | void;
+	/** First nonempty generated delta in the child tool loop, before its assistant turn finishes. */
+	onFirstAssistantToken?: () => void;
 	/** Durable mid-run steering inbox owned by the child conversation. */
 	getSteeringMessages?: AgentLoopConfig["getSteeringMessages"];
 	/** Durable post-turn follow-up inbox owned by the child conversation. */

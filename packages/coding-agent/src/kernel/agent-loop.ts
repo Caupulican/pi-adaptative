@@ -841,6 +841,7 @@ async function streamAssistantResponse(
 	collapseOptions?: { allowToolFreeComparison?: boolean },
 ): Promise<StartedAssistantResponse> {
 	const degenerationAbort = new AbortController();
+	let streamCompleted = false;
 	let finishResponse: ((message?: AssistantMessage) => void) | undefined;
 	const onOuterAbort = (): void => degenerationAbort.abort();
 	if (signal?.aborted) degenerationAbort.abort();
@@ -903,6 +904,7 @@ async function streamAssistantResponse(
 					break responseEvents;
 			}
 		}
+		streamCompleted = true;
 		// D1 observability (see AssistantMessage.streamEndAt in types.ts): the stream is exhausted the
 		// instant its terminal `done`/`error` event was observed above, not when the message is later
 		// transformed or persisted. Unconditional: every path that reaches here saw a real terminal
@@ -974,6 +976,7 @@ async function streamAssistantResponse(
 			activeFailureRecords: response.activeFailureRecords,
 		};
 	} finally {
+		if (!streamCompleted) degenerationAbort.abort();
 		finishResponse?.();
 		signal?.removeEventListener("abort", onOuterAbort);
 	}

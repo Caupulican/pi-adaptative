@@ -64,7 +64,7 @@ export async function supervise({
 		arm: config.arm,
 		caseId: config.caseId,
 		repetition: config.repetition,
-		...(config.swarmSizing ? { workerCeiling: config.workerCeiling } : {}),
+		...(config.swarmSizing ? { workerCeiling: config.workerCeiling, workerConcurrencyComplete: false } : {}),
 		startedAt: new Date().toISOString(),
 		corrections: 0,
 		attempts: [],
@@ -151,6 +151,15 @@ export async function supervise({
 		row.status = "error";
 		row.diagnostic = String(error.message).slice(0, 300);
 		row.costUsd = null;
+	}
+	if (!["accepted", "rejected"].includes(row.status)) {
+		if (Object.hasOwn(row, "workerAttemptsComplete")) row.workerAttemptsComplete = false;
+		if (config.swarmSizing) {
+			row.workerConcurrencyComplete = false;
+			for (const field of ["timingWindowMs", "firstWorkerRunningMs", "lastWorkerSettledMs", "afterWorkersMs", "workerOverlapMs"]) {
+				if (Object.hasOwn(row, field)) row[field] = null;
+			}
+		}
 	}
 	return { ...row, elapsedMs: Math.round(performance.now() - start) };
 }

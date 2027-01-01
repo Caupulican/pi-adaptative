@@ -11,7 +11,7 @@ import { ENV_AGENT_DIR } from "../packages/coding-agent/src/config.ts";
 import { planTrials, runGradedTask, summarize } from "./coding-eval/comparison.mjs";
 import { caseCatalog, cases, grade } from "./coding-eval/corpus.mjs";
 import { seedWorkspace, supervise } from "./coding-eval/driver.mjs";
-import { SWARM_CEILINGS } from "./coding-eval/swarm-sizing.mjs";
+import { SWARM_ARMS, SWARM_CEILINGS } from "./coding-eval/swarm-sizing.mjs";
 
 function temporary(t) {
 	const dir = mkdtempSync(join(tmpdir(), "pi-coding-eval-test-"));
@@ -209,9 +209,9 @@ test("the external deadline retains checkpoints from a stalled synthetic session
 	const entry = join(dir, "fake.mjs");
 	writeFileSync(
 		entry,
-		"process.send({ costUsd: 0.12, recordedApiEquivalentUsd: 0.12, corrections: 1 }); setInterval(() => {}, 1000);",
+		"process.send({ costUsd: 0.12, recordedApiEquivalentUsd: 0.12, corrections: 1, workerAttemptsComplete: true, workerConcurrencyComplete: true, timingWindowMs: 100, firstWorkerRunningMs: 10, lastWorkerSettledMs: 80, afterWorkersMs: 20, workerOverlapMs: 50 }); setInterval(() => {}, 1000);",
 	);
-	const config = { ...planTrials(cases, 1)[0], timeoutMs: 1500 };
+	const config = { ...planTrials(cases, 1)[0], timeoutMs: 1500, swarmSizing: true, workerCeiling: 0 };
 	const checkpoints = [];
 	const row = await supervise({
 		config,
@@ -224,6 +224,13 @@ test("the external deadline retains checkpoints from a stalled synthetic session
 	assert.equal(row.status, "timeout");
 	assert.equal(row.costUsd, null);
 	assert.equal(row.recordedApiEquivalentUsd, 0.12);
+	assert.equal(row.workerAttemptsComplete, false);
+	assert.equal(row.workerConcurrencyComplete, false);
+	assert.equal(row.timingWindowMs, null);
+	assert.equal(row.firstWorkerRunningMs, null);
+	assert.equal(row.lastWorkerSettledMs, null);
+	assert.equal(row.afterWorkersMs, null);
+	assert.equal(row.workerOverlapMs, null);
 	assert.equal(row.corrections, 1);
 	assert.equal(checkpoints.length, 1);
 });
@@ -281,6 +288,10 @@ async function runSdkStudy(t, { swarmSizing = false } = {}) {
 								arguments: JSON.stringify({
 									action: "start",
 									instructions: "Inspect the retry count and report the effective value of zero.",
+									...(swarmSizing ? { slices: [
+										{ id: "operator", instructions: "Inspect src/options.ts and report the fallback operator.", readOnly: true },
+										{ id: "value", instructions: "Trace the zero retry input and report its effective value.", readOnly: true },
+									] } : {}),
 								}),
 							},
 						},
@@ -299,6 +310,8 @@ async function runSdkStudy(t, { swarmSizing = false } = {}) {
 		const body = JSON.parse(options?.body ?? await request.text());
 		const delegate = !dispatched && JSON.stringify(body.messages?.at(-1)).includes("A scheduled job configured") && body.tools?.some((tool) => tool.function?.name === "delegate");
 		if (delegate) dispatched = true;
+		// Simulate provider latency so both slices have time to enter the running state.
+		else if (${swarmSizing} && dispatched) await new Promise(resolve => setTimeout(resolve, 650));
 		const chunk = delegate ? ${JSON.stringify(workerCall)} : ${JSON.stringify(chunk)};
 		return new Response("data: " + JSON.stringify(chunk) + "\\n\\ndata: [DONE]\\n\\n", { headers: { "Content-Type": "text/event-stream" } });
 	};`,
@@ -327,12 +340,12 @@ async function runSdkStudy(t, { swarmSizing = false } = {}) {
 			"--out",
 			out,
 		],
-		{ env, timeout: swarmSizing ? 400000 : 200000 },
+		{ env, timeout: swarmSizing ? 500000 : 200000 },
 	).catch((error) => error);
 	const report = JSON.parse(readFileSync(join(out, "report.json"), "utf8"));
 	assert.deepEqual(
 		report.trials.map((r) => r.status),
-		Array(swarmSizing ? SWARM_CEILINGS.length : 2).fill("accepted"),
+		Array(swarmSizing ? SWARM_ARMS.length : 2).fill("accepted"),
 		JSON.stringify(report.trials),
 	);
 	assert.equal(run.code, undefined, run.stderr);
@@ -372,27 +385,49 @@ test("the normal command grades both SDK arms using an in-memory transport and r
 	assert.ok(report.arms.direct.costUsdPerAccepted > 0);
 });
 
-test("swarm ceiling SDK arms observe real worker starts and withhold unexercised scale", async (t) => {
+test("swarm SDK runs two slices serially at one and observes their overlap at higher ceilings", async (t) => {
 	const report = await runSdkStudy(t, { swarmSizing: true });
 	assert.equal(report.complete, true);
-	assert.equal(report.scope.plannedTrials, SWARM_CEILINGS.length);
-	assert.equal(report.scope.includesForegroundOnlyControl, false);
-	assert.equal(report.scope.baselineArm, "workers-1");
-	assert.deepEqual(report.trials.map((r) => r.workerCeiling), SWARM_CEILINGS);
-	assert.deepEqual(report.trials.map((r) => r.arm), SWARM_CEILINGS.map((n) => `workers-${n}`));
+	assert.equal(report.scope.plannedTrials, SWARM_ARMS.length);
+	assert.equal(report.scope.includesForegroundOnlyControl, true);
+	assert.equal(report.scope.baselineArm, "direct");
+	assert.equal(report.scope.secondaryBaselineArm, "workers-1");
+	assert.deepEqual(report.trials.map((r) => r.workerCeiling), [0, ...SWARM_CEILINGS]);
+	assert.deepEqual(report.trials.map((r) => r.arm), SWARM_ARMS);
 	for (const row of report.trials) {
-		assert.equal(row.activeTools.includes("delegate"), true);
-		assert.equal(row.settings.fleet.ceiling.running, row.workerCeiling);
-		assert.equal(row.settings.fleet.ceiling.writers, row.workerCeiling);
+		const workers = row.arm === "direct" ? 0 : 2;
+		const peak = Math.min(row.workerCeiling, workers);
+		assert.equal(row.activeTools.includes("delegate"), workers > 0);
+		assert.equal(row.activeTools.includes("assign"), workers > 0);
+		assert.equal(row.activeTools.includes("worktree_sync"), workers > 0);
+		if (workers === 0) assert.equal(row.activeTools.includes("plan"), false);
+		assert.equal(row.settings.workerDelegation.enabled, workers > 0);
+		if (workers) {
+			assert.equal(row.settings.fleet.ceiling.running, row.workerCeiling);
+			assert.equal(row.settings.fleet.ceiling.writers, row.workerCeiling);
+		}
 		assert.equal(row.workerAttemptsComplete, true);
 		assert.equal(row.workerConcurrencyComplete, true, JSON.stringify(row));
-		assert.equal(row.attempts.length, 1);
-		assert.equal(row.peakRunningWorkers, 1, JSON.stringify(row));
-		assert.equal(report.arms[row.arm].peakRunningWorkers, 1);
-		assert.equal(report.arms[row.arm].observedMoreConcurrencyThanLowerCeilings, false);
+		assert.equal(row.attempts.length, workers);
+		assert.equal(row.peakRunningWorkers, peak, JSON.stringify(row));
+		if (peak === 2) assert.ok(row.workerOverlapMs > 0, JSON.stringify(row));
+		else assert.equal(row.workerOverlapMs, 0);
+		assert.ok(row.timingWindowMs > 0 && row.timingWindowMs <= row.elapsedMs);
+		assert.equal(report.arms[row.arm].peakRunningWorkers, peak);
+		assert.equal(report.arms[row.arm].observedMoreConcurrencyThanLowerCeilings, row.workerCeiling === 2);
 	}
 	assert.equal(report.recommendation.workerCeiling, null);
 	assert.equal(report.recommendation.applied, false);
+});
+
+test("cli help documents both opt-in cases offline", async () => {
+	const { stdout } = await promisify(execFile)(process.execPath, [
+		"--conditions=pi-source",
+		"scripts/coding-eval/cli.mjs",
+		"--help",
+	]);
+	assert.match(stdout, /inventory-reconciliation/);
+	assert.match(stdout, /incident-timeline/);
 });
 
 test("cross-module repair requires adapters and reducer to agree across both replay orders", (t) => {

@@ -181,7 +181,7 @@ export function createAssignToolDefinition(delegate: ToolDefinition): ToolDefini
 						...(input.deep === true ? { thinkingLevel: "high" } : {}),
 						...(parallelWork ? { parallelWork } : {}),
 					},
-					signal,
+					batch?.signal ?? signal,
 					onUpdate,
 					ctx,
 				);

@@ -55,7 +55,11 @@ import { createWorkerHostTools, WORKER_HOST_TOOL_NAMES } from "./worker-host-too
 import type { WorkerLifecycle } from "./worker-lifecycle.ts";
 import { WorkerMutationEvidence } from "./worker-mutation-evidence.ts";
 import { peerTaskPrompt } from "./worker-peer-prompt.ts";
-import { estimateWorkerPrefixTokens, markWorkerBirthBoundary, reserveWorkerPrefix } from "./worker-prefix-warmer.ts";
+import {
+	estimateWorkerPrefixTokens,
+	markWorkerBirthBoundary,
+	WorkerPrefixReservation,
+} from "./worker-prefix-warmer.ts";
 import { runProviderCompletionWithBackoff } from "./worker-provider-backoff.ts";
 import {
 	callbackEvidencedCompletion,
@@ -786,7 +790,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 								}),
 							);
 							let result: IsolatedCompletionResult;
-							let warmup: Awaited<ReturnType<typeof reserveWorkerPrefix>>;
+							const prefix = new WorkerPrefixReservation();
 							const requestPrefix = options.conversation.requestPrefix(history, transcriptCursor);
 							try {
 								result = await runIsolatedCompletion({
@@ -804,6 +808,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 										availableTokens ?? Number.POSITIVE_INFINITY,
 									),
 									tools: attemptTools,
+									onFirstAssistantToken: () => prefix.settle(!signal.aborted),
 									requestPreflight: (request) => providerTurn.requestPreflight(request),
 									// Persist one request_snapshot per accepted request so start/reasoning survive.
 									onProviderRequestSnapshot: async (context) => {
@@ -813,6 +818,11 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 											throw new WorkerCompletionProtocolError(
 												"Worker provider request advanced before its tool assistant was persisted.",
 											);
+										if (currentRequest === undefined) {
+											await prefix.acquire(context, signal, timers.port("worker-prefix"));
+											signal.throwIfAborted();
+											assertProviderTurn();
+										}
 										const { snapshot } = options.conversation.appendRequestSnapshot(context);
 										reportFollowUp.beginRequest();
 										currentRequest = {
@@ -822,8 +832,6 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 										};
 										const firstRequest = lastRequest === undefined;
 										lastRequest = { snapshot, openedAt: Date.now() };
-										if (firstRequest)
-											warmup = await reserveWorkerPrefix(context, signal, timers.port("worker-prefix"));
 										requests.rememberSent(context);
 										options.onRequestAccepted?.(context.context);
 										options.observeWorkerRequest?.(
@@ -953,8 +961,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 											assertProviderTurn();
 											if (message.role === "assistant" && origin !== "local") {
 												requireRequest(currentRequest?.requestId);
-												warmup?.release(message.stopReason !== "error" && message.stopReason !== "aborted");
-												warmup = undefined;
+												prefix.settle(message.stopReason !== "error" && message.stopReason !== "aborted");
 												providerTurn.accountAssistantMessage(message);
 												options.toolSurface.gateway?.flushUsage();
 												// Evaluate every provider response against the history its request carried.
@@ -1075,7 +1082,7 @@ export function createWorkerAttemptExecutor(options: WorkerAttemptExecutorOption
 								if (callbackFailed) throw workerCompletionCallbackFailure(callbackFailure);
 								throw error;
 							} finally {
-								warmup?.release(false);
+								prefix.settle(false);
 							}
 							try {
 								options.toolSurface.assertHealthy();

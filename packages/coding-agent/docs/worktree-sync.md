@@ -161,7 +161,9 @@ branch off main before it is admitted, through the same engine as every other la
 
 Isolation requires a clean checkout on main. An explicit `isolation: "worktree"` request, including a
 plan step that belongs to a merge, receives a private snapshot of ignored `node_modules` on Linux.
-Pi uses filesystem copy-on-write where available and copies independently otherwise. A snapshot is
+For files up to 64 KiB, Pi writes the bytes it already captured and verifies the destination
+against them. Larger files use filesystem copy-on-write where available and independent copies
+otherwise, with the same ownership checks and a digest comparison. A snapshot is
 bounded to 100,000 entries, depth 64 and 1 GiB, and requires another 512 MiB of available disk space.
 Workspace links point into the new checkout. External or broken source links, Git metadata links and
 special files are refused. Generated workspace build outputs are not copied. When they are missing,

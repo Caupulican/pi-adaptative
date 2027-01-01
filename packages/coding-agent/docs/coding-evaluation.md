@@ -29,6 +29,7 @@ System One is disabled by default to isolate the effect of offering workers. `--
 | `trace-override` | Check a structured diagnosis across three files and verify that their contents stayed intact. |
 | `event-adapters` | Exercise two event adapters, feed their results through the reducer in opposing arrival orders, and check ties, replay, and empty input. |
 | `inventory-reconciliation` (opt-in) | Grade stock, reservation and shipment totals separately, then reconcile the three outputs. Check revised SKU assignments, ties, replay, cancellations, zero quantities, missing totals, unusual keys and input preservation. |
+| `incident-timeline` (opt-in) | Grade pager outages, regional probe failures, maintenance revisions and on-call shifts independently. Combine all four feeds and check the resulting outages and uncovered minutes. |
 
 The default study uses the first four cases. Select `--case inventory-reconciliation` to give
 Pi three independent streams and a shared balance calculation. Both arms receive the same
@@ -39,40 +40,37 @@ Every arm gets its own Git repository, session, and agent directory. Its worktre
 
 ## Compare swarm ceilings
 
-Add `--swarm-sizing` to compare running and writing ceilings of 1, 2, 4 and 8 on matched tasks.
-The command prints its plan offline unless `--run` is supplied. For example, inspect the plan with
-`npm run eval:coding -- --swarm-sizing --case inventory-reconciliation --repetitions 3`.
-The live runner uses the existing fleet scheduler and account windows. It changes only each trial's
-isolated settings. Each arm can choose to delegate or solve the task directly.
+Use `--swarm-sizing` to compare a foreground-only control with worker ceilings of 1, 2, 4 and 8.
+The control has delegation disabled and must finish without a worker attempt. The other arms have
+the same task and grader and can choose to work directly. The one-worker arm measures the cost
+of delegating without parallel workers. It can also finish without delegating.
 
-A live sizing study runs four paid trials per case and repetition, compared with two in the usual
-direct-versus-automatic study. This describes trial count, not a spend forecast. The plan records the
-total trial count and leaves the provider spend estimate unknown. Inspect it before using `--run`.
-The existing small cases often favor direct work, as the measurements below show. Free-choice arms
-may use no workers and produce no parallel sizing advice.
+Preview a study with four independent modules and a fifth integration step.
 
-These are ceiling comparisons. The report records the peak number of durable attempts in the running
-state through runtime events. It does not infer simultaneous provider requests from the ceiling.
-Account limits, machine capacity and the task's dependency graph can keep observed concurrency lower.
-Each fresh trial begins with the account window seed recorded in the plan and report, currently four
-workers per account. The scheduler clamps that window to the configured ceiling and can grow or
-reduce it from provider outcomes. An eight-worker ceiling does not establish eight-worker capacity.
-The corpus offers few independent edits, so additional capacity may stay unused. The sizing mode
-keeps the evaluator's existing tool surface, including its absence of `plan` and shell tools.
-An arm that never runs more than one worker cannot support parallel sizing advice.
-Higher ceilings that achieve no more concurrency than lower ceilings receive no additional scaling credit.
+```sh
+npm run eval:coding -- --swarm-sizing --case incident-timeline --repetitions 3
+```
 
-The report recommends the smallest observed parallel ceiling with lower total elapsed time, no higher
-total cost, no lost acceptance on any matched task and no extra correction turns. Missing pricing,
-incomplete outcomes, duplicate trial identities, failed concurrency observations or an unconfirmed
-source fingerprint withhold advice. The recommendation is provisional and applies no settings.
-Its baseline is `workers-1`, which can delegate serially or work directly. This study contains no
-foreground-only control and cannot establish a benefit over direct execution. It reports descriptive
-differences without a statistical confidence estimate, so a small timing advantage in one repetition
-is weak evidence. The cost rule accepts no increase in total API-equivalent cost and does not infer
-the owner's willingness to pay for a speedup.
-Repeat comparable live studies before changing a standing policy. Provider congestion continues to
-use the fleet's existing account windows independently of this task-quality comparison.
+This produces a **15-trial offline plan**. With `--run`, each case and repetition now uses five
+provider-backed sessions, up from four in the previous sizing format. Total spend is unknown in
+advance. Existing direct-versus-automatic studies still run two sessions per case and repetition.
+
+Read `firstWorkerRunningMs`, `lastWorkerSettledMs` and `afterWorkersMs` alongside full elapsed
+time. They locate the first running worker, the last transition out of running and the remaining
+time in the grading window. `workerOverlapMs` counts wall time with at least two running workers
+once, including intervals with three or more. These observations describe durable worker states.
+They cannot establish simultaneous network calls. Missing transitions or unsettled activity make
+timing incomplete. The initial account window is four and provider outcomes can change it.
+Even a ceiling of eight may yield few workers on a small task.
+
+Advice requires at least three matched repetitions and three accepted candidate results per
+case. A candidate must show actual overlap in every trial. Its peak must exceed the next lower
+worker limit, so a four-worker run that peaks at two earns no credit for extra capacity. Every matched trial
+must finish at least 5% faster than **both** the direct and one-worker controls without losing
+an acceptance, spending more or requiring more corrections. The 5% threshold is a decision rule
+for small timing differences. It provides no statistical confidence estimate. Missing prices,
+incomplete observations, unstable source files and older studies without the direct arm withhold
+advice. Reports never change settings.
 
 To recompute a saved study offline, run
 `node --conditions=pi-source scripts/coding-eval/swarm-sizing.mjs /path/to/study`.

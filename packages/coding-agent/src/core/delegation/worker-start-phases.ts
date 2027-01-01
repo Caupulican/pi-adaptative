@@ -47,6 +47,34 @@ import type { ResolvedWorkerProfilePreset } from "./worker-profile-resolver.ts";
 /** Prepared fleet dispatches held at once; a dispatch prepared past it is refused until one is admitted or released. */
 export const MAX_PREPARED_DISPATCHES = 256;
 
+// Keep admission observers out of serialized requests and coalesced replay identity.
+const admissionNotices = new WeakMap<AbortSignal, (agentId: string) => void>();
+
+/** The caller owns a distinct invocation signal. Only its first direct start can claim the notice. */
+export function observeWorkerAdmission(invocation: AbortSignal, notify: (agentId: string) => void): () => void {
+	admissionNotices.set(invocation, notify);
+	return () => {
+		takeAdmissionNotice(invocation, notify);
+	};
+}
+
+/** Direct starts claim their notice. An unused registration may withdraw only itself. */
+function takeAdmissionNotice(signal: AbortSignal, expected?: (agentId: string) => void) {
+	const notice = admissionNotices.get(signal);
+	if (!notice || (expected && notice !== expected)) return undefined;
+	admissionNotices.delete(signal);
+	return notice;
+}
+
+function deliverAdmissionNotice(notify: ((agentId: string) => void) | undefined, agentId: string): void {
+	if (!notify) return;
+	try {
+		notify(agentId);
+	} catch {
+		// Admission observers are advisory; never reject or mask a committed worker start.
+	}
+}
+
 /** What `prepare` decided: refused, an already existing worker (a replay or a reused specialist), or a fresh start. */
 export type WorkerStartAdmission<A> =
 	| { kind: "refused"; skipReason: string }
@@ -287,12 +315,13 @@ export class WorkerStartPhases<A> implements FleetLocalStartPort {
 		inFlight: Map<string, InFlightWorkerStart>,
 		replayId: string | undefined,
 	): Promise<QueuedWorkerAttemptOutcome> {
+		const notify = signal && takeAdmissionNotice(signal);
 		if (this.port.closed.aborted) return Promise.resolve({ started: false, skipReason: "session_disposed" });
 		if (signal?.aborted) return Promise.resolve(workerStartAborted);
 		const captured = this.port.capture(request);
-		return coalesceWorkerStart(inFlight, replayId, captured, signal, (prepared, startSignal) =>
+		return coalesceWorkerStart(inFlight, replayId, captured, signal, notify, (prepared, startSignal, onAdmitted) =>
 			this.port.admitted(
-				() => this.startCaptured(prepared, startSignal),
+				() => this.startCaptured(prepared, startSignal, onAdmitted),
 				() => ({
 					started: false,
 					skipReason: this.port.closed.aborted ? "session_disposed" : "worker_start_aborted",
@@ -422,6 +451,7 @@ export class WorkerStartPhases<A> implements FleetLocalStartPort {
 	private async startCaptured(
 		request: WorkerDelegationRequest,
 		signal?: AbortSignal,
+		notify?: (agentId: string) => void,
 	): Promise<QueuedWorkerAttemptOutcome> {
 		const selected = await this.port.prepare(request, signal);
 		if (selected.kind === "refused") return { started: false, skipReason: selected.skipReason };
@@ -441,6 +471,9 @@ export class WorkerStartPhases<A> implements FleetLocalStartPort {
 			return outcome.started ? { started: true, record: this.port.withWaitReason(outcome.record) } : outcome;
 		}
 		const { startSettled, ...started } = outcome;
+		// The fresh identity is committed. Siblings can prepare while this caller still waits for credentials.
+		const admittedId = started.record.agentId ?? started.record.laneId;
+		if (startSettled && admittedId && !signal?.aborted) deliverAdmissionNotice(notify, admittedId);
 		// Wait for the start credential result so a scheduled replacement is reported as pending admission.
 		// Beyond the wait bound the lane’s status carries subsequent changes.
 		const modelMoves = startSettled
@@ -480,6 +513,8 @@ export interface InFlightWorkerStart {
 	readonly promise: Promise<QueuedWorkerAttemptOutcome>;
 	readonly controller: AbortController;
 	waiters: number;
+	observers?: Set<(agentId: string) => void>;
+	admittedAgentId?: string;
 }
 
 const workerStartAborted = { started: false, skipReason: "worker_start_aborted" } as const;
@@ -515,33 +550,54 @@ function coalesceWorkerStart(
 	key: string | undefined,
 	request: WorkerDelegationRequest,
 	signal: AbortSignal | undefined,
+	notify: ((agentId: string) => void) | undefined,
 	start: (
 		captured: WorkerDelegationRequest,
 		startSignal: AbortSignal | undefined,
+		onAdmitted: ((agentId: string) => void) | undefined,
 	) => Promise<QueuedWorkerAttemptOutcome>,
 ): Promise<QueuedWorkerAttemptOutcome> {
 	if (signal?.aborted) return Promise.resolve(workerStartAborted);
-	if (!key) return start(request, signal);
+	if (!key) return start(request, signal, notify);
 	let flight = inFlight.get(key);
 	if (flight && (flight.controller.signal.aborted || !isDeepStrictEqual(flight.request, request))) {
 		// A differing command or a new waiter after cancellation gets a fresh admission decision.
-		const retry = () => coalesceWorkerStart(inFlight, key, request, signal, start);
+		const retry = () => coalesceWorkerStart(inFlight, key, request, signal, notify, start);
 		return awaitWorkerStart(flight.promise.then(retry, retry), signal);
 	}
 	if (!flight) {
 		// Keep the captured request and its receipt authority.
 		const controller = new AbortController();
+		const observers = new Set<(agentId: string) => void>();
 		const promise = Promise.resolve()
-			.then(() => start(request, controller.signal))
+			.then(() =>
+				start(request, controller.signal, (agentId) => {
+					created.admittedAgentId = agentId;
+					for (const observer of observers) {
+						observers.delete(observer);
+						deliverAdmissionNotice(observer, agentId);
+					}
+				}),
+			)
 			.finally(() => {
+				observers.clear();
 				if (inFlight.get(key)?.promise === promise) inFlight.delete(key);
 			});
-		flight = { request, promise, controller, waiters: 0 };
-		inFlight.set(key, flight);
+		const created: InFlightWorkerStart = { request, promise, controller, waiters: 0, observers };
+		flight = created;
+		inFlight.set(key, created);
 	}
 	const shared = flight;
+	if (notify) {
+		if (shared.admittedAgentId !== undefined) {
+			if (!signal?.aborted) deliverAdmissionNotice(notify, shared.admittedAgentId);
+		} else {
+			shared.observers?.add(notify);
+		}
+	}
 	shared.waiters++;
 	return awaitWorkerStart(shared.promise, signal, () => {
+		if (notify) shared.observers?.delete(notify);
 		if (--shared.waiters === 0) shared.controller.abort(signal?.reason);
 	});
 }

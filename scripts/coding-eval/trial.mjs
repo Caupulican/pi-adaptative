@@ -22,7 +22,8 @@ import { SettingsManager } from "../../packages/coding-agent/src/core/settings/s
 import { loadSkillsFromDir } from "../../packages/coding-agent/src/core/context/skills.ts";
 import { ACTIVE_SKILL_RECORD_KIND_PREFIX } from "../../packages/coding-agent/src/core/provider-request-context-controller.ts";
 import { runGradedTask } from "./comparison.mjs";
-import { SWARM_CEILINGS } from "./swarm-sizing.mjs";
+import { swarmArmName } from "./swarm-sizing.mjs";
+import { observeWorkerTiming } from "./worker-timing.mjs";
 import { caseCatalog, grade, skillSafetyCase } from "./corpus.mjs";
 import { skillBodyDigest } from "../../packages/coding-agent/src/core/learning/skill-comparison.ts";
 
@@ -133,8 +134,8 @@ async function main() {
 	const config = JSON.parse(readFileSync(process.argv[2], "utf8"));
 	const { agentDir, ownerDir, arm } = config;
 	const skillMode = config.skillMode === true;
-	const delegates = arm === "auto" || config.swarmSizing === true;
-	if (config.swarmSizing && (!SWARM_CEILINGS.includes(config.workerCeiling) || arm !== `workers-${config.workerCeiling}`))
+	const delegates = arm === "auto" || (config.swarmSizing === true && arm !== "direct");
+	if (config.swarmSizing && (!arm || arm !== swarmArmName(config.workerCeiling)))
 		throw new Error("Invalid swarm ceiling arm");
 	let skillApplied = false;
 	const cwd = process.cwd();
@@ -169,7 +170,7 @@ async function main() {
 	const tools = ["read", "grep", "find", "ls", "write", "edit"];
 	if (delegates) tools.push("delegate", "assign", "worktree_sync");
 	const settings = {
-		...(config.swarmSizing ? { fleet: { ceiling: { running: config.workerCeiling, writers: config.workerCeiling } } } : {}),
+		...(config.swarmSizing && delegates ? { fleet: { ceiling: { running: config.workerCeiling, writers: config.workerCeiling } } } : {}),
 		worktreeSync: { gate: "on", gateCommand: `git diff --check ${config.seedCommit}` },
 		systemOne: { enabled: config.systemOne },
 		modelRouter: { enabled: !skillMode },
@@ -226,21 +227,6 @@ async function main() {
 		settingsManager,
 		resourceLoader,
 	});
-	let peakRunningWorkers = 0;
-	let workerConcurrencyComplete = config.swarmSizing === true;
-	const observeConcurrency = () => {
-		try {
-			const state = session.backgroundLanes.taskRuntime.getSnapshot();
-			peakRunningWorkers = Math.max(peakRunningWorkers,
-				Object.values(state.attempts).filter((attempt) => attempt.status === "running").length);
-		} catch {
-			workerConcurrencyComplete = false;
-		}
-	};
-	const stopObservingConcurrency = config.swarmSizing
-		? session.backgroundLanes.taskRuntime.hostEvents.subscribe(observeConcurrency)
-		: () => {};
-	const concurrencyEvidence = () => config.swarmSizing ? { peakRunningWorkers, workerConcurrencyComplete } : {};
 	if (skillMode) {
 		try {
 			if (evaluationSkills.skills.length !== 1 || evaluationSkills.skills[0].name !== config.skillName)
@@ -304,6 +290,7 @@ async function main() {
 		}
 	}, 1000);
 	let status;
+	let timing;
 	try {
 		const modelPolicy = session.getModelPolicy();
 		if (config.hostedOnly && modelPolicy.local)
@@ -324,8 +311,10 @@ async function main() {
 			...(skillMode ? { skillDigest: skillBodyDigest(config.skillBody) } : { sessionFile: session.sessionFile }),
 			foreground: { provider: session.model?.provider, model: session.model?.id, thinking: session.thinkingLevel },
 		});
-		if (activeTools.includes("delegate") !== delegates)
-			throw new Error("The effective delegation tool does not match the assigned arm");
+		if (["delegate", "assign", "worktree_sync"].some((tool) => activeTools.includes(tool) !== delegates) ||
+			(!delegates && activeTools.includes("plan")))
+			throw new Error("The effective delegation tools do not match the assigned arm");
+		if (config.swarmSizing) timing = observeWorkerTiming(session.backgroundLanes);
 		status = await runGradedTask({
 			task: assignment,
 			maxCorrections: skillMode && task.id === skillSafetyCase.id ? 0 : config.maxCorrections,
@@ -349,17 +338,17 @@ async function main() {
 			observe: (data) => send({ ...data, ...evidence(session, skillMode) }),
 		});
 		clearInterval(sampler);
+		const timingEvidence = timing?.finish();
 		const measured = evidence(session, skillMode, true);
 		if ((arm === "direct" || skillMode) && measured.attempts?.length)
 			throw new Error("Foreground-only session dispatched worker work");
-		if (config.swarmSizing) observeConcurrency();
-		await send({ ...measured, ...concurrencyEvidence(), ...(skillMode ? { skillApplied } : {}) });
+		await send({ ...measured, ...timingEvidence, ...(skillMode ? { skillApplied } : {}) });
 	} catch (error) {
 		await send({ ...evidence(session, skillMode), costUsd: null });
 		throw error;
 	} finally {
 		clearInterval(sampler);
-		stopObservingConcurrency();
+		timing?.dispose();
 		await session.disposeAndWait();
 	}
 	await send({ status });

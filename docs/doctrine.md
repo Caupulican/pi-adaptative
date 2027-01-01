@@ -1100,6 +1100,8 @@ incomplete checkout unavailable for binding or removal. Automatic cleanup may re
 entries that still match their ownership records. Changes inside a completed snapshot count as
 unlanded work and require explicit whole-lane discard. A replaced root still blocks removal.
 Report missing workspace build outputs to the parent only after worker admission.
+A single-chunk file can reuse its captured bytes for writing. Compare the finished copy against
+those bytes and recheck file identity before treating it as safe to remove.
 Enforced by: packages/coding-agent/test/worker-dependency-snapshot.test.ts
 
 **Worker controls follow the inspected assignment.** A specialist may move to another task while
@@ -1680,6 +1682,17 @@ its own plan cannot borrow another bot's authority or memory. An existing admiss
 step version even at a full tree. Preparation releases its resources on revision or disposal. A
 reopened session resumes outstanding linked results even if it has no new work to dispatch.
 Enforced by: packages/coding-agent/test/plan-releases.test.ts, packages/coding-agent/test/bot-plan-target.test.ts, packages/coding-agent/test/fixtures/harness/journeys/journey-5-plan-collect.ts, packages/coding-agent/test/fixtures/harness/journeys/journey-7-bot-plan.ts, packages/coding-agent/test/fixtures/harness/journeys/journey-10-away-scheduled-job.ts
+
+**Parallel worker starts wait for the identity they depend on.** The first admitted assignment
+can release its siblings after its real worker identity is recorded, while it finishes startup.
+A refusal leaves the next assignment eligible for reuse. Independent starts must prove their own
+workspace and resource identities even when historical candidates cannot be reused.
+Enforced by: packages/coding-agent/test/work-tree-adapters.test.ts, packages/coding-agent/test/worker-specialist-pool.test.ts, packages/coding-agent/test/worker-swarm.test.ts
+
+**A worker waiting on a shared prefix can proceed once generation begins.** Ignore framing-only
+events. A first generated token or terminal success releases waiters. Cancellation and failure
+before generation hand the reservation to a waiting worker.
+Enforced by: packages/coding-agent/test/worker-mutation-review.test.ts
 
 **The session tree ceiling governs outstanding work.** Count each queued or active native or managed
 attempt once at durable admission. A smaller ceiling preserves existing work, allows exact replays

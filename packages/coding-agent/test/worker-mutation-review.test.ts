@@ -1,6 +1,7 @@
 import { appendFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import {
 	type Api,
 	type AssistantMessage,
@@ -11,7 +12,7 @@ import {
 import { observeHistoryWork } from "@caupulican/pi-ai/history-work";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { hostFinding } from "../src/core/autonomy/host-findings.ts";
 import {
 	acknowledgeWorkerClaimReview,
@@ -35,6 +36,8 @@ import {
 	retainCancelledWorkerMutationClaim,
 	WorkerMutationEvidence,
 } from "../src/core/delegation/worker-mutation-evidence.ts";
+import { reserveWorkerPrefix, WorkerPrefixReservation } from "../src/core/delegation/worker-prefix-warmer.ts";
+import { runProviderCompletionWithBackoff } from "../src/core/delegation/worker-provider-backoff.ts";
 import { commandReceiptFor, receiptAlias, workerCommandCheckCitation } from "../src/core/delegation/worker-receipts.ts";
 import {
 	buildNeedsMoreRequest,
@@ -48,8 +51,11 @@ import {
 import { createWorkerReportFollowUp } from "../src/core/delegation/worker-report-follow-up.ts";
 import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bundle-lifecycle.ts";
 import { createWorkerResultContract } from "../src/core/orchestration/worker-result-adapter.ts";
+import { ReflectionController } from "../src/core/reflection-controller.ts";
+import { SettingsManager } from "../src/core/settings/settings-manager.ts";
 import { ownerOrchestrationHome } from "../src/core/storage/agent-paths.ts";
 import { getActiveSessionBranchEntries } from "../src/core/storage/session-snapshot.ts";
+import { Agent } from "../src/kernel/agent.ts";
 import { createAgentLoopContinuationState, runAgentLoop } from "../src/kernel/agent-loop.ts";
 import type { WorkerClaim, WorkerRequest } from "../src/kernel/autonomy-contracts.ts";
 import type { AgentContext } from "../src/kernel/loop-config.ts";
@@ -98,6 +104,254 @@ const workerModel: Model<Api> = {
 function prefixContext(messages: AgentMessage[] = []): AgentContext {
 	return { messages, systemPrompt: "Worker instructions.", tools: [] };
 }
+
+it("releases a waiting worker prefix on real output before the isolated tool loop finishes", async () => {
+	const agentDir = mkdtempSync(path.join(tmpdir(), "pi-worker-prefix-"));
+	const manager = sessionManager();
+	const settings = SettingsManager.inMemory({ memorySystem: "icm" });
+	const reservations = new AbortController();
+	const { signal } = reservations;
+	const stream = new AssistantMessageEventStream();
+	const opened = Promise.withResolvers<void>();
+	const agent = new Agent({
+		initialState: { model: workerModel },
+		streamFn: () => {
+			opened.resolve();
+			return stream;
+		},
+	});
+	const controller = new ReflectionController({
+		isDisposed: () => true,
+		getAgentDir: () => agentDir,
+		getReflectionSignal: () => signal,
+		getAgent: () => agent,
+		getSessionManager: () => manager,
+		getSettingsManager: () => settings,
+		ensureModelReady: async () => {},
+		isRawStreamSimple: () => false,
+		resolveTextToolCallProtocol: () => undefined,
+	} as unknown as ConstructorParameters<typeof ReflectionController>[0]);
+	const partial: AssistantMessage = {
+		role: "assistant",
+		api: workerModel.api,
+		provider: workerModel.provider,
+		model: workerModel.id,
+		content: [{ type: "text", text: "" }],
+		usage: createEmptyUsage(),
+		timestamp: 1,
+		stopReason: "stop",
+	};
+	const timers = { now: Date.now, setTimeout: vi.fn(), clearTimeout: vi.fn() };
+	let holder: Awaited<ReturnType<typeof reserveWorkerPrefix>>;
+	const admitted = vi.fn();
+	const release = vi.fn(() => holder?.release());
+	const completion = controller.runIsolatedCompletion({
+		laneKind: "worker",
+		cacheRetention: "short",
+		model: workerModel,
+		tools: [],
+		systemPrompt: agentDir,
+		messages: [{ role: "user", content: "Check cancellation", timestamp: 0 }],
+		onProviderRequestSnapshot: async (context) => {
+			holder = await reserveWorkerPrefix(context, signal, timers);
+			void reserveWorkerPrefix(context, signal, timers)?.then(admitted);
+		},
+		onFirstAssistantToken: release,
+	});
+	try {
+		await Promise.race([
+			opened.promise,
+			completion.then(() => {
+				throw new Error("Child loop never opened the stream");
+			}),
+		]);
+		stream.push({ type: "start", partial });
+		stream.push({ type: "text_delta", contentIndex: 0, delta: "", partial });
+		await setImmediate();
+		expect(timers.setTimeout).toHaveBeenCalledTimes(1);
+		expect(admitted).not.toHaveBeenCalled();
+		for (const delta of ["a", "b"]) stream.push({ type: "text_delta", contentIndex: 0, delta, partial });
+		await setImmediate();
+		expect(release).toHaveBeenCalledTimes(1);
+		expect(admitted).toHaveBeenCalledTimes(1);
+		expect(timers.clearTimeout).toHaveBeenCalledTimes(1);
+	} finally {
+		// Also release a waiter that inherited the reservation if an assertion failed early.
+		reservations.abort();
+		stream.push({ type: "done", reason: "stop", message: { ...partial, content: [{ type: "text", text: "ab" }] } });
+		await completion.finally(() => {
+			controller.dispose();
+			rmSync(agentDir, { recursive: true, force: true });
+		});
+	}
+});
+
+it("clears first-token notification after an empty Turn 1 and aborts the stream if it throws", async () => {
+	const agentDir = mkdtempSync(path.join(tmpdir(), "pi-worker-first-token-"));
+	const manager = sessionManager();
+	const settings = SettingsManager.inMemory({ memorySystem: "icm" });
+	const controllerAbort = new AbortController();
+	let turn = 0;
+	let thrownStreamSignal: AbortSignal | undefined;
+	const agent = new Agent({
+		initialState: { model: workerModel },
+		streamFn: (_model, _context, options) => {
+			turn += 1;
+			const stream = new AssistantMessageEventStream();
+			if (turn === 1) {
+				const toolMsg: AssistantMessage = {
+					role: "assistant",
+					api: workerModel.api,
+					provider: workerModel.provider,
+					model: workerModel.id,
+					content: [{ type: "toolCall", id: "call-1", name: "ping", arguments: {} }],
+					usage: createEmptyUsage(),
+					timestamp: 1,
+					stopReason: "toolUse",
+				};
+				queueMicrotask(() => {
+					stream.push({ type: "done", reason: "toolUse", message: toolMsg });
+				});
+			} else if (turn === 2) {
+				const textMsg: AssistantMessage = {
+					role: "assistant",
+					api: workerModel.api,
+					provider: workerModel.provider,
+					model: workerModel.id,
+					content: [{ type: "text", text: "ok" }],
+					usage: createEmptyUsage(),
+					timestamp: 2,
+					stopReason: "stop",
+				};
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial: { ...textMsg, content: [{ type: "text", text: "" }] } });
+					stream.push({ type: "text_delta", contentIndex: 0, delta: "ok", partial: textMsg });
+					stream.push({ type: "done", reason: "stop", message: textMsg });
+				});
+			} else {
+				thrownStreamSignal = options?.signal;
+				const partial: AssistantMessage = {
+					role: "assistant",
+					api: workerModel.api,
+					provider: workerModel.provider,
+					model: workerModel.id,
+					content: [{ type: "text", text: "" }],
+					usage: createEmptyUsage(),
+					timestamp: 3,
+					stopReason: "stop",
+				};
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial });
+					stream.push({ type: "text_delta", contentIndex: 0, delta: "x", partial });
+				});
+			}
+			return stream;
+		},
+	});
+	const controller = new ReflectionController({
+		isDisposed: () => true,
+		getAgentDir: () => agentDir,
+		getReflectionSignal: () => controllerAbort.signal,
+		getAgent: () => agent,
+		getSessionManager: () => manager,
+		getSettingsManager: () => settings,
+		ensureModelReady: async () => {},
+		isRawStreamSimple: () => false,
+		resolveTextToolCallProtocol: () => undefined,
+	} as unknown as ConstructorParameters<typeof ReflectionController>[0]);
+	try {
+		const onFirstEmpty = vi.fn();
+		const result = await controller.runIsolatedCompletion({
+			laneKind: "worker",
+			cacheRetention: "short",
+			model: workerModel,
+			tools: [
+				{
+					name: "ping",
+					label: "Ping",
+					description: "Ping",
+					parameters: Type.Object({}),
+					readOnly: true,
+					execute: async () => ({ content: [{ type: "text", text: "pong" }], details: {} }),
+				},
+			],
+			systemPrompt: agentDir,
+			messages: [{ role: "user", content: "Check empty turn", timestamp: 0 }],
+			onFirstAssistantToken: onFirstEmpty,
+		});
+		expect(result.text).toBe("ok");
+		expect(onFirstEmpty).not.toHaveBeenCalled();
+
+		await expect(
+			controller.runIsolatedCompletion({
+				laneKind: "worker",
+				cacheRetention: "short",
+				model: workerModel,
+				tools: [],
+				systemPrompt: agentDir,
+				messages: [{ role: "user", content: "Check throw abort", timestamp: 0 }],
+				onFirstAssistantToken: () => {
+					throw new Error("first-token observer boom");
+				},
+			}),
+		).rejects.toThrow("first-token observer boom");
+		expect(thrownStreamSignal?.aborted).toBe(true);
+	} finally {
+		controller.dispose();
+		rmSync(agentDir, { recursive: true, force: true });
+	}
+});
+
+it("reacquires a failed prefix on provider retry and cancels a blocked request before recording it", async () => {
+	const context = {
+		model: workerModel,
+		providerAccountKey: "prefix-retry",
+		context: { systemPrompt: "retry-prefix-test", tools: [], messages: [] },
+		reasoning: undefined,
+	};
+	const signal = new AbortController().signal;
+	const timers = { now: Date.now, setTimeout: vi.fn(), clearTimeout: vi.fn() };
+	const recorded = vi.fn();
+	let sibling: ReturnType<typeof reserveWorkerPrefix>;
+	let attempt = 0;
+	await runProviderCompletionWithBackoff({
+		provider: workerModel.provider,
+		laneId: "retry-prefix",
+		warn: vi.fn(),
+		onAttemptFailure: vi.fn(),
+		timers: { ...timers, setTimeout: queueMicrotask },
+		async attempt() {
+			const prefix = new WorkerPrefixReservation();
+			try {
+				attempt++;
+				const pending = prefix.acquire(context, signal, timers);
+				if (attempt === 1) {
+					await pending;
+					recorded();
+					sibling = reserveWorkerPrefix(context, signal, timers);
+					throw new Error("503 Service Unavailable");
+				}
+				const owner = await sibling;
+				expect(timers.setTimeout).toHaveBeenCalledTimes(2);
+				const aborted = new AbortController();
+				const waiting = new WorkerPrefixReservation().acquire(context, aborted.signal, timers).then(recorded);
+				aborted.abort(new Error("cancelled before dispatch"));
+				await expect(waiting).rejects.toThrow("cancelled before dispatch");
+				expect(recorded).toHaveBeenCalledTimes(1);
+				owner?.release(false);
+				await pending;
+				recorded();
+				prefix.settle(true);
+				return { text: "ok", usage: createEmptyUsage(), stopReason: "stop" };
+			} finally {
+				prefix.settle(false);
+			}
+		},
+	});
+	expect(attempt).toBe(2);
+	expect(recorded).toHaveBeenCalledTimes(2);
+	expect(timers.clearTimeout).toHaveBeenCalledTimes(3);
+});
 
 describe("worker mutation review", () => {
 	it.each([100, 1_000, 10_000])("carries the accepted worker mark across %i history rows", async (historySize) => {

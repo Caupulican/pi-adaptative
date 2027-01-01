@@ -1,5 +1,6 @@
-import { promises as fs } from "node:fs";
+import { fchmodSync, promises as fs, readSync, symlinkSync, writeSync } from "node:fs";
 import {
+	chmod,
 	copyFile,
 	lstat,
 	mkdir,
@@ -31,7 +32,30 @@ vi.mock("node:fs/promises", async (load) => {
 	return { ...original, copyFile: vi.fn(original.copyFile) };
 });
 
-async function fixture() {
+vi.mock("node:fs", async (load) => {
+	const original = await load<typeof import("node:fs")>();
+	return {
+		...original,
+		fchmodSync: vi.fn(original.fchmodSync),
+		readSync: vi.fn(original.readSync),
+		symlinkSync: vi.fn(original.symlinkSync),
+		writeSync: vi.fn(original.writeSync),
+	};
+});
+
+type BufferIo = (
+	fd: number,
+	buffer: NodeJS.ArrayBufferView,
+	offset?: number | null,
+	length?: number | null,
+	position?: number | null,
+) => number;
+const asWriteSync = (fn: BufferIo) => fn as unknown as typeof writeSync;
+const asReadSync = (fn: BufferIo) => fn as unknown as typeof readSync;
+
+const largeFile = "x".repeat(64 * 1024 + 1);
+
+async function fixture(contents = "original") {
 	const root = await mkdtemp(join(tmpdir(), "pi-worker-snapshot-"));
 	onTestFinished(() => rm(root, { recursive: true, force: true }));
 	const source = join(root, "source");
@@ -40,7 +64,7 @@ async function fixture() {
 	const dependency = join("node_modules", "dep", "index.js");
 	await mkdir(join(source, "node_modules", "dep"), { recursive: true });
 	await mkdir(lane);
-	await writeFile(join(source, dependency), "original");
+	await writeFile(join(source, dependency), contents);
 	const deps: WorktreeSyncEngineDeps = {
 		cwd: source,
 		worktreesBaseDir: join(root, "worktrees"),
@@ -58,10 +82,226 @@ async function fixture() {
 }
 
 describe.skipIf(process.platform !== "linux")("private worker dependency snapshots", () => {
+	it("uses captured bytes for empty and single-chunk files and the kernel copy above that boundary", async () => {
+		const { source, lane, receipt, dependency, deps } = await fixture(largeFile);
+		const folder = join("node_modules", "dep");
+		const bytes = Buffer.alloc(64 * 1024, 0xad);
+		await writeFile(join(source, folder, "empty"), "");
+		await writeFile(join(source, folder, "binary"), bytes);
+		await chmod(join(source, folder, "binary"), 0o755);
+		vi.mocked(copyFile).mockClear();
+		vi.mocked(writeSync).mockClear();
+		await snapshotWorkerDependencies(deps, source, lane, receipt);
+		expect(copyFile).toHaveBeenCalledTimes(1);
+		expect(writeSync).toHaveBeenCalledTimes(1);
+		expect(await readFile(join(lane, dependency), "utf8")).toBe(largeFile);
+		expect((await readFile(join(lane, folder, "binary"))).equals(bytes)).toBe(true);
+		expect((await lstat(join(lane, folder, "binary"))).mode & 0o777).toBe(0o755);
+		expect((await lstat(join(lane, folder, "empty"))).size).toBe(0);
+		await unlinkWorkerDependencies(lane, receipt);
+	});
+
+	it("retains an altered small file even if the replacement bytes have the expected length", async () => {
+		const { source, lane, receipt, dependency, deps } = await fixture();
+		const original = await vi.importActual<typeof import("node:fs")>("node:fs");
+		let altered = false;
+		await vi.mocked(writeSync).withImplementation(
+			asWriteSync((fd) => {
+				altered = true;
+				return original.writeSync(fd, "modified");
+			}),
+			async () => {
+				await expect(snapshotWorkerDependencies(deps, source, lane, receipt)).rejects.toThrow(/rollback failed/);
+			},
+		);
+		expect(altered).toBe(true);
+		expect(await readFile(join(lane, dependency), "utf8")).toBe("modified");
+		expect(await readFile(join(source, dependency), "utf8")).toBe("original");
+		expect(JSON.parse(await readFile(receipt, "utf8")).complete).toBe(false);
+	});
+
+	it("completes small-file snapshots across short reads and short writes without losing bytes", async () => {
+		const contents = "0123456789abcdef";
+		const { source, lane, receipt, dependency, deps } = await fixture(contents);
+		const original = await vi.importActual<typeof import("node:fs")>("node:fs");
+		let readCalls = 0;
+		let writeCalls = 0;
+		await vi.mocked(readSync).withImplementation(
+			asReadSync((fd, buffer, offset, length, position) => {
+				if (original.realpathSync(`/proc/self/fd/${fd}`) === join(source, dependency)) {
+					readCalls++;
+					return original.readSync(fd, buffer, offset ?? 0, Math.min(length ?? 0, 3), position ?? null);
+				}
+				return original.readSync(fd, buffer, offset ?? 0, length ?? buffer.byteLength, position ?? null);
+			}),
+			async () => {
+				await vi.mocked(writeSync).withImplementation(
+					asWriteSync((fd, buffer, offset, length, position) => {
+						if (original.realpathSync(`/proc/self/fd/${fd}`) === join(lane, dependency)) {
+							writeCalls++;
+							return original.writeSync(fd, buffer, offset ?? 0, Math.min(length ?? 0, 3), position);
+						}
+						return original.writeSync(fd, buffer, offset ?? 0, length ?? buffer.byteLength, position);
+					}),
+					async () => {
+						await snapshotWorkerDependencies(deps, source, lane, receipt);
+					},
+				);
+			},
+		);
+		expect(readCalls).toBeGreaterThan(4);
+		expect(writeCalls).toBeGreaterThan(4);
+		expect(await readFile(join(lane, dependency), "utf8")).toBe(contents);
+		await unlinkWorkerDependencies(lane, receipt);
+	});
+
+	it.each(["abort", "source-change", "write-error", "write-before"])(
+		"rolls back owned small-file copies after %s without retaining the lane dependencies",
+		async (failure) => {
+			const { source, lane, receipt, dependency, deps } = await fixture();
+			const original = await vi.importActual<typeof import("node:fs")>("node:fs");
+			const sibling = join("node_modules", "dep", "package.json");
+			await writeFile(join(source, sibling), "{}");
+			const controller = new AbortController();
+			deps.signal = controller.signal;
+			let failed = false;
+			await vi.mocked(writeSync).withImplementation(
+				asWriteSync((fd, buffer, offset, length, position) => {
+					const target = original.realpathSync(`/proc/self/fd/${fd}`) === join(lane, dependency);
+					if (target && failure === "write-before") {
+						failed = true;
+						throw new Error("write refused");
+					}
+					const written = original.writeSync(fd, buffer, offset ?? 0, length ?? buffer.byteLength, position);
+					if (!target) return written;
+					failed = true;
+					if (failure === "abort") controller.abort(new Error("cancel at write completion"));
+					else if (failure === "source-change") original.writeFileSync(join(source, dependency), "source changed");
+					else if (failure === "write-error") throw new Error("write completion failed");
+					return written;
+				}),
+				async () => {
+					await expect(snapshotWorkerDependencies(deps, source, lane, receipt)).rejects.toThrow();
+				},
+			);
+			expect(failed).toBe(true);
+			await expect(lstat(join(lane, "node_modules"))).rejects.toMatchObject({ code: "ENOENT" });
+			await expect(lstat(receipt)).rejects.toMatchObject({ code: "ENOENT" });
+			expect(await readFile(join(source, dependency), "utf8")).toBe(
+				failure === "source-change" ? "source changed" : "original",
+			);
+			expect(await readFile(join(source, sibling), "utf8")).toBe("{}");
+		},
+	);
+
+	it("preserves partial output when a small-file write stalls before completion", async () => {
+		const { source, lane, receipt, dependency, deps } = await fixture("original");
+		const original = await vi.importActual<typeof import("node:fs")>("node:fs");
+		let writes = 0;
+		await vi.mocked(writeSync).withImplementation(
+			asWriteSync((fd, buffer, offset, length, position) => {
+				if (original.realpathSync(`/proc/self/fd/${fd}`) !== join(lane, dependency))
+					return original.writeSync(fd, buffer, offset ?? 0, length ?? buffer.byteLength, position);
+				writes++;
+				return writes === 1 ? original.writeSync(fd, buffer, offset ?? 0, 4, position) : 0;
+			}),
+			async () => {
+				await expect(snapshotWorkerDependencies(deps, source, lane, receipt)).rejects.toThrow(/rollback failed/);
+			},
+		);
+		expect(writes).toBe(2);
+		expect(await readFile(join(lane, dependency), "utf8")).toBe("orig");
+		expect(await readFile(join(source, dependency), "utf8")).toBe("original");
+		expect(JSON.parse(await readFile(receipt, "utf8")).complete).toBe(false);
+	});
+
+	it.each(["replace", "modify"])("refuses a %s race during a small-file write", async (change) => {
+		const { source, lane, receipt, dependency, deps } = await fixture();
+		const original = await vi.importActual<typeof import("node:fs")>("node:fs");
+		const copied = join(lane, dependency);
+		const sibling = join("node_modules", "dep", "package.json");
+		await writeFile(join(source, sibling), "{}");
+		let raced = false;
+		await vi.mocked(writeSync).withImplementation(
+			asWriteSync((fd, buffer, offset, length, position) => {
+				const written = original.writeSync(fd, buffer, offset ?? 0, length ?? buffer.byteLength, position);
+				if (original.realpathSync(`/proc/self/fd/${fd}`) !== copied) return written;
+				if (change === "replace") {
+					const foreign = join(lane, "replacement");
+					original.writeFileSync(foreign, "replaced");
+					original.renameSync(foreign, copied);
+				} else original.writeFileSync(copied, "modified");
+				raced = true;
+				return written;
+			}),
+			async () => {
+				await expect(snapshotWorkerDependencies(deps, source, lane, receipt)).rejects.toThrow();
+			},
+		);
+		expect(raced).toBe(true);
+		expect(await readFile(copied, "utf8")).toBe(change === "replace" ? "replaced" : "modified");
+		expect(await readFile(join(lane, sibling), "utf8")).toBe("{}");
+		expect(await readFile(join(source, dependency), "utf8")).toBe("original");
+		expect(JSON.parse(await readFile(receipt, "utf8")).complete).toBe(false);
+	});
+
+	it("preserves an in-place edit arriving right before final permissions are applied", async () => {
+		const { source, lane, receipt, dependency, deps } = await fixture();
+		const original = await vi.importActual<typeof import("node:fs")>("node:fs");
+		const copied = join(lane, dependency);
+		let raced = false;
+		await vi.mocked(fchmodSync).withImplementation(
+			(fd, mode) => {
+				if (original.realpathSync(`/proc/self/fd/${fd}`) === copied) {
+					original.writeFileSync(copied, "late in-place edit");
+					raced = true;
+				}
+				original.fchmodSync(fd, mode);
+			},
+			async () => {
+				await expect(snapshotWorkerDependencies(deps, source, lane, receipt)).rejects.toThrow(/rollback failed/);
+			},
+		);
+		expect(raced).toBe(true);
+		expect(await readFile(copied, "utf8")).toBe("late in-place edit");
+		expect(await readFile(join(source, dependency), "utf8")).toBe("original");
+		expect(JSON.parse(await readFile(receipt, "utf8")).complete).toBe(false);
+	});
+
+	it("stops immediately without mutating the lane when aborted during a materialization yield", async () => {
+		const { source, lane, receipt, dependency, deps } = await fixture();
+		const original = await vi.importActual<typeof import("node:fs")>("node:fs");
+		await mkdir(join(source, "packages"), { recursive: true });
+		await writeFile(join(source, "packages", "target.js"), "target");
+		await rm(join(source, dependency));
+		for (let i = 1; i <= 14; i++) {
+			await symlink(
+				"../../packages/target.js",
+				join(source, "node_modules", "dep", `link-${String(i).padStart(2, "0")}`),
+			);
+		}
+		const controller = new AbortController();
+		deps.signal = controller.signal;
+		let calls = 0;
+		await vi.mocked(symlinkSync).withImplementation(
+			(target, path, type) => {
+				calls++;
+				if (calls === 1) setImmediate(() => controller.abort(new Error("cancel at yield")));
+				original.symlinkSync(target, path, type);
+			},
+			async () => {
+				await expect(snapshotWorkerDependencies(deps, source, lane, receipt)).rejects.toThrow("cancel at yield");
+			},
+		);
+		expect(calls).toBe(13);
+		await expect(lstat(join(lane, "node_modules"))).rejects.toMatchObject({ code: "ENOENT" });
+		await expect(lstat(receipt)).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
 	it.each(["abort", "source-change", "copy-error", "copy-before"])(
 		"rolls back owned copies after %s without retaining the lane dependencies",
 		async (failure) => {
-			const { source, lane, receipt, dependency, deps } = await fixture();
+			const { source, lane, receipt, dependency, deps } = await fixture(largeFile);
 			const sibling = join("node_modules", "dep", "package.json");
 			await writeFile(join(source, sibling), "{}");
 			const controller = new AbortController();
@@ -89,14 +329,14 @@ describe.skipIf(process.platform !== "linux")("private worker dependency snapsho
 			await expect(lstat(join(lane, "node_modules"))).rejects.toMatchObject({ code: "ENOENT" });
 			await expect(lstat(receipt)).rejects.toMatchObject({ code: "ENOENT" });
 			expect(await readFile(join(source, dependency), "utf8")).toBe(
-				failure === "source-change" ? "source changed" : "original",
+				failure === "source-change" ? "source changed" : largeFile,
 			);
 			expect(await readFile(join(source, sibling), "utf8")).toBe("{}");
 		},
 	);
 
 	it("preserves partial output when a failed copy cannot prove its contents", async () => {
-		const { source, lane, receipt, dependency, deps } = await fixture();
+		const { source, lane, receipt, dependency, deps } = await fixture(largeFile);
 		await vi.mocked(copyFile).withImplementation(
 			async (from, to, flags) => {
 				if ((await realpath(from)) !== join(source, dependency)) return fs.copyFile(from, to, flags);
@@ -108,12 +348,12 @@ describe.skipIf(process.platform !== "linux")("private worker dependency snapsho
 			},
 		);
 		expect(await readFile(join(lane, dependency), "utf8")).toBe("partial");
-		expect(await readFile(join(source, dependency), "utf8")).toBe("original");
+		expect(await readFile(join(source, dependency), "utf8")).toBe(largeFile);
 		expect(JSON.parse(await readFile(receipt, "utf8")).complete).toBe(false);
 	});
 
 	it.each(["replace", "modify"])("refuses a %s race before recording a copied file", async (change) => {
-		const { source, lane, receipt, dependency, deps } = await fixture();
+		const { source, lane, receipt, dependency, deps } = await fixture(largeFile);
 		const copied = join(lane, dependency);
 		const sibling = join("node_modules", "dep", "package.json");
 		await writeFile(join(source, sibling), "{}");
@@ -136,7 +376,7 @@ describe.skipIf(process.platform !== "linux")("private worker dependency snapsho
 		expect(raced).toBe(true);
 		expect(await readFile(copied, "utf8")).toBe(change === "replace" ? "replaced" : "modified");
 		expect(await readFile(join(lane, sibling), "utf8")).toBe("{}");
-		expect(await readFile(join(source, dependency), "utf8")).toBe("original");
+		expect(await readFile(join(source, dependency), "utf8")).toBe(largeFile);
 		expect(JSON.parse(await readFile(receipt, "utf8")).complete).toBe(false);
 	});
 

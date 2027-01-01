@@ -1,5 +1,11 @@
 ## [Unreleased]
 
+### Changed
+
+- Parallel assignments can start preparing siblings while the first admitted worker waits for credentials. Independent workers skip lookups for specialists they cannot reuse.
+- Isolated Linux workers reuse verified file bytes for small dependencies. Workers waiting on a shared prompt prefix can proceed when generation begins.
+- Swarm sizing adds a direct control, worker overlap measurements and an opt-in incident timeline task. Live studies now run five sessions per case and repetition. Advice requires repeated improvement over both direct and single-worker execution.
+
 ## [0.105.57] - 2027-01-01
 
 ### Added

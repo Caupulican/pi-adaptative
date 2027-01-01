@@ -3,6 +3,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { isFirstTokenEvent } from "@caupulican/pi-ai/event-stream";
 import { ProviderResponseAccountScope, streamSimple } from "@caupulican/pi-ai/stream";
 import type { Api, AssistantMessage, Message, Model, SimpleStreamOptions, Usage } from "@caupulican/pi-ai/types";
 import type { Agent } from "../kernel/agent.ts";
@@ -1170,13 +1171,22 @@ export class ReflectionController {
 					};
 				}
 				context.tools = [...opts.tools];
+				let firstToken = opts.onFirstAssistantToken;
 				const messages = await runAgentLoop(
 					opts.messages,
 					context,
 					loopConfig,
 					async (event) => {
 						recordIsolatedToolExecutionFailure(event, model, this.deps.getToolRecoveryLogger?.());
-						if (event.type === "message_end") await opts.onMessage?.(event.message as Message, event.origin);
+						if (firstToken && event.type === "message_update" && isFirstTokenEvent(event.assistantMessageEvent)) {
+							const notify = firstToken;
+							firstToken = undefined;
+							notify();
+						}
+						if (event.type === "message_end") {
+							if (event.message.role === "assistant" && event.origin !== "local") firstToken = undefined;
+							await opts.onMessage?.(event.message as Message, event.origin);
+						}
 					},
 					opts.signal,
 					agent.streamFn,

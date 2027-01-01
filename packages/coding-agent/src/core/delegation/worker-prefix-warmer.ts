@@ -52,9 +52,30 @@ export function markWorkerBirthBoundary(messages: Message[], birth: UserMessage)
 	return messages.with(index, { ...birth, content: [{ type: "text", text: birth.content, cacheBoundary: true }] });
 }
 
+type WorkerPrefixContext = Pick<
+	ProviderRequestSnapshotContext,
+	"model" | "providerAccountKey" | "context" | "reasoning"
+>;
+
+/** One provider attempt owns the reservation until generation, terminal delivery or failure. */
+export class WorkerPrefixReservation {
+	private held?: PromptCacheWriteReservation;
+
+	async acquire(context: WorkerPrefixContext, signal: AbortSignal, timers: TimerPort): Promise<void> {
+		this.held = await reserveWorkerPrefix(context, signal, timers);
+		signal.throwIfAborted();
+	}
+
+	settle(written: boolean): void {
+		const pending = this.held;
+		this.held = undefined;
+		pending?.release(written);
+	}
+}
+
 /** Anthropic already gates on the actual marked wire prefix after its tool and account transforms. */
 export function reserveWorkerPrefix(
-	context: ProviderRequestSnapshotContext,
+	context: WorkerPrefixContext,
 	signal: AbortSignal,
 	timers: TimerPort,
 ): Promise<PromptCacheWriteReservation> | undefined {

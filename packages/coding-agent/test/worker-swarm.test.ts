@@ -86,6 +86,48 @@ it("rotates a refused first assign and gives its first admitted sibling the spec
 	expect(assignBatchContext("b", signal)).toBeUndefined();
 });
 
+it("keeps independentOf populated when a batch repeats a toolCall id", async () => {
+	const calls = ["dup", "dup", "c"].map(assignCall);
+	const bound = bindToolCallBatch(new AbortController().signal, calls);
+	const first = assignBatchContext("dup", bound)!;
+	const second = assignBatchContext("dup", bound)!;
+	const third = assignBatchContext("c", bound)!;
+	const secondIntent = second.intent();
+	await expect(first.intent()).resolves.toBeUndefined();
+	first.settle("worker-a");
+	await expect(secondIntent).resolves.toEqual({
+		independentOf: ["worker-a"],
+		justification: "same-turn parallel assign batch",
+	});
+	second.settle("worker-b");
+	// Request the third intent after both earlier arrivals have actually been admitted.
+	await expect(third.intent()).resolves.toEqual({
+		independentOf: ["worker-a", "worker-b"],
+		justification: "same-turn parallel assign batch",
+	});
+	third.settle();
+});
+
+it("rejects a cancelled first assignment and keeps settled batch identities stable", async () => {
+	const calls = ["a", "b"].map(assignCall);
+	const aborted = new AbortController();
+	aborted.abort(new Error("already cancelled"));
+	const boundAborted = bindToolCallBatch(aborted.signal, calls);
+	const firstAborted = assignBatchContext("a", boundAborted)!;
+	await expect(firstAborted.intent()).rejects.toThrow("already cancelled");
+	firstAborted.settle();
+
+	const bound = bindToolCallBatch(new AbortController().signal, calls);
+	const first = assignBatchContext("a", bound)!;
+	await expect(first.intent()).resolves.toBeUndefined();
+	first.settle("worker-a");
+	first.settle("worker-late");
+	const second = assignBatchContext("b", bound)!;
+	const before = await second.intent();
+	expect(before).toEqual({ independentOf: ["worker-a"], justification: "same-turn parallel assign batch" });
+	second.settle();
+});
+
 it.each([true, false])(
 	"settles a sibling assign in arrival order when cancellation comes first = %s",
 	async (cancelFirst) => {

@@ -22,7 +22,7 @@ import { saveJson, supervise } from "./driver.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const usage = `npm run eval:coding -- [--run --model provider/model --out NEW_DIRECTORY]
-  --case ID          Select a case (repeatable; inventory-reconciliation is opt-in)
+  --case ID          Select a case (repeatable; inventory-reconciliation and incident-timeline are opt-in)
   --system-one       Enable automatic semantic provider selection in both arms
   --thinking LEVEL   Requested thinking level in both arms (default lowest supported)
   --hosted-only      Exclude local inference from the foreground and workers
@@ -32,7 +32,7 @@ const usage = `npm run eval:coding -- [--run --model provider/model --out NEW_DI
   --repetitions N    Matched pairs per case (default 1)
   --max-corrections N  Standard feedback turns after first submission (default 1)
   --timeout-ms N     Wall-clock limit per session (default 300000)
-  --swarm-sizing     Compare worker ceilings 1, 2, 4 and 8 on matched tasks
+  --swarm-sizing     Compare direct control and worker ceilings 1, 2, 4 and 8
   --skill-name NAME --baseline-skill FILE --candidate-skill FILE
                      Compare two Markdown skill bodies with foreground-only tools
   --project PATH     Project scope for a skill comparison (default invocation cwd)
@@ -149,6 +149,8 @@ async function main() {
 		digest.update(readFileSync(new URL(name, import.meta.url)));
 	if (selected.some((task) => task.id === "inventory-reconciliation"))
 		digest.update(readFileSync(new URL("inventory-case.mjs", import.meta.url)));
+	if (selected.some((task) => task.id === "incident-timeline"))
+		digest.update(readFileSync(new URL("incident-case.mjs", import.meta.url)));
 	// A different correction or time budget makes otherwise identical tasks incomparable across studies.
 	if (skillMode) digest.update(JSON.stringify([config.maxCorrections, config.timeoutMs]));
 	else if (config.swarmSizing) digest.update(JSON.stringify([config.maxCorrections, config.timeoutMs, true]));
@@ -201,6 +203,10 @@ async function main() {
 	}
 	mkdirSync(out, { mode: 0o700 });
 	saveJson(join(out, "plan.json"), manifest);
+	if (measuredSourceDigest() !== sourceSha256) {
+		// A concurrent edit can also change the digest. Leave the plan and any new files intact.
+		throw new Error("Sources changed before launch. Keep --out outside evaluation sources and retry on stable code.");
+	}
 	const rows = [];
 	const controller = new AbortController();
 	const abort = () => controller.abort();

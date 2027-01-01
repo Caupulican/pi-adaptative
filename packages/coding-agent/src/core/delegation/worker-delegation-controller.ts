@@ -3193,10 +3193,15 @@ export class WorkerDelegationController {
 		} catch {
 			return { outcome: "unavailable", skipReason: "worker_parallel_intent_invalid" };
 		}
+		const preferredAgentId = request.preferredAgentId?.trim() || undefined;
+		const freshIdentity = independentParallelIntent || Boolean(preferredAgentId && !request.reuseAgentId);
 		const forkMode = this.workerContextForkMode(request, admission.executionContract);
 		// Match explicit forks by admitted request, not live growing chat view/history.
 		const forkRequest = JSON.stringify(forkMode);
-		const roots = new Set<string>(workerSpecializationWorkspaceRoots(this.lifecycle.getTaskRuntimeSnapshot()));
+		// Independent identities still prove their own namespace, but cannot reuse historical workspaces or lanes.
+		const roots = new Set<string>(
+			freshIdentity ? [] : workerSpecializationWorkspaceRoots(this.lifecycle.getTaskRuntimeSnapshot()),
+		);
 		for (const profile of [admission.executionContract.worker, admission.executionContract.verifier]) {
 			const root = profile ? workerContractWorkspaceRoot(profile) : undefined;
 			if (root) roots.add(root);
@@ -3213,22 +3218,31 @@ export class WorkerDelegationController {
 					),
 				);
 			} catch (error) {
+				if (this.workerSessionChanged(sessionId)) {
+					return { outcome: "unavailable", skipReason: "worker_directory_session_changed" };
+				}
+				if (signal?.aborted || this.workerAbort.signal.aborted) {
+					return { outcome: "unavailable", skipReason: "worker_start_aborted" };
+				}
 				// Refuse unresolved identity boundedly rather than treating it as a new workspace.
 				this.safeWarn(`Worker workspace identity is unavailable for ${root}: ${causeHeadline(error)}`);
 				return { outcome: "unavailable", skipReason: "worker_specialist_namespace_unavailable" };
 			}
 		}
-		let laneMemo = this.laneRepositoryMemos.get(request);
-		if (!laneMemo) {
-			laneMemo = new Map();
-			this.laneRepositoryMemos.set(request, laneMemo);
+		let laneRepositories: Awaited<ReturnType<typeof laneSpecialistRepositories>> | undefined;
+		if (!freshIdentity) {
+			let laneMemo = this.laneRepositoryMemos.get(request);
+			if (!laneMemo) {
+				laneMemo = new Map();
+				this.laneRepositoryMemos.set(request, laneMemo);
+			}
+			laneRepositories = await laneSpecialistRepositories(
+				this.laneIsolation,
+				this.lifecycle,
+				admission.executionContract.worker.authority.cwd,
+				laneMemo,
+			);
 		}
-		const laneRepositories = await laneSpecialistRepositories(
-			this.laneIsolation,
-			this.lifecycle,
-			admission.executionContract.worker.authority.cwd,
-			laneMemo,
-		);
 		// Recheck live owner state after async waits before binding anything.
 		if (this.workerSessionChanged(sessionId)) {
 			return { outcome: "unavailable", skipReason: "worker_directory_session_changed" };
@@ -3259,7 +3273,7 @@ export class WorkerDelegationController {
 		if (!materialized.ok)
 			return { outcome: "unavailable", skipReason: `worker_resource_materialization_${materialized.code}` };
 		const decision =
-			request.preferredAgentId && !request.reuseAgentId
+			preferredAgentId && !request.reuseAgentId
 				? ({ outcome: "fresh" } as const)
 				: selectReusableWorkerSpecialist({
 						snapshot,
@@ -3295,7 +3309,8 @@ export class WorkerDelegationController {
 						// Match lane-bound specialists apart from directory when their lane came from this repository.
 						matches: (specialization, specialist, specialistId) =>
 							sameWorkerSpecialization(specialization, specialist) ||
-							(laneRepositories.specialists.get(specialistId) !== undefined &&
+							(laneRepositories !== undefined &&
+								laneRepositories.specialists.get(specialistId) !== undefined &&
 								laneRepositories.specialists.get(specialistId) === laneRepositories.candidate &&
 								sameWorkerSpecialization(
 									specialization,
@@ -3323,7 +3338,7 @@ export class WorkerDelegationController {
 				project = this.projectDirectory.admit({
 					specializationKey,
 					owner: { parentSessionId: sessionId, incarnation: this.agentControl.getProcessOwnerId() },
-					independent: independentParallelIntent || Boolean(request.preferredAgentId),
+					independent: independentParallelIntent || Boolean(preferredAgentId),
 					isCompatible: ({ reference, ownership, birthContextForkReference: birthReference }) => {
 						const ownerLifecycle =
 							ownership.claim.parentSessionId === sessionId

@@ -146,9 +146,15 @@ export function awaitWorkerStartSettlement(
 	return new Promise((resolve) => {
 		const onAbort = () => resolve(undefined);
 		signal.addEventListener("abort", onAbort, { once: true });
-		void settled.then((moves) => {
-			signal.removeEventListener("abort", onAbort);
-			resolve(moves);
-		});
+		void settled.then(
+			(moves) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(moves);
+			},
+			() => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(undefined);
+			},
+		);
 	});
 }

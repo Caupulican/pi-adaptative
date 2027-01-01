@@ -1,6 +1,9 @@
 import { expect, it, vi } from "vitest";
 import { BackgroundLaneController } from "../src/core/background-lane-controller.ts";
+import { WorkerDelegationController } from "../src/core/delegation/worker-delegation-controller.ts";
+import type { WorkerDelegationRequest } from "../src/core/delegation/worker-delegation-request.ts";
 import { failedWorkerClaim } from "../src/core/delegation/worker-failure-settlement.ts";
+import type { FreshWorkerAdmission } from "../src/core/delegation/worker-fit-route.ts";
 import {
 	onSpecialistSettlement,
 	SpecialistSettlement,
@@ -9,6 +12,7 @@ import {
 import {
 	describeWorkerSpecialization,
 	selectReusableWorkerSpecialist,
+	type WorkerSpecialistReuseDecision,
 	type WorkerSpecialistReuseInput,
 } from "../src/core/delegation/worker-specialization-match.ts";
 import type { OrchestrationEvent, WorkerExecutionContract } from "../src/core/orchestration/contracts.ts";
@@ -148,6 +152,167 @@ function addEarlierAttempt(
 		attempt.attemptId === attemptId ? (earlierClaim as unknown as WorkerClaim) : baseClaim(attempt);
 	return { earlierAttempt, earlierNotice, earlierClaim };
 }
+
+const resolveSpecialistReuse = Reflect.get(WorkerDelegationController.prototype, "resolveSpecialistReuse") as (
+	this: WorkerDelegationController,
+	request: WorkerDelegationRequest,
+	admission: FreshWorkerAdmission,
+	signal?: AbortSignal,
+) => Promise<WorkerSpecialistReuseDecision>;
+
+function reuseAdmissionFixture() {
+	const f = fixture(5);
+	for (const [index, row] of f.rows.entries()) {
+		row.agent.status = ["registered", "active", "retired"][index % 3]!;
+		row.attempt.dispatch.executionContract = {
+			...contract,
+			worker: { ...contract.worker, authority: { ...contract.worker.authority, cwd: `/history/worker-${index}` } },
+		};
+	}
+	const namespaceKey = vi.fn(async (root: string) => `namespace:${root}`);
+	const boundLaneRepositoryKey = vi.fn(async () => "repository");
+	const admit = vi.fn(() => ({ kind: "unavailable", reason: "fixture_allocation_reached" }));
+	const abort = new AbortController();
+	const controller = Object.create(WorkerDelegationController.prototype) as WorkerDelegationController;
+	Object.assign(controller, {
+		deps: { getSessionId: () => "session", isDisposed: () => false },
+		workerAbort: abort,
+		workerContextForkMode: () => ({ kind: "none" }),
+		lifecycle: {
+			getTaskRuntimeSnapshot: () => f.snapshot,
+			getAgentTurnDispatch: (id: string) => f.rows.find((row) => row.agent.agentId === id)?.attempt.dispatch,
+		},
+		directories: { namespaceKey },
+		laneIsolation: { isLaneDirectory: () => true, boundLaneRepositoryKey, repositoryKey: async () => "repository" },
+		laneRepositoryMemos: new WeakMap(),
+		agentControl: { getProcessOwnerId: () => "owner" },
+		projectDirectory: { admit },
+		safeWarn: vi.fn(),
+	});
+	const candidate = {
+		...contract,
+		verifier: { ...contract.worker, authority: { ...contract.worker.authority, cwd: "/verifier" } },
+	};
+	const admission = { executionContract: candidate, resourcePointerIds: [] } as unknown as FreshWorkerAdmission;
+	return { controller, admission, namespaceKey, boundLaneRepositoryKey, admit, abort };
+}
+
+it.each([
+	{ parallelWork: { independentOf: ["worker-1"], justification: "Review an independent slice" } },
+	{ preferredAgentId: "fresh-specialist" },
+])(
+	"resolves only candidate identity and skips historical lane lookups for an explicitly fresh specialist",
+	async (options) => {
+		const f = reuseAdmissionFixture();
+		const request: WorkerDelegationRequest = { instructions: "Review this slice", ...options };
+		await expect(resolveSpecialistReuse.call(f.controller, request, f.admission)).resolves.toEqual({
+			outcome: "unavailable",
+			skipReason: "fixture_allocation_reached",
+		});
+		expect(f.namespaceKey.mock.calls.map(([root]) => root)).toEqual(["/repo", "/verifier"]);
+		expect(f.boundLaneRepositoryKey).not.toHaveBeenCalled();
+		expect(f.admit).toHaveBeenCalledWith(
+			expect.objectContaining({ independent: true, specializationKey: expect.any(String) }),
+		);
+	},
+);
+
+it("still refuses fresh admission when its own workspace identity is unavailable", async () => {
+	const f = reuseAdmissionFixture();
+	f.namespaceKey.mockRejectedValueOnce(new Error("candidate identity unavailable"));
+	await expect(
+		resolveSpecialistReuse.call(
+			f.controller,
+			{
+				instructions: "Review this slice",
+				parallelWork: { independentOf: [], justification: "Independent analysis" },
+			},
+			f.admission,
+		),
+	).resolves.toEqual({ outcome: "unavailable", skipReason: "worker_specialist_namespace_unavailable" });
+	expect(f.admit).not.toHaveBeenCalled();
+	expect(f.boundLaneRepositoryKey).not.toHaveBeenCalled();
+});
+
+it("keeps historical namespace admission for ordinary, blank-preferred and explicitly named specialist reuse", async () => {
+	for (const options of [
+		{},
+		{ preferredAgentId: "   " },
+		{ preferredAgentId: "worker-1", reuseAgentId: "worker-1" },
+	]) {
+		const f = reuseAdmissionFixture();
+		f.namespaceKey.mockImplementation(async (root) => {
+			if (root.startsWith("/history/")) throw new Error("historical identity unavailable");
+			return `namespace:${root}`;
+		});
+		await expect(
+			resolveSpecialistReuse.call(f.controller, { instructions: "Continue the task", ...options }, f.admission),
+		).resolves.toEqual({ outcome: "unavailable", skipReason: "worker_specialist_namespace_unavailable" });
+		expect(f.namespaceKey.mock.calls.some(([root]) => root.startsWith("/history/"))).toBe(true);
+		expect(f.admit).not.toHaveBeenCalled();
+	}
+});
+
+it("classifies namespaceKey rejection after abort or session disposal without warning", async () => {
+	const request: WorkerDelegationRequest = {
+		instructions: "Review this slice",
+		parallelWork: { independentOf: [], justification: "Independent analysis" },
+	};
+	const aborted = reuseAdmissionFixture();
+	const safeWarn = vi.fn();
+	Object.assign(aborted.controller, { safeWarn });
+	aborted.namespaceKey.mockImplementation(async () => {
+		aborted.abort.abort(new Error("cancelled"));
+		throw new Error("cancelled");
+	});
+	await expect(resolveSpecialistReuse.call(aborted.controller, request, aborted.admission)).resolves.toEqual({
+		outcome: "unavailable",
+		skipReason: "worker_start_aborted",
+	});
+	expect(safeWarn).not.toHaveBeenCalled();
+
+	const disposed = reuseAdmissionFixture();
+	const disposedWarn = vi.fn();
+	let isDisposed = false;
+	Object.assign(disposed.controller, {
+		deps: { getSessionId: () => "session", isDisposed: () => isDisposed },
+		safeWarn: disposedWarn,
+	});
+	disposed.namespaceKey.mockImplementation(async () => {
+		isDisposed = true;
+		throw new Error("session disposed");
+	});
+	await expect(resolveSpecialistReuse.call(disposed.controller, request, disposed.admission)).resolves.toEqual({
+		outcome: "unavailable",
+		skipReason: "worker_directory_session_changed",
+	});
+	expect(disposedWarn).not.toHaveBeenCalled();
+});
+
+it("keeps cancellation and resource authority checks ahead of an independent allocation", async () => {
+	const request: WorkerDelegationRequest = {
+		instructions: "Review this slice",
+		parallelWork: { independentOf: [], justification: "Independent analysis" },
+	};
+	const cancelled = reuseAdmissionFixture();
+	cancelled.namespaceKey.mockImplementation(async (root) => {
+		cancelled.abort.abort();
+		return `namespace:${root}`;
+	});
+	await expect(resolveSpecialistReuse.call(cancelled.controller, request, cancelled.admission)).resolves.toEqual({
+		outcome: "unavailable",
+		skipReason: "worker_start_aborted",
+	});
+	expect(cancelled.admit).not.toHaveBeenCalled();
+	const unauthorized = reuseAdmissionFixture();
+	await expect(
+		resolveSpecialistReuse.call(unauthorized.controller, request, {
+			...unauthorized.admission,
+			resourcePointerIds: ["ungranted"],
+		}),
+	).resolves.toEqual({ outcome: "unavailable", skipReason: "worker_resource_pointer_unknown" });
+	expect(unauthorized.admit).not.toHaveBeenCalled();
+});
 
 it("uses the most recent eligible equivalent, preserving named, independent and unavailable choices", () => {
 	const { rows, choose, blocked } = fixture();
