@@ -82,6 +82,14 @@ export function isFixedSection(section: string): section is FixedSectionId {
 	return FIXED_SECTION_SET.has(section);
 }
 
+/** Immutable identity of the worker attempt represented by an operator row. */
+export interface OrchestrationPanelWorkerTarget {
+	readonly type: string;
+	readonly laneId: string;
+	readonly agentId?: string;
+	readonly attemptId?: string;
+}
+
 export interface OrchestrationPanelRow {
 	status: OrchestrationRowStatus;
 	label: string;
@@ -89,6 +97,8 @@ export interface OrchestrationPanelRow {
 	section?: string;
 	meta?: readonly string[];
 	details?: readonly string[];
+	/** Host navigation metadata, never inferred from the label or rendered text. */
+	workerTarget?: OrchestrationPanelWorkerTarget;
 }
 
 export interface OrchestrationPanelNotice {

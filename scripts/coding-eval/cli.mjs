@@ -16,6 +16,7 @@ import {
 	skillBodyDigest,
 } from "../../packages/coding-agent/src/core/learning/skill-comparison.ts";
 import { planTrials, summarize } from "./comparison.mjs";
+import { planSwarmTrials, summarizeSwarm, withSwarmSourceEvidence } from "./swarm-sizing.mjs";
 import { caseCatalog, cases, corpusVersion, skillSafetyCase } from "./corpus.mjs";
 import { saveJson, supervise } from "./driver.mjs";
 
@@ -31,6 +32,7 @@ const usage = `npm run eval:coding -- [--run --model provider/model --out NEW_DI
   --repetitions N    Matched pairs per case (default 1)
   --max-corrections N  Standard feedback turns after first submission (default 1)
   --timeout-ms N     Wall-clock limit per session (default 300000)
+  --swarm-sizing     Compare worker ceilings 1, 2, 4 and 8 on matched tasks
   --skill-name NAME --baseline-skill FILE --candidate-skill FILE
                      Compare two Markdown skill bodies with foreground-only tools
   --project PATH     Project scope for a skill comparison (default invocation cwd)
@@ -68,6 +70,7 @@ async function main() {
 			"hosted-only": { type: "boolean", default: false },
 			"account-routing": { type: "boolean", default: false },
 			"system-one": { type: "boolean", default: false },
+			"swarm-sizing": { type: "boolean", default: false },
 			help: { type: "boolean" },
 			run: { type: "boolean" },
 			model: { type: "string" },
@@ -99,6 +102,8 @@ async function main() {
 	const skillMode = [values["skill-name"], values["baseline-skill"], values["candidate-skill"]].some(
 		(value) => value !== undefined,
 	);
+	if (values["swarm-sizing"] && (skillMode || values["probe-worker"]))
+		throw new Error("Swarm sizing requires free-choice delegation without skill comparison or a single-worker probe");
 	let skillBodies;
 	const project = realPathIdentity(resolve(values.project ?? process.cwd()));
 	if (skillMode) {
@@ -133,10 +138,12 @@ async function main() {
 		model: values.model ?? null,
 		candidates: values.candidate,
 		maxCorrections: integer(values["max-corrections"], 0, 5, "max-corrections"),
+		...(values["swarm-sizing"] ? { swarmSizing: true } : {}),
 		timeoutMs: integer(values["timeout-ms"], 1, 2147483647, "timeout-ms"),
 		...(skillMode ? { skillName: values["skill-name"], skillMode: true } : {}),
 	};
-	const trials = planTrials(selected, repetitions, skillMode ? ["baseline", "candidate"] : undefined);
+	const trials = values["swarm-sizing"] ? planSwarmTrials(selected, repetitions) :
+		planTrials(selected, repetitions, skillMode ? ["baseline", "candidate"] : undefined);
 	const digest = createHash("sha256");
 	for (const name of ["corpus.mjs", "../lib/live-native-driver.mjs", "../lib/fixture-module.mjs"])
 		digest.update(readFileSync(new URL(name, import.meta.url)));
@@ -144,6 +151,7 @@ async function main() {
 		digest.update(readFileSync(new URL("inventory-case.mjs", import.meta.url)));
 	// A different correction or time budget makes otherwise identical tasks incomparable across studies.
 	if (skillMode) digest.update(JSON.stringify([config.maxCorrections, config.timeoutMs]));
+	else if (config.swarmSizing) digest.update(JSON.stringify([config.maxCorrections, config.timeoutMs, true]));
 	const git = (...args) => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
 	const sourceSha256 = measuredSourceDigest();
 	const manifest = {
@@ -199,14 +207,17 @@ async function main() {
 	process.once("SIGTERM", abort);
 	let finalSourceSha256 = null;
 	let skillComparison = skillMode ? { status: "pending" } : undefined;
-	const report = (active = null) =>
+	const report = (active = null) => {
+		const summary = config.swarmSizing ? withSwarmSourceEvidence(summarizeSwarm(trials, rows),
+			sourceSha256, sourceSha256, finalSourceSha256) : summarize(trials, rows);
 		saveJson(join(out, "report.json"), {
-			...summarize(trials, rows),
+			...summary,
 			active,
 			sourceSha256,
 			finalSourceSha256,
 			...(skillComparison ? { skillComparison } : {}),
 		});
+	};
 	try {
 		report();
 		for (const trial of trials) {

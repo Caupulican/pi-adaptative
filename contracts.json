@@ -268,11 +268,15 @@
 	"contracts": [
 		"packages/coding-agent/test/agents-md-stewardship.test.ts",
 		"packages/coding-agent/test/cache-trace.test.ts",
+		"packages/coding-agent/test/collaboration-navigation.test.ts",
 		"packages/coding-agent/test/compaction-sent-context.test.ts",
 		"packages/coding-agent/test/context-gc-policy-snapshot.test.ts",
 		"packages/coding-agent/test/fixtures/harness/journeys/journey-2-stage-replacement.ts",
+		"packages/coding-agent/test/mission-control.test.ts",
 		"packages/coding-agent/test/request-snapshot-fingerprints.test.ts",
 		"packages/coding-agent/test/session-background-append.test.ts",
-		"packages/coding-agent/test/worker-conversation-cache-retention.test.ts"
+		"packages/coding-agent/test/worker-conversation-cache-retention.test.ts",
+		"packages/coding-agent/test/worker-dependency-snapshot.test.ts",
+		"packages/coding-agent/test/worker-operator.test.ts"
 	]
 }

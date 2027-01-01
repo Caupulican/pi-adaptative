@@ -37,6 +37,31 @@ checks the combined result regardless of how many workers participated.
 
 Every arm gets its own Git repository, session, and agent directory. Its worktree landing gate runs `git diff --check` against the seed commit to catch whitespace errors and newly introduced conflict markers. The first arm alternates across cases and repetitions. After foreground and worker activity settles, each failed submission gets the same grader feedback protocol. `--max-corrections` sets the number of feedback turns allowed, with a default of one. These counts estimate owner rework through scripted feedback. Human effort requires a separate observation.
 
+## Compare swarm ceilings
+
+Add `--swarm-sizing` to compare running and writing ceilings of 1, 2, 4 and 8 on matched tasks.
+The command prints its plan offline unless `--run` is supplied. For example, inspect the plan with
+`npm run eval:coding -- --swarm-sizing --case inventory-reconciliation --repetitions 3`.
+The live runner uses the existing fleet scheduler and account windows. It changes only each trial's
+isolated settings. Each arm can choose to delegate or solve the task directly.
+
+These are ceiling comparisons. The report records the peak number of durable attempts in the running
+state through runtime events. It does not infer simultaneous provider requests from the ceiling.
+Account limits, machine capacity and the task's dependency graph can keep observed concurrency lower.
+An arm that never runs more than one worker cannot support parallel sizing advice.
+Higher ceilings that achieve no more concurrency than lower ceilings receive no additional scaling credit.
+
+The report recommends the smallest observed parallel ceiling with lower total elapsed time, no higher
+total cost, no lost acceptance on any matched task and no extra correction turns. Missing pricing,
+incomplete outcomes, duplicate trial identities, failed concurrency observations or an unconfirmed
+source fingerprint withhold advice. The recommendation is provisional and applies no settings.
+Repeat comparable live studies before changing a standing policy. Provider congestion continues to
+use the fleet's existing account windows independently of this task-quality comparison.
+
+To recompute a saved study offline, run
+`node --conditions=pi-source scripts/coding-eval/swarm-sizing.mjs /path/to/study`.
+It reads the study's `plan.json` and `report.json` without opening a provider session.
+
 ## Read the report
 
 `plan.json` identifies the source revision, dirty state, corpus digest, model configuration, prompts, and trial order. `report.json` is replaced atomically as work progresses. It contains an active trial checkpoint, per-arm totals, completed pairs, and individual trial results with the grade for each submission. Each trial directory retains the submitted checkout and Pi session evidence. Use a fresh output directory for a new run.

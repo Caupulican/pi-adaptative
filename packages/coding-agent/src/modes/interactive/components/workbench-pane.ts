@@ -464,6 +464,8 @@ export class WorkbenchPane {
 	private stickyBar?: number;
 	private titleActions: { action: WorkbenchPaneTitleAction; start: number; end: number }[] = [];
 	private frameCache?: PaneFrameCache;
+	/** Kept across cache invalidation until a replacement frame is drawn. */
+	private paintedSource?: Pick<PaneFrameCache, "offset" | "pinnedCount" | "stickyBar">;
 	constructor(entries?: WorkbenchPaneSource["entries"]) {
 		this.entries = entries;
 	}
@@ -503,6 +505,7 @@ export class WorkbenchPane {
 		this.pinnedCount = 0;
 		this.viewport = 0;
 		this.titleActions = [];
+		this.paintedSource = undefined;
 	}
 	selectionBoundsAt(column: number, row: number): ViewportSelectionBounds | undefined {
 		if (this.rowAt(column, row) === undefined) return undefined;
@@ -521,16 +524,20 @@ export class WorkbenchPane {
 	contentColumn(column: number): number {
 		return column - this.x;
 	}
-	/** Index into the whole content array under a pointer (pinned rows included), or undefined outside the content rectangle. */
-	rowAt(column: number, row: number): number | undefined {
+	/** Content index under a pointer; `painted` holds the displayed row through scrolls awaiting a repaint. */
+	rowAt(column: number, row: number, painted = false): number | undefined {
 		if (column < this.x || column >= this.x + this.width || row < this.y || row >= this.y + this.height) {
 			return undefined;
 		}
-		return this.sourceRow(row - this.y);
+		if (painted && !this.paintedSource) return undefined;
+		return this.sourceRow(row - this.y, painted ? this.paintedSource : undefined);
 	}
-	private sourceRow(relative: number): number {
-		if (relative === 0 && this.stickyBar !== undefined) return this.stickyBar;
-		return relative < this.pinnedCount ? relative : this.offset + relative;
+	private sourceRow(relative: number, frame?: Pick<PaneFrameCache, "offset" | "pinnedCount" | "stickyBar">): number {
+		const offset = frame ? frame.offset : this.offset;
+		const pinnedCount = frame ? frame.pinnedCount : this.pinnedCount;
+		const stickyBar = frame ? frame.stickyBar : this.stickyBar;
+		if (relative === 0 && stickyBar !== undefined) return stickyBar;
+		return relative < pinnedCount ? relative : offset + relative;
 	}
 	private sameVisibleLines(cached: readonly string[], lines: readonly string[]): boolean {
 		if (cached.length !== this.height) return false;
@@ -659,6 +666,7 @@ export class WorkbenchPane {
 		const newRowsText = this.newerProgress ? panesText.newRows : "";
 		const boundaryText =
 			this.boundary === "top" ? panesText.boundaryTop : this.boundary === "end" ? panesText.boundaryEnd : "";
+		this.paintedSource = { offset: this.offset, pinnedCount: this.pinnedCount, stickyBar: this.stickyBar };
 		const cached = this.frameCache;
 		if (
 			cached &&

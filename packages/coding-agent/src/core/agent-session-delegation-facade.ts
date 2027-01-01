@@ -62,6 +62,12 @@ import type {
 } from "./delegation/persistent-bot-team-store.ts";
 import { appendWorkerClaimSnapshot, getWorkerClaimSnapshots } from "./delegation/session-worker-claim.ts";
 import type { WorkerDelegationRequest } from "./delegation/worker-delegation-request.ts";
+import {
+	controlOperatorWorker,
+	inspectOperatorWorker,
+	type WorkerOperatorCommand,
+	type WorkerOperatorTarget,
+} from "./delegation/worker-operator.ts";
 import type { ContextUsage } from "./extensions/index.ts";
 import type { ChannelProvider, JobSchedulerProvider } from "./gateways/channel-provider.ts";
 import type { GoalStateRevision } from "./goals/goal-lifecycle.ts";
@@ -614,6 +620,21 @@ export abstract class AgentSessionDelegationFacade extends SessionLifecycleOps {
 	}
 	onLaneRecordsChanged(listener: (records: readonly LaneRecord[]) => void): () => void {
 		return this._backgroundLanes.subscribeLaneRecords(listener);
+	}
+	/** Inspect one selected native worker through its bounded transcript projection. */
+	inspectWorker(target: WorkerOperatorTarget, cursor?: number) {
+		return inspectOperatorWorker(this.workerOperatorPort(), target, cursor);
+	}
+	/** Owner commands retain the normal worker admission and exact generation checks. */
+	controlWorker(target: WorkerOperatorTarget, command: WorkerOperatorCommand) {
+		return controlOperatorWorker(this.workerOperatorPort(), target, command);
+	}
+	private workerOperatorPort() {
+		return {
+			getSessionId: () => this.sessionManager.getSessionId(),
+			isDisposed: () => this._disposed,
+			workers: this._backgroundLanes,
+		};
 	}
 	/** Copies of the bounded gate-outcome history, oldest first, latest last. */
 	getGateOutcomeHistory(): GateOutcomeHistoryEntry[] {

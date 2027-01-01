@@ -8,6 +8,7 @@ import type { BindLaneWorkerResult, LaneRegistration } from "./codes.ts";
 import type { RepoContext, WorktreeSyncEngineDeps } from "./git-engine.ts";
 import { WORKTREE_LANE_KEY_PATTERN } from "./lane-binding.ts";
 import { appendAuditEvent, readLane, writeLane } from "./store.ts";
+import { workerDependenciesReady, workerDependencyReceipt } from "./worker-dependency-links.ts";
 
 /**
  * The process recorded as owning `lane`, or undefined when the record names no valid pid (it owns nothing). An owner
@@ -49,6 +50,12 @@ export async function bindRegisteredLaneWorker(
 		if (lane.status !== "active") return { code: "lane_not_active", message: `lane '${laneKey}' is ${lane.status}` };
 		if (ownerConflicts(deps, lane)) {
 			return { code: "lane_owner_conflict", message: `lane '${laneKey}' belongs to another live session` };
+		}
+		if (!(await workerDependenciesReady(workerDependencyReceipt(ctx.paths.lanesDir, lane)))) {
+			return {
+				code: "store_error",
+				message: `lane '${laneKey}' dependency provisioning is incomplete or unreadable`,
+			};
 		}
 		if (lane.boundLaneId === laneId) return { code: "already_bound", laneKey, laneId };
 		if (lane.boundLaneId !== expectedSource) {

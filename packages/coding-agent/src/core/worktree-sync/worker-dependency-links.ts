@@ -1,6 +1,6 @@
 /** Links only ignored dependencies backed by a demonstrably read-only mount. */
 
-import { type BigIntStats, constants, lstatSync, readlinkSync, rmdirSync, unlinkSync } from "node:fs";
+import { constants, lstatSync, readlinkSync, rmdirSync, unlinkSync } from "node:fs";
 import {
 	lstat,
 	mkdir,
@@ -19,6 +19,11 @@ import { sha256Hex } from "../../kernel/utils/sha256.ts";
 import { ignoreMissing, writeFileAtomic } from "../util/atomic-file.ts";
 import type { LaneRegistration } from "./codes.ts";
 import type { WorktreeSyncEngineDeps } from "./git-engine.ts";
+import {
+	dependencyEntryIdentity,
+	unlinkWorkerDependencySnapshot,
+	type WorkerDependencySnapshot,
+} from "./worker-dependency-snapshot.ts";
 
 export const INSTALLED_DEPENDENCY_DIRECTORIES: readonly string[] = ["node_modules", ".venv", "venv"];
 
@@ -151,11 +156,9 @@ interface DependencyDirectory {
 
 async function fileIdentity(path: string, kind: "link" | "directory" = "directory"): Promise<string> {
 	const entry = await lstat(path, { bigint: true }).catch(ignoreMissing);
-	return entry && (kind === "link" ? entry.isSymbolicLink() : entry.isDirectory()) ? statsIdentity(entry) : "";
-}
-
-function statsIdentity(entry: BigIntStats): string {
-	return `${entry.dev}:${entry.ino}:${entry.birthtimeNs}`;
+	return entry && (kind === "link" ? entry.isSymbolicLink() : entry.isDirectory())
+		? dependencyEntryIdentity(entry)
+		: "";
 }
 
 /** The receipt lives in the repo registry, outside the lane checkout. */
@@ -167,6 +170,31 @@ export function workerDependencyReceipt(
 	return join(lanesDir, `${lane.laneKey}-${creation}.dependency-links`);
 }
 
+/** Incomplete or unreadable provisioning receipts never admit a worker binding. */
+export async function workerDependenciesReady(receiptFile: string): Promise<boolean> {
+	try {
+		const raw = await readFile(receiptFile, "utf8").catch(ignoreMissing);
+		if (raw === undefined) return true;
+		const receipt: unknown = JSON.parse(raw);
+		if (
+			typeof receipt !== "object" ||
+			receipt === null ||
+			!("worktreeIdentity" in receipt) ||
+			typeof receipt.worktreeIdentity !== "string"
+		)
+			return false;
+		return "mode" in receipt
+			? receipt.mode === "snapshot" &&
+					"complete" in receipt &&
+					receipt.complete === true &&
+					"entries" in receipt &&
+					Array.isArray(receipt.entries)
+			: "directories" in receipt && Array.isArray(receipt.directories);
+	} catch {
+		return false;
+	}
+}
+
 async function removeRecordedDirectories(
 	worktreePath: string,
 	worktreeIdentity: string,
@@ -175,7 +203,7 @@ async function removeRecordedDirectories(
 	// Linking requires Linux mount evidence. Directory descriptors keep cleanup anchored even if a lane path is renamed.
 	const flags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 	await using worktree = await open(worktreePath, flags);
-	if (statsIdentity(await worktree.stat({ bigint: true })) !== worktreeIdentity) {
+	if (dependencyEntryIdentity(await worktree.stat({ bigint: true })) !== worktreeIdentity) {
 		throw new Error("Worker worktree was replaced");
 	}
 	for (const directory of directories) {
@@ -185,7 +213,7 @@ async function removeRecordedDirectories(
 		const path = join(`/proc/self/fd/${worktree.fd}`, directory.name);
 		await using opened = await open(path, flags).catch(ignoreMissing);
 		if (!opened) continue;
-		if (statsIdentity(await opened.stat({ bigint: true })) !== directory.identity) {
+		if (dependencyEntryIdentity(await opened.stat({ bigint: true })) !== directory.identity) {
 			throw new Error(`Worker dependency directory was replaced: ${directory.name}`);
 		}
 		const anchor = `/proc/self/fd/${opened.fd}`;
@@ -197,7 +225,7 @@ async function removeRecordedDirectories(
 			const entry = lstatSync(child, { bigint: true });
 			if (
 				!entry.isSymbolicLink() ||
-				statsIdentity(entry) !== link?.identity ||
+				dependencyEntryIdentity(entry) !== link?.identity ||
 				readlinkSync(child) !== link.target
 			) {
 				throw new Error(`Worker dependency directory contains an unowned entry: ${directory.name}/${name}`);
@@ -207,21 +235,25 @@ async function removeRecordedDirectories(
 		// Check the whole layout first, then revalidate immediately before each nonrecursive deletion.
 		for (const name of entries) ownedLinkAt(name);
 		for (const name of entries) unlinkSync(ownedLinkAt(name));
-		if (statsIdentity(lstatSync(path, { bigint: true })) !== directory.identity) {
+		if (dependencyEntryIdentity(lstatSync(path, { bigint: true })) !== directory.identity) {
 			throw new Error(`Worker dependency directory was replaced: ${directory.name}`);
 		}
 		rmdirSync(path);
 	}
 }
 
-/** Unlink only lane-owned entries, preserving the checkout when no ownership receipt exists. */
+/** Remove only recorded dependency entries, preserving the checkout when no ownership receipt exists. */
 export async function unlinkWorkerDependencies(worktreePath: string, receiptFile: string): Promise<void> {
 	const raw = await readFile(receiptFile, "utf8").catch(ignoreMissing);
 	if (raw === undefined) return;
-	const { worktreeIdentity, directories } = JSON.parse(raw) as {
-		worktreeIdentity: string;
-		directories: DependencyDirectory[];
-	};
-	await removeRecordedDirectories(worktreePath, worktreeIdentity, directories);
+	const receipt = JSON.parse(raw) as
+		| WorkerDependencySnapshot
+		| {
+				mode?: undefined;
+				worktreeIdentity: string;
+				directories: DependencyDirectory[];
+		  };
+	if (receipt.mode === "snapshot") await unlinkWorkerDependencySnapshot(worktreePath, receipt);
+	else await removeRecordedDirectories(worktreePath, receipt.worktreeIdentity, receipt.directories);
 	await unlink(receiptFile);
 }

@@ -316,6 +316,94 @@ function mouse(button: number, column: number, row: number, end = "M"): string {
 	return `\x1b[<${button};${column + 1};${row + 1}${end}`;
 }
 
+function workerInspector(count = 1) {
+	const onInspectWorker = vi.fn();
+	const copy = vi.fn(async (_text: string) => {});
+	const { view, controller } = setup(() => 32, { onInspectWorker, copy });
+	const lanes = Array.from({ length: count }, (_, i) => ({
+		type: "worker" as const,
+		status: "running" as const,
+		laneId: `task-${i}`,
+		agentId: `agent-${i}`,
+		attemptId: `attempt-${i}`,
+		label: `Review ${i}`,
+	}));
+	view.setMouseMode(true);
+	controller.refresh({ items: [], laneRecords: lanes });
+	const click = (column: number, row: number) => {
+		controller.handleInput(mouse(0, column, row));
+		controller.handleInput(mouse(0, column, row, "m"));
+	};
+	return { view, controller, lanes, onInspectWorker, copy, click };
+}
+
+it.each([true, false])("rejects a worker replaced before release even with the same label (repaint: %s)", (paint) => {
+	const { view, controller, lanes, onInspectWorker, click } = workerInspector();
+	const { column, row } = textCell(view, "Review 0", 150);
+	controller.handleInput(mouse(0, column, row));
+	expect(onInspectWorker).not.toHaveBeenCalled();
+	const replacement = { ...lanes[0]!, attemptId: "retry" };
+	controller.refresh({ items: [], laneRecords: [replacement] });
+	if (paint) view.render(150);
+	controller.handleInput(mouse(0, column, row, "m"));
+	expect(onInspectWorker).not.toHaveBeenCalled();
+	view.render(150);
+	click(column, row);
+	expect(onInspectWorker).toHaveBeenCalledExactlyOnceWith(replacement);
+});
+
+it("keeps managed and native worker targets distinct across pointer down and up", () => {
+	const { view, controller, lanes, onInspectWorker } = workerInspector();
+	const { column, row } = textCell(view, "Review 0", 150);
+	controller.handleInput(mouse(0, column, row));
+	controller.refresh({ items: [], laneRecords: [{ ...lanes[0]!, type: "managed-worker" }] });
+	view.render(150);
+	controller.handleInput(mouse(0, column, row, "m"));
+	expect(onInspectWorker).not.toHaveBeenCalled();
+});
+
+it("copies a worker label on drag and preserves the first click for clearing the frozen selection", () => {
+	const { view, controller, lanes, onInspectWorker, copy, click } = workerInspector();
+	const { column, row } = textCell(view, "Review 0", 150);
+	controller.handleInput(mouse(0, column, row));
+	controller.handleInput(mouse(32, column + 6, row));
+	controller.handleInput(mouse(0, column + 6, row, "m"));
+	expect(copy).toHaveBeenCalledExactlyOnceWith("Review");
+	click(column, row);
+	expect(onInspectWorker).not.toHaveBeenCalled();
+	view.render(150);
+	click(column, row);
+	expect(onInspectWorker).toHaveBeenCalledExactlyOnceWith(lanes[0]);
+});
+
+it("keeps the painted worker identity during a wheel scroll and waits for repaint before opening it", () => {
+	const { view, controller, lanes, onInspectWorker, click } = workerInspector(4);
+	view.resizeUpper(3);
+	const { column, row } = textCell(view, "Review 0", 150);
+	controller.handleInput(mouse(65, column, row));
+	expect(view.workerTargetAt(column, row)?.attemptId).toBe(lanes[0]!.attemptId);
+	click(column, row);
+	expect(onInspectWorker).not.toHaveBeenCalled();
+	expect(textCell(view, "Review 2", 150)).toEqual({ column, row });
+	click(column, row);
+	expect(onInspectWorker).toHaveBeenCalledExactlyOnceWith(lanes[2]);
+});
+
+it("opens a worker below folded Execution evidence without making the evidence or section title actionable", () => {
+	const { view, controller, lanes, onInspectWorker, click } = workerInspector();
+	view.setExecution(new Text("Unit checks", 0, 0));
+	view.resizeUpper(4);
+	const evidence = textCell(view, "Unit checks", 60);
+	click(evidence.column, evidence.row);
+	controller.handleInput(mouse(65, evidence.column, evidence.row));
+	const { column, row } = textCell(view, "Review 0", 60);
+	expect(view.executionRowAt(column, row)).toBeDefined();
+	click(column, row - 1);
+	expect(onInspectWorker).not.toHaveBeenCalled();
+	click(column, row);
+	expect(onInspectWorker).toHaveBeenCalledExactlyOnceWith(lanes[0]);
+});
+
 it("opens the transcript from the painted header with its remapped key, and puts Latest first while reading", () => {
 	const onOpenTranscript = vi.fn();
 	const { view, controller, conversation } = setup(undefined, {

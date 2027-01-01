@@ -16,6 +16,7 @@ import {
 } from "@caupulican/pi-tui";
 import { type AgentSession, type AgentSessionEvent, parseSkillBlock } from "../../core/agent-session.ts";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
+import type { LaneRecord } from "../../core/autonomy/lane-tracker.ts";
 import { shouldDisplayCustomMessageInChat } from "../../core/bots/bot-notice-routing.ts";
 import {
 	type CacheMissObservation,
@@ -23,6 +24,7 @@ import {
 	observeCacheStateFromMessages,
 } from "../../core/cache-miss-notice.ts";
 import type { CiStatusSource } from "../../core/ci-status-view.ts";
+import { collaborationNavigationForSession } from "../../core/collaboration/navigation.ts";
 import { expandArgumentsForDisplay, expandMessageForDisplay } from "../../core/context/path-alias-display.ts";
 import type { AutocompleteProviderFactory } from "../../core/extensions/index.ts";
 import { FooterDataProvider } from "../../core/footer-data-provider.ts";
@@ -645,6 +647,7 @@ export class InteractiveMode {
 				lanes: this.session.listManagedLanes(),
 			}),
 			getPersistentBots: () => this.botTeamChat.getChatBots(),
+			onInspectWorker: (lane) => this.toggleAgentsOverlay(lane),
 			onSelectChatTarget: (target) => this.botTeamChat.selectTargetFromUi(target),
 			onSwitchChat: () => this.showBotTeamSelector(),
 			onOpenTranscript: () => this.showTranscriptPager(),
@@ -1089,6 +1092,7 @@ export class InteractiveMode {
 	}
 	private async rebindCurrentSession(): Promise<void> {
 		this.subscriptionGeneration++;
+		this.closeAgentsOverlay();
 		closeInspectionOverlays(this.ui);
 		this.unsubscribeHumanInputActivity?.();
 		this.unsubscribeHumanInputActivity = undefined;
@@ -1591,13 +1595,28 @@ export class InteractiveMode {
 		handle?.hide();
 		if (this.agentsOverlay === overlay) this.handleAgentsOverlayRemoved(overlay);
 	}
-	private toggleAgentsOverlay(): void {
+	private toggleAgentsOverlay(initialWorker?: LaneRecord): void {
 		if (!this.hasHumanAudience) return;
 		if (this.agentsOverlayHandle) {
 			this.closeAgentsOverlay();
 			return;
 		}
+		const session = this.session;
+		const sessionId = this.sessionManager.getSessionId();
+		const fullWidth =
+			!!initialWorker ||
+			session.getLaneRecords().some((lane) => lane.type === "worker" || lane.type === "managed-worker");
 		const overlay = new AgentsOverlay({
+			fullWidth,
+			initialWorker,
+			control: {
+				sessionId,
+				projection: () => session.backgroundLanes.getTaskRuntimeSnapshot(),
+				inspect: (target, cursor) => session.inspectWorker(target, cursor),
+				command: (target, command) => session.controlWorker(target, command),
+				subscribe: (listener) => session.onLaneRecordsChanged(listener),
+				navigation: () => collaborationNavigationForSession(sessionId),
+			},
 			keybindings: this.keybindings,
 			snapshot: () => ({
 				...this.activityLaneSnapshot(),
@@ -1610,7 +1629,7 @@ export class InteractiveMode {
 		});
 		this.agentsOverlay = overlay;
 		this.agentsOverlayHandle = this.ui.showOverlay(overlay, {
-			width: "90%",
+			...(fullWidth ? { width: "100%" as const, anchor: "top-left" as const } : { width: "90%" as const }),
 			maxHeight: "100%",
 			onRemove: () => this.handleAgentsOverlayRemoved(overlay),
 		});

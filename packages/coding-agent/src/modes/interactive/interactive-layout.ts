@@ -41,6 +41,7 @@ import type { SessionManager } from "../../kernel/node.ts";
 import type { SessionWorkState } from "../../kernel/session-work-state.ts";
 import { copyToClipboard, readClipboardText } from "../../utils/clipboard.ts";
 import { type ActivityLaneComponent, isBackgroundToolActivityItem } from "./components/activity-lane.ts";
+import { AgentsOverlay } from "./components/agents-overlay.ts";
 import type { WorkbenchChatRosterSnapshot } from "./components/chat-roster-pane.ts";
 import {
 	buildDecisionGraphModel,
@@ -126,6 +127,8 @@ export interface InteractiveLayoutPort {
 	/** Opens the Bot & Team chat switcher from the header chip. */
 	onSwitchChat?: () => void;
 	onOpenTranscript?: () => void;
+	/** Opens the exact worker attempt selected in the Workbench. */
+	onInspectWorker?: (lane: LaneRecord) => void;
 	/** The Chats & Teams roster for the left pane; absent, the pane offers only the Graph. */
 	getChatRoster?: () => WorkbenchChatRosterSnapshot | undefined;
 	/** The persistent bots the roster lists, for the Team section; the roster and the Team read this one list. */
@@ -203,6 +206,7 @@ export interface HumanInputTally {
 type MouseOwner =
 	| { kind: "terminal" | "detached" }
 	| { kind: "workbench"; focus: Component | null }
+	| { kind: "agents"; focus: AgentsOverlay }
 	| { kind: "transcript"; focus: TranscriptPager };
 
 /** Mouse capture and dispatch must agree on which surface owns the next report. */
@@ -221,7 +225,8 @@ export function bindWorkbenchInput(
 		if (previous.kind === "workbench") {
 			controller.cancelPointerGesture();
 			cancelPendingPaste?.();
-		} else if (previous.kind === "transcript" && previous.focus.focused) {
+		} else if (previous.kind === "agents") previous.focus.cancelPointer();
+		else if (previous.kind === "transcript" && previous.focus.focused) {
 			// Disabling capture can end a selection without blurring the pager.
 			previous.focus.clearSelection();
 		}
@@ -231,6 +236,9 @@ export function bindWorkbenchInput(
 		if (owner.kind === "detached") return owner;
 		if (!mouseEnabled()) return transfer(terminal);
 		const focus = ui.getFocusedComponent?.();
+		if (focus instanceof AgentsOverlay && focus.capturesMouse) {
+			return owner.kind === "agents" && owner.focus === focus ? owner : transfer({ kind: "agents", focus });
+		}
 		if (focus instanceof TranscriptPager) {
 			return owner.kind === "transcript" && owner.focus === focus ? owner : transfer({ kind: "transcript", focus });
 		}
@@ -243,7 +251,7 @@ export function bindWorkbenchInput(
 		if (owner.kind === "detached") return undefined;
 		if (!isMouseSequence(data)) return controller.handleInput(data);
 		const target = resolve();
-		if (target.kind === "transcript") return undefined; // TUI delivers to the focused pager.
+		if (target.kind === "transcript" || target.kind === "agents") return undefined;
 		if (target.kind === "workbench") controller.handleInput(data);
 		// A final report can arrive after capture stops. Never pass protocol bytes to the editor.
 		return { consume: true };
@@ -991,6 +999,7 @@ export class InteractiveLayout {
 			previewLimit: () => port.getSettings().getWorkbenchSettings().previews,
 			onSwitchChat: () => port.onSwitchChat?.(),
 			onOpenTranscript: port.onOpenTranscript,
+			onInspectWorker: port.onInspectWorker,
 			onSelectChatTarget: (target) => port.onSelectChatTarget?.(target),
 			persistentTeams: () => port.getSession().listPersistentTeams(),
 			persistentBots: () => port.getPersistentBots?.() ?? [],

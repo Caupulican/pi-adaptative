@@ -1094,6 +1094,18 @@ Enforced by: prose only
 
 ## Workers
 
+**A requested worktree must keep writable dependencies private.** A worker editing an installed
+package could otherwise change a sibling's environment. Reject unsafe dependencies and keep an
+incomplete checkout unavailable for binding or removal. Cleanup may remove only the copied entries
+that still match their ownership records. Report missing workspace build outputs to the parent.
+Enforced by: packages/coding-agent/test/worker-dependency-snapshot.test.ts
+
+**Worker controls follow the inspected assignment.** A specialist may move to another task while
+an operator reads its conversation. Recheck the session, task, agent and attempt before acting.
+For a managed terminal, verify the collaboration binding and pane occupant around focus. An
+uncertain focus change must never trigger a replay or send terminal input.
+Enforced by: packages/coding-agent/test/worker-operator.test.ts, packages/coding-agent/test/collaboration-navigation.test.ts, packages/coding-agent/test/mission-control.test.ts
+
 **A worker can report progress without exhausting the shared checkpoint store.** A rotation
 records the new checkpoint and releases superseded summaries in one lease-checked ledger event.
 Keep each attempt's latest progress and latest cumulative usage, active resume references and
@@ -1177,9 +1189,10 @@ or a change to the underlying view. Follow again on reaching the tail or choosin
 Enforced by: packages/coding-agent/test/workbench-history-pager.test.ts; packages/coding-agent/test/session-history-page.test.ts; packages/coding-agent/test/transcript-pager.test.ts; packages/coding-agent/test/tui-transcript-retention.test.ts; packages/coding-agent/test/workbench-panes.test.ts
 
 **Capture and dispatch must agree on the mouse owner.** Give each gesture to the terminal,
-workbench or focused transcript. Cancel an unfinished gesture when ownership changes or
-navigation replaces the displayed target.
-Enforced by: packages/coding-agent/test/transcript-pager.test.ts; packages/coding-agent/test/workbench-panes.test.ts
+Workbench, focused transcript or worker tree. A worker row can change while the pointer is down.
+Open only the assignment displayed at both press and release. Cancel a click on drag, ownership
+transfer or replacement, even if the new worker has the same label.
+Enforced by: packages/coding-agent/test/transcript-pager.test.ts, packages/coding-agent/test/workbench-panes.test.ts, packages/coding-agent/test/mission-control.test.ts
 
 **The active control must stay visible and act on the displayed target.** Size pickers from
 the available rows and keep the active choice with its search cursor when both fit. During

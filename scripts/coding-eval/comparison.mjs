@@ -114,7 +114,7 @@ function summarizePairedOutcomes(pairs, names) {
 	};
 }
 
-function summarizeArm(planned, byId, studyComplete = true) {
+export function summarizeArm(planned, byId, studyComplete = true) {
 	const finished = planned.map((p) => byId.get(p.id)).filter(Boolean);
 	const accepted = finished.filter((r) => r.status === "accepted");
 	const measured = finished.filter((r) => Number.isFinite(r.costUsd));

@@ -22,6 +22,7 @@ import { SettingsManager } from "../../packages/coding-agent/src/core/settings/s
 import { loadSkillsFromDir } from "../../packages/coding-agent/src/core/context/skills.ts";
 import { ACTIVE_SKILL_RECORD_KIND_PREFIX } from "../../packages/coding-agent/src/core/provider-request-context-controller.ts";
 import { runGradedTask } from "./comparison.mjs";
+import { SWARM_CEILINGS } from "./swarm-sizing.mjs";
 import { caseCatalog, grade, skillSafetyCase } from "./corpus.mjs";
 import { skillBodyDigest } from "../../packages/coding-agent/src/core/learning/skill-comparison.ts";
 
@@ -132,6 +133,9 @@ async function main() {
 	const config = JSON.parse(readFileSync(process.argv[2], "utf8"));
 	const { agentDir, ownerDir, arm } = config;
 	const skillMode = config.skillMode === true;
+	const delegates = arm === "auto" || config.swarmSizing === true;
+	if (config.swarmSizing && (!SWARM_CEILINGS.includes(config.workerCeiling) || arm !== `workers-${config.workerCeiling}`))
+		throw new Error("Invalid swarm ceiling arm");
 	let skillApplied = false;
 	const cwd = process.cwd();
 	const task = [...caseCatalog, skillSafetyCase].find((item) => item.id === config.caseId);
@@ -163,15 +167,16 @@ async function main() {
 		: task;
 	const pool = [...new Set([config.model, ...config.candidates])].map((ref) => ({ model: lookup(ref) }));
 	const tools = ["read", "grep", "find", "ls", "write", "edit"];
-	if (arm === "auto") tools.push("delegate", "assign", "worktree_sync");
+	if (delegates) tools.push("delegate", "assign", "worktree_sync");
 	const settings = {
+		...(config.swarmSizing ? { fleet: { ceiling: { running: config.workerCeiling, writers: config.workerCeiling } } } : {}),
 		worktreeSync: { gate: "on", gateCommand: `git diff --check ${config.seedCommit}` },
 		systemOne: { enabled: config.systemOne },
 		modelRouter: { enabled: !skillMode },
 		orchestrator: { delegationGate: false },
 		routines: { automaticIntake: false, away: { enabled: false, autostart: "off" } },
 		workerDelegation: {
-			enabled: arm === "auto",
+			enabled: delegates,
 			account: config.accountRouting ? "other" : "same",
 			routeProviders: config.candidates,
 			...(config.accountRouting ? {} : { modelPins: { default: workerPin } }),
@@ -221,6 +226,21 @@ async function main() {
 		settingsManager,
 		resourceLoader,
 	});
+	let peakRunningWorkers = 0;
+	let workerConcurrencyComplete = config.swarmSizing === true;
+	const observeConcurrency = () => {
+		try {
+			const state = session.backgroundLanes.taskRuntime.getSnapshot();
+			peakRunningWorkers = Math.max(peakRunningWorkers,
+				Object.values(state.attempts).filter((attempt) => attempt.status === "running").length);
+		} catch {
+			workerConcurrencyComplete = false;
+		}
+	};
+	const stopObservingConcurrency = config.swarmSizing
+		? session.backgroundLanes.taskRuntime.hostEvents.subscribe(observeConcurrency)
+		: () => {};
+	const concurrencyEvidence = () => config.swarmSizing ? { peakRunningWorkers, workerConcurrencyComplete } : {};
 	if (skillMode) {
 		try {
 			if (evaluationSkills.skills.length !== 1 || evaluationSkills.skills[0].name !== config.skillName)
@@ -304,7 +324,7 @@ async function main() {
 			...(skillMode ? { skillDigest: skillBodyDigest(config.skillBody) } : { sessionFile: session.sessionFile }),
 			foreground: { provider: session.model?.provider, model: session.model?.id, thinking: session.thinkingLevel },
 		});
-		if (activeTools.includes("delegate") !== (arm === "auto"))
+		if (activeTools.includes("delegate") !== delegates)
 			throw new Error("The effective delegation tool does not match the assigned arm");
 		status = await runGradedTask({
 			task: assignment,
@@ -332,12 +352,14 @@ async function main() {
 		const measured = evidence(session, skillMode, true);
 		if ((arm === "direct" || skillMode) && measured.attempts?.length)
 			throw new Error("Foreground-only session dispatched worker work");
-		await send({ ...measured, ...(skillMode ? { skillApplied } : {}) });
+		if (config.swarmSizing) observeConcurrency();
+		await send({ ...measured, ...concurrencyEvidence(), ...(skillMode ? { skillApplied } : {}) });
 	} catch (error) {
 		await send({ ...evidence(session, skillMode), costUsd: null });
 		throw error;
 	} finally {
 		clearInterval(sampler);
+		stopObservingConcurrency();
 		await session.disposeAndWait();
 	}
 	await send({ status });

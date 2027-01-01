@@ -1,6 +1,6 @@
 # Keybindings
 
-All keyboard shortcuts can be customized via `~/.pi/agent/keybindings.json`. Each action can be bound to one or more keys.
+The named keyboard actions below can be customized via `~/.pi/agent/keybindings.json`. Each action can be bound to one or more keys. Some modal views also have local keys, listed with those views.
 
 The config file uses the same namespaced keybinding ids that pi uses internally and that extension authors use in `keyHint()` and injected `keybindings` managers.
 
@@ -86,12 +86,31 @@ Modifier combinations: `ctrl+shift+x`, `alt+ctrl+x`, `ctrl+shift+alt+x`, `ctrl+1
 | `app.clear` | `ctrl+c` | Clear editor |
 | `app.exit` | `ctrl+d` | Exit (when editor empty) |
 | `app.suspend` | `ctrl+z` (none on Windows) | Suspend to background |
-| `app.agents.open` | `ctrl+q` | Inspect the full goal, requirements, evidence, task plan, agents, and background work |
-| `app.agents.close` | `escape` | Close the work inspector |
-| `app.agents.switchChat` | `c`, `enter` | Switch live chat from the work inspector |
+| `app.agents.open` | `ctrl+q` | Open Mission Control or close its active view |
+| `app.agents.close` | `escape` | Return from worker details, or close the work inspector |
+| `app.agents.switchChat` | `c`, `enter` | Switch live chat from the work overview. In the worker tree, Enter inspects the selected worker |
 | `app.chat.switch` | `alt+a` | Switch live chat between Brain, persistent bots, and teams |
 | `app.editor.external` | `ctrl+g` | Open in external editor (`$VISUAL` or `$EDITOR`) |
 | `app.clipboard.pasteImage` | `ctrl+v` (Unix/macOS), `alt+v` (Windows), both (WSL) | Paste image or clipboard text |
+
+### Mission Control
+
+`Ctrl+Q` opens the worker tree or the work overview when no retained workers exist. In the tree, the configured `tui.select.*` movement and confirm actions select and inspect a worker. The default keys are `Up`, `Down`, `PageUp`, `PageDown` and `Enter`. The configured transcript start and end actions default to `Home` and `End`. `Tab` switches between the tree and the work overview. `Escape` returns from details to the tree and then closes it. `Ctrl+Q` closes either view.
+
+The following local keys apply inside worker details. They have no separate keybinding ids.
+
+| Key | Action |
+|---|---|
+| `Up`, `Down`, `PageUp`, `PageDown`, `Home`, `End` | Scroll the current details page |
+| `Left`, `Right` | Previous or next native worker conversation page |
+| `U` | Refresh the native worker conversation page |
+| `M`, then `Enter` | Compose and send a native worker message |
+| `I`, then `Enter` | Confirm interruption when offered |
+| `R`, then `Enter` | Confirm resuming a suspended worker |
+| `F` | Focus an available managed Herdr worker pane |
+| `B` | Request the recorded caller pane when offered in Pi |
+
+`Escape` cancels a pending message or confirmation before leaving details. Native worker controls recheck the inspected assignment. Managed worker pane controls require a verified `current-pane` collaboration binding. After focus enters another CLI, use Herdr to select Pi again. The `B` handler belongs to Pi and is not a global return key. See [Mission Control](workbench.md#mission-control) for inspection limits.
 
 ### Native Questions
 

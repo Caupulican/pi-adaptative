@@ -31,7 +31,12 @@ import {
 	type SemanticEvaluationRecord,
 } from "../../core/system-one/semantic-evaluation-ledger.ts";
 import { type SemanticPlaneHealth, semanticPlaneHealthValue } from "../../core/system-one/semantic-plane-health.ts";
-import { type OrchestrationPanelModel, renderOrchestrationPanelRows } from "../../core/tools/orchestration-panel.ts";
+import {
+	type OrchestrationPanelModel,
+	type OrchestrationPanelWorkerTarget,
+	renderOrchestrationPanelRows,
+	workerTargetKey,
+} from "../../core/tools/orchestration-panel.ts";
 import { formatCompactDuration } from "../../core/util/format-duration.ts";
 import type { KeybindingsManager } from "../../core/util/keybindings.ts";
 import { isRecordObject } from "../../core/util/value-guards.ts";
@@ -147,6 +152,8 @@ interface WorkbenchPorts {
 	/** Opens the Bot & Team chat switcher from the header chip. */
 	onSwitchChat?: () => void;
 	onOpenTranscript?: () => void;
+	/** Opens the exact worker attempt selected in the inspector. */
+	onInspectWorker?: (lane: LaneRecord) => void;
 	/** Resumes the chat the operator clicked on the Chats & Teams roster (the left pane). */
 	onSelectChatTarget?: (target: ActiveChatTarget) => void;
 	/** Persistent teams listed under the inspector's Teams group. */
@@ -611,6 +618,15 @@ export class WorkbenchController {
 	}
 	private paneClick(column: number, row: number, graph: boolean): (() => void) | undefined {
 		if (!graph) {
+			const pressedWorker = this.view.workerTargetAt(column, row);
+			if (pressedWorker && this.ports.onInspectWorker) {
+				return () => {
+					const current = this.view.workerTargetAt(column, row);
+					if (!current || !sameWorkerTarget(current, pressedWorker)) return;
+					const lane = this.snapshot?.laneRecords.find((record) => sameWorkerTarget(record, pressedWorker));
+					if (lane) this.ports.onInspectWorker?.(lane);
+				};
+			}
 			const index = this.view.executionRowAt(column, row);
 			const pressed = index === undefined ? undefined : this.executionLayout?.targets[index];
 			if (!pressed) return undefined;
@@ -918,8 +934,18 @@ export class WorkbenchController {
 
 /** The row headings that belong to the Team block rather than the plan's checklist. */
 const TEAM_SECTIONS: ReadonlySet<string> = new Set(["workers", "backgroundTools"]);
-function rowsComponent(model: OrchestrationPanelModel): Component {
-	return { render: (width) => renderOrchestrationPanelRows(theme, model, width), invalidate() {} };
+function sameWorkerTarget(a: OrchestrationPanelWorkerTarget, b: OrchestrationPanelWorkerTarget): boolean {
+	return workerTargetKey(a) === workerTargetKey(b);
+}
+
+function rowsComponent(
+	model: OrchestrationPanelModel,
+	workerTargets?: Map<number, OrchestrationPanelWorkerTarget>,
+): Component {
+	return {
+		render: (width) => renderOrchestrationPanelRows(theme, model, width, false, workerTargets),
+		invalidate() {},
+	};
 }
 /** Plan or goal label the activity lane would show; commentary and tools never name the work. */
 export function workTitle(items: readonly ActivityLaneItem[]): string | undefined {
@@ -1107,7 +1133,10 @@ export function buildWorkbenchSections(
 		const executors = active ? text.executorsRunning(active) : text.executorsIdle;
 		const idle = [`  ${theme.fg("muted", text.noWorkersRunning)}`];
 		const lanePanel = { ...panel, rows: shown.map((row) => ({ ...row, section: undefined })) };
-		const executorRows = (w: number) => (shown.length ? renderOrchestrationPanelRows(theme, lanePanel, w) : idle);
+		const workerTargets = new Map<number, OrchestrationPanelWorkerTarget>();
+		const executorTargets = new Map<number, OrchestrationPanelWorkerTarget>();
+		const executor = rowsComponent(lanePanel, executorTargets);
+		const executorRows = (w: number) => (shown.length ? executor.render(w) : idle);
 		const hasSpecialists = shown.length > 0 || specialists.length > 0;
 		const group = (label: string) => `  ${theme.fg("dim", label.toUpperCase())}`;
 		const clampLines = (lines: string[], w: number) => lines.map((line) => truncateToWidth(line, Math.max(1, w), ""));
@@ -1115,7 +1144,8 @@ export function buildWorkbenchSections(
 			sections.push({
 				id: "orchestration",
 				meta: executors,
-				body: shown.length ? rowsComponent(lanePanel) : idle,
+				body: shown.length ? rowsComponent(lanePanel, workerTargets) : idle,
+				workerTargets,
 				quiet: !shown.length && !specialists.length,
 			});
 			return sections;
@@ -1128,24 +1158,42 @@ export function buildWorkbenchSections(
 		};
 		const body: Component = {
 			render: (width) => {
-				if (graphShown?.() === true)
-					return clampLines(
-						[...leaderLines(), ...(hasSpecialists ? [group(text.group.workers), ...executorRows(width)] : [])],
-						width,
-					);
-				const facts = team();
-				const routing = renderRoutingRows(facts);
-				const out = [group(text.group.brain), renderRootRow(facts), group(text.group.decider)];
-				out.push(...renderDeciderRows(facts, Date.now()), ...leaderLines(), group(text.group.workers));
-				out.push(...(hasSpecialists ? executorRows(width) : idle));
-				if (routing.length) out.push(group(text.group.routing), ...routing);
+				workerTargets.clear();
+				const graph = graphShown?.() === true;
+				let out: string[];
+				let routing: string[] = [];
+				if (graph) out = [...leaderLines(), ...(hasSpecialists ? [group(text.group.workers)] : [])];
+				else {
+					const facts = team();
+					routing = renderRoutingRows(facts);
+					out = [
+						group(text.group.brain),
+						renderRootRow(facts),
+						group(text.group.decider),
+						...renderDeciderRows(facts, Date.now()),
+						...leaderLines(),
+						group(text.group.workers),
+					];
+				}
+				if (!graph || hasSpecialists) {
+					const offset = out.length;
+					out.push(...executorRows(width));
+					for (const [row, target] of executorTargets) workerTargets.set(offset + row, target);
+				}
+				if (!graph && routing.length) out.push(group(text.group.routing), ...routing);
 				return clampLines(out, width);
 			},
 			invalidate() {},
 		};
 		const hasLeaders = (leaders?.().length ?? 0) > 0;
 		if (graphShown?.() === true && !hasSpecialists && !hasLeaders) return sections;
-		sections.push({ id: "orchestration", meta: executors, body, quiet: !hasSpecialists && !hasLeaders });
+		sections.push({
+			id: "orchestration",
+			meta: executors,
+			body,
+			workerTargets,
+			quiet: !hasSpecialists && !hasLeaders,
+		});
 	}
 	return sections;
 }

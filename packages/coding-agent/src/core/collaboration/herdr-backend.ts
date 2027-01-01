@@ -16,6 +16,7 @@ import {
 	type CollaborationRead,
 	type CollaborationStart,
 	type CollaborationWorkspace,
+	samePaneLocation,
 	samePaneOccupant,
 } from "./backend.ts";
 import {
@@ -41,8 +42,27 @@ import {
 } from "./herdr-codec.ts";
 import { herdrCommand } from "./herdr-command.ts";
 import { launchHerdrCommand } from "./herdr-custom-launch.ts";
+import { herdrPaneOwnership } from "./herdr-pane-ownership.ts";
 
 const HERDR_KEY = /^[a-zA-Z0-9+_-]{1,32}$/;
+
+function matchesNavigationPane(reply: unknown, expected: CollaborationPane, requireFocus = false): boolean {
+	const result = record(reply);
+	if (result.type !== "pane_info") return malformed();
+	return samePaneLocation(pane(result.pane), expected) && (!requireFocus || record(result.pane).focused === true);
+}
+
+async function inspectNavigationPane(
+	channel: HerdrEventChannel,
+	expected: CollaborationPane,
+	requireFocus = false,
+): Promise<boolean> {
+	return matchesNavigationPane(
+		await channel.request("pane.get", { pane_id: target(expected.paneId) }),
+		expected,
+		requireFocus,
+	);
+}
 
 function matchesAgentTarget(agent: CollaborationAgent, value: string): boolean {
 	return agent.paneId === value || agent.name === value;
@@ -509,6 +529,59 @@ export class HerdrBackend implements CollaborationBackend {
 					`Herdr reports that pane ${paneId} does not exist.`,
 				);
 			throw error;
+		}
+	}
+	async verifyCallerPane(expected: CollaborationPane, signal?: AbortSignal): Promise<boolean> {
+		if (!this.shared || !this.options.socketPath) return false;
+		const connection = await this.connect(this.options.socketPath, 10000, signal);
+		try {
+			return (
+				(await inspectNavigationPane(connection, expected)) &&
+				(await herdrPaneOwnership(connection, expected.paneId)).status === "owned"
+			);
+		} finally {
+			connection.close();
+		}
+	}
+	async focusPane(expected: CollaborationPane, revalidate: () => void, signal?: AbortSignal): Promise<void> {
+		if (!this.options.socketPath)
+			throw new CollaborationBackendError(
+				"event_channel_missing",
+				"Pane navigation requires a Herdr socket.",
+				"not-submitted",
+			);
+		const connection = await this.connect(this.options.socketPath, 10000, signal);
+		let submitted = false;
+		try {
+			if (!(await inspectNavigationPane(connection, expected)))
+				throw new CollaborationBackendError(
+					"occupant_changed",
+					"The selected terminal changed before navigation.",
+					"not-submitted",
+				);
+			signal?.throwIfAborted();
+			revalidate();
+			// shortcut: focus lacks an atomic terminal precondition; use conditional focus when Herdr supports it.
+			// Both observations must match. Navigation sends no input and never replays an uncertain focus.
+			submitted = true;
+			const result = await connection.request("pane.focus", { pane_id: expected.paneId });
+			if (
+				!matchesNavigationPane(result, expected, true) ||
+				!(await inspectNavigationPane(connection, expected, true))
+			)
+				throw new CollaborationBackendError(
+					"occupant_changed",
+					"The terminal or focus changed during navigation. Focus may have moved.",
+				);
+			revalidate();
+		} catch (error) {
+			throw new CollaborationBackendError(
+				error instanceof CollaborationBackendError ? error.code : "navigation_failed",
+				error instanceof Error ? error.message : "Collaboration navigation failed.",
+				submitted ? "unknown" : "not-submitted",
+			);
+		} finally {
+			connection.close();
 		}
 	}
 	async closePane(paneId: string): Promise<void> {

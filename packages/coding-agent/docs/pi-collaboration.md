@@ -77,6 +77,16 @@ Herdr's `Ctrl+B`, then `q` detaches its client. `herdr --session <sessionName>` 
 
 Parent restoration runs one bounded native-identity reconciliation, with at most four concurrent status checks. Missing servers or replaced occupants produce durable control notices without waiting for the work deadline. Queued peer messages remain queued for unavailable jobs. An explicit `job_status` inspection can recheck connectivity and resume queued delivery once the existing identities are verified. No output polling or automatic native-session recreation is involved.
 
+## Mission Control navigation
+
+Open Mission Control with `Ctrl+Q` in Pi, select a managed worker and inspect it, or click its worker row in the Workbench Team block. The details offer `F` to open its terminal when the collaboration extension has an admitted `current-pane` binding. Rendering reads the existing collaboration snapshot and performs no pane polling. A detached `managed-workspace` job uses the [reattachment flow](#peer-communication-and-reattachment).
+
+Navigation rechecks the recorded job creation, controller generation, backend, endpoint, caller pane and worker terminal. Before focusing, Pi verifies that the target still has the admitted native occupant and the caller still belongs to this Pi process. It checks again after focusing. Herdr does not offer an atomic conditional focus operation, so an occupant can change between these checks and the focus itself. Pi reports an uncertain outcome rather than claiming verified navigation. It sends no prompt or keys as part of focus.
+
+Once another CLI has focus, use Herdr's pane selection to return to Pi. The Pi inspector offers `B` when it holds a recorded caller binding, and verifies that caller before requesting its focus. This is a local Pi action and cannot be invoked as a global shortcut from a worker CLI. A changed controller, replaced caller or closed session invalidates navigation.
+
+Managed workers keep their terminal conversation and interactive controls in their native CLIs. Pi's bounded conversation pages, messages, interrupts and resumes apply to its in-process workers. External CLI permissions remain those of the managed launch described above. Their worktrees separate source changes without providing an operating-system sandbox.
+
 ## Inspection and cleanup
 
 Use `job_status` or `list_jobs` for bounded records, `set_variable`/`list_variables` for team decisions, and `list_templates`/`show_template` for JSON templates. Custom templates in the managed collaboration state's `templates` directory override bundled names.

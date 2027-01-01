@@ -15,6 +15,15 @@ export interface CollaborationPane {
 	tabId: string;
 }
 
+/** Navigation also requires the recorded tab and workspace. */
+export function samePaneLocation(actual: CollaborationPane, expected: CollaborationPane): boolean {
+	return (
+		samePaneOccupant(actual, expected) &&
+		actual.workspaceId === expected.workspaceId &&
+		actual.tabId === expected.tabId
+	);
+}
+
 export interface CollaborationAgent extends CollaborationPane {
 	name?: string;
 	kind?: string;
@@ -91,6 +100,10 @@ export interface CollaborationBackend {
 		input: CollaborationLocation & { paneId: string; direction?: "right" | "down" },
 	): Promise<CollaborationPane>;
 	getPane(paneId: string): Promise<CollaborationPane>;
+	/** Whether the current host process still belongs to this exact return terminal. */
+	verifyCallerPane?(expected: CollaborationPane, signal?: AbortSignal): Promise<boolean>;
+	/** Owner navigation only. Revalidate the host binding immediately before changing focus. Sends no input. */
+	focusPane?(expected: CollaborationPane, revalidate: () => void, signal?: AbortSignal): Promise<void>;
 	startAgent(input: CollaborationStart): Promise<CollaborationAgent>;
 	getAgent(target: string): Promise<CollaborationAgent>;
 	listAgents(): Promise<CollaborationAgent[]>;

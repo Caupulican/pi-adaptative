@@ -23,6 +23,7 @@ import { workerTitle } from "../../../presentation/plain-text.ts";
 import { theme } from "../../../presentation/theme-model.ts";
 import { verificationSummary } from "../verification-commands.ts";
 import { type ActivityLaneItem, isBackgroundToolActivityItem } from "./activity-lane.ts";
+import { MissionControl, type MissionControlPort } from "./mission-control.ts";
 
 /**
  * On-demand work inspector behind the compact activity lane. One canonical snapshot
@@ -48,6 +49,9 @@ export interface AgentsOverlaySnapshot {
 }
 
 export interface AgentsOverlayOptions {
+	fullWidth?: boolean;
+	control?: MissionControlPort;
+	initialWorker?: LaneRecord;
 	keybindings: KeybindingsManager;
 	snapshot: () => AgentsOverlaySnapshot;
 	requestRender: () => void;
@@ -126,6 +130,7 @@ function workerRow(record: LaneRecord, nowMs: number, planStep: string | undefin
 		status: record.status,
 		label: planStep ?? record.label ?? text.unnamedTask,
 		section: "workers",
+		workerTarget: record,
 		meta,
 		details,
 	};
@@ -171,7 +176,7 @@ export interface SpecialistLaneProjection {
 export function projectSpecialistLanes(records: readonly LaneRecord[]): SpecialistLaneProjection[] {
 	const grouped = new Map<string, LaneRecord[]>();
 	for (const record of records.filter(isRetainedWorkerLane)) {
-		const owner = record.agentId ?? record.laneId;
+		const owner = JSON.stringify([record.type, record.agentId ?? null, record.agentId ? null : record.laneId]);
 		const existing = grouped.get(owner);
 		if (existing) existing.push(record);
 		else grouped.set(owner, [record]);
@@ -326,6 +331,7 @@ export function compactWorkPanel(model: OrchestrationPanelModel, limit = 6): Orc
 
 export class AgentsOverlay implements Component {
 	private readonly options: AgentsOverlayOptions;
+	private readonly control?: MissionControl;
 	private mounted = false;
 	private elapsedRedrawEnabled = false;
 	private elapsedRedrawTimer: ReturnType<typeof setTimeout> | undefined;
@@ -335,6 +341,13 @@ export class AgentsOverlay implements Component {
 
 	constructor(options: AgentsOverlayOptions) {
 		this.options = options;
+		if (options.control)
+			this.control = new MissionControl(
+				options.control,
+				options.keybindings,
+				options.requestRender,
+				options.initialWorker,
+			);
 	}
 
 	mount(): void {
@@ -364,7 +377,15 @@ export class AgentsOverlay implements Component {
 		this.scheduleElapsedRedraw();
 	}
 
+	get capturesMouse(): boolean {
+		return !!this.options.fullWidth && !!this.control?.treeVisible;
+	}
+	cancelPointer(): void {
+		this.control?.cancelPointer();
+	}
+
 	handleInput(data: string): void {
+		if (this.control?.handleInput(data)) return;
 		if (
 			this.options.onSwitchChat &&
 			(this.options.keybindings.matches(data, "app.chat.switch") ||
@@ -403,6 +424,17 @@ export class AgentsOverlay implements Component {
 					!Number.isNaN(Date.parse(record.startedAt)),
 			),
 		);
+		if (this.control) {
+			const lanes = projectSpecialistLanes(snapshot.laneRecords);
+			const view = this.control.render(
+				width,
+				this.options.viewportRows?.() ?? 24,
+				lanes,
+				(record) =>
+					(record.attemptId ? snapshot.planStepByAttempt?.get(record.attemptId) : undefined) ?? record.label,
+			);
+			if (view) return view;
+		}
 		const model = buildWorkPanelModel(snapshot, nowMs);
 		const surface = (text: string) => theme.bg("customMessageBg", truncateToWidth(text, width, "", true));
 		const key = (action: Parameters<KeybindingsManager["getKeys"]>[0]) =>
@@ -418,7 +450,8 @@ export class AgentsOverlay implements Component {
 			this.lastMaxScroll > 0 ? ` · ${this.scrollTop + 1}-${this.scrollTop + visible.length}/${body.length}` : "";
 		const text = interfaceText().agentsOverlay;
 		const switchChat = this.options.onSwitchChat ? ` · ${key("app.agents.switchChat")} ${text.switchChatHint}` : "";
-		const footer = ` ${key("app.transcript.scrollUp")}/${key("app.transcript.scrollDown")} ${text.scrollHint} · ${key("app.transcript.pageUp")}/${key("app.transcript.pageDown")} ${text.pageHint} · ${key("app.transcript.top")}/${key("app.transcript.bottom")} ${text.jumpHint}${switchChat} · ${key("app.agents.close")} ${text.closeHint}${position}`;
+		const tree = this.control?.hasWorkers ? `Tab ${text.control.tree} · ` : "";
+		const footer = ` ${tree}${key("app.transcript.scrollUp")}/${key("app.transcript.scrollDown")} ${text.scrollHint} · ${key("app.transcript.pageUp")}/${key("app.transcript.pageDown")} ${text.pageHint} · ${key("app.transcript.top")}/${key("app.transcript.bottom")} ${text.jumpHint}${switchChat} · ${key("app.agents.close")} ${text.closeHint}${position}`;
 		return [surface(""), ...visible.map((line) => surface(` ${line}`)), surface(theme.fg("muted", footer))];
 	}
 
@@ -434,6 +467,7 @@ export class AgentsOverlay implements Component {
 	}
 
 	dispose(): void {
+		this.control?.dispose();
 		this.mounted = false;
 		this.setElapsedRedrawEnabled(false);
 	}

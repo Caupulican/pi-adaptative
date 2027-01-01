@@ -8,6 +8,7 @@ import {
 	type OrchestrationPanelModel,
 	type OrchestrationPanelNotice,
 	type OrchestrationPanelRow,
+	type OrchestrationPanelWorkerTarget,
 	type OrchestrationRowStatus,
 } from "../../kernel/tool-contracts/tool-helper-contracts.ts";
 import type { Theme, ThemeColor } from "../../presentation/theme-model.ts";
@@ -20,6 +21,7 @@ export {
 	type OrchestrationPanelModel,
 	type OrchestrationPanelNotice,
 	type OrchestrationPanelRow,
+	type OrchestrationPanelWorkerTarget,
 	type OrchestrationRowStatus,
 };
 
@@ -27,6 +29,11 @@ import type { GoalEvidenceKind, GoalEvidenceRef, Requirement } from "../goals/go
 import { isTrustedGoalEvidence } from "../goals/goal-state.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import type { TaskStep } from "../tasks/task-state.ts";
+
+/** Stable across repaints, distinct across native and managed assignments. */
+export function workerTargetKey(lane: OrchestrationPanelWorkerTarget): string {
+	return JSON.stringify([lane.type, lane.laneId, lane.agentId, lane.attemptId]);
+}
 
 /** The words of a heading: the catalogue's for a fixed identity, the producer's own words otherwise. */
 export function sectionHeading(section: string): string {
@@ -187,10 +194,12 @@ export function renderOrchestrationPanelRows(
 	model: Pick<OrchestrationPanelModel, "rows" | "emptyText" | "hiddenRowCount" | "notices" | "wrapRows">,
 	width: number,
 	expanded = false,
+	workerTargets?: Map<number, OrchestrationPanelWorkerTarget>,
 ): string[] {
 	const safeWidth = Math.max(1, width);
 	const lines: string[] = [];
 	const rows = model.rows ?? [];
+	workerTargets?.clear();
 	if (rows.length > 0) {
 		let section: string | undefined;
 		for (const row of rows) {
@@ -198,7 +207,17 @@ export function renderOrchestrationPanelRows(
 				section = row.section;
 				lines.push(`  ${theme.fg("muted", theme.bold(sectionHeading(row.section)))}`);
 			}
+			const start = lines.length;
 			lines.push(...renderRow(theme, row, safeWidth, expanded, model.wrapRows === true));
+			if (row.workerTarget && workerTargets) {
+				const target = {
+					type: row.workerTarget.type,
+					laneId: row.workerTarget.laneId,
+					agentId: row.workerTarget.agentId,
+					attemptId: row.workerTarget.attemptId,
+				};
+				for (let line = start; line < lines.length; line++) workerTargets.set(line, target);
+			}
 		}
 	} else if (model.emptyText) {
 		lines.push(`  ${theme.fg("muted", model.emptyText)}`);

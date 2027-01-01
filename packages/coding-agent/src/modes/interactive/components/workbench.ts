@@ -12,6 +12,7 @@ import {
 	MIN_GRAPH_FRACTION,
 } from "../../../core/settings/settings-rules.ts";
 import { WORKBENCH_GRAPH_VIEWS, type WorkbenchGraphView } from "../../../core/settings/settings-schema.ts";
+import type { OrchestrationPanelWorkerTarget } from "../../../core/tools/orchestration-panel.ts";
 import { keyText, primaryKeyText } from "../../../presentation/keybinding-hints.ts";
 import { getSelectionStyle, theme } from "../../../presentation/theme-model.ts";
 import type { BashExecutionComponent } from "./bash-execution.ts";
@@ -63,6 +64,8 @@ export interface WorkbenchSection {
 	id: WorkbenchSectionId;
 	meta?: string;
 	body: Component | string[];
+	/** Content-row identities recorded by the same render that draws the body. */
+	workerTargets?: ReadonlyMap<number, OrchestrationPanelWorkerTarget>;
 	/** Standing facts with no work in them (an idle team): listed beside real work, never a reason to open the panel. */
 	quiet?: boolean;
 	/** The section only says there is nothing to show (an empty plan): the inspector omits it when another section can head it. */
@@ -213,6 +216,8 @@ export class WorkbenchComponent extends Container {
 	private readonly revTracker = new RenderRevision();
 	private localRevision = 0;
 	private readonly inspectorPane = new WorkbenchPane();
+	private inspectorWorkerTargets: (OrchestrationPanelWorkerTarget | undefined)[] = [];
+	private executionWorkerTargets: (OrchestrationPanelWorkerTarget | undefined)[] = [];
 	private readonly executionPane = new WorkbenchPane(() =>
 		this.displayedShell ? undefined : this.execution?.entries?.(),
 	);
@@ -349,6 +354,13 @@ export class WorkbenchComponent extends Container {
 	/** The Execution content row under a pointer, or undefined outside the pane's content. */
 	executionRowAt(column: number, row: number): number | undefined {
 		return this.displayedShell ? undefined : this.executionPane.rowAt(column, row);
+	}
+	/** The worker attempt painted at this point, including a folded inspector inside Execution. */
+	workerTargetAt(column: number, row: number): OrchestrationPanelWorkerTarget | undefined {
+		const inspector = this.inspectorPane.rowAt(column, row, true);
+		if (inspector !== undefined) return this.inspectorWorkerTargets[inspector];
+		const execution = this.executionPane.rowAt(column, row, true);
+		return execution === undefined ? undefined : this.executionWorkerTargets[execution];
 	}
 	scrollUpper(column: number, row: number, delta: number): boolean {
 		return this.inspectorPane.scrollAt(column, row, delta) || this.executionPane.scrollAt(column, row, delta);
@@ -792,32 +804,50 @@ export class WorkbenchComponent extends Container {
 			columns,
 		);
 	}
-	private inspectorContent(width: number): { title: string; meta: string; lines: string[] } {
+	private inspectorContent(width: number): {
+		title: string;
+		meta: string;
+		lines: string[];
+		workerTargets: (OrchestrationPanelWorkerTarget | undefined)[];
+	} {
 		const text = interfaceText().panes;
-		const body = (section: WorkbenchSection | undefined, placeholder: string): string[] =>
-			section
+		const lines: string[] = [];
+		const workerTargets: (OrchestrationPanelWorkerTarget | undefined)[] = [];
+		const append = (section: WorkbenchSection | undefined, placeholder: string): void => {
+			const start = lines.length;
+			const body = section
 				? Array.isArray(section.body)
 					? section.body
 					: section.body.render(width)
 				: [`  ${theme.fg("dim", placeholder)}`];
+			lines.push(...body);
+			for (const [row, target] of section?.workerTargets ?? []) {
+				if (row >= 0 && row < body.length) workerTargets[start + row] = { ...target };
+			}
+		};
 		const label = (section: WorkbenchSection): string => text.sections[section.id];
 		const plan = this.sections.find((section) => section.id === "plan");
 		const team = this.sections.find((section) => section.id === "orchestration");
 		const others = this.sections.filter((section) => section !== plan && section !== team);
 		// A plan with nothing in it is not a panel: the team heads the inspector instead of a row saying there is nothing.
 		if ((!plan || plan.empty) && team) {
-			const lines = [...body(team, text.noAgents)];
-			for (const section of others)
-				lines.push("", labelRow(label(section), section.meta ?? "", width), ...body(section, ""));
-			return { title: label(team), meta: team.meta ?? "", lines };
+			append(team, text.noAgents);
+			for (const section of others) {
+				lines.push("", labelRow(label(section), section.meta ?? "", width));
+				append(section, "");
+			}
+			return { title: label(team), meta: team.meta ?? "", lines, workerTargets };
 		}
-		const lines = [...body(plan, text.noOpenSteps)];
+		append(plan, text.noOpenSteps);
 		if (team || !this.graphShown) {
-			lines.push("", labelRow(text.sections.orchestration, team?.meta ?? "", width), ...body(team, text.noAgents));
+			lines.push("", labelRow(text.sections.orchestration, team?.meta ?? "", width));
+			append(team, text.noAgents);
 		}
-		for (const section of others)
-			lines.push("", labelRow(label(section), section.meta ?? "", width), ...body(section, ""));
-		return { title: text.sections.plan, meta: plan?.meta ?? "", lines };
+		for (const section of others) {
+			lines.push("", labelRow(label(section), section.meta ?? "", width));
+			append(section, "");
+		}
+		return { title: text.sections.plan, meta: plan?.meta ?? "", lines, workerTargets };
 	}
 	/** The plan and team beside the evidence: shown when there is work or standing members to list, unless the operator hid them or Execution is maximized. */
 	private showsInspector(): boolean {
@@ -858,6 +888,8 @@ export class WorkbenchComponent extends Container {
 		const executionTitle = interfaceText().panes.execution;
 		this.inspectorPane.hide();
 		this.executionPane.hide();
+		this.inspectorWorkerTargets = [];
+		this.executionWorkerTargets = [];
 		this.splitStart = -1;
 		this.splitEnd = -1;
 		const shell = this.userShell();
@@ -884,6 +916,7 @@ export class WorkbenchComponent extends Container {
 			);
 		const drawInsp = (w: number, y: number, h: number, iw = Math.max(1, w - 2)) => {
 			const i = this.inspectorContent(iw);
+			this.inspectorWorkerTargets = i.workerTargets;
 			return this.inspectorPane.render(
 				i.title,
 				i.meta,
@@ -922,6 +955,8 @@ export class WorkbenchComponent extends Container {
 		if (height < 5) {
 			const i = this.inspectorContent(width);
 			// Too short for two surfaces: evidence leads and the inspector follows inside the same viewport.
+			this.executionWorkerTargets.length = lines.length + 2;
+			this.executionWorkerTargets.push(...i.workerTargets);
 			return drawExec([...lines, "", labelRow(i.title, i.meta, width), ...i.lines], originX, columns, height, false);
 		}
 		const executionHeight = Math.ceil((height - 1) / 2);

@@ -163,16 +163,31 @@ export class WorkerLaneIsolation {
 			return { kind: "shared", reason: "no_engine", message: "worktree lanes are not available in this session" };
 		let created: WorkerLaneCreation;
 		try {
-			created = await createWorkerLane(engine, `worker:${randomUUID()}`);
+			created = await createWorkerLane(engine, `worker:${randomUUID()}`, {
+				snapshotDependencies: requested === "worktree",
+			});
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			this.deps.warn(`Worker lane isolation unavailable: ${message}`);
 			return { kind: "shared", reason: "git_error", message };
 		}
-		if (created.kind === "isolated") return created;
+		if (created.kind === "isolated") {
+			if (created.buildRequired?.length) {
+				const notice = `Isolated lane ${quotedSpan(created.laneKey)} needs the repository's normal authorized build before commands that use generated workspace outputs. Missing paths are diagnostic data ${JSON.stringify(created.buildRequired.map((path) => path.slice(0, 256)))}. Build in that lane before invoking the affected commands.`;
+				try {
+					this.deps.notifyParent(notice);
+				} catch {
+					// A failed notice must preserve the valid lane and its structured build requirements.
+					try {
+						this.deps.warn(notice);
+					} catch {}
+				}
+			}
+			return created;
+		}
 		if (!EXPECTED_SHARED_REASONS.has(created.reason)) {
 			this.deps.warn(
-				`Worker lane isolation unavailable [${created.reason}]: ${created.message}. The worker runs in the shared checkout.`,
+				`Worker lane isolation unavailable [${created.reason}]: ${created.message}.${requested === "worktree" ? " The explicit worktree request is refused." : " The worker runs in the shared checkout."}`,
 			);
 		}
 		return created;

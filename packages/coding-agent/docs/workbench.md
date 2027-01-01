@@ -45,6 +45,33 @@ Execution keeps the last cycle visible until fresh evidence arrives. The call ba
 
 The **Team** block is a hierarchy read from live state on every frame. **Decider** comes first: `◆ System One` with what it is judging and a running clock while an evaluation is in flight, or `◇` with its last verdict and label, or `ready` / `off`, or `no engine` on the warning tone when System One is configured for the session but no decision engine was supplied; beneath it who holds control (`decides next` while CONTROL is S1, `waiting for you` while a question is open, `root executes` otherwise). **Executors** follow: the root first (`●` while it is running, with its active model and current action) and then the standing members: persistent **Teams**, persistent **Bots** (the same list the Chats list draws, with each bot's state) and the **Subagents** lanes, specialists before workers. The members stay listed whichever pane the left side shows; while the Decision graph is drawn (it carries System One and the root) the block lists the members alone. **Routing** appears only while a routed choice is live: the router's choice for the root (`<tier> via model-router → <model> for root`) and each running worker's pinned profile (`profile <id> → <model> for <label>`); nothing is credited to the router that it did not choose.
 
+## Mission Control
+
+Press `Ctrl+Q` to open Mission Control. With retained workers, it shows one current assignment per specialist under Brain. The hierarchy follows agent parentage. Plan dependency order remains in the work overview. Each worker row shows its task, state, model and recorded spend when available.
+
+Use `Up` and `Down` to select a worker, then `Enter` to inspect it. `PageUp`, `PageDown`, `Home` and `End` move through the tree. With Workbench mouse capture enabled, click a worker in the Team block or the Mission Control tree to open that assignment directly. Dragging selects text without opening a worker. A replaced assignment must be selected again.
+
+`Tab` switches between the tree and the full goal, plan, verification and background-work overview. With no retained workers, the overview opens directly. `Escape` returns from worker details to the tree, and another `Escape` closes the inspector. `Ctrl+Q` closes the inspector from either view. `C` or `Alt+A` opens the persistent bot and team chat selector. In the tree, `Enter` inspects the selected worker.
+
+For a native in-process worker, details show its available read and write scope, tools, working directory, isolation, recorded file changes, artifacts, verification and blockers. File changes come from retained outcome evidence. The conversation uses bounded pages of at most 32 messages and 48 KiB. It shows text and tool-call names, omits thinking blocks, and refreshes on worker events. It does not provide a token stream.
+
+| Key in worker details | Action |
+|---|---|
+| `Up`, `Down`, `PageUp`, `PageDown`, `Home`, `End` | Scroll the current details page |
+| `Left`, `Right` | Read the previous or next conversation page when available |
+| `U` | Refresh the current conversation page |
+| `M` | Compose a worker message, then `Enter` to send or `Escape` to discard |
+| `I` | Request an interrupt for running or queued work, then `Enter` to confirm |
+| `R` | Resume a suspended worker, then `Enter` to confirm |
+| `F` | Focus an available managed Herdr worker pane |
+| `B` | Request the recorded caller pane from Pi when a return binding is available |
+
+Native worker messages, interrupts and resumes go through the existing worker lifecycle controls and permission checks. Each operation is pinned to the inspected session, task, agent and attempt. An assignment change disables its controls until it is selected again. These controls do not grant new filesystem or tool permissions.
+
+Managed external CLI workers retain their conversations and input in their own terminals. Mission Control offers pane navigation for admitted `current-pane` collaboration jobs with verified bindings. Detached `managed-workspace` jobs use the existing [Herdr reattachment flow](pi-collaboration.md#peer-communication-and-reattachment). Focus checks the recorded controller and pane occupants before and after navigation. Herdr's focus operation is not atomic with those checks, so an uncertain result is reported and is never treated as verified focus.
+
+After entering a worker terminal, use Herdr to select Pi again. `B` is handled by the Pi inspector only and is not a global shortcut inside another CLI. [Native collaboration permissions](pi-collaboration.md#ownership) still apply. A worktree separates working copies and does not confine an external CLI process.
+
 ## Decision graph
 
 The pane left of the conversation is System One's live dashboard: it shows what the loop needed, what it did, where it is and what comes next, composed from canonical state on every frame — the operator projection and its **stage log**, the System One evaluation ledger, the router's foreground snapshot, lane records, the task's steps and the goal's requirements, verification obligations, the cycle's receipts, the lane's background tools and the questions asked. It is a projection, not a second state machine. Its running clocks tick on the lane's one-second ticker while the graph carries one; the only timer the graph owns is the animator's single 50 ms interval, which exists only while something moves (a carrier in flight, an unsettled spring) and is cleared when everything rests. The title's meta names the current stage and, after a repair, its loop (`build · loop 2`); with no stage it is blank (idle says nothing) or reads `delivered`.

@@ -44,6 +44,7 @@ import { CollaborationJobStore } from "./job-store.ts";
 import { buildLaunchProfileFlags, deriveWorkerLaunchProfile } from "./launch-profile.ts";
 import { NativeProviderRegistry, nativeCollaborationLaunchArgs } from "./native-provider.ts";
 import { normalizeNativeProviderSelection } from "./native-selection.ts";
+import { CollaborationNavigation, registerCollaborationNavigation } from "./navigation.ts";
 import { reconcileCollaborationSessions } from "./session-recovery.ts";
 import { COLLABORATION_WORK_RUN } from "./state-directory.ts";
 import { launchCollaborationTurnProcess } from "./turn-process.ts";
@@ -252,6 +253,7 @@ export function piCollaborationExtension(pi: ExtensionAPI, options: Collaboratio
 				deadlines: CollaborationDeadlines;
 				controls: CollaborationControlHandoffs;
 				readyJobs: Set<string>;
+				closeNavigation(): void;
 				cancelRuntimeRetry(): void;
 				recover(fresh?: boolean): Promise<void>;
 		  }
@@ -278,6 +280,7 @@ export function piCollaborationExtension(pi: ExtensionAPI, options: Collaboratio
 			});
 		});
 	const close = () => {
+		binding?.closeNavigation();
 		binding?.cancelRuntimeRetry();
 		binding?.coordinator.dispose();
 		binding?.watcher.close();
@@ -318,6 +321,8 @@ export function piCollaborationExtension(pi: ExtensionAPI, options: Collaboratio
 			launchTurn: (job, agent, answer, knowledge, signal) =>
 				(options.launchTurn ?? launchCollaborationTurnProcess)(store, job, agent, answer, knowledge, signal),
 		});
+		const navigation = new CollaborationNavigation(store, backend);
+		const closeNavigation = registerCollaborationNavigation(store.parentSessionId, navigation);
 		const deadlines = new CollaborationDeadlines(
 			(jobId, agentId, turnId) => coordinator.stopAgent(jobId, agentId, turnId, { kind: "deadline" }),
 			(turn, error) => {
@@ -348,6 +353,8 @@ export function piCollaborationExtension(pi: ExtensionAPI, options: Collaboratio
 				store.reclaimSessionJobs();
 				coordinator.refresh();
 				controls.flush();
+				const jobs = store.list();
+				navigation.refresh(jobs);
 				if (recovered)
 					void coordinator
 						.drainPeerMessages(readyJobs)
@@ -355,7 +362,7 @@ export function piCollaborationExtension(pi: ExtensionAPI, options: Collaboratio
 							ctx.ui.notify(collaborationWords().peerDeliveryFailed(String(error).slice(0, 512)), "error"),
 						);
 				deadlines.reconcile(
-					store.list().flatMap((job) =>
+					jobs.flatMap((job) =>
 						job.agents
 							// An unfinished stop keeps its cleanup ladder after its turn settled without a closure proof.
 							.filter(
@@ -428,7 +435,17 @@ export function piCollaborationExtension(pi: ExtensionAPI, options: Collaboratio
 			});
 			return reattaching;
 		};
-		binding = { store, coordinator, watcher, deadlines, controls, readyJobs, cancelRuntimeRetry, recover };
+		binding = {
+			store,
+			coordinator,
+			watcher,
+			deadlines,
+			controls,
+			readyJobs,
+			closeNavigation,
+			cancelRuntimeRetry,
+			recover,
+		};
 		refresh();
 		void recover().catch((error: unknown) => {
 			if (binding?.store === store)

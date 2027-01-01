@@ -1,5 +1,15 @@
 ## [Unreleased]
 
+### Added
+
+- Mission Control adds a selectable worker hierarchy, direct Workbench worker-row inspection, bounded conversation pages and assignment-checked native worker messages, interrupts and resumes.
+- Managed Herdr workers launched with `current-pane` placement can be focused from Mission Control after identity checks. Return uses Herdr pane selection or Pi's local recorded-caller action.
+- `coding-eval --swarm-sizing` compares matched fleet ceilings of 1, 2, 4 and 8. Offline reports provide provisional sizing advice without changing settings.
+
+### Changed
+
+- Explicit isolated worker requests on Linux can provision bounded private snapshots of ignored `node_modules`, relocating workspace links into the lane. Ordinary workers retain existing dependency behavior, and optional dependency links still require verified read-only mounts.
+
 ## [0.105.56] - 2026-12-29
 
 ### Added

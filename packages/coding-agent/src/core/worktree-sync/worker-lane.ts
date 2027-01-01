@@ -14,7 +14,7 @@
  * the shared checkout exactly as before, with attribution (see docs/worktree-sync.md), and the reason is
  * returned so the host can state it.
  *
- * Optional dependency links are admitted only when their targets are demonstrably read-only.
+ * Optional dependency links require read-only targets. Explicitly isolated Node workers can receive private copies.
  */
 
 import { existsSync } from "node:fs";
@@ -40,6 +40,11 @@ import {
 	readOnlyDependencies,
 	workerDependencyReceipt,
 } from "./worker-dependency-links.ts";
+import {
+	clearEmptyWorkerDependencyReservation,
+	reserveWorkerDependencySnapshot,
+	snapshotWorkerDependencies,
+} from "./worker-dependency-snapshot.ts";
 
 export type WorkerLaneIneligibleReason =
 	| "not_a_git_repo"
@@ -49,7 +54,7 @@ export type WorkerLaneIneligibleReason =
 	| "git_error";
 
 export type WorkerLaneCreation =
-	| { kind: "isolated"; laneKey: string; worktreePath: string }
+	| { kind: "isolated"; laneKey: string; worktreePath: string; buildRequired?: readonly string[] }
 	| { kind: "shared"; reason: WorkerLaneIneligibleReason | string; message: string };
 
 /**
@@ -85,6 +90,7 @@ function isInside(root: string, target: string): boolean {
 export async function createWorkerLane(
 	deps: WorktreeSyncEngineDeps,
 	requirementId: string,
+	options: { snapshotDependencies?: boolean } = {},
 ): Promise<WorkerLaneCreation> {
 	const context = await resolveRepoContext(deps);
 	if ("code" in context) {
@@ -102,7 +108,12 @@ export async function createWorkerLane(
 		};
 	}
 	const dependencies = INSTALLED_DEPENDENCY_DIRECTORIES.filter((name) => existsSync(join(context.topLevel, name)));
-	if (dependencies.length && !deps.options.linkDependencies) {
+	const snapshot = options.snapshotDependencies === true && !deps.options.linkDependencies;
+	if (
+		dependencies.length &&
+		((!deps.options.linkDependencies && !snapshot) ||
+			(snapshot && (dependencies.length !== 1 || dependencies[0] !== "node_modules")))
+	) {
 		return {
 			kind: "shared",
 			reason: "dependencies_installed_in_checkout",
@@ -120,7 +131,7 @@ export async function createWorkerLane(
 			message: "the checkout has uncommitted or untracked changes a lane would not contain",
 		};
 	}
-	if (dependencies.length && !(await readOnlyDependencies(context.topLevel, dependencies, deps.signal))) {
+	if (dependencies.length && !snapshot && !(await readOnlyDependencies(context.topLevel, dependencies, deps.signal))) {
 		return {
 			kind: "shared",
 			reason: "dependencies_installed_in_checkout",
@@ -129,33 +140,77 @@ export async function createWorkerLane(
 	}
 	const created = await createLane(deps, { requirementId });
 	if (created.code !== "ok") return { kind: "shared", reason: created.code, message: created.message };
+	let buildRequired: readonly string[] = [];
 	try {
 		if (dependencies.length) {
-			await withFileLock(
-				context.paths.lifecycleLockFile,
-				async () => {
-					const lane = await readLane(context.paths, created.lane.laneKey);
-					if (lane?.status !== "active" || lane.createdAt !== created.lane.createdAt || lane.boundLaneId) {
-						throw new Error("Worker lane changed before dependency linking");
+			const provision = async () => {
+				const lane = await withFileLock(
+					context.paths.lifecycleLockFile,
+					async () => {
+						const lane = await readLane(context.paths, created.lane.laneKey);
+						if (lane?.status !== "active" || lane.createdAt !== created.lane.createdAt || lane.boundLaneId) {
+							throw new Error("Worker lane changed before dependency provisioning");
+						}
+						const receipt = workerDependencyReceipt(context.paths.lanesDir, lane);
+						if (snapshot) await reserveWorkerDependencySnapshot(lane.worktreePath, receipt);
+						else await linkWorkerDependencies(deps, context.topLevel, lane.worktreePath, dependencies, receipt);
+						return lane;
+					},
+					{ signal: deps.signal },
+				);
+				if (snapshot) {
+					const receipt = workerDependencyReceipt(context.paths.lanesDir, lane);
+					try {
+						({ buildRequired } = await snapshotWorkerDependencies(
+							deps,
+							context.topLevel,
+							lane.worktreePath,
+							receipt,
+							{
+								publish: (commit) =>
+									withFileLock(
+										context.paths.lifecycleLockFile,
+										async () => {
+											const current = await readLane(context.paths, lane.laneKey);
+											if (
+												current?.status !== "active" ||
+												current.createdAt !== lane.createdAt ||
+												current.boundLaneId
+											)
+												throw new Error("Worker lane changed before dependency publication");
+											await commit();
+										},
+										{ signal: deps.signal },
+									),
+							},
+						));
+					} catch (error) {
+						await clearEmptyWorkerDependencyReservation(lane.worktreePath, receipt);
+						throw error;
 					}
-					await linkWorkerDependencies(
-						deps,
-						context.topLevel,
-						lane.worktreePath,
-						dependencies,
-						workerDependencyReceipt(context.paths.lanesDir, lane),
-					);
-				},
-				{ signal: deps.signal },
-			);
+				}
+			};
+			// Heavy copies serialize disk admission without holding up unrelated lane lifecycle operations.
+			if (snapshot)
+				await withFileLock(join(context.paths.lanesDir, "dependency-snapshots"), provision, {
+					signal: deps.signal,
+					retries: 120,
+					deadlineAt: Date.now() + 60_000,
+				});
+			else await provision();
 		}
 	} catch (error) {
-		// Cleanup needs its own lifetime even if the caller stopped during link creation.
+		// Cleanup needs its own lifetime even if the caller stopped during dependency provisioning.
 		await discardUnusedWorkerLane({ ...deps, signal: undefined }, created.lane.worktreePath);
 		deps.signal?.throwIfAborted();
 		return { kind: "shared", reason: "git_error", message: error instanceof Error ? error.message : String(error) };
 	}
-	return { kind: "isolated", laneKey: created.lane.laneKey, worktreePath: created.lane.worktreePath };
+	return {
+		kind: "isolated",
+		laneKey: created.lane.laneKey,
+		worktreePath: created.lane.worktreePath,
+		...(buildRequired.length ? { buildRequired } : {}),
+	};
 }
 
 interface LaneAt {

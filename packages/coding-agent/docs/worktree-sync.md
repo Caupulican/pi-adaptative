@@ -159,10 +159,30 @@ branch off main before it is admitted, through the same engine as every other la
   stays the explicit `release_lane` `confirm: "yes-discard-lane"` decision (G11). A lane a refused start never
   used is removed at once.
 
-Isolation requires a clean checkout on main. A fresh lane starts without dependencies installed in the
-shared checkout. Set `worktreeSync.linkDependencies` to `true` to make ignored `node_modules`, `.venv`,
-or `venv` available to the lane. Pi verifies read-only Linux mounts and the dependency tree's symlink
-targets before adding links. The worker stays in the shared checkout when:
+Isolation requires a clean checkout on main. An explicit `isolation: "worktree"` request, including a
+plan step that belongs to a merge, receives a private snapshot of ignored `node_modules` on Linux.
+Pi uses filesystem copy-on-write where available and copies independently otherwise. A snapshot is
+bounded to 100,000 entries, depth 64 and 1 GiB, and requires another 512 MiB of available disk space.
+Workspace links point into the new checkout. External or broken source links, Git metadata links and
+special files are refused. Generated workspace build outputs are not copied. When they are missing,
+the parent receives a bounded build-required notice and must use the normal authorized lane build
+before invoking affected commands.
+
+A separate repository snapshot lock serializes disk admission and copying, with a 60-second queue
+deadline. The lifecycle lock protects only reservation and successful publication. Incomplete
+reservations prevent both worker binding and lane removal while copying proceeds, so unrelated lane
+operations remain available. Clean preflight refusals release their empty reservations. Captures
+perform no network requests or package scripts. Ordinary workers do not copy dependencies automatically.
+
+Set `worktreeSync.linkDependencies` to `true` to use the existing links for ignored `node_modules`,
+`.venv`, or `venv`. Pi verifies read-only Linux mounts and the dependency tree's symlink targets
+before adding those links. This setting retains its strict read-only requirement. Snapshots do not
+support Python environments or other platforms yet.
+
+Snapshot cleanup verifies the worktree and each copied entry before removing files. Modified files,
+new entries and captures interrupted by process exit preserve the lane for inspection. An explicit
+worktree request is refused if dependencies cannot be provisioned. An ordinary worker stays in the
+shared checkout when:
 
 - the checkout is off main or has uncommitted or untracked changes;
 - installed dependencies are present and linking is disabled, or Pi cannot verify and create the links;

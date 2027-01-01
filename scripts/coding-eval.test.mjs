@@ -11,6 +11,7 @@ import { ENV_AGENT_DIR } from "../packages/coding-agent/src/config.ts";
 import { planTrials, runGradedTask, summarize } from "./coding-eval/comparison.mjs";
 import { caseCatalog, cases, grade } from "./coding-eval/corpus.mjs";
 import { seedWorkspace, supervise } from "./coding-eval/driver.mjs";
+import { SWARM_CEILINGS } from "./coding-eval/swarm-sizing.mjs";
 
 function temporary(t) {
 	const dir = mkdtempSync(join(tmpdir(), "pi-coding-eval-test-"));
@@ -227,7 +228,7 @@ test("the external deadline retains checkpoints from a stalled synthetic session
 	assert.equal(checkpoints.length, 1);
 });
 
-test("the normal command grades both SDK arms using an in-memory transport and retains model usage", async (t) => {
+async function runSdkStudy(t, { swarmSizing = false } = {}) {
 	const home = temporary(t);
 	const mock = join(home, "transport.mjs");
 	const out = join(home, "result");
@@ -315,6 +316,7 @@ test("the normal command grades both SDK arms using an in-memory transport and r
 		[
 			"--conditions=pi-source",
 			"scripts/coding-eval/cli.mjs",
+			...(swarmSizing ? ["--swarm-sizing"] : []),
 			"--run",
 			"--model",
 			"fixture/" + model,
@@ -325,15 +327,20 @@ test("the normal command grades both SDK arms using an in-memory transport and r
 			"--out",
 			out,
 		],
-		{ env, timeout: 200000 },
+		{ env, timeout: swarmSizing ? 400000 : 200000 },
 	).catch((error) => error);
 	const report = JSON.parse(readFileSync(join(out, "report.json"), "utf8"));
 	assert.deepEqual(
 		report.trials.map((r) => r.status),
-		["accepted", "accepted"],
+		Array(swarmSizing ? SWARM_CEILINGS.length : 2).fill("accepted"),
 		JSON.stringify(report.trials),
 	);
 	assert.equal(run.code, undefined, run.stderr);
+	return report;
+}
+
+test("the normal command grades both SDK arms using an in-memory transport and retains model usage", async (t) => {
+	const report = await runSdkStudy(t);
 	assert.equal(report.trials[0].activeTools.includes("delegate"), false);
 	assert.equal(report.trials[1].activeTools.includes("delegate"), true);
 	assert.deepEqual(report.trials[0].attempts, []);
@@ -359,6 +366,26 @@ test("the normal command grades both SDK arms using an in-memory transport and r
 	assert.ok(Math.abs(auto.costUsd - auto.models.reduce((sum, m) => sum + m.costUsd, 0)) < 1e-10);
 	assert.ok(report.trials.every((r) => r.models.some((m) => m.role === "root" && m.tokens > 0)));
 	assert.ok(report.arms.direct.costUsdPerAccepted > 0);
+});
+
+test("swarm ceiling SDK arms observe real worker starts and withhold unexercised scale", async (t) => {
+	const report = await runSdkStudy(t, { swarmSizing: true });
+	assert.equal(report.complete, true);
+	assert.deepEqual(report.trials.map((r) => r.workerCeiling), SWARM_CEILINGS);
+	assert.deepEqual(report.trials.map((r) => r.arm), SWARM_CEILINGS.map((n) => `workers-${n}`));
+	for (const row of report.trials) {
+		assert.equal(row.activeTools.includes("delegate"), true);
+		assert.equal(row.settings.fleet.ceiling.running, row.workerCeiling);
+		assert.equal(row.settings.fleet.ceiling.writers, row.workerCeiling);
+		assert.equal(row.workerAttemptsComplete, true);
+		assert.equal(row.workerConcurrencyComplete, true, JSON.stringify(row));
+		assert.equal(row.attempts.length, 1);
+		assert.equal(row.peakRunningWorkers, 1, JSON.stringify(row));
+		assert.equal(report.arms[row.arm].peakRunningWorkers, 1);
+		assert.equal(report.arms[row.arm].observedMoreConcurrencyThanLowerCeilings, false);
+	}
+	assert.equal(report.recommendation.workerCeiling, null);
+	assert.equal(report.recommendation.applied, false);
 });
 
 test("cross-module repair requires adapters and reducer to agree across both replay orders", (t) => {

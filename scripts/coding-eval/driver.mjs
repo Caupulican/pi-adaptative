@@ -64,6 +64,7 @@ export async function supervise({
 		arm: config.arm,
 		caseId: config.caseId,
 		repetition: config.repetition,
+		...(config.swarmSizing ? { workerCeiling: config.workerCeiling } : {}),
 		startedAt: new Date().toISOString(),
 		corrections: 0,
 		attempts: [],
