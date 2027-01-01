@@ -165,6 +165,22 @@ it("inspects an intended queued native agent without displaying the preceding at
 	expect(inspectOperatorWorker(port, target).changedFiles).toEqual([]);
 });
 
+it("keeps idle-worker follow-ups on the parent handoff path without inheriting a foreground sender", () => {
+	const { port, snapshot, workers } = fixture();
+	snapshot.attempts.attempt!.status = "completed";
+	delete snapshot.agents.worker!.activeAttemptId;
+	workers.followUpSessionRootWorkerAgent.mockReturnValue({ started: true, steering: false, messageId: "new" });
+	expect(controlOperatorWorker(port, target, { action: "steer", message: "Continue" }).accepted).toBe(true);
+	expect(workers.followUpSessionRootWorkerAgent).toHaveBeenCalledWith("worker", "Continue", { agentWords: {} });
+});
+
+it("rejects a surviving attempt after its agent registration disappears", () => {
+	const { port, snapshot, workers } = fixture();
+	workers.getTaskRuntimeSnapshot = () => ({ ...snapshot, agents: {} });
+	expect(() => inspectOperatorWorker(port, target)).toThrow("assignment changed");
+	expect(workers.readWorkerAgentTranscript).not.toHaveBeenCalled();
+});
+
 it("keeps queued workers messageable without advertising or dispatching an unsupported interrupt", () => {
 	const { port, snapshot, workers } = fixture();
 	snapshot.attempts.attempt!.status = "queued";
@@ -175,7 +191,6 @@ it("keeps queued workers messageable without advertising or dispatching an unsup
 		true,
 	);
 	expect(workers.followUpSessionRootWorkerAgent).toHaveBeenCalledWith("worker", "Use the recorded scope", {
-		ownerDirect: true,
 		agentWords: {},
 	});
 });
@@ -196,7 +211,6 @@ it("uses the existing root message and interrupt controls and preserves their re
 		record: undefined,
 	});
 	expect(workers.followUpSessionRootWorkerAgent).toHaveBeenCalledWith("worker", "Check cancellation", {
-		ownerDirect: true,
 		agentWords: {},
 	});
 	expect(controlOperatorWorker(port, target, { action: "interrupt", force: true })).toEqual({

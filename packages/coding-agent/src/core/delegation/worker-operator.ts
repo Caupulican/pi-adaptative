@@ -83,6 +83,7 @@ function isCurrent(snapshot: TaskRuntimeProjection, target: WorkerOperatorTarget
 	return (
 		selectedTaskAttempt(snapshot, target.taskId)?.attemptId === target.attemptId &&
 		latestAgentAttemptByDurableOrder(snapshot, target.agentId)?.attemptId === target.attemptId &&
+		snapshot.agents[target.agentId] !== undefined &&
 		snapshot.agents[target.agentId]?.status !== "retired"
 	);
 }
@@ -177,8 +178,8 @@ export function controlOperatorWorker(
 	switch (command.action) {
 		case "steer": {
 			if (!command.message.trim()) throw new Error("A worker message cannot be empty.");
+			// Supply the operator’s own words while retaining parent handoff for this session worker.
 			const result = port.workers.followUpSessionRootWorkerAgent(target.agentId, command.message, {
-				ownerDirect: true,
 				agentWords: {},
 			});
 			return { accepted: result.started || result.steering, reason: result.skipReason, record: result.record };

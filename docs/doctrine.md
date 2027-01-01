@@ -1104,6 +1104,8 @@ Enforced by: packages/coding-agent/test/worker-dependency-snapshot.test.ts
 
 **Worker controls follow the inspected assignment.** A specialist may move to another task while
 an operator reads its conversation. Recheck the session, task, agent and attempt before acting.
+Mission Control messages carry the operator's words and keep the session parent responsible
+for follow-up results, including blockers from a previously idle worker.
 For a managed terminal, verify the collaboration binding and pane occupant around focus. An
 uncertain focus change must never trigger a replay or send terminal input.
 Enforced by: packages/coding-agent/test/worker-operator.test.ts, packages/coding-agent/test/collaboration-navigation.test.ts, packages/coding-agent/test/mission-control.test.ts
