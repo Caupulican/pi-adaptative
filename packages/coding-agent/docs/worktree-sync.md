@@ -57,6 +57,11 @@ recorded land only. A later disjoint land cannot clear an earlier conflict. Each
 check reads the current refs, including commits made outside Pi that leave the epoch unchanged.
 The land gate checks again under the integration lock.
 
+If a registered lane loses its checkout or branch, `status` still lists the other lanes.
+The affected entry reports `syncBlockedBy` as `worktree_missing` or `lane_not_found`.
+Restore the missing checkout or branch and call `reconcile`. A rebase alone cannot repair
+the missing registration or files.
+
 ## The hard gates (G1–G11)
 
 Enforced in core code paths, never by prompt compliance. Every refusal carries a tagged code and
@@ -511,7 +516,9 @@ cannot be smuggled through a symlink that escapes the lane). A target outside th
 is refused (`path_outside_lane`). A session that starts without a registration can still use
 plain tools. Once the session has identified an active lane, loss of its registration, checkout
 or Git evidence blocks further mutations. Recovery commands such as `git add` and `git commit`
-remain available. Every command in a chain must qualify for the recovery exception. For
+remain available inside that lane. Pi checks the launch directory for `bash` and refuses
+Git commands that redirect staging or integration to another checkout. Every command in
+a chain must qualify for the recovery exception. For
 example, `git status && git add -- file.ts` can run while a lane is stale. Adding a write to
 the chain or redirecting the output to a file requires the usual mutation check.
 

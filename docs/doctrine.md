@@ -1111,9 +1111,9 @@ Check for overlapping hub edits before advancing main. Use literal paths, retain
 of renames and refuse incomplete path evidence. Interrupted gates do not prove success even
 when a command exits zero. Status and mutation checks must agree on the current tips. For
 overlap policy, compare both sides since their merge base. The latest epoch alone cannot
-authorize a mutation. Mark incomplete Git output. Preserve a review step before committing.
-A Code Mode caller must
-be able to stop on a refusal, missing evidence or a changed result, including an in-place
+authorize a mutation. Keep a missing lane visible without granting mutation or hiding healthy
+lanes. Mark incomplete Git output. Preserve a review step before committing. A Code Mode
+caller must be able to stop on a refusal, missing evidence or a changed result, including an in-place
 change to the reported outcome while its visible text stays the same.
 Enforced by: packages/coding-agent/test/worktree-sync-scoped-commit.test.ts, packages/coding-agent/test/codemode-heavy-lifting.test.ts
 

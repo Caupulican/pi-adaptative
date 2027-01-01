@@ -147,7 +147,7 @@ function formatStatus(status: SyncStatus): string[] {
 		const flags = [
 			lane.registrationStatus !== "active" ? lane.registrationStatus : undefined,
 			lane.rebaseInProgress ? "REBASE-IN-PROGRESS" : undefined,
-			lane.syncRequired ? "SYNC-REQUIRED" : lane.stale ? "stale" : "fresh",
+			lane.syncBlockedBy ?? (lane.syncRequired ? "SYNC-REQUIRED" : lane.stale ? "stale" : "fresh"),
 			lane.dirty ? "dirty" : undefined,
 		]
 			.filter(Boolean)

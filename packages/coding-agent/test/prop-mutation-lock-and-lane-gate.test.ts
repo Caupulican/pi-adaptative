@@ -138,6 +138,7 @@ describe("prop: MutationLockScope mutual exclusion & WorktreeLaneGate containmen
 			"git status && git commit -m 'unterminated",
 			'git commit -m "$(touch file)"',
 			"git diff <(touch file)",
+			"git -C /outside status",
 		]) {
 			expect(classifyLaneBashCommand(command, "main").verdict, command).toBe("allowed");
 		}
@@ -155,6 +156,8 @@ describe("prop: MutationLockScope mutual exclusion & WorktreeLaneGate containmen
 		const classify = (command: string) => classifyLaneBashCommand(command, "main", { pushesForbidden: true }).verdict;
 		for (const command of [
 			"git status && git update-ref refs/heads/main HEAD",
+			"git -C /outside add -A",
+			"git --git-dir=/outside/.git --work-tree=/outside add .",
 			"git status || git -c color.ui=false branch -D 'main'",
 			"echo ready; /usr/bin/git -C '/other checkout' reset --hard",
 			"git status\ngit --work-tree=/other commit -m WIP",

@@ -844,7 +844,7 @@ async function refreshLandedHub(
 	const incomplete = "main advanced, but its checkout refresh is incomplete; retain the landing record and reconcile";
 	if (!ctx.hubPath) return { code: "git_error", message: `${incomplete}: main has no hub checkout` };
 	const checkedOut = await runGit(deps, ctx.hubPath, ["symbolic-ref", "--short", "HEAD"]);
-	if (checkedOut.code !== 0 || checkedOut.stdout.trim() !== ctx.mainBranch) {
+	if (checkedOut.code !== 0 || !completeGitOutput(checkedOut) || checkedOut.stdout.trim() !== ctx.mainBranch) {
 		return {
 			code: "git_error",
 			message: `${incomplete}: refusing to refresh a checkout outside '${ctx.mainBranch}'`,
@@ -874,7 +874,7 @@ async function unmergedFiles(
 	worktreePath: string,
 ): Promise<ConflictWorklistFile[] | WorktreeSyncRefusal<"git_error">> {
 	const index = await runGit(deps, worktreePath, ["ls-files", "-u", "-z"]);
-	if (index.code !== 0 || index.stdoutTruncated || (index.stdout && !index.stdout.endsWith("\0")))
+	if (index.code !== 0 || !completeGitOutput(index) || (index.stdout && !index.stdout.endsWith("\0")))
 		return gitError("could not read the complete unmerged index", index);
 	const stages = new Map<string, number>();
 	for (const entry of index.stdout.split("\0")) {
@@ -1176,8 +1176,8 @@ export async function landLane(deps: WorktreeSyncEngineDeps, args: LandLaneArgs)
 			// The hub refresh must preserve unrelated edits and needs a fully merged index.
 			const changedSet = new Set(changed);
 			const hubConflict = await checkHubLandChanges(deps, ctx.hubPath, changedSet);
-			if (hubConflict) return hubConflict;
 			deps.signal?.throwIfAborted();
+			if (hubConflict) return hubConflict;
 			if (args.gate === "on") {
 				const gateCommand = (args.gateCommand ?? "").trim();
 				const shell = process.platform === "win32" ? "cmd" : "sh";
@@ -1202,8 +1202,8 @@ export async function landLane(deps: WorktreeSyncEngineDeps, args: LandLaneArgs)
 				// may have committed while the gate was running, and the branch name is
 				// mutable. Never merge a tip that was not the one actually tested.
 				const postGateTip = await revParseBranch(deps, ctx.topLevel, lane.branch);
-				if (typeof postGateTip === "object") return postGateTip;
 				deps.signal?.throwIfAborted();
+				if (typeof postGateTip === "object") return postGateTip;
 				if (postGateTip !== tipSha) {
 					return {
 						code: "lane_changed_during_gate",
@@ -1211,6 +1211,7 @@ export async function landLane(deps: WorktreeSyncEngineDeps, args: LandLaneArgs)
 					};
 				}
 				const postGateConflict = await checkHubLandChanges(deps, ctx.hubPath, changedSet);
+				deps.signal?.throwIfAborted();
 				if (postGateConflict) return postGateConflict;
 			}
 			const landingFacts = {
@@ -1272,10 +1273,13 @@ export async function laneSyncRequirement(
 	ctx: RepoIdentity,
 	facts: LaneHead,
 	policy: WorktreeSyncPolicy,
-): Promise<{ syncRequired: boolean; laneChanged?: string[] } | WorktreeSyncRefusal<"git_error">> {
-	if (facts.registrationStatus !== "active") return { syncRequired: false };
-	if (!facts.branchSha || !facts.worktreePresent)
-		return { code: "git_error", message: "active lane branch or checkout unavailable; reconcile before continuing" };
+): Promise<
+	| (Pick<LaneStatusEntry, "syncRequired" | "syncBlockedBy"> & { laneChanged?: string[] })
+	| WorktreeSyncRefusal<"git_error">
+> {
+	if (!facts.worktreePresent) return { syncRequired: false, syncBlockedBy: "worktree_missing" };
+	if (!facts.branchSha || facts.registrationStatus !== "active")
+		return { syncRequired: false, syncBlockedBy: "lane_not_found" };
 	if (facts.fresh || policy !== "overlap_mandatory")
 		return { syncRequired: !facts.fresh && policy === "on_land_mandatory" };
 	const base = commitFromOutput(await runGit(deps, ctx.topLevel, ["merge-base", ctx.mainSha, facts.branchSha]));
@@ -1321,7 +1325,7 @@ export async function buildSyncStatus(deps: WorktreeSyncEngineDeps, args: SyncSt
 		if ("code" in decision) return decision;
 		const laneChanged =
 			decision.laneChanged ??
-			(facts.branchSha && (changedTruncated || changedSet.size)
+			(!decision.syncBlockedBy && facts.branchSha && (changedTruncated || changedSet.size)
 				? await changedPaths(deps, ctx.topLevel, `${ctx.mainSha}...${facts.branchSha}`)
 				: []);
 		if (!Array.isArray(laneChanged)) return laneChanged;
@@ -1333,16 +1337,20 @@ export async function buildSyncStatus(deps: WorktreeSyncEngineDeps, args: SyncSt
 			...(lane.boundLaneId !== undefined ? { boundLaneId: lane.boundLaneId } : {}),
 			stale: !facts.fresh,
 			syncRequired: decision.syncRequired,
+			...(decision.syncBlockedBy ? { syncBlockedBy: decision.syncBlockedBy } : {}),
 			overlapWithLastLand: overlap.slice(0, 50),
 		});
 	}
-	const inRebase = lanes.filter((lane) => lane.rebaseInProgress).map((lane) => lane.laneKey);
+	const unavailable = lanes.filter((lane) => lane.syncBlockedBy).map((lane) => lane.laneKey);
+	const inRebase = lanes.filter((lane) => !lane.syncBlockedBy && lane.rebaseInProgress).map((lane) => lane.laneKey);
 	const mustSync = lanes.filter((lane) => lane.syncRequired && !lane.rebaseInProgress).map((lane) => lane.laneKey);
 	let advice: string | undefined;
 	if (inRebase.length > 0) {
 		advice = `lane(s) ${inRebase.join(", ")} have a rebase in progress: resolve conflicts and call continue (or abort_sync)`;
 	} else if (mustSync.length > 0) {
 		advice = `lane(s) ${mustSync.join(", ")} must rebase main (epoch ${epochNumber}${epochRecord?.landedLaneKey ? ` landed by ${epochRecord.landedLaneKey}` : ""}): call sync`;
+	} else if (unavailable.length) {
+		advice = `lane(s) ${unavailable.join(", ")} unavailable. Restore missing checkouts or branches and call reconcile`;
 	} else if (holder) {
 		advice = `integration lock held by pid ${holder.pid}${holder.laneKey ? ` (lane '${holder.laneKey}')` : ""}`;
 	} else if (lanes.length > 0) {

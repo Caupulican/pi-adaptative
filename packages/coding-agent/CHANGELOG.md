@@ -20,6 +20,7 @@
 - Workers adopt compacted history before dispatch and stop if they cannot verify it. A forked parent’s token count no longer triggers premature worker compaction.
 - Landing checks reject interrupted gates, unresolved hub conflicts and incomplete path lists. They check both ends of a rename against uncommitted changes.
 - Lane status and mutation checks agree after successive landings. Both use current Git history, including changes made outside Pi.
+- A missing checkout or branch stays visible in lane status without hiding other lanes. Recovery commands check the lane binding and launch directory before they run.
 - Worktree paths are literal, `git_add` refuses the lane root, and Git output reports truncation.
 - Tool summaries distinguish creating a file with `write` from replacing existing content with `edit`, including whole files.
 - Worker follow-up guidance now makes the existing checkout and read grants explicit. An isolated worker cannot review uncommitted edits in the parent checkout by relative path.

@@ -249,6 +249,24 @@ it("refuses spawn errorMessage on exit zero and clears landing transaction on pr
 		expect(existsSync(txFile)).toBe(false);
 		expect(await git("rev-parse", "main")).toBe(main);
 	}
+	{
+		const cancel = new AbortController();
+		let sawGate = false;
+		deps.exec = async (command, args, options) => {
+			if (args[0] === "update-ref") throw new Error("unexpected update-ref after post-gate abort");
+			if (args.at(-1) === "git diff --check") sawGate = true;
+			const result = await exec(command, args, options);
+			if (sawGate && args[0] === "rev-parse" && args.at(-1) === `refs/heads/pi/wt/${laneKey}`) {
+				cancel.abort(new Error("stop post-gate tip"));
+				return { ...result, code: 1, killed: true };
+			}
+			return result;
+		};
+		await expect(invoke({ action: "land" }, cancel.signal)).rejects.toThrow("stop post-gate tip");
+		expect(sawGate).toBe(true);
+		expect(existsSync(txFile)).toBe(false);
+		expect(await git("rev-parse", "main")).toBe(main);
+	}
 	// Simulate an external main advance right before update-ref so CAS fails cleanly without leaving a stale transaction.
 	deps.exec = async (command, args, options) => {
 		if (args[0] === "update-ref") await hubGit("commit", "--allow-empty", "-qm", "external advance");
@@ -498,6 +516,10 @@ it("keeps a bound gate closed after losing repository context or the lane regist
 			: result;
 	};
 	expect(await check()).toMatchObject({ allowed: false, code: "not_a_git_repo" });
+	expect(await gate.checkMutation("bash", "git add -A && git commit -m save")).toMatchObject({
+		allowed: false,
+		code: "not_a_git_repo",
+	});
 	expect(await gate.checkMutation("bash", "git branch -D main")).toMatchObject({
 		allowed: false,
 		code: "main_mutation_refused",
@@ -506,6 +528,10 @@ it("keeps a bound gate closed after losing repository context or the lane regist
 	expect(await check()).toEqual({ allowed: true });
 	await rm(join(syncStorePaths(join(deps.cwd, ".git")).lanesDir, `${laneKey}.json`));
 	expect(await check()).toMatchObject({ allowed: false, code: "lane_not_found" });
+	expect(await gate.checkMutation("bash", "git add -A && git commit -m save")).toMatchObject({
+		allowed: false,
+		code: "lane_not_found",
+	});
 });
 
 it("propagates cancellation during the last overlap scan without approving or poisoning the next edit", async () => {
@@ -527,4 +553,59 @@ it("propagates cancellation during the last overlap scan without approving or po
 	expect(deps.signal.aborted).toBe(false);
 	expect(await check()).toEqual({ allowed: true });
 	expect(await readFile(join(lane, tracked), "utf8")).toBe("modified\n");
+});
+
+it("keeps status available when an active lane checkout vanishes while keeping the gate closed and refusing redirected add", async () => {
+	const { deps, lane, call, check, gate, status, setPolicy } = await staleLane();
+	setPolicy("on_land_mandatory");
+	expect(await gate.checkMutation("bash", "git -C /outside add -A")).toMatchObject({
+		allowed: false,
+		code: "main_mutation_refused",
+	});
+	const healthy = await createLane({ ...deps, options: { maxLanes: 2 } }, { laneKey: "healthy" });
+	if (healthy.code !== "ok") throw new Error(healthy.message);
+	const hubGate = new WorktreeLaneGate({ laneKey, engineDeps: () => deps, policy: () => "land_time_only" });
+	for (const outside of [
+		hubGate.checkMutation("bash", "git add -A"),
+		gate.checkMutation("bash", "git add -A", deps.cwd),
+	])
+		expect(await outside).toMatchObject({ allowed: false, code: "path_outside_lane" });
+	await rm(lane, { recursive: true, force: true });
+	expect(await status()).toMatchObject({
+		code: "ok",
+		advice: expect.stringContaining("reconcile"),
+		lanes: expect.arrayContaining([
+			expect.objectContaining({
+				laneKey,
+				worktreePresent: false,
+				syncRequired: false,
+				syncBlockedBy: "worktree_missing",
+			}),
+			expect.objectContaining({ laneKey: "healthy", worktreePresent: true }),
+		]),
+	});
+	const view = await call({ action: "status" });
+	expect(view.content).toContainEqual(expect.objectContaining({ text: expect.stringContaining("worktree_missing") }));
+	// The bound cwd itself is gone. A watcher still in the hub can identify the missing checkout.
+	expect(await check()).toMatchObject({ allowed: false, code: "git_error" });
+	for (const cmd of ["git add -A", "touch file"])
+		expect(await hubGate.checkMutation("bash", cmd, lane)).toMatchObject({
+			allowed: false,
+			code: "worktree_missing",
+		});
+});
+
+it("distinguishes a missing lane branch from ordinary staleness even with advisory sync", async () => {
+	const { hubGit, check, gate, status, setPolicy } = await staleLane();
+	setPolicy("land_time_only");
+	await hubGit("update-ref", "-d", `refs/heads/pi/wt/${laneKey}`);
+	expect(await status()).toMatchObject({
+		code: "ok",
+		lanes: [{ laneKey, worktreePresent: true, syncRequired: false, syncBlockedBy: "lane_not_found" }],
+	});
+	expect(await check()).toMatchObject({ allowed: false, code: "lane_not_found" });
+	expect(await gate.checkMutation("bash", "git commit -m save")).toMatchObject({
+		allowed: false,
+		code: "lane_not_found",
+	});
 });

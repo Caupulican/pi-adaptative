@@ -40,7 +40,16 @@ const SYNC_SAFE_GIT_SUBCOMMANDS = new Set([
 	"grep",
 ]);
 
-const MAIN_MUTATING_GIT_SUBCOMMANDS = new Set(["merge", "rebase", "reset", "commit", "branch", "update-ref", "push"]);
+const MAIN_MUTATING_GIT_SUBCOMMANDS = new Set([
+	"add",
+	"merge",
+	"rebase",
+	"reset",
+	"commit",
+	"branch",
+	"update-ref",
+	"push",
+]);
 const RECOVERY_CONNECTORS = new Set(["&&", "||", "|", "|&", ";", "\n", "\r"]);
 
 const PUSH_REFUSED: LaneBashVerdict = {
@@ -80,7 +89,7 @@ export function classifyLaneBashCommand(
 		}
 		const subcommand = segment[subcommandIndex] ?? "";
 		const rest = segment.slice(subcommandIndex + 1);
-		if (!isGitExecutableToken(segment[0] ?? "") || !SYNC_SAFE_GIT_SUBCOMMANDS.has(subcommand)) {
+		if (redirectsCheckout || !isGitExecutableToken(segment[0] ?? "") || !SYNC_SAFE_GIT_SUBCOMMANDS.has(subcommand)) {
 			allowedWhenSyncRequired = false;
 		}
 		if (redirectsCheckout && MAIN_MUTATING_GIT_SUBCOMMANDS.has(subcommand)) {
@@ -177,6 +186,7 @@ export class WorktreeLaneGate {
 		const mainBranch =
 			"code" in ctx ? (this.repo?.mainBranch ?? deps.options.mainBranchOverride ?? "main") : ctx.mainBranch;
 
+		let allowWhenSyncRequired = false;
 		if (toolName === "bash" && bashCommand !== undefined) {
 			const verdict = classifyLaneBashCommand(bashCommand, mainBranch, {
 				pushesForbidden: this.config.pushesForbidden?.() ?? false,
@@ -184,7 +194,7 @@ export class WorktreeLaneGate {
 			if (verdict.verdict === "main_mutation_refused") {
 				return { allowed: false, code: "main_mutation_refused", message: `worktree-sync: ${verdict.reason}` };
 			}
-			if (verdict.verdict === "allowed_even_when_sync_required") return { allowed: true };
+			allowWhenSyncRequired = verdict.verdict === "allowed_even_when_sync_required";
 		}
 		if ("code" in ctx) {
 			// Plain tools outside Git have no managed lane. Once bound, losing Git evidence must block.
@@ -207,19 +217,23 @@ export class WorktreeLaneGate {
 				message: "worktree-sync: the bound lane is no longer active at this checkout",
 			};
 		this.boundPath = lane.worktreePath;
-		if (
-			(toolName === "edit" || toolName === "write") &&
-			targetPath !== undefined &&
-			isPathOutsideLane(targetPath, lane.worktreePath)
-		)
+		const mutationPath = toolName === "bash" ? (targetPath ?? deps.cwd) : targetPath;
+		if (mutationPath !== undefined && isPathOutsideLane(mutationPath, lane.worktreePath))
 			return {
 				allowed: false,
 				code: "path_outside_lane",
-				message: `worktree-sync: '${targetPath}' resolves outside lane '${this.config.laneKey}' worktree (${lane.worktreePath}). Edit/write only inside your lane checkout`,
+				message: `worktree-sync: '${mutationPath}' resolves outside lane '${this.config.laneKey}' worktree (${lane.worktreePath}). Work inside the lane checkout`,
 			};
 		const facts = await deriveLaneHead(deps, ctx, lane);
 		if ("code" in facts) return { allowed: false, code: facts.code, message: facts.message };
 		const decision = await laneSyncRequirement(deps, ctx, facts, this.config.policy());
+		if (!("code" in decision) && decision.syncBlockedBy)
+			return {
+				allowed: false,
+				code: decision.syncBlockedBy,
+				message: "worktree-sync: lane unavailable. Restore its checkout or branch and call reconcile",
+			};
+		if (allowWhenSyncRequired) return { allowed: true };
 		if ("code" in decision)
 			return {
 				allowed: false,

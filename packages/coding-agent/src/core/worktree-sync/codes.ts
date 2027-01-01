@@ -296,6 +296,8 @@ export interface LaneStatusEntry extends LaneFacts {
 	stale: boolean;
 	/** Stale AND the active policy makes syncing mandatory NOW (G8 gates on this). */
 	syncRequired: boolean;
+	/** Sync cannot repair a missing checkout, registration or branch. Reconcile first. */
+	syncBlockedBy?: "worktree_missing" | "lane_not_found";
 	/** Lane-changed files intersecting the last land's changed files (conservatively the whole
 	 * lane-changed list when the epoch's changedPaths were truncated). */
 	overlapWithLastLand: string[];
