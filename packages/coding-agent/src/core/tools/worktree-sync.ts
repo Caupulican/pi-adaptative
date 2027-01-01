@@ -168,7 +168,8 @@ export function createWorktreeSyncToolDefinition(deps: WorktreeSyncToolDeps): To
 		label: "worktree_sync",
 		description:
 			"Parallel work in git worktree lanes: each agent has its own worktree/branch, integrated by rebase onto main and a serialized ff-only land that runs the gate command at the landing tip. Work only in your lane, never hub/main; main moves only through land. Commit the lane, then land; if stale, sync first, and on a sync conflict edit the listed files, then call continue. Landing while stale is refused and every refusal names the exact recovery step; git_add/git_commit may still save WIP while stale. status is the authoritative sync state; never infer it from raw git.",
-		promptSnippet: "Manage lane worktrees and landing",
+		promptSnippet:
+			"Review each lane with git_diff before git_commit. Sync stale lanes, then land one at a time. Check each result before continuing.",
 		parameters: worktreeSyncSchema,
 		executionMode: "sequential",
 		async execute(_toolCallId, input: WorktreeSyncToolInput, signal) {
@@ -290,32 +291,34 @@ export function createWorktreeSyncToolDefinition(deps: WorktreeSyncToolDeps): To
 							const message = "no trusted worktree check is configured";
 							return respond([`[gate_command_unset] ${message}`], { code: "gate_command_unset", message });
 						}
-						const shell = process.platform === "win32" ? "cmd" : "sh";
-						const shellFlag = process.platform === "win32" ? "/c" : "-c";
-						const result = await execInLane(shell, [shellFlag, trustedCommand], 900_000);
-						const output = `${result.stdout}\n${result.stderr}`.trim().slice(-8000);
-						if (result.code !== 0) {
-							return respond([`[gate_failed] ${output || `trusted check exited ${result.code}`}`], {
-								code: "gate_failed",
-								exitCode: result.code,
-							});
-						}
-						return respond([output || "trusted check passed"], { code: "ok", action: input.action });
+						command = process.platform === "win32" ? "cmd" : "sh";
+						args = [process.platform === "win32" ? "/c" : "-c", trustedCommand];
+						break;
 					}
 					default:
 						return respond(["typed lane action is unavailable for this request"], { code: "role_forbidden" });
 				}
 
-				const result = await execInLane(command, args, 60_000);
-				const output = `${result.stdout}\n${result.stderr}`.trim().slice(-8000);
-				if (result.code !== 0) {
-					return respond([`[git_failed] ${output || `${command} exited ${result.code}`}`], {
-						code: "git_failed",
-						action: input.action,
+				const check = input.action === "check";
+				const result = await execInLane(command, args, check ? 900_000 : 60_000);
+				const full = `${result.stdout}\n${result.stderr}`.trim();
+				const output = full.slice(-8000);
+				const truncated = result.stdoutTruncated || result.stderrTruncated || full.length > output.length;
+				const receipt = { action: input.action, laneKey: lane.laneKey, truncated };
+				const notice = truncated ? "[output truncated] " : "";
+				if (result.code !== 0 || result.killed || result.errorMessage) {
+					const code = check ? "gate_failed" : "git_failed";
+					const failure = result.killed
+						? "command interrupted"
+						: (result.errorMessage ?? `${command} exited ${result.code}`);
+					return respond([`[${code}] ${notice}${output || failure}`], {
+						...receipt,
+						code,
 						exitCode: result.code,
 					});
 				}
-				return respond([output || `${input.action} completed`], { code: "ok", action: input.action });
+				const success = check ? "trusted check passed" : `${input.action} completed`;
+				return respond([notice + (output || success)], { ...receipt, code: "ok" });
 			};
 
 			if (deps.isWorker()) {

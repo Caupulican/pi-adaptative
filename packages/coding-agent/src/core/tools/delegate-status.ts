@@ -3,7 +3,19 @@ import { type CommsErrRecord, commsErr, renderCommsErrView, renderCommsStateLine
 import type { CommsStateCode } from "../../kernel/provider-prompt-contracts.ts";
 import { workerPanelIdentity } from "../../presentation/plain-text.ts";
 import { normalizeEvidenceFinding } from "../autonomy/evidence-finding-projection.ts";
-import { isActiveLaneStatus, isLaneTerminalStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
+import {
+	countWorkerLanes,
+	isActiveLaneStatus,
+	isDelegatedWorkerLane,
+	isLaneTerminalStatus,
+	isWorkerLaneWait,
+	type LaneRecord,
+	WORKER_LANE_WAITS,
+	WORKER_RETRY_PREFIX,
+	type WorkerLaneWait,
+	workerHold,
+	workerLaneReason,
+} from "../autonomy/lane-tracker.ts";
 import type { WorkerClaimSnapshotPayload } from "../delegation/session-worker-claim.ts";
 import type { WorkerAgentControlPort } from "../delegation/worker-agent-control.ts";
 import { workerClaimSettlementLines } from "../delegation/worker-claim.ts";
@@ -30,7 +42,7 @@ import {
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { boundedUtf8Text } from "../util/bounded-line.ts";
 import { utf8PrefixByBytes } from "../util/bounded-value.ts";
-import { formatDelegateStatusLive } from "./delegate-status-live.ts";
+import { delegateWorkerStateName, formatDelegateStatusLive, hasDelegateQueueState } from "./delegate-status-live.ts";
 import type { OrchestrationPanelModel, OrchestrationPanelRow } from "./orchestration-panel.ts";
 
 const MAX_WORKER_CONTROL_ID_CHARS = 512;
@@ -85,6 +97,8 @@ export interface DelegateStatusLaneView {
 	thinkingLevel?: NonNullable<LaneRecord["thinkingLevel"]>;
 	type: LaneRecord["type"];
 	status: LaneRecord["status"];
+	/** A compatibility lane can stay open while execution is on hold. */
+	workerWait?: WorkerLaneWait;
 	/** Binding status of the lane's logical agent when known; "retired" takes no follow_up, resume, or wait. */
 	agentStatus?: NonNullable<LaneRecord["agentStatus"]>;
 	reasonCode?: string;
@@ -93,29 +107,29 @@ export interface DelegateStatusLaneView {
 	hostVerdict?: WorkerHostVerdictView;
 	/** Host advice on the worker's lifecycle once its task ended; the root decides. */
 	recommendedDisposition?: WorkerDispositionAdvice;
-	/** Present only for a queued lane this controller generation has evaluated and parked. */
+	/** The live scheduler can park a first dispatch or an attempt waiting to resume. */
 	waitReason?: string;
 	/** Host state codes for this lane; the glossary lives in the root prompt. */
 	h?: readonly CommsStateCode[];
 	unreviewed: boolean;
 }
 
-export interface DelegateStatusToolDetails {
+type WorkerLaneCounts = ReturnType<typeof countWorkerLanes>;
+
+export interface DelegateStatusToolDetails extends Partial<WorkerLaneCounts> {
 	started: boolean;
 	/** Present when the call was refused: the canonical record of the model-facing `err` view. */
 	err?: CommsErrRecord;
 	action: DelegateStatusAction;
 	kind: "overview" | "lane" | "review" | "error";
 	count?: number;
-	queued?: number;
-	running?: number;
-	terminal?: number;
 	unreviewedCount?: number;
 	unreviewedLaneIds?: readonly string[];
 	lanes?: readonly DelegateStatusLaneView[];
 	fanoutAggregate?: ReturnType<typeof aggregateWorkerFanout>;
 	laneId?: string;
 	status?: LaneRecord["status"];
+	workerWait?: WorkerLaneWait;
 	unreviewed?: boolean;
 	reviewed?: boolean;
 	reviewedAt?: string;
@@ -170,25 +184,29 @@ const MAX_CLAIMLESS_OUTPUT_BYTES = 4_096;
 function isUnreviewed(claim: WorkerClaim | undefined): boolean {
 	return claim?.parentReviewRequired === true && claim.parentReviewedAt === undefined;
 }
-function isDelegatedWorkerLane(record: LaneRecord): boolean {
-	return record.type === "worker" || record.type === "managed-worker";
+
+const STATUS_COUNT_ORDER = ["running", "queued", ...WORKER_LANE_WAITS, "terminal"] as const;
+
+function countLabels(counts: WorkerLaneCounts, includeZeros = false): string[] {
+	return STATUS_COUNT_ORDER.filter((state) => counts[state] > 0 || (includeZeros && !isWorkerLaneWait(state))).map(
+		(state) => `${counts[state]} ${delegateWorkerStateName(state)}`,
+	);
 }
 
-/** The host state codes of one lane: queued, or why and how it ended. A running lane has none. */
+/** Only a host-scheduled retry promises automatic resumption. */
 function laneStateCodes(record: LaneRecord, claim: WorkerClaim | undefined): CommsStateCode[] {
 	if (record.status === "queued") return ["QUEUED"];
+	if (record.status === "running" && workerLaneReason(record)?.startsWith(WORKER_RETRY_PREFIX)) return ["SUSPENDED"];
 	if (!isLaneTerminalStatus(record.status)) return [];
 	return workerLaneStateCodes(record, claim);
 }
 function formattedRecordStatus(record: LaneRecord): string {
-	const retryReason =
-		record.status === "running" && record.reasonCode?.startsWith("retry_scheduled:")
-			? record.reasonCode.slice("retry_scheduled:".length)
-			: undefined;
-	if (retryReason) {
-		return `retrying after transient ${retryReason} (nonterminal; durable state preserved; terminal handoff pending)`;
+	const status = delegateWorkerStateName(workerHold(record) ?? record.status);
+	const reason = workerLaneReason(record);
+	if (record.status === "running" && reason?.startsWith(WORKER_RETRY_PREFIX)) {
+		return `${status}, retrying after transient ${reason.slice(WORKER_RETRY_PREFIX.length)} (nonterminal, durable state preserved, terminal handoff pending)`;
 	}
-	return `${record.status}${record.reasonCode ? ` (${record.reasonCode})` : ""}`;
+	return `${status}${reason ? ` (${reason})` : ""}`;
 }
 class RecordTextBudgetBuilder {
 	private readonly lines: string[] = [];
@@ -449,6 +467,8 @@ function laneView(
 	disposition: WorkerDispositionAdvice | undefined,
 ): DelegateStatusLaneView {
 	const stateCodes = laneStateCodes(record, claim);
+	const hold = workerHold(record);
+	const reason = workerLaneReason(record);
 	return {
 		laneId: record.laneId.slice(0, MAX_WORKER_CONTROL_ID_CHARS),
 		...(record.label ? { label: record.label.slice(0, 256) } : {}),
@@ -457,12 +477,13 @@ function laneView(
 		...(record.thinkingLevel ? { thinkingLevel: record.thinkingLevel } : {}),
 		type: record.type,
 		status: record.status,
+		...(hold ? { workerWait: hold } : {}),
 		...(record.agentStatus ? { agentStatus: record.agentStatus } : {}),
-		...(record.reasonCode ? { reasonCode: record.reasonCode.slice(0, 256) } : {}),
+		...(reason ? { reasonCode: reason.slice(0, 256) } : {}),
 		...(record.reasonDetail ? { reasonDetail: record.reasonDetail } : {}),
 		...(claim?.hostVerdict ? { hostVerdict: workerHostVerdictView(claim.hostVerdict) } : {}),
 		...(disposition ? { recommendedDisposition: disposition } : {}),
-		...(record.status === "queued" && record.waitReason ? { waitReason: record.waitReason.slice(0, 512) } : {}),
+		...(hasDelegateQueueState(record) && record.waitReason ? { waitReason: record.waitReason.slice(0, 512) } : {}),
 		...(stateCodes.length > 0 ? { h: stateCodes } : {}),
 		unreviewed: isUnreviewed(claim),
 	};
@@ -481,27 +502,29 @@ export function formatDelegateFanoutStatus(
 		),
 	);
 	const members = new Set(group.members.map(({ laneId }) => laneId));
+	const groupRecords = records.filter(({ laneId }) => members.has(laneId));
 	control?.observeWorkerTerminalRecords?.(records.filter(({ laneId }) => exposed.has(laneId)));
 	const details: DelegateStatusToolDetails = {
 		started: true,
 		action: "status",
 		kind: "overview",
 		fanoutAggregate: aggregate,
-		lanes: records
-			.filter(({ laneId }) => members.has(laneId))
-			.map((record) => laneView(record, undefined, undefined)),
+		...countWorkerLanes(groupRecords),
+		lanes: groupRecords.map((record) => laneView(record, undefined, undefined)),
 	};
 	return { content: [{ type: "text" as const, text: JSON.stringify(aggregate) }], details };
 }
 function lanePanelRow(view: DelegateStatusLaneView, details?: DelegateStatusToolDetails): OrchestrationPanelRow {
 	const { label, metaId } = workerPanelIdentity(view);
+	const hold = workerHold(view);
 	const meta = [
 		metaId,
+		hold ? delegateWorkerStateName(hold) : undefined,
 		view.profileId ? `profile ${view.profileId}` : undefined,
 		view.modelRef ? `model ${view.modelRef}` : undefined,
 		view.thinkingLevel ? `thinking ${view.thinkingLevel}` : undefined,
 		view.type === "managed-worker" ? "managed" : undefined,
-		view.reasonCode,
+		workerLaneReason(view),
 		view.agentStatus === "retired" ? "retired" : undefined,
 		view.unreviewed ? "review required" : undefined,
 	].filter((value): value is string => value !== undefined);
@@ -513,11 +536,24 @@ function lanePanelRow(view: DelegateStatusLaneView, details?: DelegateStatusTool
 		...(details?.findings ?? []).map((finding) => `finding: ${finding.summary}`),
 	].filter((value): value is string => value !== undefined);
 	return {
-		status: view.status,
+		status: hold ? "pending" : view.status,
 		label,
 		meta,
 		details: expandedDetails,
 	};
+}
+
+function statusBadge(
+	counts: WorkerLaneCounts,
+	lanes: readonly DelegateStatusLaneView[],
+	unreviewed: number,
+): OrchestrationPanelModel["status"] {
+	if (unreviewed > 0) return "warning";
+	if (counts.running > 0) return "running";
+	if (counts.queued > 0 || WORKER_LANE_WAITS.some((wait) => counts[wait])) return "pending";
+	if (counts.terminal === 0) return "idle";
+	if (counts.terminal === lanes.length && lanes.every((lane) => lane.status === "canceled")) return "cancelled";
+	return "success";
 }
 
 export function delegateStatusPanelModel(details: DelegateStatusToolDetails): OrchestrationPanelModel {
@@ -548,19 +584,18 @@ export function delegateStatusPanelModel(details: DelegateStatusToolDetails): Or
 	}
 	const lanes = details.lanes ?? [];
 	const rows = lanes.map((view) => lanePanelRow(view, details.kind === "lane" ? details : undefined));
-	const running = details.running ?? lanes.filter((lane) => lane.status === "running").length;
-	const queued = details.queued ?? lanes.filter((lane) => lane.status === "queued").length;
-	const terminal = details.terminal ?? lanes.length - running - queued;
+	const counts = countWorkerLanes(lanes);
+	for (const state of STATUS_COUNT_ORDER) counts[state] = details[state] ?? counts[state];
+	// Overview totals include lanes outside the byte budget. Old totals included each visible hold in running.
+	if (details.running !== undefined && WORKER_LANE_WAITS.every((wait) => details[wait] === undefined)) {
+		counts.running = Math.max(0, details.running - WORKER_LANE_WAITS.reduce((n, wait) => n + counts[wait], 0));
+	}
 	const unreviewed = details.unreviewedCount ?? lanes.filter((lane) => lane.unreviewed).length;
 	return {
 		label: "workers",
 		action: details.kind === "lane" ? "lane" : "status",
-		status: unreviewed > 0 ? "warning" : running + queued > 0 ? "running" : lanes.length > 0 ? "success" : "idle",
-		summary: [
-			running ? `${running} running` : undefined,
-			queued ? `${queued} queued` : undefined,
-			terminal ? `${terminal} terminal` : undefined,
-		].filter((value): value is string => value !== undefined),
+		status: statusBadge(counts, lanes, unreviewed),
+		summary: countLabels(counts),
 		rows,
 		emptyText: "No worker lanes.",
 		notices:
@@ -687,6 +722,7 @@ export function executeDelegateStatusAction(
 		const claimSummary = claim?.summary ? utf8PrefixByBytes(claim.summary, 1_024) : undefined;
 		const rawBlockers = claim?.blockers ?? [];
 		const rawChangedFiles = claim?.changedFiles ?? [];
+		const view = laneView(record, claim, laneDisposition(record, claim, deps));
 		const detailsBase: DelegateStatusToolDetails = {
 			started: true,
 			action,
@@ -694,7 +730,8 @@ export function executeDelegateStatusAction(
 			laneId: record.laneId.slice(0, MAX_WORKER_CONTROL_ID_CHARS),
 			status: record.status,
 			unreviewed: isUnreviewed(claim),
-			lanes: [laneView(record, claim, laneDisposition(record, claim, deps))],
+			...(view.workerWait ? { workerWait: view.workerWait } : {}),
+			lanes: [view],
 			...(claimSummary ? { claimSummary } : {}),
 			...(outputArtifact
 				? {
@@ -794,11 +831,9 @@ export function executeDelegateStatusAction(
 		...records.filter((record) => !isActiveLaneStatus(record.status)).slice(-10),
 	];
 	const recentLaneIds = new Set(recentRecords.map((record) => record.laneId));
-	const queued = records.filter((record) => record.status === "queued").length;
-	const running = records.filter((record) => record.status === "running").length;
-	const terminal = records.length - queued - running;
+	const counts = countWorkerLanes(records);
 	const olderUnreviewed = unreviewedRecords.filter((record) => !recentLaneIds.has(record.laneId));
-	const overviewLines = [`workers: ${running} running, ${queued} queued, ${terminal} terminal`];
+	const overviewLines = [`workers: ${countLabels(counts, true).join(", ")}`];
 	if (unreviewedRecords.length > 0) {
 		const maxUnreviewedTextBudget = 2_048;
 		const visibleUnreviewedIds: string[] = [];
@@ -882,9 +917,7 @@ export function executeDelegateStatusAction(
 		action,
 		kind: "overview",
 		count: deliveredRecent.length,
-		queued,
-		running,
-		terminal,
+		...counts,
 		unreviewedCount: unreviewedRecords.length,
 	};
 	if (unreviewedRecords.length > 0) {

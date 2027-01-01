@@ -9,7 +9,7 @@ import { isLeasedOrRunningAttemptStatus } from "../orchestration/task-runtime-st
 import { attemptVerification } from "../orchestration/verification-identity.ts";
 import type { WorkerAgentControlPort, WorkerAgentTranscriptPage } from "./worker-agent-control.ts";
 import { sameOutcomeAttempt } from "./worker-outcome-words.ts";
-import type { LiveWorkerLaneRecord } from "./worker-queue-view.ts";
+import { type LiveWorkerLaneRecord, workerIsolation } from "./worker-queue-view.ts";
 
 export interface WorkerOperatorTarget {
 	readonly sessionId: string;
@@ -152,7 +152,10 @@ export function inspectOperatorWorker(
 	return {
 		node,
 		cwd: authority?.cwd,
-		isolation: lane?.isolation ?? (attempt.dispatch.worktreeLaneKey ? "worktree" : "unknown"),
+		isolation: workerIsolation({
+			worktreeLaneKey: attempt.dispatch.worktreeLaneKey ?? lane?.worktreeLaneKey,
+			isolation: lane?.isolation,
+		}),
 		readPaths: authority?.readPaths ?? attempt.grant?.readPaths ?? [],
 		writePaths: authority?.writePaths ?? attempt.grant?.writePaths ?? [],
 		toolNames: authority?.toolNames ?? attempt.grant?.allowedTools ?? [],

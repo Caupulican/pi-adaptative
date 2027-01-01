@@ -10,6 +10,8 @@ import { aggregateWorkerFanout } from "../src/core/delegation/worker-fanout-aggr
 import { matchWorkerBirthPrefix } from "../src/core/delegation/worker-prefix-warmer.ts";
 import { assignBatchContext, createAssignBatchBinder } from "../src/core/tools/assign-batch-context.ts";
 import { createDelegateToolDefinition, type DelegateToolDependencies } from "../src/core/tools/delegate.ts";
+import { formatDelegateFanoutStatus } from "../src/core/tools/delegate-status.ts";
+import { workerAdmissionText } from "../src/core/tools/delegate-status-live.ts";
 import { wrapToolDefinition } from "../src/core/tools/tool-definition-wrapper.ts";
 import { linkWorkerDependencies, unlinkWorkerDependencies } from "../src/core/worktree-sync/worker-dependency-links.ts";
 import { immutableHistoryMessage, isImmutableHistoryMessage } from "../src/kernel/message-revision.ts";
@@ -173,7 +175,15 @@ it("admits ready slices together and resolves a dependent slice to the admitted 
 			const match = /\| slice ([a-z]) \|/u.exec(request.instructions)?.[1];
 			if (calls.length === 2) ready.resolve();
 			await gate.promise;
-			return { started: true, record: { laneId: `lane-${match}`, type: "worker", status: "queued" } };
+			return {
+				started: true,
+				record: {
+					laneId: `lane-${match}`,
+					type: "worker",
+					status: "queued",
+					...(match === "a" ? { isolation: "worktree" as const } : {}),
+				},
+			};
 		},
 	});
 	const { execute } = wrapToolDefinition(tool);
@@ -195,7 +205,18 @@ it("admits ready slices together and resolves a dependent slice to the admitted 
 	} finally {
 		gate.resolve();
 	}
-	expect((await pending).details).toMatchObject({ started: true, agentIds: ["lane-a", "lane-b", "lane-c"] });
+	const receipt = await pending;
+	expect(receipt.details).toMatchObject({
+		started: true,
+		agentIds: ["lane-a", "lane-b", "lane-c"],
+		fanout: { members: ["a", "b", "c"].map((memberId) => ({ memberId, status: "queued" })) },
+	});
+	const text = receipt.content.map((block) => (block.type === "text" ? block.text : "")).join("");
+	expect(text).toContain("3 admitted");
+	expect(text).toContain("lane lane-a agent lane-a (queued; worktree)");
+	expect(text).toContain("lane lane-b agent lane-b (queued)");
+	expect(text).toContain("keeps its checkout and grants on follow_up");
+	expect(text).not.toContain("3 started");
 	expect(calls[2]?.taskContext?.dependsOnTaskIds).toEqual(["lane-a", "lane-b"]);
 });
 
@@ -238,6 +259,63 @@ it("includes every declared status under the aggregate byte cap", () => {
 	expect(Buffer.byteLength(JSON.stringify(aggregate))).toBeLessThanOrEqual(16 * 1024);
 });
 
+it("preserves every fanout wait while trimming only terminal proof under the byte cap", () => {
+	const long = "文".repeat(100);
+	const records: LaneRecord[] = Array.from({ length: 24 }, (_, index) => ({
+		type: "worker",
+		laneId: `lane-${index}-${long}`,
+		agentId: `agent-${index}-${long}`,
+		attemptId: `attempt-${index}`,
+		status: index < 8 ? "succeeded" : "running",
+		workerWait: index > 9 ? "verification" : undefined,
+		agentStatus: index === 9 ? "suspended" : "active",
+		reasonCode: index === 8 ? "retry_scheduled:rate_limit" : long,
+	}));
+	const members = records.map(({ laneId, agentId, reasonCode, status }, index) => ({
+		memberId: `m${index}`.padEnd(24, "x"),
+		laneId,
+		agentId,
+		reasonCode,
+		state: status === "running" ? ("pending" as const) : ("accepted" as const),
+	}));
+	const result = formatDelegateFanoutStatus(
+		{
+			groupId: "fo-12345678",
+			kind: "partition",
+			declared: members.map(({ memberId }) => memberId),
+			members,
+			settled: false,
+			covered: false,
+		},
+		{
+			getLaneRecords: () => records,
+			getWorkerClaimSnapshot: (requestId) => ({
+				version: 1,
+				claim: {
+					requestId,
+					status: "completed",
+					summary: long,
+					changedFiles: [long, long, long, long],
+					blockers: [long, long],
+				},
+			}),
+		},
+		undefined,
+	);
+	const aggregate = result.details.fanoutAggregate!;
+	expect(result.details).toMatchObject({ running: 1, suspended: 1, verification: 14, terminal: 8 });
+	expect(aggregate.summaryCounts).toEqual({ accepted: 8, pending: 16 });
+	expect(aggregate.members).toHaveLength(24);
+	expect(aggregate.members[8]?.reasonCode).toBeUndefined();
+	expect(aggregate.members[9]).toMatchObject({ status: "running", workerWait: "suspended" });
+	expect(aggregate.members.slice(10).every((member) => member.workerWait === "verification")).toBe(true);
+	const proofs = aggregate.members.filter((member) => "claimSummary" in member);
+	expect(proofs.length).toBeGreaterThan(0);
+	expect(proofs.length).toBeLessThan(8);
+	expect(proofs.every((member) => member.status === "succeeded")).toBe(true);
+	expect(Buffer.byteLength(result.content[0].text)).toBeLessThanOrEqual(16 * 1024);
+});
+
 it("marks the birth row without changing the original history or the unique task", () => {
 	const birth: UserMessage = { role: "user", content: "Pinned view", timestamp: 1 };
 	const task: UserMessage = { role: "user", content: "Task", timestamp: 2 };
@@ -252,4 +330,43 @@ it("marks the birth row without changing the original history or the unique task
 	const arrayMatched = matchWorkerBirthPrefix([immutableSource, task], { messages: [arrayBirth], view: arrayBirth });
 	expect(arrayMatched?.head[0]).toBe(immutableSource);
 	expect(isImmutableHistoryMessage(arrayMatched!.head[0]!)).toBe(true);
+});
+
+it("reports exact hold states in admission text and refused delegate resume output", async () => {
+	const base: LaneRecord = { laneId: "lane-hold", type: "worker", status: "running" };
+	expect(workerAdmissionText(base)).toMatchObject({ verb: "started", status: "running" });
+	expect(workerAdmissionText({ ...base, status: "queued" })).toMatchObject({ verb: "admitted", status: "queued" });
+	expect(workerAdmissionText({ ...base, workerWait: "leased" })).toMatchObject({ verb: "admitted", status: "leased" });
+	expect(workerAdmissionText({ ...base, workerWait: "suspended" })).toMatchObject({
+		verb: "admitted",
+		status: "suspended",
+	});
+	expect(workerAdmissionText({ ...base, workerWait: "resuming" })).toMatchObject({
+		verb: "admitted",
+		status: "resuming",
+	});
+	expect(workerAdmissionText({ ...base, workerWait: "verification" })).toMatchObject({
+		verb: "admitted",
+		status: "awaiting verification",
+	});
+	const record: LaneRecord = { ...base, workerWait: "leased" };
+	const tool = createDelegateToolDefinition({
+		caller: { kind: "session_root" },
+		startWorkerDelegation: async () => ({ started: false, skipReason: "unused" }),
+		workerAgentControl: {
+			resumeWorkerAgent: () => ({ started: false, skipReason: "agent_already_running", record }),
+		} as unknown as NonNullable<DelegateToolDependencies["workerAgentControl"]>,
+	});
+	const { execute } = wrapToolDefinition(tool);
+	const result = await execute("resume-hold", { action: "resume", agentId: "worker-1" });
+	const text = result.content.map((block) => (block.type === "text" ? block.text : "")).join("");
+	expect(text).toContain("active lane lane-hold (leased)");
+	expect(text).not.toContain("(running)");
+	expect(result.details).toMatchObject({
+		started: false,
+		action: "resume",
+		laneId: "lane-hold",
+		status: "running",
+		workerWait: "leased",
+	});
 });

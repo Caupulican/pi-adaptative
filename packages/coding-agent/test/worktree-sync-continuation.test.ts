@@ -38,7 +38,7 @@ it("refuses a partial index, then continues a rerere-staged stop once and record
 				};
 				if (args.includes("--show-toplevel")) return { ...result, stdout: `${cwd}\n${cwd}\n` };
 				if (args.includes("--verify")) return { ...result, stdout: "a".repeat(40) };
-				if (args[0] === "worktree") return result;
+				if (args[0] === "worktree") return { ...result, stdout: `worktree ${cwd}\nbranch refs/heads/main\n\n` };
 				if (args.includes("--git-path")) return { ...result, stdout: `${merge}\n${join(cwd, "rebase-apply")}\n` };
 				if (args[0] === "ls-files") return { ...result, stdoutTruncated: truncated };
 				if (args.includes("--continue")) return { ...result, code: ++attempts === 1 ? 1 : 0 };

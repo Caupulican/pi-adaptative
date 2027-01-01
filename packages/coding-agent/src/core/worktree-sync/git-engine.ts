@@ -15,7 +15,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { harnessLog } from "../../kernel/harness-log.ts";
 import { judgeOwner } from "../../kernel/reliability/owner-identity.ts";
 import { withFileLock } from "../util/atomic-file.ts";
@@ -42,6 +42,17 @@ import {
 	type WorktreeSyncPolicy,
 	type WorktreeSyncRefusal,
 } from "./codes.ts";
+import {
+	commitFromOutput,
+	completeGitOutput,
+	fullCommitSha,
+	gitError,
+	overlappingPaths,
+	parseChangedPaths,
+	parseWorktreeStatus,
+	parseWorktrees,
+	type WorktreeListEntry,
+} from "./git-evidence.ts";
 import { WORKTREE_LANE_KEY_PATTERN } from "./lane-binding.ts";
 import { type BindLaneWorkerArgs, bindRegisteredLaneWorker, laneOwner, ownerConflicts } from "./lane-ownership.ts";
 
@@ -102,12 +113,14 @@ export interface WorktreeSyncEngineDeps extends OwnerJudgementOptions {
 	/** Clock and transient classifier of the store's record replacements. Default: system time, win32-only retry. */
 	atomicWrite?: SyncStoreWriteOptions;
 }
-export interface RepoContext {
+interface RepoIdentity {
 	topLevel: string;
 	gitCommonDir: string;
 	mainBranch: string;
 	mainSha: string;
 	paths: SyncStorePaths;
+}
+export interface RepoContext extends RepoIdentity {
 	/** The engine's {@link WorktreeSyncEngineDeps.atomicWrite}, carried to every store record write it makes. */
 	write: SyncStoreWriteOptions;
 	slug: string;
@@ -150,57 +163,40 @@ function nowIso(deps: WorktreeSyncEngineDeps): string {
 function fileExists(deps: WorktreeSyncEngineDeps, path: string): boolean {
 	return (deps.fileExists ?? existsSync)(path);
 }
-function gitError(message: string, result: ExecResult): WorktreeSyncRefusal<"git_error"> {
-	return { code: "git_error", message, gitStderr: (result.stderr || result.stdout).trim().slice(0, 4000) };
-}
 export function laneBranch(laneKey: string): string {
 	return `${LANE_BRANCH_PREFIX}${laneKey}`;
 }
-export interface WorktreeListEntry {
-	path: string;
-	/** Full ref (`refs/heads/x`) when a branch is checked out; undefined for detached/bare. */
-	branchRef?: string;
-}
-/** Parse `git worktree list --porcelain` blocks. */
 async function listWorktrees(
 	deps: WorktreeSyncEngineDeps,
 	cwd: string,
 ): Promise<WorktreeListEntry[] | WorktreeSyncRefusal<"git_error">> {
 	const result = await runGit(deps, cwd, ["worktree", "list", "--porcelain"]);
-	if (result.code !== 0 || result.stdoutTruncated) return gitError("could not read complete worktree list", result);
-	const entries: WorktreeListEntry[] = [];
-	let current: WorktreeListEntry | undefined;
-	for (const line of result.stdout.split(/\r?\n/)) {
-		if (line.startsWith("worktree ")) {
-			current = { path: line.slice("worktree ".length) };
-			entries.push(current);
-		} else if (line.startsWith("branch ") && current) {
-			current.branchRef = line.slice("branch ".length);
-		} else if (line.trim() === "") {
-			current = undefined;
-		}
-	}
-	return entries;
+	return parseWorktrees(result);
 }
 export async function revParseBranch(
 	deps: WorktreeSyncEngineDeps,
 	cwd: string,
 	branch: string,
-): Promise<string | undefined> {
+): Promise<string | undefined | WorktreeSyncRefusal<"git_error">> {
 	const result = await runGit(deps, cwd, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]);
-	if (result.code !== 0 || result.stdoutTruncated) return undefined;
-	const sha = result.stdout.trim();
-	return sha || undefined;
+	if (result.code === 1 && completeGitOutput(result) && !result.stdout && !result.stderr) return undefined;
+	return commitFromOutput(result);
 }
-export async function resolveRepoContext(
-	deps: WorktreeSyncEngineDeps,
-): Promise<RepoContext | WorktreeSyncRefusal<"not_a_git_repo" | "default_branch_unresolved" | "git_error">> {
+
+export async function isAncestor(deps: WorktreeSyncEngineDeps, cwd: string, ancestor: string, descendant: string) {
+	const result = await runGit(deps, cwd, ["merge-base", "--is-ancestor", ancestor, descendant]);
+	if (!completeGitOutput(result) || (result.code !== 0 && result.code !== 1) || result.stdout)
+		return gitError("could not verify git ancestry", result);
+	return result.code === 0;
+}
+export async function resolveRepoIdentity(deps: WorktreeSyncEngineDeps): Promise<RepoIdentity | RepoContextRefusal> {
 	const roots = await runGit(deps, deps.cwd, [
 		"rev-parse",
 		"--path-format=absolute",
 		"--show-toplevel",
 		"--git-common-dir",
 	]);
+	if (!completeGitOutput(roots)) return gitError("could not read complete repository roots", roots);
 	if (roots.code !== 0) {
 		return {
 			code: "not_a_git_repo",
@@ -208,11 +204,8 @@ export async function resolveRepoContext(
 			gitStderr: roots.stderr.trim().slice(0, 1000),
 		};
 	}
-	const [topLevel, gitCommonDir] = roots.stdout
-		.split(/\r?\n/)
-		.map((line) => line.trim())
-		.filter(Boolean);
-	if (!topLevel || !gitCommonDir) {
+	const [topLevel, gitCommonDir, extra] = roots.stdout.replace(/\r?\n$/, "").split(/\r?\n/);
+	if (!topLevel || !gitCommonDir || !isAbsolute(topLevel) || !isAbsolute(gitCommonDir) || extra !== undefined) {
 		return gitError("git rev-parse returned no toplevel/common-dir", roots);
 	}
 	// D13: explicit resolution order -- override, `main`, `master`. Never guess further.
@@ -221,6 +214,7 @@ export async function resolveRepoContext(
 	let mainSha: string | undefined;
 	for (const candidate of candidates) {
 		const sha = await revParseBranch(deps, topLevel, candidate);
+		if (typeof sha === "object") return sha;
 		if (sha) {
 			mainBranch = candidate;
 			mainSha = sha;
@@ -235,15 +229,18 @@ export async function resolveRepoContext(
 				: "no local 'main' or 'master' branch; set the worktree-sync main branch explicitly",
 		};
 	}
+	return { topLevel, gitCommonDir, mainBranch, mainSha, paths: syncStorePaths(gitCommonDir) };
+}
+
+export async function resolveRepoContext(deps: WorktreeSyncEngineDeps): Promise<RepoContext | RepoContextRefusal> {
+	const identity = await resolveRepoIdentity(deps);
+	if ("code" in identity) return identity;
+	const { topLevel, gitCommonDir, mainBranch } = identity;
 	const worktrees = await listWorktrees(deps, topLevel);
 	if (!Array.isArray(worktrees)) return worktrees;
 	const hub = worktrees.find((entry) => entry.branchRef === `refs/heads/${mainBranch}`);
 	return {
-		topLevel,
-		gitCommonDir,
-		mainBranch,
-		mainSha,
-		paths: syncStorePaths(gitCommonDir),
+		...identity,
 		write: deps.atomicWrite ?? {},
 		slug: repoSlug(topLevel, gitCommonDir),
 		hubPath: hub?.path,
@@ -273,34 +270,47 @@ async function withActiveLaneLifecycleLock<Result>(
 		return operation(ctx, lane);
 	});
 }
-/**
- * Live git facts for one lane. `fresh` is THE freshness definition of the whole subsystem
- * (G3/G9): current main is an ancestor of the lane tip. Everything is re-derived; nothing is
- * read back from a cache that could disagree with git.
- */
+type LaneHead = Pick<LaneFacts, "branchSha" | "fresh" | "registrationStatus" | "worktreePresent">;
+
+/** G3/G8/G9 share this freshness definition. Mutation checks need no full status or history counts. */
+export async function deriveLaneHead(
+	deps: WorktreeSyncEngineDeps,
+	ctx: RepoIdentity,
+	lane: LaneRegistration,
+): Promise<LaneHead | WorktreeSyncRefusal<"git_error">> {
+	const branchSha = await revParseBranch(deps, ctx.topLevel, lane.branch);
+	if (typeof branchSha === "object") return branchSha;
+	if (branchSha && branchSha.length !== ctx.mainSha.length)
+		return { code: "git_error", message: "inconsistent commit ID lengths in lane history" };
+	const fresh = branchSha ? await isAncestor(deps, ctx.topLevel, ctx.mainSha, branchSha) : false;
+	if (typeof fresh !== "boolean") return fresh;
+	return { branchSha, fresh, registrationStatus: lane.status, worktreePresent: fileExists(deps, lane.worktreePath) };
+}
+
 export async function deriveLaneFacts(
 	deps: WorktreeSyncEngineDeps,
 	ctx: RepoContext,
 	lane: LaneRegistration,
 ): Promise<LaneFacts | WorktreeSyncRefusal<"git_error">> {
-	const branchSha = await revParseBranch(deps, ctx.topLevel, lane.branch);
-	let fresh = false;
+	const head = await deriveLaneHead(deps, ctx, lane);
+	if ("code" in head) return head;
+	const { branchSha } = head;
 	let aheadOfMain = 0;
 	let behindMain = 0;
 	if (branchSha) {
-		const ancestry = await runGit(deps, ctx.topLevel, ["merge-base", "--is-ancestor", ctx.mainSha, branchSha]);
-		fresh = ancestry.code === 0;
 		const counts = await runGit(deps, ctx.topLevel, [
 			"rev-list",
 			"--left-right",
 			"--count",
-			`${ctx.mainBranch}...${lane.branch}`,
+			`${ctx.mainSha}...${branchSha}`,
 		]);
-		if (counts.code === 0) {
-			const [left, right] = counts.stdout.trim().split(/\s+/);
-			behindMain = Number.parseInt(left ?? "0", 10) || 0;
-			aheadOfMain = Number.parseInt(right ?? "0", 10) || 0;
-		}
+		const split = /^(\d+)[ \t]+(\d+)$/.exec(counts.stdout.trim());
+		if (counts.code !== 0 || !completeGitOutput(counts) || !split)
+			return gitError("could not verify the lane divergence", counts);
+		behindMain = Number(split[1]);
+		aheadOfMain = Number(split[2]);
+		if (!Number.isSafeInteger(behindMain) || !Number.isSafeInteger(aheadOfMain) || head.fresh !== (behindMain === 0))
+			return gitError("inconsistent lane divergence", counts);
 	}
 	const state = await rebaseState(deps, lane);
 	if (state.code === "git_error") return state;
@@ -312,9 +322,7 @@ export async function deriveLaneFacts(
 		laneKey: lane.laneKey,
 		branch: lane.branch,
 		worktreePath: lane.worktreePath,
-		registrationStatus: lane.status,
-		branchSha,
-		fresh,
+		...head,
 		dirty: paths.length > 0,
 		rebaseInProgress: state.code === "ok" && state.active,
 		aheadOfMain,
@@ -357,29 +365,26 @@ export async function createLane(deps: WorktreeSyncEngineDeps, args: CreateLaneA
 			};
 		}
 		const taken = new Set(lanes.filter((lane) => lane.status !== "released").map((lane) => lane.laneKey));
-		const isFree = async (candidate: string): Promise<boolean> => {
-			if (taken.has(candidate) || (await revParseBranch(deps, ctx.topLevel, laneBranch(candidate)))) return false;
-			return !fileExists(deps, join(deps.worktreesBaseDir, ctx.slug, candidate));
-		};
+		// Allocate the lowest free scope index, never interpreting a failed ref lookup as absence.
+		const scope = sanitizeScope(args.goalId ?? "adhoc");
 		let laneKey: string;
-		if (args.laneKey !== undefined) {
-			if (!(await isFree(args.laneKey))) {
+		for (let n = 1; ; n++) {
+			laneKey = args.laneKey ?? `${scope}-${n}`;
+			if (!taken.has(laneKey) && !fileExists(deps, join(deps.worktreesBaseDir, ctx.slug, laneKey))) {
+				const tip = await revParseBranch(deps, ctx.topLevel, laneBranch(laneKey));
+				if (typeof tip === "object") return tip;
+				if (tip === undefined) break;
+			}
+			if (args.laneKey !== undefined) {
 				return {
 					code: "lane_exists",
 					message: `lane '${args.laneKey}' already exists (registration, branch, or checkout)`,
 				};
 			}
-			laneKey = args.laneKey;
-		} else {
-			// Deterministic allocation: lowest free `<scope>-<n>` (scope = goalId or "adhoc").
-			const scope = sanitizeScope(args.goalId ?? "adhoc");
-			let n = 1;
-			while (!(await isFree(`${scope}-${n}`))) n++;
-			laneKey = `${scope}-${n}`;
 		}
 		const branch = laneBranch(laneKey);
 		const worktreePath = join(deps.worktreesBaseDir, ctx.slug, laneKey);
-		if (args.base !== undefined && !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(args.base)) {
+		if (args.base !== undefined && !fullCommitSha(args.base)) {
 			return { code: "git_error", message: `lane base '${args.base}' is not a full commit sha` };
 		}
 		const base = args.base ?? ctx.mainBranch;
@@ -447,13 +452,9 @@ export async function releaseLane(deps: WorktreeSyncEngineDeps, args: ReleaseLan
 		if ("code" in facts) return facts;
 		let landed = true;
 		if (facts.branchSha) {
-			const ancestry = await runGit(deps, ctx.topLevel, [
-				"merge-base",
-				"--is-ancestor",
-				facts.branchSha,
-				ctx.mainSha,
-			]);
-			landed = ancestry.code === 0;
+			const ancestry = await isAncestor(deps, ctx.topLevel, facts.branchSha, ctx.mainSha);
+			if (typeof ancestry !== "boolean") return ancestry;
+			landed = ancestry;
 		}
 		const unlandedWork = (facts.branchSha !== undefined && !landed) || facts.dirty;
 		let discardSnapshot = false;
@@ -533,6 +534,7 @@ async function reconcileLandingTransaction(
 	const transaction = await readLandingTransaction(ctx.paths);
 	if (!transaction) return undefined;
 	const currentMainSha = await revParseBranch(deps, ctx.topLevel, ctx.mainBranch);
+	if (typeof currentMainSha === "object") return currentMainSha;
 	if (currentMainSha === transaction.priorMainSha) {
 		await clearLandingTransaction(ctx.paths);
 		return undefined;
@@ -657,6 +659,7 @@ export async function reconcile(deps: WorktreeSyncEngineDeps): Promise<Reconcile
 	for (const listed of lanes) {
 		if (listed.status === "released") continue;
 		const branchSha = await revParseBranch(deps, ctx.topLevel, listed.branch);
+		if (typeof branchSha === "object") return branchSha;
 		const present = branchSha !== undefined && fileExists(deps, listed.worktreePath);
 		await withFileLock(ctx.paths.lifecycleLockFile, async () => {
 			const lane = await readLane(ctx.paths, listed.laneKey);
@@ -782,34 +785,49 @@ async function rebaseState(
 		"rebase-apply",
 	]);
 	const [mergeDir, applyDir, extra] = gitPaths.stdout.replace(/\r?\n$/, "").split(/\r?\n/);
-	if (gitPaths.code !== 0 || gitPaths.stdoutTruncated || !mergeDir || !applyDir || extra !== undefined)
+	if (gitPaths.code !== 0 || !completeGitOutput(gitPaths) || !mergeDir || !applyDir || extra !== undefined)
 		return gitError("could not establish the worktree rebase state", gitPaths);
 	return { code: "ok", active: fileExists(deps, mergeDir) || fileExists(deps, applyDir), mergeDir, applyDir };
 }
-/** Complete paths with local modifications; unreadable/truncated status is not evidence of cleanliness. */
-async function dirtyPaths(
+async function changedPaths(deps: WorktreeSyncEngineDeps, cwd: string, range: string) {
+	// Disable rename detection so both the removed source and the added destination reach G6.
+	const result = await runGit(deps, cwd, [
+		"diff",
+		"--name-only",
+		"--no-renames",
+		"--ignore-submodules=none",
+		"-z",
+		range,
+		"--",
+	]);
+	return parseChangedPaths(result);
+}
+async function readWorktreeStatus(
 	deps: WorktreeSyncEngineDeps,
 	worktreePath: string,
-): Promise<string[] | WorktreeSyncRefusal<"git_error">> {
-	const status = await runGit(deps, worktreePath, ["status", "--porcelain"]);
-	if (status.code !== 0 || status.stdoutTruncated) return gitError("could not read complete worktree status", status);
-	return status.stdout
-		.split(/\r?\n/)
-		.filter((line) => line.length > 3)
-		.map((line) => {
-			const path = line.slice(3);
-			const renameArrow = path.indexOf(" -> ");
-			return renameArrow >= 0 ? path.slice(renameArrow + 4) : path;
-		});
+): Promise<{ paths: string[]; unmerged: string[] } | WorktreeSyncRefusal<"git_error">> {
+	const status = await runGit(deps, worktreePath, [
+		"status",
+		"--porcelain=v2",
+		"-z",
+		"--untracked-files=all",
+		"--ignore-submodules=none",
+	]);
+	return parseWorktreeStatus(status);
+}
+/** Complete paths with local modifications; unreadable/truncated status is not evidence of cleanliness. */
+export async function dirtyPaths(deps: WorktreeSyncEngineDeps, worktreePath: string) {
+	const status = await readWorktreeStatus(deps, worktreePath);
+	return "code" in status ? status : status.paths;
 }
 async function checkHubLandChanges(
 	deps: WorktreeSyncEngineDeps,
 	hubPath: string,
 	changed: ReadonlySet<string>,
 ): Promise<WorktreeSyncRefusal<"hub_dirty" | "git_error"> | undefined> {
-	const dirty = await dirtyPaths(deps, hubPath);
-	if (!Array.isArray(dirty)) return dirty;
-	const endangered = dirty.filter((path) => changed.has(path));
+	const status = await readWorktreeStatus(deps, hubPath);
+	if ("code" in status) return status;
+	const endangered = [...new Set([...status.unmerged, ...overlappingPaths(status.paths, changed)])];
 	if (endangered.length === 0) return undefined;
 	return {
 		code: "hub_dirty",
@@ -844,7 +862,7 @@ async function refreshLandedHub(
 		transaction.priorMainSha,
 		transaction.testedTipSha,
 	]);
-	if (refresh.code !== 0) return gitError(incomplete, refresh);
+	if (refresh.code !== 0 || !completeGitOutput(refresh)) return gitError(incomplete, refresh);
 	if ((await revParseBranch(deps, ctx.topLevel, ctx.mainBranch)) !== transaction.testedTipSha) {
 		return { code: "git_error", message: `${incomplete}: main changed during checkout refresh` };
 	}
@@ -1108,6 +1126,7 @@ export async function landLane(deps: WorktreeSyncEngineDeps, args: LandLaneArgs)
 			const recovery = await reconcileLandingTransaction(deps, ctx);
 			if (recovery) return recovery;
 			const mainShaNow = await revParseBranch(deps, ctx.topLevel, ctx.mainBranch);
+			if (typeof mainShaNow === "object") return mainShaNow;
 			if (!mainShaNow) {
 				return { code: "default_branch_unresolved", message: `main branch '${ctx.mainBranch}' vanished mid-land` };
 			}
@@ -1129,6 +1148,7 @@ export async function landLane(deps: WorktreeSyncEngineDeps, args: LandLaneArgs)
 				};
 			}
 			const tipSha = await revParseBranch(deps, ctx.topLevel, lane.branch);
+			if (typeof tipSha === "object") return tipSha;
 			if (!tipSha) return { code: "git_error", message: `lane branch '${lane.branch}' has no commits/ref` };
 			if (tipSha === mainShaNow) {
 				// A no-op land would bump the epoch for nothing (notification churn for every lane).
@@ -1137,8 +1157,9 @@ export async function landLane(deps: WorktreeSyncEngineDeps, args: LandLaneArgs)
 					message: `lane '${lane.laneKey}' has no commits beyond main; nothing to land`,
 				};
 			}
-			const ancestry = await runGit(deps, ctx.topLevel, ["merge-base", "--is-ancestor", mainShaNow, tipSha]);
-			if (ancestry.code !== 0) {
+			const ancestry = await isAncestor(deps, ctx.topLevel, mainShaNow, tipSha);
+			if (typeof ancestry !== "boolean") return ancestry;
+			if (!ancestry) {
 				return {
 					code: "stale_lane",
 					message: `lane '${lane.laneKey}' does not contain current main (${mainShaNow.slice(0, 12)}); sync first (G3)`,
@@ -1150,19 +1171,13 @@ export async function landLane(deps: WorktreeSyncEngineDeps, args: LandLaneArgs)
 					message: `main branch '${ctx.mainBranch}' is not checked out in any worktree; landing needs the hub checkout (G5)`,
 				};
 			}
-			const changedResult = await runGit(deps, ctx.topLevel, ["diff", "--name-only", `${mainShaNow}..${tipSha}`]);
-			if (changedResult.code !== 0)
-				return gitError("git diff --name-only failed while computing the land set", changedResult);
-			const changed = changedResult.stdout
-				.split(/\r?\n/)
-				.map((line) => line.trim())
-				.filter(Boolean);
-			// G6, overlap-based: an ff merge only touches the land's changed files, and git itself
-			// refuses to clobber local modifications -- so the deterministic pre-check refuses exactly
-			// when hub-dirty paths intersect the incoming change set (not on unrelated hub dirt).
+			const changed = await changedPaths(deps, ctx.topLevel, `${mainShaNow}..${tipSha}`);
+			if (!Array.isArray(changed)) return changed;
+			// The hub refresh must preserve unrelated edits and needs a fully merged index.
 			const changedSet = new Set(changed);
 			const hubConflict = await checkHubLandChanges(deps, ctx.hubPath, changedSet);
 			if (hubConflict) return hubConflict;
+			deps.signal?.throwIfAborted();
 			if (args.gate === "on") {
 				const gateCommand = (args.gateCommand ?? "").trim();
 				const shell = process.platform === "win32" ? "cmd" : "sh";
@@ -1173,18 +1188,22 @@ export async function landLane(deps: WorktreeSyncEngineDeps, args: LandLaneArgs)
 					signal: deps.signal,
 					maxBuffer: GIT_MAX_BUFFER,
 				});
-				if (gateRun.code !== 0) {
+				// A process handling termination can exit zero after a timeout or cancellation.
+				const interrupted = gateRun.killed || deps.signal?.aborted;
+				if (interrupted || gateRun.code !== 0 || gateRun.errorMessage) {
 					const tail = `${gateRun.stdout}\n${gateRun.stderr}`.trim().slice(-4000);
 					return {
 						code: "gate_failed",
-						message: `gate command failed (exit ${gateRun.code}) at lane tip ${tipSha.slice(0, 12)} (G4)`,
-						gitStderr: tail,
+						message: `gate command ${interrupted ? "interrupted" : `failed (exit ${gateRun.code})`} at lane tip ${tipSha.slice(0, 12)} (G4)`,
+						gitStderr: tail || gateRun.errorMessage?.slice(0, 4000) || "",
 					};
 				}
 				// The gate is an external process. Re-read the ref after it exits: a worker
 				// may have committed while the gate was running, and the branch name is
 				// mutable. Never merge a tip that was not the one actually tested.
 				const postGateTip = await revParseBranch(deps, ctx.topLevel, lane.branch);
+				if (typeof postGateTip === "object") return postGateTip;
+				deps.signal?.throwIfAborted();
 				if (postGateTip !== tipSha) {
 					return {
 						code: "lane_changed_during_gate",
@@ -1207,7 +1226,12 @@ export async function landLane(deps: WorktreeSyncEngineDeps, args: LandLaneArgs)
 				lockToken: acquisition.token,
 				stage: "ready_to_merge",
 			};
+			deps.signal?.throwIfAborted();
 			await writeLandingTransaction(ctx.paths, landingTransaction, ctx.write);
+			if (deps.signal?.aborted) {
+				await clearLandingTransaction(ctx.paths);
+				deps.signal.throwIfAborted();
+			}
 			// Move the named main ref with a compare-and-swap instead of `git merge` in whichever
 			// branch happens to be checked out in the hub. A concurrent branch switch cannot redirect
 			// this land to another branch, and a changed main ref makes update-ref fail without mutation.
@@ -1217,10 +1241,14 @@ export async function landLane(deps: WorktreeSyncEngineDeps, args: LandLaneArgs)
 				tipSha,
 				mainShaNow,
 			]);
-			if (update.code !== 0) {
+			if (update.code !== 0 || !completeGitOutput(update)) {
+				const currentMain = await revParseBranch(deps, ctx.topLevel, ctx.mainBranch);
+				if (typeof currentMain === "object") return currentMain;
+				if (currentMain && currentMain !== tipSha) await clearLandingTransaction(ctx.paths);
 				return gitError(`main ref changed or could not advance for lane '${lane.laneKey}' (G5)`, update);
 			}
 			const landedSha = await revParseBranch(deps, ctx.topLevel, ctx.mainBranch);
+			if (typeof landedSha === "object") return landedSha;
 			if (landedSha !== tipSha) {
 				return {
 					code: "git_error",
@@ -1238,6 +1266,29 @@ export async function landLane(deps: WorktreeSyncEngineDeps, args: LandLaneArgs)
 		harnessLog.warn("worktree", "a lane landing was refused", { laneKey: args.laneKey, code: result.code });
 	return result;
 }
+/** G8 uses both complete changes since the common base. Epochs describe only the latest land. */
+export async function laneSyncRequirement(
+	deps: WorktreeSyncEngineDeps,
+	ctx: RepoIdentity,
+	facts: LaneHead,
+	policy: WorktreeSyncPolicy,
+): Promise<{ syncRequired: boolean; laneChanged?: string[] } | WorktreeSyncRefusal<"git_error">> {
+	if (facts.registrationStatus !== "active") return { syncRequired: false };
+	if (!facts.branchSha || !facts.worktreePresent)
+		return { code: "git_error", message: "active lane branch or checkout unavailable; reconcile before continuing" };
+	if (facts.fresh || policy !== "overlap_mandatory")
+		return { syncRequired: !facts.fresh && policy === "on_land_mandatory" };
+	const base = commitFromOutput(await runGit(deps, ctx.topLevel, ["merge-base", ctx.mainSha, facts.branchSha]));
+	if (typeof base !== "string") return base;
+	if (base.length !== ctx.mainSha.length)
+		return { code: "git_error", message: "inconsistent commit ID lengths in lane history" };
+	const laneChanged = await changedPaths(deps, ctx.topLevel, `${base}..${facts.branchSha}`);
+	if (!Array.isArray(laneChanged)) return laneChanged;
+	const mainChanged = await changedPaths(deps, ctx.topLevel, `${base}..${ctx.mainSha}`);
+	if (!Array.isArray(mainChanged)) return mainChanged;
+	return { syncRequired: overlappingPaths(laneChanged, new Set(mainChanged)).length > 0, laneChanged };
+}
+
 export interface SyncStatusArgs {
 	policy: WorktreeSyncPolicy;
 }
@@ -1266,30 +1317,22 @@ export async function buildSyncStatus(deps: WorktreeSyncEngineDeps, args: SyncSt
 		if (lane.status === "released") continue;
 		const facts = await deriveLaneFacts(deps, ctx, lane);
 		if ("code" in facts) return facts;
-		let laneChanged: string[] = [];
-		if (facts.branchSha) {
-			const diff = await runGit(deps, ctx.topLevel, ["diff", "--name-only", `${ctx.mainBranch}...${lane.branch}`]);
-			if (diff.code === 0) {
-				laneChanged = diff.stdout
-					.split(/\r?\n/)
-					.map((line) => line.trim())
-					.filter(Boolean)
-					.slice(0, EPOCH_CHANGED_PATHS_CAP);
-			}
-		}
-		const overlap = changedTruncated ? laneChanged : laneChanged.filter((path) => changedSet.has(path));
-		const stale = !facts.fresh;
-		const syncRequired =
-			stale &&
-			facts.registrationStatus === "active" &&
-			(args.policy === "on_land_mandatory" || (args.policy === "overlap_mandatory" && overlap.length > 0));
+		const decision = await laneSyncRequirement(deps, ctx, facts, args.policy);
+		if ("code" in decision) return decision;
+		const laneChanged =
+			decision.laneChanged ??
+			(facts.branchSha && (changedTruncated || changedSet.size)
+				? await changedPaths(deps, ctx.topLevel, `${ctx.mainSha}...${facts.branchSha}`)
+				: []);
+		if (!Array.isArray(laneChanged)) return laneChanged;
+		const overlap = changedTruncated ? laneChanged : overlappingPaths(laneChanged, changedSet);
 		lanes.push({
 			...facts,
 			...(lane.goalId !== undefined ? { goalId: lane.goalId } : {}),
 			...(lane.requirementId !== undefined ? { requirementId: lane.requirementId } : {}),
 			...(lane.boundLaneId !== undefined ? { boundLaneId: lane.boundLaneId } : {}),
-			stale,
-			syncRequired,
+			stale: !facts.fresh,
+			syncRequired: decision.syncRequired,
 			overlapWithLastLand: overlap.slice(0, 50),
 		});
 	}
@@ -1303,7 +1346,7 @@ export async function buildSyncStatus(deps: WorktreeSyncEngineDeps, args: SyncSt
 	} else if (holder) {
 		advice = `integration lock held by pid ${holder.pid}${holder.laneKey ? ` (lane '${holder.laneKey}')` : ""}`;
 	} else if (lanes.length > 0) {
-		advice = "all lanes fresh";
+		advice = lanes.some((lane) => lane.stale) ? "stale lanes must sync before landing" : "all lanes fresh";
 	}
 	return {
 		code: "ok",

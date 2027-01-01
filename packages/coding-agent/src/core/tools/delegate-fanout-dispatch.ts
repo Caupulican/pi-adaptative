@@ -22,6 +22,7 @@ import type {
 	DelegateToolDetails,
 } from "./delegate.ts";
 import { resolveDelegateModelInput } from "./delegate-model-reference.ts";
+import { WORKTREE_FOLLOW_UP, workerAdmissionText, workerDispatchState } from "./delegate-status-live.ts";
 import { createConcurrencyLimiter } from "./search-tool-runtime.ts";
 
 type Scope = { sessionId: string; branchId: string };
@@ -174,19 +175,38 @@ async function dispatchFanout(
 			if (result.status === "rejected") return { memberId, skipReason: "worker_start_failed" };
 			const outcome = result.value;
 			if ("skipReason" in outcome) return { memberId, skipReason: outcome.skipReason };
-			return { memberId, laneId: outcome.record.laneId, agentId: outcome.record.agentId ?? outcome.record.laneId };
+			return {
+				memberId,
+				laneId: outcome.record.laneId,
+				agentId: outcome.record.agentId ?? outcome.record.laneId,
+				...workerDispatchState(outcome.record),
+			};
 		});
 		const fanout = { groupId, kind: plan.kind, members };
 		const first = plan.declared.flatMap((id) => admitted.get(id) ?? [])[0];
 		if (!first) return refuse(members[0]?.skipReason ?? "not_started", undefined, fanout);
-		const queued = [...admitted.values()].some((record) => record.status === "queued");
+		const receipts = members.flatMap((member) =>
+			"laneId" in member
+				? [
+						{
+							memberId: member.memberId,
+							laneId: member.laneId,
+							agentId: member.agentId,
+							...workerAdmissionText(admitted.get(member.memberId)),
+						},
+					]
+				: [],
+		);
+		const queued = receipts.some(({ status }) => status === "queued");
 		const noun = plan.kind === "partition" ? "slices" : "candidates";
 		const refused = members.filter(({ skipReason }) => skipReason !== undefined);
 		const body = [
-			`fan-out ${groupId} (${plan.kind}, ${members.length} ${noun}): ${admitted.size} started`,
-			...members.flatMap(({ memberId, laneId, agentId }) =>
-				laneId ? [`- ${memberId}: lane ${laneId} agent ${agentId} (${admitted.get(memberId)?.status})`] : [],
+			`fan-out ${groupId} (${plan.kind}, ${members.length} ${noun}): ${admitted.size} admitted`,
+			...receipts.map(
+				({ memberId, laneId, agentId, status, worktree }) =>
+					`- ${memberId}: lane ${laneId} agent ${agentId} (${status}${worktree ? "; worktree" : ""})`,
 			),
+			...(receipts.some(({ worktree }) => worktree) ? [WORKTREE_FOLLOW_UP] : []),
 			...refused.map(({ memberId, skipReason }) => `- ${memberId}: NOT STARTED (${skipReason})`),
 			...(refused.length > 0 && plan.kind === "partition"
 				? [
@@ -204,8 +224,8 @@ async function dispatchFanout(
 				started: true,
 				action: "start",
 				laneId: first.laneId,
-				status: first.status,
-				agentIds: members.flatMap((member) => member.agentId ?? []),
+				...workerDispatchState(first),
+				agentIds: members.flatMap((member) => ("agentId" in member ? [member.agentId] : [])),
 				h: queued ? ["QUEUED"] : [],
 				fanout,
 			},

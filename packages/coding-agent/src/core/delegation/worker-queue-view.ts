@@ -1,4 +1,5 @@
 /** Read-only live worker queue and supervision projections. */
+import { pathContains } from "../../kernel/utils/paths.ts";
 import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import type { WorkerSupervisionSignal } from "../supervision/types.ts";
@@ -11,6 +12,11 @@ export type LiveWorkerLaneRecord = LaneRecord & {
 	isolation?: "worktree" | "shared";
 	supervision?: string;
 };
+
+/** Checkout provenance is for display only. Neither a missing ledger nor a path grants access. */
+export function workerIsolation(record: Pick<LiveWorkerLaneRecord, "worktreeLaneKey" | "isolation">) {
+	return record.worktreeLaneKey ? "worktree" : (record.isolation ?? "unknown");
+}
 
 export function workerQueueRanks(ordered: readonly { id: string }[]) {
 	return new Map(ordered.map(({ id }, index) => [id, { rank: index + 1, total: ordered.length }]));
@@ -34,26 +40,39 @@ export function formatWorkerDispatchWait(state: WorkerDispatchWaitState): string
 	return `${state.reason}${state.detail ? `: ${state.detail}` : ""} (since ${state.since})`;
 }
 
-/** A receipt needs only the wait reason. A live view also has rank, blockers and running usage. */
+/** Receipts and status use the same attempt, including while it has no in-flight usage ledger. */
 export function withWorkerQueueState(
 	record: LaneRecord,
 	scheduler: Partial<Pick<WorkerDispatchScheduler, "getWaitState">>,
 	view?: {
 		ranks: ReturnType<typeof workerQueueRanks>;
-		tasks: TaskRuntimeProjection["tasks"];
-		usageOf(laneId: string): { toolCalls: number; costUsd: number; isolation: "worktree" | "shared" } | undefined;
+		snapshot: Pick<TaskRuntimeProjection, "tasks" | "attempts">;
+		sessionCwd: string;
+		isLaneDirectory(cwd: string): boolean;
+		usageOf(record: LaneRecord): { toolCalls: number; costUsd: number } | undefined;
 	},
 ): LiveWorkerLaneRecord {
 	if (!isActiveLaneStatus(record.status)) return record;
 	// A suspended attempt waiting to resume projects as running. Only a queue entry has a wait state.
 	const wait = scheduler.getWaitState?.(record.laneId);
 	if (!wait && !view) return record;
-	const usage = view?.usageOf(record.laneId);
+	const usage = view?.usageOf(record);
+	const attempt = record.attemptId ? view?.snapshot.attempts[record.attemptId] : undefined;
+	const cwd = attempt?.taskId === record.laneId ? attempt.dispatch.executionContract?.worker.authority.cwd : undefined;
+	const isolation =
+		cwd && view?.isLaneDirectory(cwd)
+			? "worktree"
+			: cwd && view?.sessionCwd && pathContains(view.sessionCwd, cwd)
+				? "shared"
+				: undefined;
 	return {
 		...record,
 		...(view ? { queueRank: view.ranks.get(record.laneId) } : {}),
 		...(wait ? { waitReason: formatWorkerDispatchWait(wait) } : {}),
-		...(view && wait?.reason === "dependencies" ? { blockedBy: view.tasks[record.laneId]?.task.dependsOn } : {}),
-		...(usage ? { toolCalls: usage.toolCalls, costUsd: usage.costUsd, isolation: usage.isolation } : {}),
+		...(view && wait?.reason === "dependencies"
+			? { blockedBy: view.snapshot.tasks[record.laneId]?.task.dependsOn }
+			: {}),
+		...(usage ? { toolCalls: usage.toolCalls, costUsd: usage.costUsd } : {}),
+		...(isolation ? { isolation } : {}),
 	};
 }

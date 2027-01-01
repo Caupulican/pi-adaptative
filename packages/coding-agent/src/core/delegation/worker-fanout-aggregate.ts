@@ -1,5 +1,5 @@
 /** Projects durable fanout members and terminal claims into a bounded status response. */
-import { isLaneTerminalStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
+import { isLaneTerminalStatus, type LaneRecord, workerHold, workerLaneReason } from "../autonomy/lane-tracker.ts";
 import type { WorkerResultContract } from "../orchestration/contracts.ts";
 import { wrapUntrustedText } from "../security/untrusted-boundary.ts";
 import { utf8PrefixByBytes } from "../util/bounded-value.ts";
@@ -37,12 +37,15 @@ export function aggregateWorkerFanout(group: FanoutGroupReport, records: readonl
 	const members = group.members.map(({ memberId, agentId, laneId, reasonCode, state }) => {
 		summaryCounts[state] = (summaryCounts[state] ?? 0) + 1;
 		const record = laneId ? byId.get(laneId) : undefined;
+		const hold = record && workerHold(record);
+		const reason = record ? workerLaneReason(record) : reasonCode;
 		return {
 			memberId,
 			agentId: agentId && boundedIdentifier(agentId),
 			laneId: laneId && boundedIdentifier(laneId),
 			status: record?.status ?? state,
-			reasonCode: reasonCode && boundedIdentifier(reasonCode),
+			...(hold ? { workerWait: hold } : {}),
+			reasonCode: reason && boundedIdentifier(reason),
 			record,
 		};
 	});

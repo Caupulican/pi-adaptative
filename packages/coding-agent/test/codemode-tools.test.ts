@@ -2800,6 +2800,19 @@ it("skips premature untrusted fencing inside execute while fencing direct calls 
 	}
 });
 
+it("distinguishes new paths from whole-file replacements before direct or Code Mode mutations", () => {
+	const write = createWriteTool(tmpdir());
+	const edit = createEditTool(tmpdir());
+	const create = projectToolsForProvider([write])[0]!.description.split("\n")[0]!;
+	const replace = projectToolsForProvider([edit])[0]!.description.split("\n")[0]!;
+	expect(create).toMatch(/new files only.*no overwrite/i);
+	expect(create).not.toContain("edit");
+	expect(replace).toMatch(/exact oldText.*newText.*whole existing files/i);
+	const catalog = searchCodeModeCatalog([write, edit], { query: "select:write,edit" });
+	expect(catalog.matches.find((tool) => tool.name === "write")?.summary).toBe(create);
+	expect(catalog.matches.find((tool) => tool.name === "edit")?.summary).toBe(replace);
+});
+
 it("explains write create-only collision clearly while preserving PI_FILE_MUTATION_RETARGET", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "write-collision-msg-"));
 	try {

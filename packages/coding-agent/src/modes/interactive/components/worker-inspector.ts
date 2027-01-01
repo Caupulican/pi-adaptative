@@ -1,6 +1,6 @@
 /** One bounded worker conversation page and commands pinned to the inspected assignment. */
 import { Input, isKeyRepeat, matchesKey, parseMouseSequence, wrapTextWithAnsi } from "@caupulican/pi-tui";
-import type { LaneRecord } from "../../../core/autonomy/lane-tracker.ts";
+import { type LaneRecord, workerHold } from "../../../core/autonomy/lane-tracker.ts";
 import {
 	type WorkerOperatorCommand,
 	type WorkerOperatorInspection,
@@ -17,7 +17,6 @@ import { theme } from "../../../presentation/theme-model.ts";
 import { botDisplayText } from "./bot-state-mark.ts";
 import { CardFrame } from "./card-frame.ts";
 import type { MissionControlPort } from "./mission-control.ts";
-import { workerHold } from "./worker-display.ts";
 
 function inspectionRows(detail: WorkerOperatorInspection, width: number): string[] {
 	const text = interfaceText().agentsOverlay.control;

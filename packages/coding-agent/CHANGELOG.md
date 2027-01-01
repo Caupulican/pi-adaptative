@@ -10,17 +10,20 @@
 - Parallel assignments can start preparing siblings while the first admitted worker waits for credentials. Independent workers skip lookups for specialists they cannot reuse.
 - Isolated Linux workers reuse verified file bytes for small dependencies. Workers waiting on a shared prompt prefix can proceed when generation begins.
 - Swarm sizing adds a direct control, worker overlap measurements and an opt-in incident timeline task. Live studies now run five sessions per case and repetition. Advice requires repeated improvement over both direct and single-worker execution.
-- Code Mode shows how to look up multiple available tools in one search.
+- Code Mode shows how to look up multiple available tools in one search. Nested `worktree_sync` calls expose bounded outcome data so callers can stop on a failure or conflict.
 
 ### Fixed
 
 - Worker startup reports credential settlement failures and keeps a shared start alive for other callers when one caller cancels.
 - Worker request planning keeps the shared initial context ahead of worker-specific steering and knowledge. Cache reservations require a known account.
-- Worker views separate queued, leased, suspended, resuming and verification waits from active execution. Suspended workers no longer advance execution clocks.
+- Worker views separate queued, leased, suspended, resuming and verification waits from active execution. Start receipts distinguish admission from execution. Held workers no longer advance execution clocks, and missing checkout evidence stays unknown.
 - Workers adopt compacted history before dispatch and stop if they cannot verify it. A forked parent’s token count no longer triggers premature worker compaction.
-- Worktree paths are literal, and `git_add` refuses the lane root.
+- Landing checks reject interrupted gates, unresolved hub conflicts and incomplete path lists. They check both ends of a rename against uncommitted changes.
+- Lane status and mutation checks agree after successive landings. Both use current Git history, including changes made outside Pi.
+- Worktree paths are literal, `git_add` refuses the lane root, and Git output reports truncation.
+- Tool summaries distinguish creating a file with `write` from replacing existing content with `edit`, including whole files.
 - Worker follow-up guidance now makes the existing checkout and read grants explicit. An isolated worker cannot review uncommitted edits in the parent checkout by relative path.
-- Coding evaluations wait for usage, worker handoffs and background delivery before grading. Saved swarm reports with mismatched trial budgets withhold advice.
+- Coding evaluations wait for usage, worker handoffs and background delivery before grading. Saved swarm reports with mismatched trial budgets, model pins or execution settings withhold advice.
 
 ## [0.105.57] - 2027-01-01
 

@@ -1,6 +1,6 @@
 /** Keyboard navigation of the live worker hierarchy inside the work inspector. */
 import { isKeyRepeat, matchesKey, parseMouseSequence, truncateToWidth, visibleWidth } from "@caupulican/pi-tui";
-import { isActiveLaneStatus, type LaneRecord } from "../../../core/autonomy/lane-tracker.ts";
+import { isActiveLaneStatus, type LaneRecord, workerHold } from "../../../core/autonomy/lane-tracker.ts";
 import type { CollaborationNavigation } from "../../../core/collaboration/navigation.ts";
 import type {
 	WorkerOperatorCommand,
@@ -20,7 +20,6 @@ import type { SpecialistLaneProjection } from "./agents-overlay.ts";
 import { botDisplayText } from "./bot-state-mark.ts";
 import { CardFrame } from "./card-frame.ts";
 import { wheelScrollDelta } from "./viewport-selection.ts";
-import { workerHold } from "./worker-display.ts";
 import { WorkerInspector } from "./worker-inspector.ts";
 
 export interface MissionControlPort {

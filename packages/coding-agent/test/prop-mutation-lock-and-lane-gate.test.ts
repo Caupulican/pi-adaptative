@@ -127,6 +127,45 @@ describe("prop: MutationLockScope mutual exclusion & WorktreeLaneGate containmen
 		);
 	});
 
+	it("reserves stale-lane recovery for complete chains of known Git operations", () => {
+		for (const command of [
+			"git status && touch file",
+			"touch file; git status",
+			"git status | tee file",
+			"git status || git clean -fd",
+			"git diff > output",
+			"git status &&",
+			"git status && git commit -m 'unterminated",
+			'git commit -m "$(touch file)"',
+			"git diff <(touch file)",
+		]) {
+			expect(classifyLaneBashCommand(command, "main").verdict, command).toBe("allowed");
+		}
+		for (const command of [
+			"git status && git diff | git grep notes",
+			"git add -- 'some > file' && git -c user.name=Worker commit -m 'WIP; git push && git branch -D main'",
+		]) {
+			expect(classifyLaneBashCommand(command, "main", { pushesForbidden: true }).verdict, command).toBe(
+				"allowed_even_when_sync_required",
+			);
+		}
+	});
+
+	it("checks later Git invocations against the lane policy without executing literal arguments", () => {
+		const classify = (command: string) => classifyLaneBashCommand(command, "main", { pushesForbidden: true }).verdict;
+		for (const command of [
+			"git status && git update-ref refs/heads/main HEAD",
+			"git status || git -c color.ui=false branch -D 'main'",
+			"echo ready; /usr/bin/git -C '/other checkout' reset --hard",
+			"git status\ngit --work-tree=/other commit -m WIP",
+			"git diff | command git push origin main",
+		]) {
+			expect(classify(command), command).toBe("main_mutation_refused");
+		}
+		expect(classify("echo git update-ref refs/heads/main HEAD && printf '%s' 'git push'")).toBe("allowed");
+		expect(classifyLaneBashCommand("git status && git push origin topic", "main").verdict).toBe("allowed");
+	});
+
 	it("classifyLaneBashCommand blocks destructive main-branch mutations while admitting read-only git inspection", () => {
 		const blockedCmdArb = fc.constantFrom(
 			"git push origin main",

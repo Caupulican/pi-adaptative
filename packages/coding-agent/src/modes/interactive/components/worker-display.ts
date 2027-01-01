@@ -1,17 +1,12 @@
 /** What a worker is doing within a compatibility lane that stays open between executions. */
 import {
+	countWorkerLanes,
 	isActiveLaneStatus,
 	type LaneRecord,
 	WORKER_LANE_WAITS,
 	type WorkerLaneWait,
 } from "../../../core/autonomy/lane-tracker.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
-
-/** Older records carry only the shared agent binding. Never apply its state to a finished task. */
-export function workerHold({ status, workerWait, agentStatus }: LaneRecord): WorkerLaneWait | undefined {
-	if (status !== "running") return undefined;
-	return workerWait ?? (agentStatus === "suspended" || agentStatus === "resuming" ? agentStatus : undefined);
-}
 
 /** Retired bindings have no live assignment. A submitted result may stay open after reassignment. */
 export function visibleWorkerAssignments(records: readonly LaneRecord[]): readonly LaneRecord[] {
@@ -36,12 +31,7 @@ export function visibleWorkerAssignments(records: readonly LaneRecord[]): readon
 export type WorkerCounts = Readonly<{ running: number; queued: number } & Partial<Record<WorkerLaneWait, number>>>;
 
 export function countWorkerStates(records: readonly LaneRecord[]) {
-	const counts = { running: 0, queued: 0, leased: 0, suspended: 0, resuming: 0, verification: 0 };
-	for (const record of visibleWorkerAssignments(records)) {
-		if (record.type !== "worker" && record.type !== "managed-worker") continue;
-		if (isActiveLaneStatus(record.status)) counts[workerHold(record) ?? record.status]++;
-	}
-	return counts;
+	return countWorkerLanes(visibleWorkerAssignments(records));
 }
 
 const states = ["running", "queued", ...WORKER_LANE_WAITS] as const;

@@ -264,12 +264,12 @@ function buildWriteToolDefinition(
 ): ToolDefinition<typeof writeSchema, WriteToolDetails> {
 	const ops = options?.operations ?? defaultWriteOperations;
 	const { intentController, failureRecovery } = bindFileMutation("write", cwd, options);
+	const promptSnippet = "New files only (no overwrite).";
 	return {
 		name: "write",
 		label: "write",
-		description:
-			"Create a new file; it never overwrites, so use edit for existing files. Pass content, or contentRef to copy bytes already written or edited in this session.",
-		promptSnippet: "Create new files",
+		description: `${promptSnippet} Pass content, or contentRef to copy bytes already written or edited in this session.`,
+		promptSnippet,
 		neverDefer: true,
 		parameters: writeSchema,
 		mutationTarget: resolveMutationPathTarget,

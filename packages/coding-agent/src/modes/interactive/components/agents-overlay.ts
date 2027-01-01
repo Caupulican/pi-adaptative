@@ -1,6 +1,6 @@
 import { type Component, parseMouseSequence, truncateToWidth } from "@caupulican/pi-tui";
 import type { EdgeGrantView } from "../../../core/autonomy/edge-policy.ts";
-import { isActiveLaneStatus, type LaneRecord } from "../../../core/autonomy/lane-tracker.ts";
+import { isActiveLaneStatus, type LaneRecord, workerHold } from "../../../core/autonomy/lane-tracker.ts";
 import type { GoalState } from "../../../core/goals/goal-state.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import { panelPlans, planPanelRows } from "../../../core/plan/plan-panel.ts";
@@ -26,7 +26,7 @@ import { type ActivityLaneItem, isBackgroundToolActivityItem } from "./activity-
 import { plainWaitReason } from "./decision-graph-model.ts";
 import { MissionControl, type MissionControlPort } from "./mission-control.ts";
 import { wheelScrollDelta } from "./viewport-selection.ts";
-import { countWorkerStates, visibleWorkerAssignments, workerCountLabels, workerHold } from "./worker-display.ts";
+import { countWorkerStates, visibleWorkerAssignments, workerCountLabels } from "./worker-display.ts";
 
 /**
  * On-demand work inspector behind the compact activity lane. One canonical snapshot

@@ -26,6 +26,7 @@ function prices(workers, costUsd = 0.1) {
 		],
 	};
 }
+const pin = { provider: "fixture", modelId: "offline", thinkingLevel: "low" };
 const observations = (trials = plan) => trials.map((trial) => {
 	const elapsedMs = trial.arm === "direct" ? 120 : 100 / trial.workerCeiling;
 	return {
@@ -36,14 +37,15 @@ const observations = (trials = plan) => trials.map((trial) => {
 			phase: "finished", truncated: false, waitingFor: [],
 			transitions: [{ phase: "grading" }, { phase: "finished" }],
 		},
-		attempts: Array.from({ length: trial.workerCeiling }, (_, id) => ({ id })),
+		attempts: Array.from({ length: trial.workerCeiling }, (_, id) => ({ id, status: "completed", model: pin })),
 		workerSpend: {
 			acceptedTasks: trial.workerCeiling, settledTasks: trial.workerCeiling, recordedUsd: trial.workerCeiling ? 0.04 : 0,
 			attempts: trial.workerCeiling, missingCosts: 0, missingOutcomes: 0,
 		},
 		activeTools: trial.arm === "direct" ? ["read"] : ["read", "delegate", "assign", "worktree_sync"],
 		settings: {
-			workerDelegation: { enabled: trial.arm !== "direct", account: "same", routeProviders: [] },
+			workerDelegation: { enabled: trial.arm !== "direct", account: "same", routeProviders: [], modelPins: { default: pin } },
+			orchestrator: { delegationGate: false }, worktreeSync: { gate: "on" }, modelRouter: { enabled: true },
 			systemOne: { enabled: false },
 			...(trial.workerCeiling > 0
 				? { fleet: { ceiling: { running: trial.workerCeiling, writers: trial.workerCeiling } } }
@@ -332,7 +334,17 @@ test("invalid observations cannot pollute arm aggregates or bypass baseline cont
 		observations().map((r) => r.arm === "workers-2" ? { ...r, swarmTrace: { phase: "settling", truncated: false } } : r),
 		observations().map((r) => r.arm === "workers-2" ? { ...r, pricing: { partial: true } } : r),
 		observations().map((r) => r.arm === "workers-2" ? { ...r, workerSpend: { ...r.workerSpend, recordedUsd: r.costUsd + 1 } } : r),
+		observations().map((r) => r.arm === "workers-2" ? { ...r, models: r.models.map((m) => m.role === "subagent" ? { ...m, model: "fixture/faster subtree" } : m) } : r),
+		observations().map((r) => r.arm === "workers-2" ? { ...r, models: r.models.map((m) => m.role === "root" ? { ...m, model: "fixture/other" } : m) } : r),
+		observations().map((r) => ({ ...r, settings: { ...r.settings, workerDelegation: { ...r.settings.workerDelegation, modelPins: { default: { provider: "fixture", modelId: "other", thinkingLevel: "high" } } } } })),
+		observations().map((r) => r.arm === "workers-2" ? { ...r, attempts: r.attempts.map((a, i) => i ? a : { ...a, status: "failed" }) } : r),
 	]) assert.equal(summarizeSwarm(plan, changed).recommendation.workerCeiling, null);
+	// Subtree-labeled worker usage on the same pinned model remains valid.
+	const subtreeRows = observations().map((r) => ({
+		...r,
+		models: r.models.map((m) => m.role === "subagent" ? { ...m, model: `${config.model} subtree` } : m),
+	}));
+	assert.equal(summarizeSwarm(plan, subtreeRows).recommendation.workerCeiling, 2);
 });
 
 test("replaySwarmStudy enforces plan config identity, active state and case metadata", () => {
@@ -353,6 +365,10 @@ test("replaySwarmStudy enforces plan config identity, active state and case meta
 		assert.equal(replaySwarmStudy(basePlan, { ...baseReport, trials }).recommendation.workerCeiling, null, key);
 	}
 	for (const tamper of [
+		(r) => { delete r.settings.workerDelegation.modelPins; },
+		(r) => { delete r.settings.worktreeSync; },
+		(r) => { delete r.attempts[0].status; },
+		(r) => { r.attempts[0].model = { ...pin, thinkingLevel: "high" }; },
 		(r) => { r.models[0].costUsd += 0.05; },
 		(r) => { r.models[1].calls++; },
 		(r) => { r.models[1].unpricedCalls++; },
@@ -365,7 +381,31 @@ test("replaySwarmStudy enforces plan config identity, active state and case meta
 		assert.equal(replaySwarmStudy(basePlan, { ...baseReport, trials }).recommendation.workerCeiling, null);
 	}
 	assert.throws(() => replaySwarmStudy({ ...basePlan, trials: [] }, baseReport));
-	assert.equal(replaySwarmStudy(basePlan, { ...baseReport, active: plan[0] }).recommendation.workerCeiling, null);
+	const forgedActive = replaySwarmStudy(basePlan, { ...baseReport, active: plan[0] });
+	assert.equal(forgedActive.recommendation.workerCeiling, null);
+	assert.equal(forgedActive.recommendation.reason, "saved report does not match its study plan");
+	const inProgress = replaySwarmStudy(basePlan, { ...baseReport, active: plan[0], finalSourceSha256: null });
+	assert.equal(inProgress.recommendation.workerCeiling, null);
+	assert.equal(inProgress.recommendation.reason, "source stability is unconfirmed");
+	const mismatchedCandidates = replaySwarmStudy(
+		{ ...basePlan, config: { ...basePlan.config, accountRouting: false, candidates: ["fixture/other"] } },
+		{
+			...baseReport,
+			trials: observations().map((r) => ({
+				...r,
+				settings: { ...r.settings, workerDelegation: { ...r.settings.workerDelegation, routeProviders: ["fixture/other"] } },
+			})),
+		},
+	);
+	assert.equal(mismatchedCandidates.recommendation.workerCeiling, null);
+	assert.equal(mismatchedCandidates.recommendation.reason, "saved report does not match its study plan");
+	const controlledPlan = planSwarmTrials([{ id: "incident-partition" }], SWARM_MIN_REPETITIONS);
+	const controlledNoCases = replaySwarmStudy(
+		{ config, sourceSha256: fp, trials: controlledPlan },
+		{ sourceSha256: fp, finalSourceSha256: fp, active: null, trials: observations(controlledPlan) },
+	);
+	assert.equal(controlledNoCases.recommendation.workerCeiling, null);
+	assert.match(controlledNoCases.recommendation.reason, /diagnostic/);
 	for (const configPatch of [
 		{ model: "fixture/other" },
 		{ systemOne: true },
@@ -389,5 +429,106 @@ test("replaySwarmStudy enforces plan config identity, active state and case meta
 	assert.equal(
 		replaySwarmStudy({ ...basePlan, cases: [...tasks, { id: "incident-partition" }] }, baseReport).recommendation.workerCeiling,
 		null,
+	);
+});
+
+const sourceSha256 = "a".repeat(64);
+const savedPlan = { config, sourceSha256, cases: tasks, trials: plan };
+const savedReport = (trials) => ({ sourceSha256, finalSourceSha256: sourceSha256, active: null, trials });
+
+test("only supported model roles can contribute to the billed cost of a matched trial", () => {
+	for (const role of ["system_one", "worker", "icm"]) {
+		const trials = observations();
+		for (const row of trials.filter((trial) => trial.arm === "workers-2")) {
+			row.models[0].costUsd = 0.05;
+			row.models.push({ role, model: "fixture/helper", calls: 2, costUsd: 0.01, unpricedCalls: 0 });
+		}
+		// Independent history summarization can run with System One disabled.
+		const replay = replaySwarmStudy(savedPlan, savedReport(trials));
+		assert.equal(replay.recommendation.workerCeiling, role === "icm" ? 2 : null, role);
+	}
+});
+
+test("inconsistent worker prices, eligibility, model pins and early rejections withhold advice", () => {
+	const invalid = {
+		unpriced(row) {
+			if (row.arm !== "workers-2") return;
+			row.models[0].costUsd = 0.1;
+			row.models[1].costUsd = 0;
+			row.workerSpend.recordedUsd = 1e-10;
+		},
+		pins(row) {
+			row.settings.workerDelegation.modelPins.roles = { implementer: { ...pin, modelId: "other" } };
+		},
+		tools(row) {
+			if (row.arm === "workers-2") row.activeTools.push("plan");
+		},
+		routing(row) {
+			row.settings.workerDelegation.routeProviders = ["fixture/other"];
+		},
+		rejection(row) {
+			if (row.arm !== "direct") return;
+			row.status = "rejected";
+			row.submissions[0].findings.push("missed defect");
+		},
+	};
+	for (const [name, change] of Object.entries(invalid)) {
+		const trials = observations();
+		trials.forEach(change);
+		assert.equal(summarizeSwarm(plan, trials).recommendation.workerCeiling, null, name);
+	}
+});
+
+test("replay retains controlled partitioning from the plan, report or individual trial", () => {
+	const cases = [{ id: "incident-partition" }];
+	const trials = planSwarmTrials(cases, SWARM_MIN_REPETITIONS);
+	const marked = observations();
+	for (const row of marked) if (row.arm === "workers-2") row.partition = { distinctLandedFeeds: 4 };
+	for (const result of [
+		replaySwarmStudy({ ...savedPlan, cases, trials },
+			{ ...savedReport(observations(trials).slice(0, 2)), active: trials[0], finalSourceSha256: null }),
+		replaySwarmStudy(savedPlan, { ...savedReport(observations()), includesControlledPartition: true }),
+		replaySwarmStudy(savedPlan, savedReport(marked)),
+	]) {
+		assert.equal(result.includesControlledPartition, true);
+		assert.equal(result.recommendation.workerCeiling, null);
+		assert.match(result.recommendation.reason, /diagnostic/);
+	}
+});
+
+test("a worker-enabled arm can abstain with complete zero-count observations", () => {
+	const noActivity = observations().map((r) => r.arm === "workers-8" ? {
+		...r, ...prices(0), attempts: [], peakRunningWorkers: 0, peakGeneratingWorkers: 0,
+		workerGenerationCalls: 0, workerOverlapMs: 0, workerGenerationOverlapMs: 0,
+		workerSpend: { attempts: 0, settledTasks: 0, acceptedTasks: 0, recordedUsd: 0, missingCosts: 0, missingOutcomes: 0 },
+	} : r);
+	const result = replaySwarmStudy(savedPlan, savedReport(noActivity));
+	assert.equal(result.recommendation.workerCeiling, 2);
+	const arm = result.arms["workers-8"];
+	assert.equal(arm.concurrencyObservedTrials, tasks.length * SWARM_MIN_REPETITIONS);
+	assert.equal(arm.generationObservedTrials, tasks.length * SWARM_MIN_REPETITIONS);
+	for (const key of ["peakRunningWorkers", "peakGeneratingWorkers", "workerOverlapMs", "workerGenerationOverlapMs",
+		"settledWorkerTasks", "acceptedWorkerTasks"]) assert.equal(arm[key], 0, key);
+	assert.equal(arm.observedMoreConcurrencyThanLowerCeilings, false);
+});
+
+test("an account-routed study can use its configured worker candidates without model pins", () => {
+	const routedConfig = { ...config, accountRouting: true, candidates: ["other/fast"] };
+	const routedRows = observations().map((r) => ({
+		...r,
+		attempts: r.attempts.map((a) => ({ ...a, model: { provider: "other", modelId: "fast", thinkingLevel: "low" } })),
+		models: r.models.map((m) => m.role === "subagent" ? { ...m, model: "other/fast" } : m),
+		settings: {
+			...r.settings,
+			workerDelegation: {
+				enabled: r.arm !== "direct",
+				account: "other",
+				routeProviders: ["other/fast"],
+			},
+		},
+	}));
+	assert.equal(
+		replaySwarmStudy({ ...savedPlan, config: routedConfig }, savedReport(routedRows)).recommendation.workerCeiling,
+		2,
 	);
 });

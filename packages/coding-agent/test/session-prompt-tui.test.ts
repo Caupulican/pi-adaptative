@@ -1,5 +1,6 @@
 import { stripVTControlCharacters } from "node:util";
 import { beforeAll, expect, it, vi } from "vitest";
+import type { LiveWorkerLaneRecord } from "../src/core/delegation/worker-queue-view.ts";
 import { interfaceLanguage, interfaceText, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
 import type { DelegateToolDetails } from "../src/core/tools/delegate.ts";
 import { delegatePanelModel } from "../src/core/tools/delegate-panel.ts";
@@ -137,6 +138,119 @@ it("keeps mailbox IDs and quoted claims in the model handoff, not the agent noti
 	}
 });
 
+it("counts waiting worker attempts once and shows live execution facts only for running work", () => {
+	const open = { type: "worker", status: "running", startedAt: "2026-01-01", toolCalls: 7 } as const;
+	const queue = { queueRank: { rank: 2, total: 3 }, waitReason: "dependencies", blockedBy: ["first"] };
+	const records: LiveWorkerLaneRecord[] = [
+		{ ...open, laneId: "lease", workerWait: "leased" },
+		{ ...open, laneId: "retry", agentStatus: "suspended", reasonCode: "retry_scheduled:rate_limit" },
+		{ ...open, ...queue, laneId: "resume", workerWait: "resuming" },
+		{ ...open, laneId: "verify", workerWait: "verification", agentStatus: "suspended" },
+		{ ...open, ...queue, laneId: "new", status: "queued", worktreeLaneKey: "checkout" },
+		{ ...open, ...queue, laneId: "awake", reasonCode: "retry_scheduled:rate_limit" },
+		{ ...open, ...queue, laneId: "ended", status: "canceled", agentStatus: "suspended" },
+	];
+	const observeExposedTerminalRecords = vi.fn();
+	const deps = {
+		getLaneRecords: () => records,
+		getWorkerClaimSnapshot: () => undefined,
+		observeExposedTerminalRecords,
+	};
+	const result = executeDelegateStatusAction("status", {}, deps);
+	const text = result.content[0].text;
+	expect(text).toContain(
+		"1 running, 1 queued, 1 leased, 1 suspended, 1 resuming, 1 awaiting verification, 1 terminal",
+	);
+	expect(text).toContain("retry: suspended, retrying after transient rate_limit");
+	expect(text).toContain("resume: resuming [queue 2/3 | dependencies | blockedBy:first | isolation:unknown]");
+	expect(text).toContain("new: queued [queue 2/3 | dependencies | blockedBy:first | isolation:worktree]");
+	expect(text).toMatch(/awake: running \[\d+s \| 7 tools .*isolation:unknown/u);
+	expect(text.match(/7 tools/gu)).toHaveLength(1);
+	expect(text).toMatch(/ended: canceled\n/u);
+	expect(result.details).toMatchObject({
+		running: 1,
+		queued: 1,
+		leased: 1,
+		suspended: 1,
+		resuming: 1,
+		verification: 1,
+		terminal: 1,
+	});
+	expect(result.details.lanes?.[1]).toMatchObject({ status: "running", workerWait: "suspended", h: ["SUSPENDED"] });
+	expect(result.details.lanes?.[2]).toMatchObject({ workerWait: "resuming", waitReason: "dependencies" });
+	expect(result.details.lanes?.[4]?.h).toEqual(["QUEUED"]);
+	expect(result.details.lanes?.[5]?.reasonCode).toBeUndefined();
+	expect(result.details.lanes?.[5]?.waitReason).toBeUndefined();
+	expect(result.details.lanes?.[5]?.h).toBeUndefined();
+	expect(result.details.lanes?.[6]?.workerWait).toBeUndefined();
+	expect(delegatePanelModel(result.details).rows?.map((row) => row.status)).toEqual([
+		"pending",
+		"pending",
+		"pending",
+		"pending",
+		"queued",
+		"running",
+		"canceled",
+	]);
+	expect(observeExposedTerminalRecords).toHaveBeenCalledWith([records[6]]);
+	const verification = executeDelegateStatusAction("status", { laneId: "verify" }, deps);
+	expect(verification.details).toMatchObject({ status: "running", workerWait: "verification" });
+	expect(verification.details.lanes?.[0]?.h).toBeUndefined();
+	expect(delegatePanelModel(verification.details)).toMatchObject({
+		status: "pending",
+		summary: ["1 awaiting verification"],
+	});
+	expect(observeExposedTerminalRecords).toHaveBeenCalledTimes(1);
+	const ended = executeDelegateStatusAction("status", { laneId: "ended" }, deps);
+	expect(delegatePanelModel(ended.details)).toMatchObject({ status: "cancelled", summary: ["1 terminal"] });
+	expect(observeExposedTerminalRecords).toHaveBeenCalledTimes(2);
+});
+
+it("shows pending admissions and legacy holds without inferring execution from missing status", () => {
+	const legacy = delegatePanelModel({
+		started: true,
+		kind: "overview",
+		action: "status",
+		running: 1,
+		lanes: [{ type: "worker", laneId: "old", status: "running", agentStatus: "suspended", unreviewed: false }],
+	});
+	expect(legacy).toMatchObject({ status: "pending", summary: ["1 suspended"] });
+	const dispatch = { started: true, laneId: "child" };
+	expect(delegatePanelModel(dispatch)).toMatchObject({
+		status: "pending",
+		rows: [{ status: "pending", meta: ["status unknown"] }],
+	});
+	expect(delegatePanelModel({ ...dispatch, status: "queued" })).toMatchObject({
+		action: "admitted",
+		status: "pending",
+		rows: [{ status: "queued" }],
+	});
+	expect(delegatePanelModel({ ...dispatch, status: "running", workerWait: "leased" })).toMatchObject({
+		status: "pending",
+		rows: [{ status: "pending", meta: ["leased"] }],
+	});
+	expect(delegatePanelModel({ ...dispatch, status: "running" }).status).toBe("running");
+	expect(delegatePanelModel({ ...dispatch, status: "canceled", workerWait: "leased" })).toMatchObject({
+		status: "cancelled",
+		rows: [{ status: "canceled", meta: [] }],
+	});
+	const fanout = delegatePanelModel({
+		started: true,
+		fanout: {
+			groupId: "fo-12345678",
+			kind: "partition",
+			members: [
+				{ memberId: "one", laneId: "one", status: "running", workerWait: "verification" },
+				{ memberId: "two", skipReason: "worker_start_failed" },
+				{ memberId: "three", laneId: "three", status: "queued" },
+			],
+		},
+	});
+	expect(fanout).toMatchObject({ status: "warning", summary: ["1 queued", "1 awaiting verification"] });
+	expect(fanout.rows?.map((row) => row.status)).toEqual(["pending", "blocked", "queued"]);
+	expect(fanout.rows?.[1]?.meta).toEqual(["not started (worker_start_failed)"]);
+});
+
 it("hides routing keys in expanded delegate rows while keeping model status and review identities intact", () => {
 	const expanded = (details: DelegateToolDetails) =>
 		renderOrchestrationPanelLines(theme, delegatePanelModel(details), 300, true)
@@ -161,6 +275,17 @@ it("hides routing keys in expanded delegate rows while keeping model status and 
 		const dispatch = { started: true, laneId, label };
 		expect(expanded(dispatch)).toContain(label);
 		expect(expanded(dispatch)).not.toContain(laneId);
+		const waiting = {
+			laneId,
+			label,
+			type: "worker" as const,
+			status: "queued" as const,
+			waitReason: `dependencies: ${laneId}`,
+		};
+		const queued = executeDelegateStatusAction("status", { laneId }, { ...deps, getLaneRecords: () => [waiting] });
+		expect(queued.details.lanes?.[0]?.waitReason).toBe(waiting.waitReason);
+		expect(expanded(queued.details)).not.toContain(laneId);
+		expect(expanded({ ...dispatch, ...waiting })).not.toContain(laneId);
 		expect(expanded({ ...dispatch, label: laneId })).toContain(interfaceText().agentsOverlay.unnamedTask);
 		expect(expanded({ ...dispatch, laneId: "worker-1" })).toContain("worker-1");
 	}

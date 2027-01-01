@@ -2457,17 +2457,13 @@ export class WorkerDelegationController {
 	}
 	private withWaitReasons(records: LaneRecord[]): LaneRecord[] {
 		const view = {
-			tasks: this.lifecycle.getTaskRuntimeSnapshot().tasks,
+			snapshot: this.lifecycle.getTaskRuntimeSnapshot(),
 			ranks: this.scheduler.queueRanks(),
-			usageOf: (laneId: string) => {
-				const running = this.inFlightLedgers.get(laneId);
-				if (!running) return undefined;
-				return {
-					...running.getUsage(),
-					isolation: this.laneIsolation?.isLaneDirectory(running.cwd)
-						? ("worktree" as const)
-						: ("shared" as const),
-				};
+			sessionCwd: this.deps.getCwd(),
+			isLaneDirectory: (cwd: string) => this.laneIsolation?.isLaneDirectory(cwd) ?? false,
+			usageOf: (record: LaneRecord) => {
+				const running = this.inFlightLedgers.get(record.laneId);
+				return running && running.handle.attemptId === record.attemptId ? running.getUsage() : undefined;
 			},
 		};
 		return records.map((record) => withWorkerQueueState(record, this.scheduler, view));

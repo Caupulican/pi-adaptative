@@ -3,7 +3,7 @@ import type { LaneRecord } from "../src/core/autonomy/lane-tracker.ts";
 import { WorkerAgentWaiter } from "../src/core/delegation/worker-agent-wait.ts";
 import { WorkerDispatchScheduler } from "../src/core/delegation/worker-dispatch-scheduler.ts";
 import type { WorkerLifecycle } from "../src/core/delegation/worker-lifecycle.ts";
-import { withWorkerQueueState, workerQueueRanks } from "../src/core/delegation/worker-queue-view.ts";
+import { withWorkerQueueState, workerIsolation, workerQueueRanks } from "../src/core/delegation/worker-queue-view.ts";
 import { FleetQueue } from "../src/core/fleet/fleet-queue.ts";
 import { emptyProjection } from "../src/core/orchestration/task-runtime-projection.ts";
 import type { TaskRuntimeProjection } from "../src/core/orchestration/task-runtime-state.ts";
@@ -85,7 +85,13 @@ it.each([
 it("uses the same wait reason on a receipt and the live queue without decorating terminal history", () => {
 	const waiting = { ...record, status: "running" as const };
 	const scheduler = { getWaitState: vi.fn(() => ({ reason: "capacity" as const, since: "now" })) };
-	const view = { ranks: workerQueueRanks([{ id: record.laneId }]), tasks: {}, usageOf: vi.fn(() => undefined) };
+	const view = {
+		ranks: workerQueueRanks([{ id: record.laneId }]),
+		snapshot: emptyProjection(),
+		sessionCwd: "/project",
+		isLaneDirectory: () => false,
+		usageOf: vi.fn(() => undefined),
+	};
 	const receipt = withWorkerQueueState(waiting, scheduler);
 	expect(receipt).toEqual({ ...waiting, waitReason: "capacity (since now)" });
 	expect(withWorkerQueueState(waiting, scheduler, view)).toEqual({ ...receipt, queueRank: { rank: 1, total: 1 } });
@@ -93,6 +99,45 @@ it("uses the same wait reason on a receipt and the live queue without decorating
 	expect(withWorkerQueueState(ended, scheduler, view)).toBe(ended);
 	expect(scheduler.getWaitState).toHaveBeenCalledTimes(2);
 	expect(view.usageOf).toHaveBeenCalledOnce();
+});
+
+it("uses only the lane's exact attempt for checkout evidence before dispatch and during suspension", () => {
+	const attempt = (taskId: string, cwd: string) => ({
+		taskId,
+		dispatch: { executionContract: { worker: { authority: { cwd } } } },
+	});
+	const view = {
+		ranks: workerQueueRanks([]),
+		snapshot: {
+			tasks: {},
+			attempts: {
+				first: attempt(record.laneId, "/lanes/one"),
+				later: attempt(record.laneId, "/project"),
+				subdir: attempt(record.laneId, "/project/packages/app"),
+				sibling: attempt(record.laneId, "/project-other"),
+				other: attempt("other-task", "/project"),
+				foreign: attempt(record.laneId, "/elsewhere"),
+			} as unknown as TaskRuntimeProjection["attempts"],
+		},
+		sessionCwd: "/project",
+		isLaneDirectory: (cwd: string): boolean => cwd === "/lanes/one",
+		usageOf: () => undefined,
+	};
+	const checkout = (row: LaneRecord, nextView = view) => workerIsolation(withWorkerQueueState(row, {}, nextView));
+	expect(checkout({ ...record, attemptId: "first" })).toBe("worktree");
+	for (const workerWait of ["leased", "suspended", "resuming", "verification"] as const) {
+		expect(checkout({ ...record, attemptId: "first", status: "running", workerWait })).toBe("worktree");
+		expect(checkout({ ...record, attemptId: "subdir", status: "running", workerWait })).toBe("shared");
+	}
+	expect(checkout({ ...record, attemptId: "later" })).toBe("shared");
+	expect(checkout({ ...record, attemptId: "subdir" })).toBe("shared");
+	expect(checkout({ ...record, attemptId: "later" }, { ...view, isLaneDirectory: (cwd) => cwd === "/project" })).toBe(
+		"worktree",
+	);
+	expect(checkout({ ...record, worktreeLaneKey: "managed" })).toBe("worktree");
+	for (const attemptId of ["sibling", "other", "foreign", "missing", undefined]) {
+		expect(checkout({ ...record, attemptId })).toBe("unknown");
+	}
 });
 
 it("waits for reservation availability after a synchronous yield wakes the target", async () => {

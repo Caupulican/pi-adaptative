@@ -9,23 +9,17 @@
  * integration-sensitive Git forms and never claims to sandbox arbitrary process code. Foreign
  * CLIs stay cooperative-only, with the land CAS (G3) as their backstop.
  *
- * Determinism: the gate re-derives from git only when the epoch file actually changed (mtime
- * fence) or while blocked; verdicts in between are cached. No polling, no timers.
+ * Every mutation uses a new Git snapshot. Ordinary commits, policy changes and lane releases
+ * can all occur without an epoch notification.
  */
 
-import { statSync } from "node:fs";
 import { resolve } from "node:path";
 import { isGitExecutableToken, lexShellCommand } from "../../kernel/git-shell-lexer.ts";
 import { isPathWithinScopeWithDialect, safeRealpathSync } from "../../kernel/path-scope.ts";
-import { commandPushesGit } from "../objective-execution/local-commit-delivery.ts";
+import { collectShellCommandWords, tokenizeShellCommand } from "../../kernel/tool-contracts/shell-command-parser.ts";
+import { commandPushesGit, parseGitInvocation } from "../objective-execution/local-commit-delivery.ts";
 import type { WorktreeSyncPolicy } from "./codes.ts";
-import {
-	deriveLaneFacts,
-	type RepoContext,
-	resolveRepoContext,
-	runGit,
-	type WorktreeSyncEngineDeps,
-} from "./git-engine.ts";
+import { deriveLaneHead, laneSyncRequirement, resolveRepoIdentity, type WorktreeSyncEngineDeps } from "./git-engine.ts";
 import { readLane } from "./store.ts";
 
 export type LaneBashVerdict =
@@ -47,82 +41,49 @@ const SYNC_SAFE_GIT_SUBCOMMANDS = new Set([
 ]);
 
 const MAIN_MUTATING_GIT_SUBCOMMANDS = new Set(["merge", "rebase", "reset", "commit", "branch", "update-ref", "push"]);
+const RECOVERY_CONNECTORS = new Set(["&&", "||", "|", "|&", ";", "\n", "\r"]);
 
-/** Commands that do not execute their arguments. A git token after one of these is text. */
-const NON_EXECUTING_COMMANDS = new Set(["echo", "printf", "true", "false", "test", "[", ":", "pwd"]);
-
-function commandWordExecutesGit(command: string): boolean {
-	const lex = lexShellCommand(command);
-	if (!lex.ok) return true;
-	for (const segment of lex.segments) {
-		let index = 0;
-		while (index < segment.length && /^[A-Za-z_][A-Za-z0-9_]*=/u.test(segment[index] ?? "")) index += 1;
-		const word = (segment[index] ?? "").replace(/^.*[\\/]/u, "").toLowerCase();
-		if (NON_EXECUTING_COMMANDS.has(word)) continue;
-		if (segment.some((token) => isGitExecutableToken(token))) return true;
-	}
-	return false;
-}
+const PUSH_REFUSED: LaneBashVerdict = {
+	verdict: "main_mutation_refused",
+	reason: "git push is refused; the orchestrator bound this dispatch to local commits",
+};
 
 /**
- * Classify one bash command line for a lane-bound session (G10 + the sync_required allowlist).
- * Tokenization is whitespace-naive by design -- deterministic and reviewable; shell-quoting
- * tricks can evade it, which is the documented cooperative boundary (the land CAS cannot be
- * evaded). Command POSITION still matters: `git` only begins an invocation at the start of the
- * command or immediately after a shell separator (`&&`, `||`, `;`, `|`) -- a bare `git` token
- * elsewhere (e.g. as a plain argument to `echo`) is not an invocation. Rules:
- * - `git push`: refused only when the orchestrator bound this dispatch to local commits.
- * - `git -C <path>` / `--git-dir` combined with a mutating subcommand: refused (escaping the
- *   lane worktree to operate on another checkout, e.g. the hub).
- * - `git branch -f/-M/-D <main>` / `git update-ref refs/heads/<main>`: refused.
- * - Everything else, including add, commit, and push when the orchestrator allows it: allowed.
- *   A read/commit-shaped git subcommand additionally stays allowed while the lane is sync_required.
+ * G8 recovery is an exception for a complete chain of known Git operations. Redirects,
+ * expansions and opaque shell syntax cannot establish it. G10 still checks each recognizable
+ * invocation, even after an unrelated command has ruled out recovery.
  */
 export function classifyLaneBashCommand(
 	command: string,
 	mainBranch: string,
 	policy?: { pushesForbidden?: boolean },
 ): LaneBashVerdict {
-	if (policy?.pushesForbidden && commandPushesGit(command) && commandWordExecutesGit(command)) {
-		return {
-			verdict: "main_mutation_refused",
-			reason: "git push is refused; the orchestrator bound this dispatch to local commits",
-		};
-	}
-	const segments = [command];
-	let allowedWhenSyncRequired = false;
+	const tokens = tokenizeShellCommand(command.trim(), "posix", { compound: true });
+	const fallback = tokens ? undefined : lexShellCommand(command);
+	if (!tokens && policy?.pushesForbidden && commandPushesGit(command)) return PUSH_REFUSED;
+	const segments = tokens ? collectShellCommandWords(tokens) : fallback?.ok ? fallback.segments : [];
+	let allowedWhenSyncRequired =
+		!!tokens?.length &&
+		tokens.every((token, index) =>
+			token.kind === "arg"
+				? !token.expansions
+				: RECOVERY_CONNECTORS.has(token.value) &&
+					tokens[index - 1]?.kind === "arg" &&
+					tokens[index + 1]?.kind === "arg",
+		);
 	for (const segment of segments) {
-		const tokens = segment.trim().split(/\s+/).filter(Boolean);
-		if (tokens[0] !== "git") continue;
-		let j = 1;
-		let escapesWorktree = false;
-		// Skip git global options to find the subcommand; -C/--git-dir mark checkout escape.
-		while (j < tokens.length) {
-			const token = tokens[j] ?? "";
-			if (token === "-C" || token === "--git-dir" || token === "--work-tree") {
-				escapesWorktree = true;
-				j += 2;
-				continue;
-			}
-			if (token.startsWith("-C") && token !== "-C") {
-				escapesWorktree = true;
-				j += 1;
-				continue;
-			}
-			if (token.startsWith("--git-dir=") || token.startsWith("--work-tree=")) {
-				escapesWorktree = true;
-				j += 1;
-				continue;
-			}
-			if (token.startsWith("-")) {
-				j += 1;
-				continue;
-			}
-			break;
+		const { push, subcommandIndex, redirectsCheckout } = parseGitInvocation(segment);
+		if (push && policy?.pushesForbidden) return PUSH_REFUSED;
+		if (subcommandIndex === undefined) {
+			allowedWhenSyncRequired = false;
+			continue;
 		}
-		const subcommand = tokens[j] ?? "";
-		const rest = tokens.slice(j + 1);
-		if (escapesWorktree && MAIN_MUTATING_GIT_SUBCOMMANDS.has(subcommand)) {
+		const subcommand = segment[subcommandIndex] ?? "";
+		const rest = segment.slice(subcommandIndex + 1);
+		if (!isGitExecutableToken(segment[0] ?? "") || !SYNC_SAFE_GIT_SUBCOMMANDS.has(subcommand)) {
+			allowedWhenSyncRequired = false;
+		}
+		if (redirectsCheckout && MAIN_MUTATING_GIT_SUBCOMMANDS.has(subcommand)) {
 			return {
 				verdict: "main_mutation_refused",
 				reason: `git -C/--git-dir with '${subcommand}' escapes the lane worktree; operate only on this lane (G10)`,
@@ -144,7 +105,6 @@ export function classifyLaneBashCommand(
 				reason: `git update-ref may not touch refs/heads/${mainBranch} from a lane (G10)`,
 			};
 		}
-		if (SYNC_SAFE_GIT_SUBCOMMANDS.has(subcommand)) allowedWhenSyncRequired = true;
 	}
 	return allowedWhenSyncRequired ? { verdict: "allowed_even_when_sync_required" } : { verdict: "allowed" };
 }
@@ -179,62 +139,43 @@ export interface WorktreeLaneGateConfig {
 
 export type LaneMutationCheck = { allowed: true } | { allowed: false; code: string; message: string };
 
-async function changedPaths(
-	deps: WorktreeSyncEngineDeps,
-	cwd: string,
-	base: string,
-	ref: string,
-): Promise<Set<string> | undefined> {
-	const result = await runGit(deps, cwd, ["diff", "--name-only", `${base}..${ref}`, "--"]);
-	if (result.code !== 0 || result.stdoutTruncated) return undefined;
-	return new Set(
-		result.stdout
-			.split(/\r?\n/u)
-			.map((path) => path.trim())
-			.filter(Boolean),
-	);
-}
-
 /**
  * The G8 gate object RuntimeBuilder holds per lane-bound session. `checkMutation` is called by
  * the wrapped edit/write/bash tools before every mutating execution.
  */
 export class WorktreeLaneGate {
+	private repo?: { gitCommonDir: string; mainBranch: string };
+	private boundPath?: string;
+
 	private readonly config: WorktreeLaneGateConfig;
-	private _ctx: RepoContext | undefined;
-	private _epochFileMtimeMs: number | undefined;
-	private _cachedAllowed = false;
 
 	constructor(config: WorktreeLaneGateConfig) {
 		this.config = config;
 	}
 
-	private async resolveContext(): Promise<RepoContext | undefined> {
-		if (this._ctx) return this._ctx;
-		const ctx = await resolveRepoContext(this.config.engineDeps());
-		if ("code" in ctx) return undefined;
-		this._ctx = ctx;
-		return ctx;
+	async checkMutation(
+		toolName: string,
+		bashCommand?: string,
+		targetPath?: string,
+		signal?: AbortSignal,
+	): Promise<LaneMutationCheck> {
+		const deps = { ...this.config.engineDeps() };
+		if (signal) deps.signal = deps.signal ? AbortSignal.any([deps.signal, signal]) : signal;
+		deps.signal?.throwIfAborted();
+		const result = await this.inspect(deps, toolName, bashCommand, targetPath);
+		deps.signal?.throwIfAborted();
+		return result;
 	}
 
-	/** Cheap fence: has the epoch file changed since the last allowed verdict? */
-	private epochChanged(ctx: RepoContext): boolean {
-		let mtimeMs: number | undefined;
-		try {
-			mtimeMs = statSync(ctx.paths.epochFile).mtimeMs;
-		} catch {
-			mtimeMs = undefined;
-		}
-		if (mtimeMs === this._epochFileMtimeMs) return false;
-		this._epochFileMtimeMs = mtimeMs;
-		return true;
-	}
-
-	async checkMutation(toolName: string, bashCommand?: string, targetPath?: string): Promise<LaneMutationCheck> {
-		const ctx = await this.resolveContext();
-		// No repo context (deleted repo, engine failure): fail OPEN for plain tools -- the land
-		// CAS still holds -- but the integration-sensitive Git rules below never depend on repo state.
-		const mainBranch = ctx?.mainBranch ?? "main";
+	private async inspect(
+		deps: WorktreeSyncEngineDeps,
+		toolName: string,
+		bashCommand?: string,
+		targetPath?: string,
+	): Promise<LaneMutationCheck> {
+		const ctx = await resolveRepoIdentity(deps);
+		const mainBranch =
+			"code" in ctx ? (this.repo?.mainBranch ?? deps.options.mainBranchOverride ?? "main") : ctx.mainBranch;
 
 		if (toolName === "bash" && bashCommand !== undefined) {
 			const verdict = classifyLaneBashCommand(bashCommand, mainBranch, {
@@ -245,75 +186,47 @@ export class WorktreeLaneGate {
 			}
 			if (verdict.verdict === "allowed_even_when_sync_required") return { allowed: true };
 		}
-		if (!ctx) return { allowed: true };
-
-		// G-path: an edit/write target must resolve INSIDE this lane's worktree (symlink-safe),
-		// checked BEFORE the staleness cache so a cached "allowed" verdict never short-circuits past
-		// it. No active lane record: existing fail-open stands (mirrors the readLane check below).
-		if ((toolName === "edit" || toolName === "write") && targetPath !== undefined) {
-			const laneForPath = await readLane(ctx.paths, this.config.laneKey);
-			if (laneForPath?.status === "active" && isPathOutsideLane(targetPath, laneForPath.worktreePath)) {
-				return {
-					allowed: false,
-					code: "path_outside_lane",
-					message: `worktree-sync: '${targetPath}' resolves outside lane '${this.config.laneKey}' worktree (${laneForPath.worktreePath}); edit/write only inside your lane checkout`,
-				};
-			}
+		if ("code" in ctx) {
+			// Plain tools outside Git have no managed lane. Once bound, losing Git evidence must block.
+			if (!this.repo && ctx.code === "not_a_git_repo") return { allowed: true };
+			return { allowed: false, code: ctx.code, message: ctx.message };
 		}
-
-		// G8: sync_required fails mutations closed. Re-derive only when the epoch moved or while
-		// blocked (a successful sync clears the block on the very next check).
-		if (this._cachedAllowed && !this.epochChanged(ctx)) return { allowed: true };
-
-		const deps = this.config.engineDeps();
+		if (this.repo && this.repo.gitCommonDir !== ctx.gitCommonDir)
+			return {
+				allowed: false,
+				code: "lane_not_found",
+				message: "worktree-sync: repository changed during the lane session",
+			};
+		this.repo = { gitCommonDir: ctx.gitCommonDir, mainBranch };
 		const lane = await readLane(ctx.paths, this.config.laneKey);
-		if (lane?.status !== "active") {
-			this._cachedAllowed = true;
-			return { allowed: true };
-		}
-		// Re-derive main tip: the cached ctx pins the sha from session start.
-		const fresh = await resolveRepoContext(deps);
-		if ("code" in fresh) {
-			this._cachedAllowed = true;
-			return { allowed: true };
-		}
-		this._ctx = fresh;
-		const facts = await deriveLaneFacts(deps, fresh, lane);
-		if ("code" in facts) {
-			this._cachedAllowed = false;
-			return { allowed: false, code: facts.code, message: facts.message };
-		}
-		if (facts.fresh) {
-			this._cachedAllowed = true;
-			return { allowed: true };
-		}
-
-		const policy = this.config.policy();
-		let syncRequired = policy === "on_land_mandatory";
-		if (policy === "overlap_mandatory") {
-			// Epoch files are notification/diagnostic state only. Derive both sides from the
-			// current merge base so an overlap from land N remains enforced after unrelated land N+1.
-			const mergeBase = await runGit(deps, fresh.topLevel, ["merge-base", fresh.mainBranch, lane.branch]);
-			if (mergeBase.code !== 0 || mergeBase.stdoutTruncated || !mergeBase.stdout.trim()) {
-				syncRequired = true;
-			} else {
-				const base = mergeBase.stdout.trim().split(/\s+/u)[0];
-				const lanePaths = await changedPaths(deps, fresh.topLevel, base, lane.branch);
-				const mainPaths = await changedPaths(deps, fresh.topLevel, base, fresh.mainBranch);
-				if (!lanePaths || !mainPaths) {
-					syncRequired = true;
-				} else {
-					syncRequired = [...lanePaths].some((path) => mainPaths.has(path));
-				}
-			}
-		}
-		if (policy === "land_time_only") syncRequired = false;
-
-		if (!syncRequired) {
-			this._cachedAllowed = true;
-			return { allowed: true };
-		}
-		this._cachedAllowed = false;
+		if (!lane && !this.boundPath) return { allowed: true };
+		if (lane?.status !== "active" || (this.boundPath && this.boundPath !== lane.worktreePath))
+			return {
+				allowed: false,
+				code: "lane_not_found",
+				message: "worktree-sync: the bound lane is no longer active at this checkout",
+			};
+		this.boundPath = lane.worktreePath;
+		if (
+			(toolName === "edit" || toolName === "write") &&
+			targetPath !== undefined &&
+			isPathOutsideLane(targetPath, lane.worktreePath)
+		)
+			return {
+				allowed: false,
+				code: "path_outside_lane",
+				message: `worktree-sync: '${targetPath}' resolves outside lane '${this.config.laneKey}' worktree (${lane.worktreePath}). Edit/write only inside your lane checkout`,
+			};
+		const facts = await deriveLaneHead(deps, ctx, lane);
+		if ("code" in facts) return { allowed: false, code: facts.code, message: facts.message };
+		const decision = await laneSyncRequirement(deps, ctx, facts, this.config.policy());
+		if ("code" in decision)
+			return {
+				allowed: false,
+				code: "sync_required",
+				message: `worktree-sync: cannot establish lane safety: ${decision.message}`,
+			};
+		if (!decision.syncRequired) return { allowed: true };
 		return {
 			allowed: false,
 			code: "sync_required",

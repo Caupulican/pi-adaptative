@@ -1107,17 +1107,28 @@ Enforced by: packages/coding-agent/test/worker-dependency-snapshot.test.ts
 **A scoped lane commit includes only the reviewed files.** Require a clean index and literal
 paths to modified tracked files in the bound lane. A missing, broad or invalid selection must
 stop the operation when paths were supplied. Keep explicit staging available for new files.
-Enforced by: packages/coding-agent/test/worktree-sync-scoped-commit.test.ts
+Check for overlapping hub edits before advancing main. Use literal paths, retain both ends
+of renames and refuse incomplete path evidence. Interrupted gates do not prove success even
+when a command exits zero. Status and mutation checks must agree on the current tips. For
+overlap policy, compare both sides since their merge base. The latest epoch alone cannot
+authorize a mutation. Mark incomplete Git output. Preserve a review step before committing.
+A Code Mode caller must
+be able to stop on a refusal, missing evidence or a changed result, including an in-place
+change to the reported outcome while its visible text stays the same.
+Enforced by: packages/coding-agent/test/worktree-sync-scoped-commit.test.ts, packages/coding-agent/test/codemode-heavy-lifting.test.ts
 
 **Worker controls follow the inspected assignment.** A specialist may move to another task while
 an operator reads its conversation. Recheck the session, task, agent and attempt before acting.
 Mission Control messages carry the operator's words and keep the session parent responsible
 for follow-up results, including blockers from a previously idle worker.
 Only an open worker execution can show a wait phase. Keep prior work awaiting verification
-separate from the specialist's current assignment.
+separate from the specialist's current assignment. A start receipt confirms admission. Show
+queued and held work without advancing an execution clock. Derive checkout information from
+the exact attempt or its managed lane key, and report missing evidence as unknown. Reusing
+a worker retains its checkout and grants.
 For a managed terminal, verify the collaboration binding and pane occupant around focus. An
 uncertain focus change must never trigger a replay or send terminal input.
-Enforced by: packages/coding-agent/test/worker-operator.test.ts, packages/coding-agent/test/collaboration-navigation.test.ts, packages/coding-agent/test/mission-control.test.ts, packages/coding-agent/test/lane-tracker.test.ts, packages/coding-agent/test/workbench-status.test.ts
+Enforced by: packages/coding-agent/test/worker-dispatch-scheduler.test.ts, packages/coding-agent/test/session-prompt-tui.test.ts, packages/coding-agent/test/worker-operator.test.ts, packages/coding-agent/test/collaboration-navigation.test.ts, packages/coding-agent/test/mission-control.test.ts, packages/coding-agent/test/lane-tracker.test.ts, packages/coding-agent/test/workbench-status.test.ts
 
 **A worker can report progress without exhausting the shared checkpoint store.** A rotation
 records the new checkpoint and releases superseded summaries in one lease-checked ledger event.

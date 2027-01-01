@@ -48,6 +48,7 @@ const CORE_TOOL_CATEGORIES: Readonly<Record<string, string>> = {
 	edit: "files",
 	write: "files",
 	repo_read: "git",
+	worktree_sync: "git",
 	bash: "shell",
 	python: "shell",
 	webfetch: "web",

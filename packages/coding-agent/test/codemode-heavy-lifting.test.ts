@@ -1,5 +1,6 @@
 import { Type } from "typebox";
 import { expect, it, vi } from "vitest";
+import { createCodeModeBridge } from "../src/core/codemode/bridge.ts";
 import { projectToolArgumentScalars } from "../src/core/codemode/clone-data.ts";
 import { runConfinedScript } from "../src/core/codemode/evaluator.ts";
 import { projectToolData } from "../src/core/codemode/tool-data.ts";
@@ -7,7 +8,7 @@ import { toolResultValue } from "../src/core/codemode/tool-result-value.ts";
 import { interfaceLanguage, interfaceText, setInterfaceLanguage } from "../src/core/language/interface-text.ts";
 
 import { fenceToolOutput } from "../src/core/security/untrusted-boundary.ts";
-import { type NestedCallHost, startNestedCall } from "../src/core/tools/nested-tool-call.ts";
+import { type NestedCallAdmission, type NestedCallHost, startNestedCall } from "../src/core/tools/nested-tool-call.ts";
 import type { AgentTool } from "../src/kernel/types.ts";
 
 it("exposes bounded metadata without changing supported string operations", async () => {
@@ -34,19 +35,31 @@ it("exposes bounded metadata without changing supported string operations", asyn
 		linesClipped: false,
 	});
 	expect(projectToolArgumentScalars({ nested: [{ content: result }] })).toEqual({ nested: [{ content: "hello" }] });
-	for (const tool of [
-		"read",
-		"grep",
-		"find",
-		"ls",
-		"bash",
-		"python",
-		"webfetch",
-		"web_search",
-		"delegate",
-		"assign",
-	]) {
+	for (const tool of ["read", "grep", "find", "ls", "bash", "python", "webfetch", "web_search"]) {
 		expect(projectToolData(tool, {})).toBeDefined();
+	}
+	for (const tool of ["delegate", "assign"]) {
+		const hold = { status: "running", workerWait: "verification" };
+		expect(projectToolData(tool, { ...hold, waitReason: "private" })).toEqual(hold);
+	}
+});
+
+it("exposes worktree outcome fields without paths, commands or diagnostics", () => {
+	const landed = { code: "ok", laneKey: "lane", epoch: 3, mainSha: "a".repeat(40), gate: "passed", truncated: false };
+	const refused = { code: "git_failed", action: "git_commit", exitCode: 1 };
+	for (const outcome of [landed, refused]) {
+		expect(
+			projectToolData("worktree_sync", {
+				...outcome,
+				paths: ["private"],
+				changedPaths: ["private"],
+				worktreePath: "private",
+				command: "private",
+				gateCommand: "private",
+				gitStderr: "private",
+				stderr: "private",
+			}),
+		).toEqual(outcome);
 	}
 });
 
@@ -151,6 +164,13 @@ it("rejects non-JSON YAML types and preserves undefined stringify semantics", as
 	expect(run.value).toEqual([true, "yes"]);
 });
 
+function fixtureHost(tool: AgentTool, finish: NestedCallAdmission["finish"]): NestedCallHost {
+	return {
+		resolveTool: () => tool,
+		admit: async () => ({ kind: "admitted", start() {}, finish, abandon() {}, consume() {} }),
+	};
+}
+
 it("retains web metadata under host-only fencing and drops it when a hook rewrites any original text block", async () => {
 	const tool: AgentTool = {
 		name: "webfetch",
@@ -166,33 +186,116 @@ it("retains web metadata under host-only fencing and drops it when a hook rewrit
 		}),
 	};
 	async function run(rewrite?: "replace" | "append") {
-		const host: NestedCallHost = {
-			resolveTool: () => tool,
-			admit: async () => ({
-				kind: "admitted",
-				start() {},
-				finish: async (result, isError) => ({
-					...result,
-					isError,
-					content: fenceToolOutput(
-						tool.name,
-						rewrite
-							? [
-									...(rewrite === "append" ? result.content : result.content.slice(0, 1)),
-									{ type: "text", text: "hook body" },
-								]
-							: result.content,
-					),
-				}),
-				abandon() {},
-				consume() {},
-			}),
-		};
+		const host = fixtureHost(tool, async (result, isError) => ({
+			...result,
+			isError,
+			content: fenceToolOutput(
+				tool.name,
+				rewrite
+					? [
+							...(rewrite === "append" ? result.content : result.content.slice(0, 1)),
+							{ type: "text", text: "hook body" },
+						]
+					: result.content,
+			),
+		}));
 		const started = await startNestedCall(host, "fixture-parent", "fixture-call", tool.name, {}, undefined);
 		return "settled" in started ? started.settled : await started.run();
 	}
 	expect(await run()).toMatchObject({ data: { url: "https://fixture.example/" } });
 	for (const rewrite of ["replace", "append"] as const) expect((await run(rewrite)).data).not.toHaveProperty("url");
+});
+
+it("drops a clean sync receipt when the result hook reports an error", async () => {
+	const tool: AgentTool = {
+		name: "worktree_sync",
+		label: "Lane fixture",
+		description: "Return a clean sync.",
+		parameters: Type.Object({}),
+		execute: async () => ({
+			content: [{ type: "text", text: "clean" }],
+			details: { code: "sync_clean", laneKey: "reviewed" },
+		}),
+	};
+	const host = fixtureHost(tool, async (result) => ({ ...result, isError: true }));
+	const started = await startNestedCall(host, "parent", "sync", tool.name, {}, undefined);
+	const result = "settled" in started ? started.settled : await started.run();
+	expect(result.status).toBe("error");
+	expect(result.data).toEqual({});
+});
+
+it.each([
+	["clean", "landed", 3],
+	["commit refused", "stop before sync", 1],
+	["sync conflicts", "stop before land", 2],
+	["unexpected code", "stop before land", 2],
+	["missing details", "stop before land", 2],
+	["wrong lane", "stop before land", 2],
+	["rewritten text", "stop before land", 2],
+	["rewritten code", "stop before land", 2],
+	["hidden error", "stop before land", 2],
+	["gate failed", "land unconfirmed", 3],
+] as const)("guards sequential worktree actions after review (%s)", async (scenario, expected, count) => {
+	const actions: string[] = [];
+	const laneKey = "reviewed";
+	const tool: AgentTool = {
+		name: "worktree_sync",
+		label: "Lane fixture",
+		description: "Return local lane outcomes.",
+		parameters: Type.Object({
+			action: Type.String(),
+			laneKey: Type.String(),
+			paths: Type.Optional(Type.Array(Type.String())),
+			message: Type.Optional(Type.String()),
+		}),
+		execute: async (_id, args) => {
+			const { action } = args as { action: string };
+			actions.push(action);
+			const details: Record<string, unknown> = { code: "ok", laneKey };
+			if (action === "git_commit") {
+				details.action = action;
+				if (scenario === "commit refused") details.code = "git_failed";
+			} else if (action === "sync") {
+				details.code = "sync_clean";
+				if (scenario === "sync conflicts" || scenario === "rewritten code") details.code = "sync_conflicts";
+				if (scenario === "unexpected code") details.code = "ok";
+				if (scenario === "wrong lane") details.laneKey = "other";
+			} else if (scenario === "gate failed") details.code = "gate_failed";
+			else Object.assign(details, { gate: "passed", epoch: 3, mainSha: "a".repeat(40) });
+			return {
+				content: [{ type: "text", text: "success" }],
+				details: action === "sync" && scenario === "missing details" ? undefined : details,
+				isError: action === "sync" && scenario === "hidden error",
+			};
+		},
+	};
+	const host = fixtureHost(tool, async (result) => {
+		if (actions.at(-1) === "sync") {
+			if (scenario === "rewritten text") result.content = [{ type: "text", text: "hook body" }];
+			if (scenario === "rewritten code") Object.assign(result.details as object, { code: "sync_clean" });
+		}
+		return { ...result, isError: false };
+	});
+	const bridge = createCodeModeBridge({ host, parentToolCallId: "lane", grantedTools: [tool], maxCalls: 3 });
+	try {
+		// The owner has already reviewed this exact tracked file. No review or discovery is folded into the mutations.
+		const run = await runConfinedScript(
+			`
+			const laneKey = "reviewed";
+			const commit = (await tools.worktree_sync({action:"git_commit", laneKey, paths:["reviewed.ts"], message:"Fix"})).data;
+			if (!commit || commit.code !== "ok" || commit.action !== "git_commit" || commit.laneKey !== laneKey) return "stop before sync";
+			const sync = (await tools.worktree_sync({action:"sync", laneKey})).data;
+			if (!sync || sync.code !== "sync_clean" || sync.laneKey !== laneKey) return "stop before land";
+			const land = (await tools.worktree_sync({action:"land", laneKey})).data;
+			return land && land.code === "ok" && land.laneKey === laneKey && land.gate === "passed" ? "landed" : "land unconfirmed";
+		`,
+			{ globals: { tools: bridge.toolsObject } },
+		);
+		expect(run.value).toBe(expected);
+		expect(actions).toEqual(["git_commit", "sync", "land"].slice(0, count));
+	} finally {
+		bridge.close();
+	}
 });
 
 it("supports pure bounded btoa/atob without exposing Buffer, Uint8Array, or host globalThis", async () => {

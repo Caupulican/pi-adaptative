@@ -5,7 +5,7 @@
  */
 
 import type { WorktreeSyncEngineDeps } from "./git-engine.ts";
-import { resolveRepoContext, revParseBranch, runGit } from "./git-engine.ts";
+import { isAncestor, resolveRepoContext, revParseBranch } from "./git-engine.ts";
 import { readLane } from "./store.ts";
 
 export interface LaneTipContainedArgs {
@@ -32,9 +32,10 @@ export async function laneTipContained(
 	if (intoBranch === undefined) return undefined;
 	const tip = await revParseBranch(deps, ctx.topLevel, lane.branch);
 	const target = await revParseBranch(deps, ctx.topLevel, intoBranch);
+	if (typeof tip === "object") throw new Error(tip.message);
+	if (typeof target === "object") throw new Error(target.message);
 	if (!tip || !target) return false;
-	const result = await runGit(deps, ctx.topLevel, ["merge-base", "--is-ancestor", tip, target]);
-	if (result.code === 0) return true;
-	if (result.code === 1) return false;
-	throw new Error(`git merge-base --is-ancestor failed for lane '${args.laneKey}' (exit ${result.code})`);
+	const result = await isAncestor(deps, ctx.topLevel, tip, target);
+	if (typeof result === "boolean") return result;
+	throw new Error(result.message);
 }

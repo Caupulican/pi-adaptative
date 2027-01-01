@@ -26,7 +26,12 @@ import { stringifySessionJson } from "../../kernel/session/session-json.ts";
 import { WORKER_BRIEF_GUIDANCE } from "../../kernel/tool-contracts/assign-tool-name.ts";
 import { domainSha256 } from "../../kernel/utils/sha256.ts";
 import { formatWallClockCap } from "../autonomy/bounded-completion.ts";
-import { isActiveLaneStatus, type LaneRecord } from "../autonomy/lane-tracker.ts";
+import {
+	isActiveLaneStatus,
+	type LaneRecord,
+	WORKER_RETRY_PREFIX,
+	workerLaneReason,
+} from "../autonomy/lane-tracker.ts";
 import { markNativeParallelDispatch } from "../codemode/receipt.ts";
 import { isIncompatibleReuse, reuseAcceptedMessage, reuseRefusal } from "../delegation/delegate-reuse-start.ts";
 import type { SessionRootReply } from "../delegation/session-root-mailbox.ts";
@@ -123,6 +128,7 @@ import {
 	executeDelegateStatusAction,
 	formatDelegateFanoutStatus,
 } from "./delegate-status.ts";
+import { WORKTREE_FOLLOW_UP, workerAdmissionText, workerDispatchState } from "./delegate-status-live.ts";
 import { handoffSummary, handoffWorkerReceipt, interruptWorkerReceipt } from "./delegate-worker-lifecycle.ts";
 import { emptyOrchestrationCall, renderOrchestrationToolResult } from "./orchestration-panel.ts";
 import {
@@ -1197,6 +1203,7 @@ export interface DelegateDispatchToolDetails {
 	laneId?: string;
 	label?: string;
 	status?: LaneRecord["status"];
+	workerWait?: LaneRecord["workerWait"];
 	reasonCode?: string;
 	accepted?: boolean;
 	costUsd?: number;
@@ -1214,7 +1221,14 @@ export interface DelegateDispatchToolDetails {
 	fanout?: {
 		groupId: string;
 		kind: "partition" | "race";
-		members: readonly { memberId: string; laneId?: string; agentId?: string; skipReason?: string }[];
+		members: readonly {
+			memberId: string;
+			laneId?: string;
+			agentId?: string;
+			status?: LaneRecord["status"];
+			workerWait?: LaneRecord["workerWait"];
+			skipReason?: string;
+		}[];
 	};
 	/** Why an admitted worker has not started yet (for example the foreground hold); it starts without further action. */
 	waitReason?: string;
@@ -1368,7 +1382,7 @@ function workerStartDetails({ record, modelPinBypass }: StartedWorker, fallbackA
 		...(record.status === "queued" ? { h: ["QUEUED" as const] } : {}),
 		agentId: record.agentId ?? fallbackAgentId,
 		laneId: record.laneId,
-		status: record.status,
+		...workerDispatchState(record),
 		modelRef: record.modelRef,
 		thinkingLevel: record.thinkingLevel,
 		...(modelPinBypass ? { modelPinBypass } : {}),
@@ -1383,10 +1397,12 @@ function describeStartedWorker(
 	{ record, similarLaneIds, modelMoves, parentCeilingHolds }: StartedWorker,
 	grant: WorkerGrantSummary | undefined,
 ): string {
-	const retryPending = record.reasonCode?.startsWith("retry_scheduled:") && modelMoves?.length;
+	const retryPending = workerLaneReason(record)?.startsWith(WORKER_RETRY_PREFIX) && modelMoves?.length;
+	const admission = workerAdmissionText(record);
 	const parts = [
-		`delegate started (${retryPending ? "waiting for retry" : record.status}) — stable agentId ${record.agentId ?? record.laneId}, task laneId ${record.laneId}`,
+		`delegate ${retryPending ? "admitted" : admission.verb} (${retryPending ? "waiting for retry" : admission.status}) — stable agentId ${record.agentId ?? record.laneId}, task laneId ${record.laneId}`,
 	];
+	if (admission.worktree) parts.push(`isolation: worktree. ${WORKTREE_FOLLOW_UP}`);
 	if (record.modelRef)
 		parts.push(
 			`${retryPending ? "last admitted" : "effective"} model ${record.modelRef}, thinking ${record.thinkingLevel ?? "unknown"}`,
@@ -2143,7 +2159,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 							...(outcome.destination === "worker"
 								? {
 										laneId: outcome.record?.laneId,
-										status: outcome.record?.status,
+										...workerDispatchState(outcome.record),
 										skipReason: outcome.skipReason,
 									}
 								: {}),
@@ -2432,7 +2448,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 							agentId,
 							messageId: outcome.messageId,
 							laneId: outcome.record?.laneId,
-							status: outcome.record?.status,
+							...workerDispatchState(outcome.record),
 							skipReason: outcome.skipReason,
 						};
 						const reason = outcome.skipReason?.slice(0, MAX_DELEGATE_ERROR_CHARS);
@@ -2451,8 +2467,9 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 								outcome.skipReason === "worker_active" ||
 								outcome.skipReason === "worker_cleanup_pending" ||
 								releaseHold !== undefined);
+						const admission = workerAdmissionText(outcome.record);
 						const state = outcome.started
-							? "started"
+							? admission.verb
 							: outcome.steering
 								? "steering queued"
 								: waitsForIdle
@@ -2467,7 +2484,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 									: ` It stays queued: nothing retries ${agentId}'s failed release in this session.`;
 						const followUpWaiting = queuedWaitLine(outcome.record);
 						const lane = outcome.record
-							? `; lane ${outcome.record.laneId} (${outcome.record.status}${followUpWaiting ? `; ${followUpWaiting}` : ""})`
+							? `; lane ${outcome.record.laneId} (${admission.status}${followUpWaiting ? `; ${followUpWaiting}` : ""})`
 							: "";
 						return {
 							content: [
@@ -2529,8 +2546,8 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 								{
 									type: "text" as const,
 									text: outcome.started
-										? `worker ${agentId} resumed with its admitted transcript and authority${outcome.waitReason ? `; it has not started yet, waiting on ${outcome.waitReason}` : ""}`
-										: `worker ${agentId} was not resumed (${outcome.skipReason ?? "unknown"})${outcome.record ? `; active lane ${outcome.record.laneId} (${outcome.record.status})` : ""}`,
+										? `worker ${agentId} resume admitted with its transcript and authority${outcome.waitReason ? `; waiting on ${outcome.waitReason}` : outcome.skipReason ? `; ${outcome.skipReason}` : ""}`
+										: `worker ${agentId} was not resumed (${outcome.skipReason ?? "unknown"})${outcome.record ? `; active lane ${outcome.record.laneId} (${workerAdmissionText(outcome.record).status})` : ""}`,
 								},
 							],
 							details: {
@@ -2538,7 +2555,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 								action,
 								agentId,
 								laneId: outcome.record?.laneId,
-								status: outcome.record?.status,
+								...workerDispatchState(outcome.record),
 								skipReason: outcome.skipReason,
 								...(outcome.waitReason ? { waitReason: outcome.waitReason } : {}),
 							},
@@ -2594,7 +2611,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 							action,
 							agentId,
 							laneId: cancelled?.laneId,
-							status: cancelled?.status,
+							...workerDispatchState(cancelled),
 							reasonCode: cancelled?.reasonCode,
 						},
 					};
@@ -2761,7 +2778,9 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 						);
 					}
 					const queued = followed.record === undefined || isActiveLaneStatus(followed.record.status);
-					const acceptanceState = followed.skipReason ?? (followed.started ? "started" : "wake pending");
+					const acceptanceState =
+						followed.skipReason ??
+						(followed.started ? workerAdmissionText(followed.record).verb : "wake pending");
 					const effectiveBinding = followed.record?.modelRef
 						? `; effective model ${followed.record.modelRef}, thinking ${followed.record.thinkingLevel ?? "unknown"}`
 						: "";
@@ -2784,7 +2803,7 @@ export function createDelegateToolDefinition(deps: DelegateToolDependencies): To
 								: {}),
 							agentId,
 							laneId: followed.record?.laneId,
-							status: followed.record?.status,
+							...workerDispatchState(followed.record),
 							modelRef: followed.record?.modelRef,
 							thinkingLevel: followed.record?.thinkingLevel,
 							accepted: true,

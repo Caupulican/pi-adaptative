@@ -8,6 +8,7 @@ import { ORCHESTRATION_THINKING_LEVELS } from "../../packages/coding-agent/src/c
 import { ACCOUNT_WINDOW_SEED } from "../../packages/coding-agent/src/core/fleet/capacity/account-window.ts";
 import { planTrials, summarizeArm } from "./comparison.mjs";
 import { incidentPartitionCase } from "./incident-case.mjs";
+import { canMeasureWorkerGeneration } from "./worker-generation.mjs";
 
 export const SWARM_CEILINGS = [1, 2, 4, 8];
 export const SWARM_ARMS = ["direct", ...SWARM_CEILINGS.map(swarmArmName)];
@@ -24,7 +25,9 @@ function ceilingForArm(arm) {
 	return arm === "direct" ? 0 : Number(arm.slice("workers-".length));
 }
 
+const CONTROLLED_REASON = "explicit partitioning is diagnostic and cannot establish a free-choice ceiling";
 const DELEGATION_TOOLS = new Set(["delegate", "assign", "worktree_sync", "plan"]);
+const MODEL_ROLES = new Set(["root", "subagent", "icm", "system_one"]);
 const baseTools = (tools) => [...new Set(tools.filter((tool) => !DELEGATION_TOOLS.has(tool)))].sort();
 
 function observedConcurrency(row) {
@@ -62,13 +65,22 @@ function observedTasks(row) {
 // A descriptive total can survive a missing receipt. Advice requires final, reconcilable evidence.
 function observedTrialEvidence(row) {
 	const { pricing, models, costUsd, workerSpend, swarmTrace, submissions, corrections } = row;
+	const expectedModel = `${row.foreground?.provider}/${row.foreground?.model}`;
+	const pinned = row.settings?.workerDelegation?.account === "same";
+	const matchesPin = (binding) => binding?.provider === row.foreground?.provider &&
+		binding?.modelId === row.foreground?.model && binding?.thinkingLevel === row.foreground?.thinking;
+	const pins = row.settings?.workerDelegation?.modelPins;
+	if (pinned ? !isPlainRecord(pins) || Object.keys(pins).length !== 1 || !matchesPin(pins.default) : pins !== undefined) return false;
 	if (!isPlainRecord(pricing) || pricing.partial !== false || pricing.history ||
 		!Number.isFinite(costUsd) || costUsd < 0 || row.recordedApiEquivalentUsd !== costUsd ||
-		!Array.isArray(models) || !models.some((m) => m?.role === "root") ||
+		!Array.isArray(models) || !models.some((m) => m?.role === "root" && m.model === expectedModel) ||
+		row.attempts.some((a) => !canMeasureWorkerGeneration(a?.status) || (pinned && !matchesPin(a.model))) ||
 		!isPlainRecord(swarmTrace) || swarmTrace.truncated !== false || swarmTrace.phase !== "finished" ||
 		!Array.isArray(swarmTrace.waitingFor) || swarmTrace.waitingFor.length ||
 		!Array.isArray(swarmTrace.transitions) || swarmTrace.transitions.at(-1)?.phase !== "finished" ||
 		!swarmTrace.transitions.some((t) => t?.phase === "grading") ||
+		!Number.isSafeInteger(row.maxCorrections) || row.maxCorrections < 0 ||
+		(row.status === "accepted" ? corrections > row.maxCorrections : corrections !== row.maxCorrections) ||
 		!Array.isArray(submissions) || submissions.length !== corrections + 1 ||
 		!submissions.every((s, i) => s?.corrections === i && Array.isArray(s.findings) &&
 			(s.findings.length === 0) === (i === corrections && row.status === "accepted"))) return false;
@@ -76,8 +88,14 @@ function observedTrialEvidence(row) {
 	let workerUsd = 0;
 	let calls = 0;
 	for (const model of models) {
-		if (typeof model?.role !== "string" || !model.role || !Number.isSafeInteger(model.calls) ||
-			model.calls < 1 || model.unpricedCalls !== 0 || !Number.isFinite(model.costUsd) || model.costUsd < 0) return false;
+		if (!MODEL_ROLES.has(model?.role) || typeof model?.model !== "string" || !model.model ||
+			!Number.isSafeInteger(model.calls) || model.calls < 1 || model.unpricedCalls !== 0 ||
+			!Number.isFinite(model.costUsd) || model.costUsd < 0) return false;
+		if (model.role === "root" && row.settings?.systemOne?.enabled === false && model.model !== expectedModel)
+			return false;
+		if (model.role === "system_one" && row.settings?.systemOne?.enabled !== true) return false;
+		if (model.role === "subagent" && pinned &&
+			model.model !== expectedModel && model.model !== `${expectedModel} subtree`) return false;
 		total += model.costUsd;
 		if (model.role === "subagent") {
 			calls += model.calls;
@@ -86,7 +104,7 @@ function observedTrialEvidence(row) {
 	}
 	return Math.abs(total - costUsd) <= 1e-9 && calls === row.workerGenerationCalls &&
 		workerSpend.missingCosts === 0 && Number.isFinite(workerSpend.recordedUsd) &&
-		(calls ? workerSpend.recordedUsd > 0 && workerSpend.recordedUsd <= workerUsd + 1e-9 : workerSpend.recordedUsd === 0);
+		(calls ? workerUsd > 0 && workerSpend.recordedUsd > 0 && workerSpend.recordedUsd <= workerUsd + 1e-9 : workerSpend.recordedUsd === 0);
 }
 
 export function swarmStudyScope(plannedTrials, includesForegroundOnlyControl = true) {
@@ -169,7 +187,8 @@ export function summarizeSwarm(plan, rows) {
 			arms[name].peakRunningWorkers > Math.max(...lowerCeilings, ...lowerArms.map((arm) => arm.peakRunningWorkers));
 	}
 	const directTrials = plan.filter((p) => p.arm === "direct");
-	const controlled = plan.some((p) => p.caseId === incidentPartitionCase.id);
+	const controlled = plan.some((p) => p.caseId === incidentPartitionCase.id) ||
+		rows.some((r) => r?.caseId === incidentPartitionCase.id || r?.partition !== undefined);
 	const repetitionsByCase = new Map();
 	for (const p of directTrials) repetitionsByCase.set(p.caseId, (repetitionsByCase.get(p.caseId) ?? 0) + 1);
 	const repeated = repetitionsByCase.size > 0 && [...repetitionsByCase.values()].every((n) => n >= SWARM_MIN_REPETITIONS);
@@ -178,6 +197,7 @@ export function summarizeSwarm(plan, rows) {
 		? baseTools(reference.activeTools) : undefined;
 	const measured = complete && reference !== undefined && refBaseTools !== undefined && rows.every((r) =>
 		Number.isSafeInteger(r.corrections) && r.corrections >= 0 &&
+		r.maxCorrections === reference.maxCorrections &&
 		r.probeWorker === undefined && r.probePrompt === undefined &&
 		observedTasks(r) && observedGeneration(r) && observedTrialEvidence(r) &&
 		Array.isArray(r.activeTools) && r.activeTools.every((tool) => typeof tool === "string") &&
@@ -195,15 +215,18 @@ export function summarizeSwarm(plan, rows) {
 		r.settings.workerDelegation.account === reference.settings?.workerDelegation?.account &&
 		isDeepStrictEqual(r.settings?.workerDelegation?.modelPins, reference.settings?.workerDelegation?.modelPins) &&
 		isDeepStrictEqual(r.settings?.workerDelegation?.routeProviders, reference.settings?.workerDelegation?.routeProviders) &&
-		isDeepStrictEqual(r.settings?.orchestrator?.delegationGate, reference.settings?.orchestrator?.delegationGate) &&
-		isDeepStrictEqual(r.settings?.worktreeSync?.gate, reference.settings?.worktreeSync?.gate) &&
-		isDeepStrictEqual(r.settings?.modelRouter?.enabled, reference.settings?.modelRouter?.enabled) &&
+		Array.isArray(r.settings?.workerDelegation?.routeProviders) &&
+		r.settings.workerDelegation.routeProviders.every((ref) => typeof ref === "string") &&
+		(r.settings.workerDelegation.account === "other" || r.settings.workerDelegation.routeProviders.length === 0) &&
+		r.settings.orchestrator?.delegationGate === false && r.settings.worktreeSync?.gate === "on" &&
+		r.settings.modelRouter?.enabled === true &&
 		r.modelPolicy.local === reference.modelPolicy?.local &&
 		(r.arm === "direct"
 			? r.settings?.fleet === undefined &&
 				!r.activeTools.some((tool) => DELEGATION_TOOLS.has(tool)) &&
 				r.settings?.workerDelegation?.enabled === false
 			: ["delegate", "assign", "worktree_sync"].every((tool) => r.activeTools.includes(tool)) &&
+				!r.activeTools.includes("plan") &&
 				r.settings?.workerDelegation?.enabled === true &&
 				r.settings?.fleet?.ceiling?.running === r.workerCeiling &&
 				r.settings?.fleet?.ceiling?.writers === r.workerCeiling));
@@ -239,7 +262,7 @@ export function summarizeSwarm(plan, rows) {
 		recommendation: {
 			workerCeiling: recommended,
 			basis: "consistent matched descriptive improvements over direct and workers-1; statistical confidence is not estimated",
-			reason: controlled ? "explicit partitioning is diagnostic and cannot establish a free-choice ceiling" :
+			reason: controlled ? CONTROLLED_REASON :
 				!measured ? "incomplete, inconsistent, or missing outcome, pricing, policy, or concurrency evidence" :
 				!repeated ? "at least three matched repetitions per case are required for advice" :
 				recommended === null ? "no consistently faster overlapping arm without higher matched cost or quality regression against both controls" :
@@ -264,19 +287,18 @@ export function replaySwarmStudy(plan, report) {
 		plan.config.swarmSizing !== true || plan.config.skillMode || plan.config.probeWorker ||
 		!Array.isArray(plan.trials) || !plan.trials.length || !Array.isArray(report.trials))
 		throw new Error("A swarm-sizing plan and report are required.");
-	let result = withSwarmSourceEvidence(summarizeSwarm(plan.trials, report.trials),
-		plan.sourceSha256, report.sourceSha256, report.finalSourceSha256);
+	let result = summarizeSwarm(plan.trials, report.trials);
 	const ids = new Set(plan.trials.map((trial) => trial.caseId));
 	const caseIds = new Set(Array.isArray(plan.cases) ? plan.cases.map((entry) => entry?.id) : []);
-	const casesControlled = caseIds.has(incidentPartitionCase.id);
-	if (casesControlled) {
+	const casesControlled = caseIds.has(incidentPartitionCase.id) || report.includesControlledPartition === true;
+	if (casesControlled || result.includesControlledPartition) {
 		return {
 			...result,
 			includesControlledPartition: true,
 			recommendation: {
 				...result.recommendation,
 				workerCeiling: null,
-				reason: "explicit partitioning is diagnostic and cannot establish a free-choice ceiling",
+				reason: CONTROLLED_REASON,
 			},
 		};
 	}
@@ -284,7 +306,9 @@ export function replaySwarmStudy(plan, report) {
 	const matchesPlan = Array.isArray(plan.cases) && caseIds.size === plan.cases.length &&
 		caseIds.size === ids.size && [...ids].every((id) => caseIds.has(id)) &&
 		report.active == null && typeof cfg.model === "string" && cfg.model.length > 0 &&
-		ORCHESTRATION_THINKING_LEVELS.includes(cfg.thinking) && Array.isArray(cfg.candidates) &&
+		ORCHESTRATION_THINKING_LEVELS.includes(cfg.thinking) &&
+		Array.isArray(cfg.candidates) && cfg.candidates.every((ref) => typeof ref === "string") &&
+		(!cfg.candidates.length || cfg.accountRouting) &&
 		Number.isSafeInteger(cfg.timeoutMs) && cfg.timeoutMs > 0 &&
 		Number.isSafeInteger(cfg.maxCorrections) && cfg.maxCorrections >= 0 &&
 		typeof cfg.systemOne === "boolean" && typeof cfg.accountRouting === "boolean" &&
@@ -295,14 +319,15 @@ export function replaySwarmStudy(plan, report) {
 			isDeepStrictEqual(r.settings?.workerDelegation?.routeProviders, cfg.candidates) &&
 			r.settings?.workerDelegation?.account === (cfg.accountRouting ? "other" : "same") &&
 			(!cfg.hostedOnly || r.modelPolicy?.local === false) &&
-			r.maxCorrections === cfg.maxCorrections && r.corrections <= cfg.maxCorrections);
+			r.maxCorrections === cfg.maxCorrections &&
+			(r.status === "accepted" ? r.corrections <= cfg.maxCorrections : r.corrections === cfg.maxCorrections));
 	if (!matchesPlan) {
 		result = {
 			...result,
 			recommendation: { ...result.recommendation, workerCeiling: null, reason: "saved report does not match its study plan" },
 		};
 	}
-	return result;
+	return withSwarmSourceEvidence(result, plan.sourceSha256, report.sourceSha256, report.finalSourceSha256);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

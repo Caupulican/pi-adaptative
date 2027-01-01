@@ -322,6 +322,8 @@ export async function startNestedCall(
 				const originalRangeFooter = isPlainRecord(result.details) ? result.details.completeRangeFooter : undefined;
 				let content = result.content;
 				const bodySucceeded = thrown === undefined && result.isError !== true;
+				// A hook can mutate details in place while leaving the display text intact.
+				const laneReceipt = toolName === "worktree_sync" ? projectToolData(toolName, result.details) : undefined;
 				const check = executedCheck(toolName, result.details);
 				const preVerification = retainedVerificationDetails(result.details)?.piVerification;
 				let isError = !bodySucceeded;
@@ -333,6 +335,8 @@ export async function startNestedCall(
 					const finished = await admission.finish(result, isError, signal);
 					({ content, isError } = finished);
 					evidence = finalizedEvidence(toolName, finished.details, content, originalBlocks, originalRangeFooter);
+					if (laneReceipt && (!bodySucceeded || isError || !isDeepStrictEqual(laneReceipt, evidence.data)))
+						evidence.data = projectToolData(toolName, undefined);
 					if (check !== undefined && check === executedCheck(toolName, finished.details))
 						evidence.verifiedCheck = check && bodySucceeded && !isError;
 					const postVerification = retainedVerificationDetails(finished.details)?.piVerification;

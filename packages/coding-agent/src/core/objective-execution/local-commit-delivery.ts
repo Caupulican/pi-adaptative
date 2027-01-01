@@ -17,10 +17,14 @@ const LEADING_WRAPPERS = new Set(["sudo", "command", "exec", "nohup", "time", "n
 interface GitInvocation {
 	push: boolean;
 	changesRepositoryTarget: boolean;
+	/** A lane forbids checkout redirects on mutations. Inline config alone is not a checkout redirect. */
+	redirectsCheckout?: boolean;
+	subcommandIndex?: number;
 }
 
-function parseGitInvocation(tokens: readonly string[]): GitInvocation {
+export function parseGitInvocation(tokens: readonly string[]): GitInvocation {
 	let changesRepositoryTarget = false;
+	let redirectsCheckout = false;
 	let index = 0;
 	while (index < tokens.length && LEADING_WRAPPERS.has((tokens[index] ?? "").toLowerCase())) {
 		const wrapper = (tokens[index] ?? "").toLowerCase();
@@ -42,6 +46,7 @@ function parseGitInvocation(tokens: readonly string[]): GitInvocation {
 		}
 		if (token === "-C" || token === "--git-dir" || token === "--work-tree" || token === "--namespace") {
 			changesRepositoryTarget = true;
+			if (token !== "--namespace") redirectsCheckout = true;
 			index += 2;
 			continue;
 		}
@@ -61,6 +66,7 @@ function parseGitInvocation(tokens: readonly string[]): GitInvocation {
 			token.startsWith("--namespace=")
 		) {
 			changesRepositoryTarget = true;
+			if (!token.startsWith("--namespace=")) redirectsCheckout = true;
 			index += 1;
 			continue;
 		}
@@ -77,9 +83,19 @@ function parseGitInvocation(tokens: readonly string[]): GitInvocation {
 			index += 1;
 			continue;
 		}
-		return { push: token.toLowerCase() === "push", changesRepositoryTarget };
+		return {
+			push: token.toLowerCase() === "push",
+			changesRepositoryTarget,
+			redirectsCheckout,
+			subcommandIndex: index,
+		};
 	}
-	return { push: false, changesRepositoryTarget };
+	return {
+		push: false,
+		changesRepositoryTarget,
+		redirectsCheckout,
+		subcommandIndex: index < tokens.length ? index : undefined,
+	};
 }
 
 function gitSubcommandIsPush(tokens: readonly string[]): boolean {

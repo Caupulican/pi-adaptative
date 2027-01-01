@@ -12,6 +12,7 @@
  * and findings: they never block other work or hold a lane.
  */
 
+import { workerLaneReason } from "../autonomy/lane-tracker.ts";
 import type { TaskRuntimeProjection } from "../orchestration/task-runtime.ts";
 import { MAX_WORKER_BRIEF_CHARS } from "../orchestration/worker-brief-attachment.ts";
 import {
@@ -252,12 +253,13 @@ export function deriveFanoutGroups(snapshot: TaskRuntimeProjection): FanoutGroup
 			group = { membership, found: new Map(), order: order++ };
 			groups.set(membership.groupId, group);
 		}
+		const reasonCode = workerLaneReason(record);
 		const member: FanoutMemberReport = {
 			memberId: membership.memberId,
 			state: memberStateOfLane(record.status),
 			laneId: record.laneId,
 			...(record.agentId ? { agentId: record.agentId } : {}),
-			...(record.reasonCode ? { reasonCode: record.reasonCode } : {}),
+			...(reasonCode ? { reasonCode } : {}),
 			...(record.completedAt ? { completedAt: record.completedAt } : {}),
 		};
 		const existing = group.found.get(membership.memberId);
@@ -352,7 +354,7 @@ export function formatFanoutGroupLine(group: FanoutGroupReport): string {
 			: group.winner
 				? `fan-out ${group.groupId} race: ${group.winner.memberId} won (lane ${group.winner.laneId})`
 				: `fan-out ${group.groupId} race: no candidate accepted yet`;
-	const findings = `${group.settled ? "" : " (still running)"}${coverageGap(group, open)}${cancelFailures(group)}`;
+	const findings = `${group.settled ? "" : " (group pending)"}${coverageGap(group, open)}${cancelFailures(group)}`;
 	// Members are named while the whole line still fits with a count of the ones left unnamed.
 	const room = FANOUT_LINE_MAX_CHARS - head.length - findings.length;
 	let tail = "";

@@ -95,9 +95,8 @@ export interface LaneRecord {
 	 */
 	attemptId?: string;
 	/**
-	 * Process-local, never persisted: why a `queued` lane has not been dispatched by this controller
-	 * generation (capacity, dependencies, a write reservation held elsewhere, …). Absent for lanes that
-	 * are not queued or whose scheduler has not evaluated them yet.
+	 * Process-local, never persisted: why the scheduler has not dispatched a first attempt or a
+	 * suspended attempt waiting to resume (capacity, dependencies, a write reservation, …).
 	 */
 	waitReason?: string;
 	/** Who chose the worker's model (contract, inherited, model_pin, profile, authority); never the router. */
@@ -113,6 +112,40 @@ const ORCHESTRATION_THINKING_LEVEL_SET: ReadonlySet<string> = new Set(ORCHESTRAT
 
 export function isActiveLaneStatus(value: unknown): value is ActiveLaneStatus {
 	return (ACTIVE_LANE_STATUSES as readonly unknown[]).includes(value);
+}
+
+type WorkerLaneState = Pick<LaneRecord, "status" | "workerWait" | "agentStatus" | "reasonCode">;
+
+/** Older records carry only the shared agent binding. Never apply its state to a finished task. */
+export function workerHold({ status, workerWait, agentStatus }: WorkerLaneState): WorkerLaneWait | undefined {
+	if (status !== "running") return undefined;
+	return workerWait ?? (agentStatus === "suspended" || agentStatus === "resuming" ? agentStatus : undefined);
+}
+
+export const WORKER_RETRY_PREFIX = "retry_scheduled:";
+
+/** A resumed attempt can retain its earlier suspension reason until a new result arrives. */
+export function workerLaneReason(record: WorkerLaneState): string | undefined {
+	if (record.status === "running" && record.reasonCode?.startsWith(WORKER_RETRY_PREFIX)) {
+		const hold = workerHold(record);
+		if (hold !== "suspended" && hold !== "resuming") return undefined;
+	}
+	return record.reasonCode;
+}
+
+export function isDelegatedWorkerLane(record: LaneRecord): boolean {
+	return record.type === "worker" || record.type === "managed-worker";
+}
+
+/** All task lanes in a status query, or the current assignment per specialist in a live view. */
+export function countWorkerLanes(records: readonly LaneRecord[]) {
+	const counts = { running: 0, queued: 0, leased: 0, suspended: 0, resuming: 0, verification: 0, terminal: 0 };
+	for (const record of records) {
+		if (!isDelegatedWorkerLane(record)) continue;
+		if (isActiveLaneStatus(record.status)) counts[workerHold(record) ?? record.status]++;
+		else counts.terminal++;
+	}
+	return counts;
 }
 
 export function isLaneTerminalStatus(value: unknown): value is LaneTerminalStatus {

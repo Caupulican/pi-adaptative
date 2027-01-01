@@ -2103,7 +2103,8 @@ export class RuntimeBuilder {
 										rawPath !== undefined
 											? resolveToCwd(rawPath, context?.cwd ?? this.deps.getCwd())
 											: undefined;
-									const check = await laneGate.checkMutation(gatedToolName, bashCommand, targetPath);
+									const check = await laneGate.checkMutation(gatedToolName, bashCommand, targetPath, signal);
+									signal?.throwIfAborted();
 									if (!check.allowed) {
 										return {
 											content: [{ type: "text" as const, text: check.message }],

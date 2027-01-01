@@ -25,10 +25,10 @@ import type { LaneFacts, LaneRegistration } from "./codes.ts";
 import {
 	createLane,
 	deriveLaneFacts,
+	dirtyPaths,
 	type RepoContext,
 	releaseLane,
 	resolveRepoContext,
-	runGit,
 	type WorktreeSyncEngineDeps,
 } from "./git-engine.ts";
 import { WORKTREE_LANE_KEY_PATTERN } from "./lane-binding.ts";
@@ -120,11 +120,9 @@ export async function createWorkerLane(
 			message: "installed dependencies live in the checkout and a fresh lane would not have them",
 		};
 	}
-	const status = await runGit(deps, context.topLevel, ["status", "--porcelain"]);
-	if (status.code !== 0 || status.stdoutTruncated) {
-		return { kind: "shared", reason: "git_error", message: (status.stderr || status.stdout).trim().slice(0, 300) };
-	}
-	if (status.stdout.trim().length > 0) {
+	const dirty = await dirtyPaths(deps, context.topLevel);
+	if (!Array.isArray(dirty)) return { kind: "shared", reason: "git_error", message: dirty.message };
+	if (dirty.length > 0) {
 		return {
 			kind: "shared",
 			reason: "checkout_dirty",

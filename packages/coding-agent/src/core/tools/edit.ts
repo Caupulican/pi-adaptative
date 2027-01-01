@@ -444,13 +444,13 @@ function buildEditToolDefinition(
 ): ToolDefinition<typeof editSchema, EditToolDetails | undefined, EditRenderState> {
 	const ops = options?.operations ?? localEditOperations;
 	const { intentController, failureRecovery } = bindFileMutation("edit", cwd, options);
+	const promptSnippet = "Exact oldText → newText, even whole existing files.";
 	let cachedMatchPlan: CachedEditMatchPlan | undefined;
 	return {
 		name: "edit",
 		label: "edit",
-		description:
-			"Replace exact text in an existing file, preserving its bytes, line endings and encoding (detected by the harness). Send all of a file's edits in one call and merge overlapping edits. Do not reread the file after a successful edit.",
-		promptSnippet: "Replace exact text in a file",
+		description: `${promptSnippet} The harness preserves untouched bytes, line endings and encoding. Send all of a file's edits in one call and merge overlapping edits. Do not reread the file after a successful edit.`,
+		promptSnippet,
 		neverDefer: true,
 		parameters: editSchema,
 		mutationTarget: resolveMutationPathTarget,

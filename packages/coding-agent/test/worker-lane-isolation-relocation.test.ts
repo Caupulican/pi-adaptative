@@ -41,7 +41,7 @@ import { resolveWorkerDelegationSettings } from "../src/core/settings/worker-del
 import { resolveWorkerOutcomeSettings } from "../src/core/settings/worker-outcome-settings.ts";
 import { releaseLane, type WorktreeSyncEngineDeps } from "../src/core/worktree-sync/git-engine.ts";
 import { readLane, syncStorePaths, writeLane } from "../src/core/worktree-sync/store.ts";
-import { findLaneByDirectory } from "../src/core/worktree-sync/worker-lane.ts";
+import { createWorkerLane, findLaneByDirectory } from "../src/core/worktree-sync/worker-lane.ts";
 import { AgentToolPolicyDeniedError, captureExecutionContext, type ExecutionContext } from "../src/kernel/index.ts";
 
 const isolation = new WorkerLaneIsolation({
@@ -302,6 +302,58 @@ describe("worker worktree lane readPaths isolation", () => {
 	});
 });
 
+describe("worker lane eligibility", () => {
+	it.each(["interrupted", "suppressed-untracked"])(
+		"keeps the shared checkout after %s status evidence",
+		async (scenario) => {
+			const temp = mkdtempSync(join(tmpdir(), "pi-worker-lane-eligibility-"));
+			try {
+				const checkout = join(temp, "checkout");
+				mkdirSync(checkout);
+				const statuses: string[][] = [];
+				const deps: WorktreeSyncEngineDeps = {
+					cwd: checkout,
+					worktreesBaseDir: join(temp, "lanes"),
+					options: { maxLanes: 1 },
+					exec: async (_command, args) => {
+						let stdout: string;
+						if (args[0] === "rev-parse" && args.includes("--show-toplevel"))
+							stdout = `${checkout}\n${join(checkout, ".git")}\n`;
+						else if (args[0] === "rev-parse" && args.at(-1) === "refs/heads/main") stdout = `${"a".repeat(40)}\n`;
+						else if (args[0] === "worktree" && args[1] === "list")
+							stdout = `worktree ${checkout}\nbranch refs/heads/main\n`;
+						else if (args[0] === "status") {
+							statuses.push([...args]);
+							// A local showUntrackedFiles=no setting hides the file unless the caller overrides it.
+							stdout =
+								scenario === "suppressed-untracked" && args.includes("--untracked-files=all")
+									? "? hidden.txt\0"
+									: "";
+						} else throw new Error("Unsafe status evidence must not reach lane creation");
+						return {
+							stdout,
+							stderr: "",
+							code: 0,
+							killed: args[0] === "status" && scenario === "interrupted",
+							stdoutTruncated: false,
+							stderrTruncated: false,
+						};
+					},
+				};
+				await expect(createWorkerLane(deps, "eligibility")).resolves.toMatchObject({
+					kind: "shared",
+					reason: scenario === "interrupted" ? "git_error" : "checkout_dirty",
+				});
+				expect(statuses).toEqual([
+					["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignore-submodules=none"],
+				]);
+			} finally {
+				rmSync(temp, { recursive: true, force: true });
+			}
+		},
+	);
+});
+
 describe("worker lane lookup from a nested workspace", () => {
 	it("resolves through the containing registered worktree and does not cross a nested repository", async () => {
 		const temp = mkdtempSync(join(tmpdir(), "pi-worker-lane-lookup-"));
@@ -332,13 +384,13 @@ describe("worker lane lookup from a nested workspace", () => {
 						: args[0] === "rev-parse" && args.includes("--show-toplevel")
 							? `${topLevel}\n${common}\n`
 							: args[0] === "rev-parse" && args[1] === "--verify"
-								? "abc123\n"
+								? `${"a".repeat(40)}\n`
 								: args[0] === "worktree" && args[1] === "list"
 									? `worktree ${hub}\nbranch refs/heads/main\n`
 									: args[0] === "rev-list"
 										? "0 1\n"
 										: args[0] === "status" && dirty
-											? " M file.txt\n"
+											? "1 .M N... 100644 100644 100644 abc abc file.txt\0"
 											: "";
 					return {
 						stdout,

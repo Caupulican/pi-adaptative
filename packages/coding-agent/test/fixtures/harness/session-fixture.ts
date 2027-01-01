@@ -1121,9 +1121,10 @@ export class VirtualGit {
 			const args = [...argv];
 			/** The `-c key=value` options of this call: one run's configuration, as git reads it above every file. */
 			const config: Record<string, string> = {};
-			// These native global options affect presentation/path parsing, not the repository's state transitions.
+			// The fixture has no pager, pathspec expansion for commit, or optional index refresh locks.
 			while (args[0]?.startsWith("-")) {
-				if (args[0] === "--no-pager" || args[0] === "--literal-pathspecs") args.shift();
+				if (args[0] === "--no-pager" || args[0] === "--literal-pathspecs" || args[0] === "--no-optional-locks")
+					args.shift();
 				else if (args[0] === "-c" && args[1]?.includes("=")) {
 					const [key = "", ...value] = (args[1] ?? "").split("=");
 					config[key] = value.join("=");
@@ -1255,8 +1256,14 @@ export class VirtualGit {
 		return sha;
 	}
 
-	/** The identity a commit made in this run records: its `-c user.email=`/`-c user.name=`, else the configured one. */
-	private authorFor(config: Readonly<Record<string, string>>): GitAuthor | undefined {
+	/** An explicit worker author takes precedence over the committer's configured identity. */
+	private authorFor(config: Readonly<Record<string, string>>, options: readonly string[]): GitAuthor | undefined {
+		const author = options.indexOf("--author");
+		if (author >= 0) {
+			const match = /^(.+) <([^<>]+)>$/.exec(options[author + 1] ?? "");
+			if (!match) throw new Error("Unscripted git commit --author");
+			return { name: match[1]!, email: match[2]! };
+		}
 		const email = config["user.email"] ?? this.identity?.email;
 		if (email === undefined) return undefined;
 		return { name: config["user.name"] ?? this.identity?.name ?? email, email };
@@ -1907,18 +1914,42 @@ export class VirtualGit {
 		const messageIndex = args.indexOf("-m");
 		const subject = messageIndex >= 0 ? (args[messageIndex + 1] ?? "") : undefined;
 		if (subject === undefined || worktree.rebase) throw new Error(`Unscripted commit: ${args.join(" ")}`);
+		const options = [...args];
+		options.splice(messageIndex, 2);
+		const separator = options.indexOf("--");
+		const paths = separator < 0 ? [] : options.splice(separator).slice(1);
 		const dateOption =
-			optionValue(args, "--date=") ?? (args.includes("--date") ? args[args.indexOf("--date") + 1] : undefined);
+			optionValue(options, "--date=") ??
+			(options.includes("--date") ? options[options.indexOf("--date") + 1] : undefined);
 		const authoredAtMs = parseGitDateMs(dateOption ?? env.GIT_AUTHOR_DATE ?? env.GIT_COMMITTER_DATE);
 		const parent = this.headSha(worktree);
-		if (
-			parent !== undefined &&
-			!args.includes("--allow-empty") &&
-			isDeepStrictEqual(worktree.index, this.treeOf(parent))
-		) {
+		let tree = worktree.index;
+		let index = worktree.index;
+		if (options.includes("--only")) {
+			if (!paths.length) throw new Error("Unscripted git commit --only without literal paths");
+			// Build the commit from HEAD and update only those same paths in the real index on success.
+			tree = new Map(this.treeOf(parent));
+			index = new Map(worktree.index);
+			for (const path of paths) {
+				const rel = gitRelative(worktree.path, resolve(cwd, path));
+				if (!tree.has(rel) && !index.has(rel))
+					return {
+						code: 1,
+						stdout: "",
+						stderr: `error: pathspec '${path}' did not match any file(s) known to git\n`,
+					};
+				const working = this.readWorking(worktree, rel);
+				for (const target of [tree, index]) {
+					if (working === undefined) target.delete(rel);
+					else target.set(rel, working);
+				}
+			}
+		}
+		if (parent !== undefined && !options.includes("--allow-empty") && isDeepStrictEqual(tree, this.treeOf(parent))) {
 			return { code: 1, stdout: "nothing to commit\n", stderr: "" };
 		}
-		const next = this.commit(worktree.index, parent, subject, this.authorFor(config), authoredAtMs);
+		const next = this.commit(tree, parent, subject, this.authorFor(config, options), authoredAtMs);
+		worktree.index = index;
 		if (worktree.head.kind === "branch") this.refs.set(worktree.head.ref, next);
 		else worktree.head = { kind: "detached", sha: next };
 		return { code: 0, stdout: "", stderr: "" };

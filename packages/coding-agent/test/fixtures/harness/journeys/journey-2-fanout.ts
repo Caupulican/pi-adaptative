@@ -422,7 +422,7 @@ export async function runJourney2FanoutSlicesPhase(world: HarnessWorld): Promise
 		"the start result reports the group, one line per member, coverage, and the queued state",
 	).toBe(
 		[
-			`fan-out ${groupId} (partition, 3 slices): 3 started`,
+			`fan-out ${groupId} (partition, 3 slices): 3 admitted`,
 			`- north: lane ${lanes.north} agent ${agents.north} (running)`,
 			`- east: lane ${lanes.east} agent ${agents.east} (running)`,
 			`- south: lane ${lanes.south} agent ${agents.south} (queued)`,
@@ -498,7 +498,7 @@ export async function runJourney2FanoutSlicesPhase(world: HarnessWorld): Promise
 	expect(running.settled, "the group is not settled while two slices run").toBe(false);
 	expect(running.covered, "the group is not covered before any slice is accepted").toBe(false);
 	expect(running.winner, "a partition has no winner").toBeUndefined();
-	const pendingLine = `fan-out ${groupId} partition: 0/3 slices accepted; north pending lane ${lanes.north}; east pending lane ${lanes.east}; south pending lane ${lanes.south} (still running)`;
+	const pendingLine = `fan-out ${groupId} partition: 0/3 slices accepted; north pending lane ${lanes.north}; east pending lane ${lanes.east}; south pending lane ${lanes.south} (group pending)`;
 	expect(statusReceipt.isError, "the status call was accepted").toBe(false);
 	expect(
 		statusReceipt.text.endsWith(`Fan-out groups:\n- ${pendingLine}`),
@@ -521,7 +521,7 @@ export async function runJourney2FanoutSlicesPhase(world: HarnessWorld): Promise
 			name: "j2f-slices-north-handoff",
 			laneId: lanes.north,
 			header: `- ${lanes.north}: succeeded reason=worker_completed`,
-			fanout: `fan-out ${groupId} partition: 1/3 slices accepted; east pending lane ${lanes.east}; south pending lane ${lanes.south} (still running)`,
+			fanout: `fan-out ${groupId} partition: 1/3 slices accepted; east pending lane ${lanes.east}; south pending lane ${lanes.south} (group pending)`,
 			siblings: [lanes.east, lanes.south],
 			arrived: handoffArrived.north,
 			reply: SLICES.north.reply,
@@ -542,7 +542,7 @@ export async function runJourney2FanoutSlicesPhase(world: HarnessWorld): Promise
 			name: "j2f-slices-east-handoff",
 			laneId: lanes.east,
 			header: `- ${lanes.east}: succeeded reason=worker_completed`,
-			fanout: `fan-out ${groupId} partition: 2/3 slices accepted; south pending lane ${lanes.south} (still running)`,
+			fanout: `fan-out ${groupId} partition: 2/3 slices accepted; south pending lane ${lanes.south} (group pending)`,
 			siblings: [lanes.north, lanes.south],
 			arrived: handoffArrived.east,
 			reply: SLICES.east.reply,
@@ -718,7 +718,7 @@ export async function runJourney2FanoutRacePhase(world: HarnessWorld): Promise<v
 	expect(start.kind, "the candidate count makes a race group").toBe("race");
 	expect(startReceipt.text, "the start result reports the race, one line per candidate, and the race sentence").toBe(
 		[
-			`fan-out ${groupId} (race, 3 candidates): 3 started`,
+			`fan-out ${groupId} (race, 3 candidates): 3 admitted`,
 			`- c1: lane ${lanes.c1} agent ${agents.c1} (running)`,
 			`- c2: lane ${lanes.c2} agent ${agents.c2} (running)`,
 			`- c3: lane ${lanes.c3} agent ${agents.c3} (running)`,

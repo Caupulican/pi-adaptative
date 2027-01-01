@@ -10,6 +10,11 @@ import {
 const MAX_PAGES = 64;
 const PAGE_MESSAGES = 32;
 
+// Generation can finish even if the parent must still resolve an edit or a blocker.
+export function canMeasureWorkerGeneration(status) {
+	return status === "completed" || status === "partial" || status === "blocked";
+}
+
 export function measureWorkerGeneration(lanes, state, models) {
 	const evidence = {
 		workerGenerationComplete: false,
@@ -29,9 +34,7 @@ export function measureWorkerGeneration(lanes, state, models) {
 	const agents = new Map();
 	let attempts = 0;
 	for (const [id, attempt] of Object.entries(state.attempts)) {
-		// A worker can finish streaming and still need the parent to review or land an edit.
-		// Acceptance comes from the host outcome and is evaluated separately from stream timing.
-		if (++attempts > expected || !id || id !== attempt?.attemptId || !["completed", "partial", "blocked"].includes(attempt.status) ||
+		if (++attempts > expected || !id || id !== attempt?.attemptId || !canMeasureWorkerGeneration(attempt.status) ||
 			typeof attempt.agentId !== "string" || !attempt.agentId || !isPlainRecord(attempt.dispatch) ||
 			nativeAgentIdForAttempt(attempt) !== attempt.agentId ||
 			(isPlainRecord(attempt.usageReceipts) && Object.keys(attempt.usageReceipts).length > 0) ||

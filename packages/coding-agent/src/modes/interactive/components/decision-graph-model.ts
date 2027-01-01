@@ -6,7 +6,12 @@
  * here is a fixed skeleton.
  */
 
-import { isActiveLaneStatus, type LaneRecord, type WorkerLaneWait } from "../../../core/autonomy/lane-tracker.ts";
+import {
+	isActiveLaneStatus,
+	type LaneRecord,
+	type WorkerLaneWait,
+	workerHold,
+} from "../../../core/autonomy/lane-tracker.ts";
 import type { IdlePreparationView } from "../../../core/compaction-controller.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
 import type { ForegroundRouteSnapshot } from "../../../core/model-router-controller.ts";
@@ -20,7 +25,7 @@ import { formatCompactDuration } from "../../../core/util/format-duration.ts";
 import { harnessLog } from "../../../kernel/harness-log.ts";
 import { plainLabel, workerTitle } from "../../../presentation/plain-text.ts";
 import type { OpenFinding } from "../verification-commands.ts";
-import { visibleWorkerAssignments, workerHold } from "./worker-display.ts";
+import { visibleWorkerAssignments } from "./worker-display.ts";
 
 export type DecisionPlanStepStatus = "done" | "active" | "pending" | "blocked" | "failed" | "cancelled";
 export type DecisionCheckStatus = "pending" | "satisfied" | "failed";

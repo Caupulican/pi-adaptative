@@ -1118,7 +1118,7 @@ export async function runJourney1WriteReservationsPhase(world: HarnessWorld): Pr
 		const e13rSecondText = e13rSecondReceipt.message.content
 			.map((block) => (block.type === "text" ? block.text : ""))
 			.join("");
-		expect(e13rSecondText, "the waiting writer is queued at its start").toContain("delegate started (queued)");
+		expect(e13rSecondText, "the waiting writer is queued at its start").toContain("delegate admitted (queued)");
 		expect(e13rSecondText, "the waiting writer's receipt names the reservation it waits on").toContain(
 			"waiting: write_reservation: ",
 		);

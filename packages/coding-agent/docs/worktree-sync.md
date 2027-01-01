@@ -47,9 +47,15 @@ behavior change once set. Settings live under `worktreeSync` in `settings.json`:
 
 - **`on_land_mandatory`** (default) — every successful land marks every *other* active lane
   `sync_required`; under this policy a stale lane's file mutations are refused until it syncs.
-- **`overlap_mandatory`** — `sync_required` fires only when the land's changed paths overlap the
-  lane's own changed paths; otherwise staleness stays advisory until land time.
+- **`overlap_mandatory`** compares every committed change on each side since the common
+  ancestor of the current main and lane tips. A shared path or a file blocking a directory
+  requires sync. Disjoint changes can wait until land time.
 - **`land_time_only`** — staleness is always advisory; only the land gate (G3) enforces.
+
+Status and mutation checks use the same policy. `overlapWithLastLand` describes the latest
+recorded land only. A later disjoint land cannot clear an earlier conflict. Each mutation
+check reads the current refs, including commits made outside Pi that leave the epoch unchanged.
+The land gate checks again under the integration lock.
 
 ## The hard gates (G1–G11)
 
@@ -61,13 +67,13 @@ appends an audit event.
 | G1 | `land` is serialized under one integration lock — two concurrent lands are impossible. |
 | G2 | `land` requires the lane worktree clean (no uncommitted/untracked-modified state). Refusal: `lane_dirty`. |
 | G3 | `land` requires the lane fresh (current main is an ancestor of the lane tip), re-derived from git while holding the lock. Refusal: `stale_lane` + a structural sync directive. This is the backstop that cannot be evaded even if every notification failed. |
-| G4 | `land` requires the configured gate command to pass at the exact tip that will become main, unless the owner set `gate: "off"` (recorded per land event). |
-| G5 | Main only ever moves by a fast-forward merge of the lane branch in the hub checkout — no merge commits, no force, no rewrite of main. |
-| G6 | `land` refuses `hub_dirty` only when hub-local modifications intersect the land's changed-file set (overlap-based, not pristine-hub-based). |
+| G4 | `land` requires the configured gate command to pass at the exact tip that will become main, unless the owner set `gate: "off"` (recorded per land event). Cancellation or timeout invalidates even a zero exit code. |
+| G5 | The engine advances the named main ref from its expected prior tip to the tested descendant using a compare-and-swap. A durable transaction records the checkout refresh and epoch update for recovery. |
+| G6 | `land` refuses `hub_dirty` when local changes overlap incoming changes or the hub index contains unresolved conflicts. The engine compares literal paths including both ends of a rename. Incomplete path evidence stops the land. Unrelated resolved local changes may remain. |
 | G7 | A successful land bumps the epoch and broadcasts staleness in the same critical section as the merge, before the lock releases. |
 | G8 | A stale lane under the mandatory policy is refused by the file-mutation tools (edit/write/mutating bash) of a lane-bound `pi` session until it syncs. Hard for `pi` children; cooperative for foreign CLIs. |
 | G9 | Sync completion requires the rebase finished, zero conflict markers (byte-scanned), and freshness passing. Refusals: `conflict_markers_present`, `rebase_in_progress`. |
-| G10 | No lane touches main directly — a lane-bound `pi` session's `git commit/merge/rebase/reset/switch` targeting main is refused (`main_mutation_refused`). Main is written by the land gate alone. |
+| G10 | A lane-bound Pi checks recognized Git invocations in shell command chains. It refuses direct changes to the main ref, destructive main branch commands and checkout redirects on integration commands (`main_mutation_refused`). Arbitrary processes retain host access. |
 | G11 | A lane with unlanded commits or dirty state is never auto-deleted; `release_lane` on such a lane requires `confirm: "yes-discard-lane"`. |
 
 ## The `worktree_sync` tool
@@ -90,6 +96,26 @@ exact recovery step.
 | `land` | The full G1–G7 pipeline. On success returns the new epoch and main sha. |
 | `release_lane` | Unregisters the lane and removes the worktree/branch — only when fully landed and clean, else the G11 confirm. |
 | `reconcile` | Re-syncs the lane registry with git reality (orphaned worktrees, stale locks, cleared owners). Runs automatically at startup in a main session (never in a worker session); also directly callable by a main session. The `reconcile_summary` audit event is appended only when the pass changed something. |
+
+### Reviewing and integrating several lanes in Code Mode
+
+Where Code Mode and `worktree_sync` are both available, collect independent `git_diff`
+results first. Review each diff before starting another call to commit the selected files.
+A diff covers unstaged edits only. A truncated result needs further inspection, for
+example by requesting specific files. Check staged changes and untracked files separately.
+
+The nested tool returns text and bounded metadata in `.data`. Check the lane key and
+result code at each step. For a complete diff, expect `action === "git_diff"`,
+`code === "ok"` and `truncated === false`. After review, a successful scoped commit
+returns `action === "git_commit"` and `code === "ok"`. A clean sync returns
+`code === "sync_clean"`. A successful land returns `code === "ok"`, the resulting
+`mainSha`, the `epoch` and the configured gate outcome. Stop on missing or unexpected
+evidence. A result hook that rewrites the body or the projected fields invalidates this
+metadata.
+
+Land one lane at a time. Each land advances main, so recheck freshness for the next
+lane. Resolve conflicts and review the result before continuing. The engine still
+applies the same ownership checks, lock and gate at the exact landing tip.
 
 ## Lane lifecycle
 
@@ -482,9 +508,12 @@ wrapper via the same `resolveToCwd` the tools themselves use). The check is syml
 lane's worktree root and the target are both resolved through `realpath` (walking up to the target's
 nearest EXISTING ancestor when the target itself does not exist yet, so a not-yet-created file
 cannot be smuggled through a symlink that escapes the lane). A target outside the resolved lane root
-is refused (`path_outside_lane`). No active lane record leaves the existing fail-open behavior
-unchanged. Arbitrary process code is untouched by the structural envelope and retains the explicit
-host-trust semantics described above.
+is refused (`path_outside_lane`). A session that starts without a registration can still use
+plain tools. Once the session has identified an active lane, loss of its registration, checkout
+or Git evidence blocks further mutations. Recovery commands such as `git add` and `git commit`
+remain available. Every command in a chain must qualify for the recovery exception. For
+example, `git status && git add -- file.ts` can run while a lane is stale. Adding a write to
+the chain or redirecting the output to a file requires the usual mutation check.
 
 ### Zero state/settings footprint
 

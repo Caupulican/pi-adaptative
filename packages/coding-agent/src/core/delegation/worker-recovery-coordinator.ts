@@ -6,7 +6,7 @@ import { isPathWithinScope } from "../../kernel/path-scope.ts";
 import { sessionLifecycleToolIdentityKey } from "../../kernel/session/lifecycle-ledger.ts";
 import { executionContextScope } from "../../kernel/tool-invocation-binding.ts";
 import { retainedToolInvocation } from "../../kernel/tool-invocation-receipt.ts";
-import type { LaneRecord } from "../autonomy/lane-tracker.ts";
+import { type LaneRecord, WORKER_RETRY_PREFIX } from "../autonomy/lane-tracker.ts";
 import { interfaceText } from "../language/interface-text.ts";
 import { reconcileAttemptUsage } from "../orchestration/attempt-usage.ts";
 import type { AttemptUsageSnapshot, ExecutionGrant, ResourcePointer, RiskBudget } from "../orchestration/contracts.ts";
@@ -127,7 +127,7 @@ function restartResumableSuspension(
 		newlySuspendedAttemptIds.has(attempt.attemptId) ||
 		attempt.reasonCode === "agent_process_recovered_after_owner_exit" ||
 		attempt.reasonCode === "agent_process_interrupted" ||
-		attempt.reasonCode?.startsWith("retry_scheduled:") === true
+		attempt.reasonCode?.startsWith(WORKER_RETRY_PREFIX) === true
 	);
 }
 
@@ -372,7 +372,7 @@ export class WorkerRecoveryCoordinator {
 				laneId: args.laneId,
 				agentId: args.agentId,
 				ownerId: args.ownerId,
-				reasonCode: `retry_scheduled:${decision.reason}`,
+				reasonCode: `${WORKER_RETRY_PREFIX}${decision.reason}`,
 				retry: {
 					retriesUsed: nextRetriesUsed,
 					notBefore,

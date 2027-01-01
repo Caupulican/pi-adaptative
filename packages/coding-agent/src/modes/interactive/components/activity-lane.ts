@@ -6,6 +6,7 @@ import {
 	isWorkerLaneWait,
 	type LaneRecord,
 	type WorkerLaneWait,
+	workerHold,
 } from "../../../core/autonomy/lane-tracker.ts";
 import { type GoalState, isGoalExecutionActive, isGoalUnfinishedStatus } from "../../../core/goals/goal-state.ts";
 import { interfaceText } from "../../../core/language/interface-text.ts";
@@ -23,7 +24,7 @@ import {
 	renderActivityStatusText,
 } from "./activity-status-animation.ts";
 import { reducedMotionFromEnv } from "./flow-animator.ts";
-import { visibleWorkerAssignments, workerHold } from "./worker-display.ts";
+import { visibleWorkerAssignments } from "./worker-display.ts";
 
 export type ActivityLaneKind = "runtime" | "tool" | "task" | "worker" | "goal" | "queue" | "notice";
 export type ActivityLaneStatus = "active" | "waiting" | "success" | "warning" | "failure" | "neutral";
