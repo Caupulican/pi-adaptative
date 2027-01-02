@@ -130,6 +130,37 @@ import { SessionManager } from "../src/kernel/session/session-manager.ts";
 import { type FaultableFs, nodeFs } from "../src/kernel/storage/faultable-fs.ts";
 import { stampTurnOrigin } from "../src/kernel/turn-origin-stamp.ts";
 import * as fsWatch from "../src/utils/fs-watch.ts";
+import { waitForOutbox } from "./fixtures/wait-for-outbox.ts";
+
+function captureOutboxWakes(now: () => number) {
+	const wakeMap = new Map<number, { cb: () => void; at: number }>();
+	let nextTid = 1;
+	const wakeTimers: TimerPort = {
+		now,
+		setTimeout: (cb, ms) => {
+			const id = nextTid++;
+			wakeMap.set(id, { cb, at: now() + Math.max(0, ms) });
+			return id as unknown as ReturnType<typeof setTimeout>;
+		},
+		clearTimeout: (h) => {
+			wakeMap.delete(h as unknown as number);
+		},
+	};
+	return { wakeTimers, wakeMap };
+}
+
+// Status presents the unseen draft first. Its separately paced reply must settle before approval.
+async function settleDraftStatus(agentDir: string, draftId: string, sent: string[]): Promise<void> {
+	const journal = new ChannelJournal(agentDir, "telegram");
+	await waitForOutbox(
+		`draft presentation, status reply and journal settlement for ${draftId}`,
+		() => sent.length >= 2 && (journal.read().result.pendingControls?.length ?? 0) === 0,
+	);
+	expect(sent).toHaveLength(2);
+	expect(sent[0]).toContain(draftId);
+	expect(sent[1]).toContain(`Held: ${draftId}`);
+	sent.length = 0;
+}
 
 const r62BaseModel = {
 	id: "claude-sonnet-4-5",
@@ -620,7 +651,7 @@ describe("outbox idempotency round 62 regressions", () => {
 			wakeMap.delete(nextWakeEntry[0]);
 			clockNow = Math.max(clockNow, nextWakeEntry[1].at);
 			nextWakeEntry[1].cb();
-			for (let i = 0; i < 30 && sent.length < 1; i++) await new Promise((r) => setTimeout(r, 80));
+			await waitForOutbox("outbox reply", () => sent.length >= 1);
 
 			expect(statusChecks).toBe(1);
 			expect(sent.length).toBe(1);
@@ -1236,7 +1267,7 @@ describe("outbox idempotency round 62 regressions", () => {
 			wakeMap.delete(nextWakeEntry[0]);
 			clockNow = Math.max(clockNow, nextWakeEntry[1].at);
 			nextWakeEntry[1].cb();
-			for (let i = 0; i < 30 && sent.length < 1; i++) await new Promise((r) => setTimeout(r, 80));
+			await waitForOutbox("outbox reply", () => sent.length >= 1);
 
 			expect(statusChecks).toBe(1);
 			expect(sent).toHaveLength(1);
@@ -1492,7 +1523,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					w[1].cb();
 					await new Promise((r) => setTimeout(r, 30));
 				}
-				for (let i = 0; i < 30 && sentA.length < 1; i++) await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox("reply from host A", () => sentA.length >= 1);
 				expect(sentA).toHaveLength(1);
 				expect(existsSync(recoveryFileA)).toBe(false);
 				await c2.stop();
@@ -1663,7 +1694,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 30 && sentB.length < 1; i++) await new Promise((r) => setTimeout(r, 40));
+				await waitForOutbox("reply from host B", () => sentB.length >= 1);
 				clockNowB += 2_000;
 				await inboundB1({
 					conversationKey: "conv-r63-m3b",
@@ -1732,8 +1763,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					w[1].cb();
 					await new Promise((r) => setTimeout(r, 30));
 				}
-				for (let i = 0; i < 30 && sentB.slice(sentBeforeB2).length < 1; i++)
-					await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox("next reply from host B", () => sentB.length > sentBeforeB2);
 				expect(sentB.slice(sentBeforeB2)).toEqual([
 					"Approved draft draft-dddddddddddddddd; a turn performs it now.",
 				]);
@@ -1897,8 +1927,10 @@ describe("outbox idempotency round 62 regressions", () => {
 					new Map(),
 					() => {},
 				);
-				for (let i = 0; i < 40 && (existsSync(recoveryFileA) || sentA.length < 1); i++)
-					await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox(
+					"recovery A consumed and reply sent",
+					() => !existsSync(recoveryFileA) && sentA.length >= 1,
+				);
 
 				expect(existsSync(recoveryFileA)).toBe(false);
 				expect(sentA).toHaveLength(1);
@@ -2061,8 +2093,10 @@ describe("outbox idempotency round 62 regressions", () => {
 					new Map(),
 					() => {},
 				);
-				for (let i = 0; i < 40 && (wakeSpy.mock.calls.length < 1 || existsSync(recoveryFileB)); i++)
-					await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox(
+					"recovery B consumed and wake scheduled",
+					() => wakeSpy.mock.calls.length >= 1 && !existsSync(recoveryFileB),
+				);
 
 				expect(wakeSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
 				expect(existsSync(recoveryFileB)).toBe(false);
@@ -2588,9 +2622,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 30 && sent.length < 1; i++) await new Promise((r) => setTimeout(r, 40));
-				expect(sent.length).toBeGreaterThanOrEqual(1);
-				sent.length = 0;
+				await settleDraftStatus(agentDir, draftId, sent);
 				clockNow += 2_000;
 
 				await inbound1({
@@ -2604,7 +2636,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 30 && !commitFn; i++) await new Promise((r) => setTimeout(r, 40));
+				await waitForOutbox("approval commit callback", () => Boolean(commitFn));
 				expect(commitFn).toBeTypeOf("function");
 
 				// Natural shutdown releases custody with zero injected I/O errors.
@@ -2642,7 +2674,7 @@ describe("outbox idempotency round 62 regressions", () => {
 				});
 				c2.registerChannel(makeTg(false));
 				c2.start();
-				for (let i = 0; i < 30 && sent.length < 1; i++) await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox("outbox reply", () => sent.length >= 1);
 				expect(sent).toEqual([`Approved draft ${draftId}; a turn performs it now.`]);
 				expect(existsSync(recoveryFile)).toBe(false);
 				await c2.stop();
@@ -2847,7 +2879,7 @@ describe("outbox idempotency round 62 regressions", () => {
 
 				// Real holder wakes, adopts the untouched orphan, and delivers once.
 				await (cReal as unknown as { work(): Promise<void> }).work();
-				for (let i = 0; i < 30 && sent.length < 1; i++) await new Promise((r) => setTimeout(r, 40));
+				await waitForOutbox("outbox reply", () => sent.length >= 1);
 				expect(sent).toEqual(["r64 m2a orphan reply"]);
 				await cNon.stop();
 				await cReal.stop();
@@ -2994,13 +3026,12 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (
-					let i = 0;
-					i < 30 &&
-					(cA as unknown as { pendingControlRollbacks: Map<string, unknown> }).pendingControlRollbacks.size < 1;
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 20));
+				await waitForOutbox(
+					"control rollback queued",
+					() =>
+						(cA as unknown as { pendingControlRollbacks: Map<string, unknown> }).pendingControlRollbacks.size >=
+						1,
+				);
 				updSpyA.mockRestore();
 				expect(
 					(cA as unknown as { pendingControlRollbacks: Map<string, unknown> }).pendingControlRollbacks.size,
@@ -3097,7 +3128,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					w[1].cb();
 					await new Promise((r) => setTimeout(r, 30));
 				}
-				for (let i = 0; i < 30 && sentB.length < 1; i++) await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox("reply from host B", () => sentB.length >= 1);
 				expect(sentB).toHaveLength(1);
 				expect(existsSync(recoveryFile)).toBe(false);
 				await cB.stop();
@@ -3299,7 +3330,7 @@ describe("outbox idempotency round 62 regressions", () => {
 				new Map(),
 				() => {},
 			);
-			for (let i = 0; i < 40 && sent.length < 1; i++) await new Promise((r) => setTimeout(r, 80));
+			await waitForOutbox("outbox reply", () => sent.length >= 1);
 			expect(sent).toEqual(["r64 m3b replaced inode wake"]);
 			expect(existsSync(join(recoveryDir, "telegram.json"))).toBe(false);
 			await c.stop();
@@ -3856,16 +3887,7 @@ describe("outbox idempotency round 62 regressions", () => {
 				privateChat: true,
 				forwarded: false,
 			});
-			for (
-				let i = 0;
-				i < 80 &&
-				(sent.length < 2 ||
-					(new ChannelJournal(agentDir, "telegram").read().result.pendingControls?.length ?? 0) > 0);
-				i++
-			)
-				await new Promise((r) => setTimeout(r, 40));
-			expect(new ChannelJournal(agentDir, "telegram").read().result.pendingControls ?? []).toEqual([]);
-			sent.length = 0;
+			await settleDraftStatus(agentDir, draftId, sent);
 			clockNow += 2_000;
 
 			await inbound1({
@@ -3879,7 +3901,7 @@ describe("outbox idempotency round 62 regressions", () => {
 				privateChat: true,
 				forwarded: false,
 			});
-			for (let i = 0; i < 30 && !commitFn; i++) await new Promise((r) => setTimeout(r, 40));
+			await waitForOutbox("approval commit callback", () => Boolean(commitFn));
 			expect(commitFn).toBeTypeOf("function");
 
 			// Start foreground stop(): started becomes false BEFORE provider stop resolves & BEFORE holder clears.
@@ -3923,7 +3945,7 @@ describe("outbox idempotency round 62 regressions", () => {
 			});
 			sc2.registerChannel(makeTg(false));
 			sc2.start();
-			for (let i = 0; i < 30 && sent.length < 1; i++) await new Promise((r) => setTimeout(r, 80));
+			await waitForOutbox("outbox reply", () => sent.length >= 1);
 			expect(sent).toEqual([`Approved draft ${draftId}; a turn performs it now.`]);
 			await sc2.stop();
 		} finally {
@@ -4037,19 +4059,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					releaseRun: () => {},
 					control: () => ctrl,
 				};
-				const wakeMap = new Map<number, { cb: () => void; at: number }>();
-				let nextTid = 1;
-				const wakeTimers: TimerPort = {
-					now: () => clockNow,
-					setTimeout: (cb, ms) => {
-						const id = nextTid++;
-						wakeMap.set(id, { cb, at: clockNow + Math.max(0, ms) });
-						return id as unknown as ReturnType<typeof setTimeout>;
-					},
-					clearTimeout: (h) => {
-						wakeMap.delete(h as unknown as number);
-					},
-				};
+				const { wakeTimers, wakeMap } = captureOutboxWakes(() => clockNow);
 				const sc1 = new SessionChannels({
 					getAgentDir: () => s.agentDir,
 					getSessionManager: () => mgr1,
@@ -4094,13 +4104,12 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (
-					let i = 0;
-					i < 30 &&
-					(sc1 as unknown as { pendingControlRollbacks: Map<string, unknown> }).pendingControlRollbacks.size < 1;
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 20));
+				await waitForOutbox(
+					"control rollback queued",
+					() =>
+						(sc1 as unknown as { pendingControlRollbacks: Map<string, unknown> }).pendingControlRollbacks.size >=
+						1,
+				);
 				spy1.mockRestore();
 
 				// Keep flushRecoveryPass at stop() from writing journal, then verify recoveryFile exists BEFORE holder clears in releaseHold().
@@ -4161,7 +4170,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					w[1].cb();
 					await new Promise((r) => setTimeout(r, 30));
 				}
-				for (let i = 0; i < 30 && sent.length < 1; i++) await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox("outbox reply", () => sent.length >= 1);
 				expect(sent).toHaveLength(1);
 				expect(existsSync(recoveryFile)).toBe(false);
 				await sc2.stop();
@@ -4247,19 +4256,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					releaseRun: () => {},
 					control: () => ctrl,
 				};
-				const wakeMap = new Map<number, { cb: () => void; at: number }>();
-				let nextTid = 1;
-				const wakeTimers: TimerPort = {
-					now: () => clockNow,
-					setTimeout: (cb, ms) => {
-						const id = nextTid++;
-						wakeMap.set(id, { cb, at: clockNow + Math.max(0, ms) });
-						return id as unknown as ReturnType<typeof setTimeout>;
-					},
-					clearTimeout: (h) => {
-						wakeMap.delete(h as unknown as number);
-					},
-				};
+				const { wakeTimers, wakeMap } = captureOutboxWakes(() => clockNow);
 				const sc1 = new SessionChannels({
 					getAgentDir: () => s.agentDir,
 					getSessionManager: () => mgr1,
@@ -4318,13 +4315,12 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (
-					let i = 0;
-					i < 30 &&
-					(sc1 as unknown as { pendingControlRollbacks: Map<string, unknown> }).pendingControlRollbacks.size < 1;
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 20));
+				await waitForOutbox(
+					"control rollback queued",
+					() =>
+						(sc1 as unknown as { pendingControlRollbacks: Map<string, unknown> }).pendingControlRollbacks.size >=
+						1,
+				);
 
 				// Final stop while BOTH channels/recovery is obstructed and releaseHold cannot clear holder -> orphan fallback & retry timer arm.
 				await sc1.stop();
@@ -4336,7 +4332,7 @@ describe("outbox idempotency round 62 regressions", () => {
 
 				// Clear obstruction and wait for real 1s orphan republish timer to persist sidecar & clear orphan store.
 				blockSidecarWrite = false;
-				for (let i = 0; i < 35 && !existsSync(recoveryFile); i++) await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox("recovery file creation", () => existsSync(recoveryFile));
 				expect(existsSync(recoveryFile)).toBe(true);
 				expect(takeOrphanedControlRecovery(s.agentDir)).toBeUndefined();
 
@@ -4372,7 +4368,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					w[1].cb();
 					await new Promise((r) => setTimeout(r, 30));
 				}
-				for (let i = 0; i < 30 && sent.length < 1; i++) await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox("outbox reply", () => sent.length >= 1);
 				expect(sent).toHaveLength(1);
 				expect(existsSync(recoveryFile)).toBe(false);
 				await sc2.stop();
@@ -4545,14 +4541,13 @@ describe("outbox idempotency round 62 regressions", () => {
 			initialWatcher!.emit("error", new Error("transient EIO watch drop"));
 			expect(internal.extraWatchers.get(recoveryDir)).toBeUndefined();
 
-			for (let i = 0; i < 30 && !internal.extraWatchers.has(recoveryDir); i++)
-				await new Promise((r) => setTimeout(r, 80));
+			await waitForOutbox("recovery directory watcher", () => internal.extraWatchers.has(recoveryDir));
 			expect(internal.extraWatchers.has(recoveryDir)).toBe(true);
 			expect(failures).toEqual([]);
 
 			changes = 0;
 			writeFileSync(join(recoveryDir, "telegram.json"), '{"version":1,"rollbacks":[],"replies":[]}\n');
-			for (let i = 0; i < 20 && changes < 1; i++) await new Promise((r) => setTimeout(r, 50));
+			await waitForOutbox("directory change notification", () => changes >= 1);
 			expect(changes).toBeGreaterThanOrEqual(1);
 		} finally {
 			watch.sync(false);
@@ -4564,6 +4559,7 @@ describe("outbox idempotency round 62 regressions", () => {
 		const dir = mkdtempSync(join(tmpdir(), "r66-m1-"));
 		const origUpdate = ChannelJournal.prototype.update;
 		const agentDirs: string[] = [];
+		const running = new Set<SessionChannels>();
 		try {
 			const makeSetup = (sub: string) => {
 				const agentDir = join(dir, sub, "agent");
@@ -4727,6 +4723,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					wakeTimers,
 				});
 				sc1.registerChannel(tg1);
+				running.add(sc1);
 				sc1.start();
 				await new Promise((r) => setTimeout(r, 30));
 
@@ -4741,14 +4738,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 30 && sent.length < 2; i++) await new Promise((r) => setTimeout(r, 80));
-				for (
-					let i = 0;
-					i < 30 && (new ChannelJournal(s.agentDir, "telegram").read().result.pendingControls?.length ?? 0) > 0;
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 40));
-				sent.length = 0;
+				await settleDraftStatus(s.agentDir, draftId, sent);
 				clockNow += 2_000;
 
 				await inbound({
@@ -4762,7 +4752,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 30 && !commitFn; i++) await new Promise((r) => setTimeout(r, 40));
+				await waitForOutbox("approval commit callback", () => Boolean(commitFn));
 
 				// Fail sidecar write deterministically via controlRecoveryFs seam while delay-deferring journal flush until releaseHold().
 				const origWriteAtomicM1a = controlRecoveryFs.writeFileAtomicSync;
@@ -4791,6 +4781,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					(sc1 as unknown as { pendingDecisionReplies: Map<string, unknown> }).pendingDecisionReplies.size,
 				).toBe(1);
 				await sc1.stop();
+				running.delete(sc1);
 				spyReply.mockRestore();
 				spyWriteM1a.mockRestore();
 
@@ -4830,11 +4821,13 @@ describe("outbox idempotency round 62 regressions", () => {
 					wakeTimers,
 				});
 				sc2.registerChannel(makeTg(false));
+				running.add(sc2);
 				sc2.start();
-				for (let i = 0; i < 30 && sent.length < 1; i++) await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox("outbox reply", () => sent.length >= 1);
 				expect(sent).toEqual([`Approved draft ${draftId}; a turn performs it now.`]);
 				expect(approveCalls2).toBe(0);
 				await sc2.stop();
+				running.delete(sc2);
 			}
 
 			// M1(b)(i): Direct foreground takeHold() preemption of live away host adopts write-ahead recovery sidecar immediately without reevaluation.
@@ -4985,6 +4978,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					wakeTimers,
 				});
 				awaySc.registerChannel(tgAway);
+				running.add(awaySc);
 				awaySc.start();
 				await new Promise((r) => setTimeout(r, 30));
 
@@ -4999,14 +4993,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 30 && sent.length < 1; i++) await new Promise((r) => setTimeout(r, 40));
-				for (
-					let i = 0;
-					i < 30 && (new ChannelJournal(s.agentDir, "telegram").read().result.pendingControls?.length ?? 0) > 0;
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 20));
-				sent.length = 0;
+				await settleDraftStatus(s.agentDir, draftId, sent);
 				clockNow += 2_000;
 
 				await inboundAway({
@@ -5020,7 +5007,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 30 && !commitAway; i++) await new Promise((r) => setTimeout(r, 40));
+				await waitForOutbox("away approval commit callback", () => Boolean(commitAway));
 
 				// Fail awaySc's immediate journal write once so parkRecovery runs write-ahead sidecar BEFORE lostHold()/stop().
 				const spyAway = vi.spyOn(ChannelJournal.prototype, "update").mockImplementation(function (
@@ -5068,13 +5055,16 @@ describe("outbox idempotency round 62 regressions", () => {
 					wakeTimers,
 				});
 				fgSc.registerChannel(makeTg(false));
+				running.add(fgSc);
 				fgSc.start();
-				for (let i = 0; i < 30 && sent.length < 1; i++) await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox("recovered approval reply", () => sent.length >= 1);
 				expect(sent).toEqual([`Approved draft ${draftId}; a turn performs it now.`]);
 				expect(fgApproveCalls).toBe(0);
 				expect(existsSync(recoveryFile)).toBe(false);
 				await awaySc.stop();
+				running.delete(awaySc);
 				await fgSc.stop();
+				running.delete(fgSc);
 			}
 
 			// M1(b)(ii): Direct foreground takeHold() preemption fences undecided pendingControls while away host has in-flight accepted turn; when away finishes & followStep clears, foreground delivers committed reply once.
@@ -5226,6 +5216,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					wakeTimers,
 				});
 				awaySc.registerChannel(tgAway);
+				running.add(awaySc);
 				awaySc.start();
 				await new Promise((r) => setTimeout(r, 30));
 
@@ -5240,14 +5231,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 30 && sent.length < 1; i++) await new Promise((r) => setTimeout(r, 40));
-				for (
-					let i = 0;
-					i < 30 && (new ChannelJournal(s.agentDir, "telegram").read().result.pendingControls?.length ?? 0) > 0;
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 20));
-				sent.length = 0;
+				await settleDraftStatus(s.agentDir, draftId, sent);
 				clockNow += 2_000;
 
 				await inboundAway({
@@ -5261,7 +5245,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 30 && !commitAway; i++) await new Promise((r) => setTimeout(r, 40));
+				await waitForOutbox("away approval commit callback", () => Boolean(commitAway));
 				// Record away host's accepted in-flight batch in telegram.json so foreground takeHold() follows it.
 				new ChannelJournal(s.agentDir, "telegram").update(clockNow, (state) => {
 					const b = {
@@ -5311,6 +5295,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					wakeTimers,
 				});
 				fgSc.registerChannel(makeTg(false));
+				running.add(fgSc);
 				fgSc.start();
 				await new Promise((r) => setTimeout(r, 60));
 
@@ -5326,18 +5311,21 @@ describe("outbox idempotency round 62 regressions", () => {
 					const batch = state.batches.find((b) => b.id === acceptedAwayBatchId);
 					if (batch) batch.state = "replied";
 				});
-				for (let i = 0; i < 30 && sent.length < 1; i++) await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox("recovered approval reply", () => sent.length >= 1);
 				expect(sent).toEqual([`Approved draft ${draftId}; a turn performs it now.`]);
 				expect(fgApproveCalls).toBe(0);
 				expect(existsSync(recoveryFile)).toBe(false);
 				await awaySc.stop();
+				running.delete(awaySc);
 				await fgSc.stop();
+				running.delete(fgSc);
 			}
 		} finally {
+			vi.restoreAllMocks();
+			await Promise.all([...running].map((host) => host.stop()));
 			for (const ad of agentDirs) {
 				takeOrphanedControlRecovery(ad);
 			}
-			vi.restoreAllMocks();
 			rmSync(dir, { recursive: true, force: true });
 		}
 	}, 15_000);
@@ -5715,14 +5703,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 30 && sent.length < 2; i++) await new Promise((r) => setTimeout(r, 80));
-				for (
-					let i = 0;
-					i < 30 && (new ChannelJournal(s.agentDir, "telegram").read().result.pendingControls?.length ?? 0) > 0;
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 40));
-				sent.length = 0;
+				await settleDraftStatus(s.agentDir, draftId, sent);
 				clockNow += 2_000;
 
 				await inbound({
@@ -5736,7 +5717,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 30 && !commitFn; i++) await new Promise((r) => setTimeout(r, 40));
+				await waitForOutbox("approval commit callback", () => Boolean(commitFn));
 
 				// Fail sidecar write AND run releaseChannelHold's mutator before throwing post-mutation EIO prior to atomic write.
 				let blockSidecar = true;
@@ -5789,12 +5770,10 @@ describe("outbox idempotency round 62 regressions", () => {
 				failReleaseUpdate = false;
 				spyUpdate.mockRestore();
 				spyWrite.mockRestore();
-				for (
-					let i = 0;
-					i < 40 && new ChannelJournal(s.agentDir, "telegram").read().result.holder !== undefined;
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox(
+					"holder release",
+					() => new ChannelJournal(s.agentDir, "telegram").read().result.holder === undefined,
+				);
 				expect(new ChannelJournal(s.agentDir, "telegram").read().result.holder).toBeUndefined();
 				expect(existsSync(recoveryFile)).toBe(true);
 
@@ -5828,7 +5807,7 @@ describe("outbox idempotency round 62 regressions", () => {
 				});
 				sc2.registerChannel(makeTg(false));
 				sc2.start();
-				for (let i = 0; i < 30 && sent.length < 1; i++) await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox("outbox reply", () => sent.length >= 1);
 				expect(sent).toEqual([approvedReply]);
 				expect(approveCalls2).toBe(0);
 				expect(existsSync(recoveryFile)).toBe(false);
@@ -5913,19 +5892,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					releaseRun: () => {},
 					control: () => ctrl,
 				};
-				const wakeMap = new Map<number, { cb: () => void; at: number }>();
-				let nextTid = 1;
-				const wakeTimers: TimerPort = {
-					now: () => clockNow,
-					setTimeout: (cb, ms) => {
-						const id = nextTid++;
-						wakeMap.set(id, { cb, at: clockNow + Math.max(0, ms) });
-						return id as unknown as ReturnType<typeof setTimeout>;
-					},
-					clearTimeout: (h) => {
-						wakeMap.delete(h as unknown as number);
-					},
-				};
+				const { wakeTimers, wakeMap } = captureOutboxWakes(() => clockNow);
 				const sc1 = new SessionChannels({
 					getAgentDir: () => s.agentDir,
 					getSessionManager: () => mgr1,
@@ -5984,13 +5951,12 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (
-					let i = 0;
-					i < 30 &&
-					(sc1 as unknown as { pendingControlRollbacks: Map<string, unknown> }).pendingControlRollbacks.size < 1;
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 20));
+				await waitForOutbox(
+					"control rollback queued",
+					() =>
+						(sc1 as unknown as { pendingControlRollbacks: Map<string, unknown> }).pendingControlRollbacks.size >=
+						1,
+				);
 				await sc1.stop();
 
 				expect(existsSync(recoveryFile)).toBe(false);
@@ -6002,14 +5968,12 @@ describe("outbox idempotency round 62 regressions", () => {
 				blockSidecar = false;
 				spyErr.mockRestore();
 				spyWrite.mockRestore();
-				for (
-					let i = 0;
-					i < 40 &&
-					(!existsSync(recoveryFile) ||
-						new ChannelJournal(s.agentDir, "telegram").read().result.holder !== undefined);
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox(
+					"recovery file and holder release",
+					() =>
+						existsSync(recoveryFile) &&
+						new ChannelJournal(s.agentDir, "telegram").read().result.holder === undefined,
+				);
 				expect(existsSync(recoveryFile)).toBe(true);
 				expect(new ChannelJournal(s.agentDir, "telegram").read().result.holder).toBeUndefined();
 				expect(takeOrphanedControlRecovery(s.agentDir)).toBeUndefined();
@@ -6046,7 +6010,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					w[1].cb();
 					await new Promise((r) => setTimeout(r, 30));
 				}
-				for (let i = 0; i < 30 && sent.length < 1; i++) await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox("outbox reply", () => sent.length >= 1);
 				expect(sent).toHaveLength(1);
 				expect(existsSync(recoveryFile)).toBe(false);
 				await sc2.stop();
@@ -6252,14 +6216,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 30 && sent.length < 2; i++) await new Promise((r) => setTimeout(r, 80));
-				for (
-					let i = 0;
-					i < 30 && (new ChannelJournal(s.agentDir, "telegram").read().result.pendingControls?.length ?? 0) > 0;
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 40));
-				sent.length = 0;
+				await settleDraftStatus(s.agentDir, draftId, sent);
 				clockNow += 2_000;
 
 				await tgFactory.getInbound()({
@@ -6273,7 +6230,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 30 && !commitAway; i++) await new Promise((r) => setTimeout(r, 40));
+				await waitForOutbox("away approval commit callback", () => Boolean(commitAway));
 
 				// Settle the accepted approval batch, then fail BOTH recordControlDecisionReply and sidecar write when commitAway finishes.
 				new ChannelJournal(s.agentDir, "telegram").update(clockNow + 10, (state) => {
@@ -6346,30 +6303,34 @@ describe("outbox idempotency round 62 regressions", () => {
 					wakeTimers,
 				});
 				fgSc.registerChannel(tgFactory.create(false));
+				// Model a different process before startup can claim the away host's in-memory reply.
+				const spyCustody = vi
+					.spyOn(fgSc as unknown as { custodyState: (ch: string) => string }, "custodyState")
+					.mockReturnValue("unheld");
 				fgSc.start();
-				for (
-					let i = 0;
-					i < 30 &&
-					new ChannelJournal(s.agentDir, "telegram").read().result.holder?.sessionId !== mgrFg.getSessionId();
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 20));
+				await waitForOutbox(
+					"foreground custody",
+					() =>
+						fgSc.getStates().some((state) => state.name === "telegram" && state.state === "armed") &&
+						new ChannelJournal(s.agentDir, "telegram").read().result.holder?.sessionId === mgrFg.getSessionId(),
+				);
 				expect((fgSc as unknown as { followed: Map<string, string> }).followed.has("telegram")).toBe(false);
 				expect(fgApproveCalls).toBe(0);
 				expect(sent).toHaveLength(0);
 
-				// Restore sidecar write and wake awaySc (simulating separate foreground process via custodyState spy) -> publishes sidecar -> fgSc adopts, clears replyPendingBy, and delivers once.
+				expect(
+					(awaySc as unknown as { pendingDecisionReplies: Map<string, unknown> }).pendingDecisionReplies.size,
+				).toBe(1);
+				// Restore storage, retry the away write, then let the foreground adopt the sidecar.
 				blockSidecar = false;
 				blockReplyWrite = false;
 				spyReply.mockRestore();
-				const spyCustody = vi
-					.spyOn(fgSc as unknown as { custodyState: (ch: string) => string }, "custodyState")
-					.mockReturnValue("unheld");
+				clockNow += 1_000;
 				await (awaySc as unknown as { work(): Promise<void> }).work();
 				spyCustody.mockRestore();
 				expect(existsSync(recoveryFile)).toBe(true);
 				await (fgSc as unknown as { work(): Promise<void> }).work();
-				for (let i = 0; i < 30 && sent.length < 1; i++) await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox("outbox reply", () => sent.length >= 1);
 				spyWrite.mockRestore();
 				expect(publishedSidecarAfterRestore).toBe(true);
 				expect(sent).toEqual([approvedReply]);
@@ -6505,14 +6466,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 30 && sent.length < 2; i++) await new Promise((r) => setTimeout(r, 80));
-				for (
-					let i = 0;
-					i < 30 && (new ChannelJournal(s.agentDir, "telegram").read().result.pendingControls?.length ?? 0) > 0;
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 40));
-				sent.length = 0;
+				await settleDraftStatus(s.agentDir, draftId, sent);
 				clockNow += 2_000;
 
 				await tgFactory.getInbound()({
@@ -6526,7 +6480,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 30 && !commitAway; i++) await new Promise((r) => setTimeout(r, 40));
+				await waitForOutbox("away approval commit callback", () => Boolean(commitAway));
 
 				let fg1ApproveCalls = 0;
 				const ctrlFg1: OwnerChannelControl = {
@@ -6557,13 +6511,12 @@ describe("outbox idempotency round 62 regressions", () => {
 				});
 				fg1.registerChannel(tgFactory.create(false));
 				fg1.start();
-				for (
-					let i = 0;
-					i < 30 &&
-					new ChannelJournal(s.agentDir, "telegram").read().result.holder?.sessionId !== mgrFg1.getSessionId();
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 20));
+				await waitForOutbox(
+					"first foreground custody",
+					() =>
+						fg1.getStates().some((state) => state.name === "telegram" && state.state === "armed") &&
+						new ChannelJournal(s.agentDir, "telegram").read().result.holder?.sessionId === mgrFg1.getSessionId(),
+				);
 				expect((fg1 as unknown as { followed: Map<string, string> }).followed.has("telegram")).toBe(true);
 				expect(fg1ApproveCalls).toBe(0);
 
@@ -6598,13 +6551,12 @@ describe("outbox idempotency round 62 regressions", () => {
 				});
 				fg2.registerChannel(tgFactory.create(false));
 				fg2.start();
-				for (
-					let i = 0;
-					i < 30 &&
-					new ChannelJournal(s.agentDir, "telegram").read().result.holder?.sessionId !== mgrFg2.getSessionId();
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 20));
+				await waitForOutbox(
+					"second foreground custody",
+					() =>
+						fg2.getStates().some((state) => state.name === "telegram" && state.state === "armed") &&
+						new ChannelJournal(s.agentDir, "telegram").read().result.holder?.sessionId === mgrFg2.getSessionId(),
+				);
 				expect((fg2 as unknown as { followed: Map<string, string> }).followed.has("telegram")).toBe(true);
 				expect(fg2ApproveCalls).toBe(0);
 				expect(sent).toHaveLength(0);
@@ -6621,7 +6573,7 @@ describe("outbox idempotency round 62 regressions", () => {
 				});
 				await (awaySc as unknown as { work(): Promise<void> }).work();
 				await (fg2 as unknown as { work(): Promise<void> }).work();
-				for (let i = 0; i < 30 && sent.length < 1; i++) await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox("outbox reply", () => sent.length >= 1);
 				expect(sent).toEqual([approvedReply]);
 				expect(fg1ApproveCalls).toBe(0);
 				expect(fg2ApproveCalls).toBe(0);
@@ -6752,14 +6704,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 30 && sent.length < 2; i++) await new Promise((r) => setTimeout(r, 80));
-				for (
-					let i = 0;
-					i < 30 && (new ChannelJournal(s.agentDir, "telegram").read().result.pendingControls?.length ?? 0) > 0;
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 40));
-				sent.length = 0;
+				await settleDraftStatus(s.agentDir, draftId, sent);
 				clockNow += 2_000;
 
 				await tgFactory.getInbound()({
@@ -6773,7 +6718,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 30 && !commitAway; i++) await new Promise((r) => setTimeout(r, 40));
+				await waitForOutbox("away approval commit callback", () => Boolean(commitAway));
 
 				// Inject an already-admitted deferred `stop` control targeting the active accepted approval batch.
 				const awayBatch = new ChannelJournal(s.agentDir, "telegram")
@@ -6840,7 +6785,7 @@ describe("outbox idempotency round 62 regressions", () => {
 				});
 				fgSc.registerChannel(tgFactory.create(false));
 				fgSc.start();
-				for (let i = 0; i < 30 && sent.length < 1; i++) await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox("outbox reply", () => sent.length >= 1);
 
 				expect((fgSc as unknown as { followed: Map<string, string> }).followed.has("telegram")).toBe(true);
 				expect(abortedRefs).toContain(awayBatch.id);
@@ -7076,8 +7021,7 @@ describe("outbox idempotency round 62 regressions", () => {
 			expect(failures[0]).toContain("EMFILE");
 
 			// Wait for autonomous 1s reattach timer without any manual sync(true) call.
-			for (let i = 0; i < 35 && !internal.extraWatchers.has(recoveryDir); i++)
-				await new Promise((r) => setTimeout(r, 80));
+			await waitForOutbox("recovery directory watcher", () => internal.extraWatchers.has(recoveryDir));
 			expect(internal.extraWatchers.has(recoveryDir)).toBe(true);
 			expect(internal.extraNeedsCatchUp.has(recoveryDir)).toBe(false);
 
@@ -7198,19 +7142,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					releaseRun: () => {},
 					control: () => ctrl,
 				};
-				const wakeMap = new Map<number, { cb: () => void; at: number }>();
-				let nextTid = 1;
-				const wakeTimers: TimerPort = {
-					now: () => clockNow,
-					setTimeout: (cb, ms) => {
-						const id = nextTid++;
-						wakeMap.set(id, { cb, at: clockNow + Math.max(0, ms) });
-						return id as unknown as ReturnType<typeof setTimeout>;
-					},
-					clearTimeout: (h) => {
-						wakeMap.delete(h as unknown as number);
-					},
-				};
+				const { wakeTimers, wakeMap } = captureOutboxWakes(() => clockNow);
 				const sc1 = new SessionChannels({
 					getAgentDir: () => s.agentDir,
 					getSessionManager: () => mgr1,
@@ -7268,13 +7200,12 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (
-					let i = 0;
-					i < 30 &&
-					(sc1 as unknown as { pendingControlRollbacks: Map<string, unknown> }).pendingControlRollbacks.size < 1;
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 20));
+				await waitForOutbox(
+					"control rollback queued",
+					() =>
+						(sc1 as unknown as { pendingControlRollbacks: Map<string, unknown> }).pendingControlRollbacks.size >=
+						1,
+				);
 
 				// Active-session policy removal triggers releaseHold while sc1.started === true and BOTH sidecar & journal fail.
 				currentPolicies.delete("telegram");
@@ -7291,12 +7222,10 @@ describe("outbox idempotency round 62 regressions", () => {
 				// Restore ONLY telegram.json while sidecar STILL fails -> schedulePendingHolderRelease commits rollback before clearing holder & sc1's map.
 				blockJournal = false;
 				spyErr.mockRestore();
-				for (
-					let i = 0;
-					i < 40 && new ChannelJournal(s.agentDir, "telegram").read().result.holder !== undefined;
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox(
+					"holder release",
+					() => new ChannelJournal(s.agentDir, "telegram").read().result.holder === undefined,
+				);
 				expect(existsSync(recoveryFile)).toBe(false);
 				expect(
 					(sc1 as unknown as { pendingControlRollbacks: Map<string, unknown> }).pendingControlRollbacks.size,
@@ -7339,7 +7268,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					w[1].cb();
 					await new Promise((r) => setTimeout(r, 30));
 				}
-				for (let i = 0; i < 30 && sent.length < 1; i++) await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox("outbox reply", () => sent.length >= 1);
 				expect(sent).toHaveLength(1);
 				expect(new ChannelJournal(s.agentDir, "telegram").read().result.pendingControls).toBeUndefined();
 				await sc1.stop();
@@ -7471,13 +7400,12 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (
-					let i = 0;
-					i < 30 &&
-					(sc1 as unknown as { pendingControlRollbacks: Map<string, unknown> }).pendingControlRollbacks.size < 1;
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 20));
+				await waitForOutbox(
+					"control rollback queued",
+					() =>
+						(sc1 as unknown as { pendingControlRollbacks: Map<string, unknown> }).pendingControlRollbacks.size >=
+						1,
+				);
 				await sc1.stop();
 				spyErr.mockRestore();
 
@@ -7495,7 +7423,7 @@ describe("outbox idempotency round 62 regressions", () => {
 				// Restore storage and let sc1's retry timers fire -> sidecar publishes, and newHolder remains untouched!
 				blockSidecar = false;
 				spyWrite.mockRestore();
-				for (let i = 0; i < 35 && !existsSync(recoveryFile); i++) await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox("recovery file creation", () => existsSync(recoveryFile));
 				await new Promise((r) => setTimeout(r, 150));
 				expect(existsSync(recoveryFile)).toBe(true);
 				expect(new ChannelJournal(s.agentDir, "telegram").read().result.holder).toEqual(newHolder);
@@ -7702,14 +7630,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 30 && sent.length < 2; i++) await new Promise((r) => setTimeout(r, 80));
-				for (
-					let i = 0;
-					i < 30 && (new ChannelJournal(s.agentDir, "telegram").read().result.pendingControls?.length ?? 0) > 0;
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 40));
-				sent.length = 0;
+				await settleDraftStatus(s.agentDir, draftId, sent);
 				clockNow += 2_000;
 
 				await tgFactory.getInbound()({
@@ -7723,7 +7644,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 30 && !commitAway; i++) await new Promise((r) => setTimeout(r, 40));
+				await waitForOutbox("away approval commit callback", () => Boolean(commitAway));
 				expect(
 					new ChannelJournal(s.agentDir, "telegram").read().result.pendingControls?.[0]?.replyPendingBy?.sessionId,
 				).toBe(mgrAway.getSessionId());
@@ -7767,7 +7688,7 @@ describe("outbox idempotency round 62 regressions", () => {
 				});
 				fgSc.registerChannel(tgFactory.create(false));
 				fgSc.start();
-				for (let i = 0; i < 30 && fgApproveCalls < 1; i++) await new Promise((r) => setTimeout(r, 60));
+				await waitForOutbox("foreground approval", () => fgApproveCalls >= 1);
 				expect(fgApproveCalls).toBe(1);
 				await fgSc.stop();
 			}
@@ -7896,14 +7817,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 30 && sent.length < 2; i++) await new Promise((r) => setTimeout(r, 80));
-				for (
-					let i = 0;
-					i < 30 && (new ChannelJournal(s.agentDir, "telegram").read().result.pendingControls?.length ?? 0) > 0;
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 40));
-				sent.length = 0;
+				await settleDraftStatus(s.agentDir, draftId, sent);
 				clockNow += 2_000;
 
 				await tgFactory.getInbound()({
@@ -7917,7 +7831,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 30 && !commitAway; i++) await new Promise((r) => setTimeout(r, 40));
+				await waitForOutbox("away approval commit callback", () => Boolean(commitAway));
 
 				new ChannelJournal(s.agentDir, "telegram").update(clockNow + 10, (state) => {
 					for (const b of state.batches) if (b.approval === draftId) b.state = "replied";
@@ -7953,13 +7867,12 @@ describe("outbox idempotency round 62 regressions", () => {
 					releaseProviderStop = r;
 				});
 				const origTgStop = tgAway.stop.bind(tgAway);
+				let stopping = false;
 				tgAway.stop = async () => {
+					stopping = true;
 					await providerStopGate;
 					await origTgStop();
 				};
-				const stopPromise = awaySc.stop();
-				await new Promise((r) => setTimeout(r, 20));
-
 				let fgApproveCalls = 0;
 				const ctrlFg: OwnerChannelControl = {
 					...ctrlAway,
@@ -7968,6 +7881,7 @@ describe("outbox idempotency round 62 regressions", () => {
 						return "absent";
 					},
 				};
+				const foreground = captureOutboxWakes(() => clockNow);
 				const fgSc = new SessionChannels({
 					getAgentDir: () => s.agentDir,
 					getSessionManager: () => mgrFg,
@@ -7985,34 +7899,64 @@ describe("outbox idempotency round 62 regressions", () => {
 					ownerDelivery: { ...delivAway, control: () => ctrlFg } as never,
 					ownerControl: () => ctrlFg,
 					now: () => clockNow,
-					wakeTimers,
+					wakeTimers: foreground.wakeTimers,
 				});
-				fgSc.registerChannel(tgFactory.create(false));
-				fgSc.start();
-				for (
-					let i = 0;
-					i < 30 &&
-					new ChannelJournal(s.agentDir, "telegram").read().result.holder?.sessionId !== mgrFg.getSessionId();
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 20));
+				const stopPromise = awaySc.stop();
+				try {
+					await waitForOutbox("away provider to enter stop", () => stopping);
+					fgSc.registerChannel(tgFactory.create(false));
+					fgSc.start();
+					await waitForOutbox(
+						"foreground custody",
+						() =>
+							fgSc.getStates().some((state) => state.name === "telegram" && state.state === "armed") &&
+							new ChannelJournal(s.agentDir, "telegram").read().result.holder?.sessionId ===
+								mgrFg.getSessionId(),
+					);
 
-				// Even while awaySc.stop() is mid-await inside provider.stop(), replyPendingBy stays fenced!
-				expect(fgApproveCalls).toBe(0);
-				expect(sent).toHaveLength(0);
+					const recovery = fgSc as unknown as {
+						routing: boolean;
+						drainQueued: boolean;
+						pendingDecisionReplies: ReadonlyMap<string, unknown>;
+						channelRetries: ReadonlyMap<string, { at: number }>;
+						wake?: { handle: number; at: number };
+					};
+					const idle = () => !recovery.routing && !recovery.drainQueued;
+					// Foreground claimed the same-process reply while storage was blocked.
+					await waitForOutbox(
+						"foreground recovery retry",
+						() => idle() && recovery.pendingDecisionReplies.size === 1 && recovery.channelRetries.has("telegram"),
+					);
+					expect(fgApproveCalls).toBe(0);
+					expect(sent).toHaveLength(0);
 
-				// Let awaySc.stop() finish handoff/sidecar publish, then wake fgSc to deliver once cleanly.
-				blockSidecar = false;
-				blockReplyWrite = false;
-				spyReply.mockRestore();
-				spyWrite.mockRestore();
-				releaseProviderStop();
-				await stopPromise;
-				await (fgSc as unknown as { work(): Promise<void> }).work();
-				for (let i = 0; i < 30 && sent.length < 1; i++) await new Promise((r) => setTimeout(r, 80));
-				expect(sent).toEqual([approvedReply]);
-				expect(fgApproveCalls).toBe(0);
-				await fgSc.stop();
+					blockSidecar = false;
+					blockReplyWrite = false;
+					spyReply.mockRestore();
+					spyWrite.mockRestore();
+					releaseProviderStop();
+					await stopPromise;
+					await waitForOutbox("foreground routing after away shutdown", idle);
+					// Waiting notices share this timer port. Fire only the active channel wake.
+					const wake = recovery.wake!;
+					const retry = foreground.wakeMap.get(wake.handle)!;
+					expect(retry.at).toBe(wake.at);
+					expect(retry.at).toBe(recovery.channelRetries.get("telegram")?.at);
+					expect(retry.at).toBeGreaterThan(clockNow);
+					foreground.wakeMap.delete(wake.handle);
+					clockNow = retry.at;
+					retry.cb();
+					const journal = new ChannelJournal(s.agentDir, "telegram");
+					await waitForOutbox(
+						"approval reply after foreground retry",
+						() => idle() && sent.length >= 1 && !journal.read().result.pendingControls?.length,
+					);
+					expect(sent).toEqual([approvedReply]);
+					expect(fgApproveCalls).toBe(0);
+				} finally {
+					releaseProviderStop();
+					await Promise.all([stopPromise, fgSc.stop()]);
+				}
 			}
 
 			// M3(c): Silent foreign producer PID exit lifts fence via bounded 15,000ms liveness wake.
@@ -8095,19 +8039,7 @@ describe("outbox idempotency round 62 regressions", () => {
 						},
 					];
 				});
-				const wakeMap = new Map<number, { cb: () => void; at: number }>();
-				let nextTid = 1;
-				const wakeTimers: TimerPort = {
-					now: () => clockNow,
-					setTimeout: (cb, ms) => {
-						const id = nextTid++;
-						wakeMap.set(id, { cb, at: clockNow + Math.max(0, ms) });
-						return id as unknown as ReturnType<typeof setTimeout>;
-					},
-					clearTimeout: (h) => {
-						wakeMap.delete(h as unknown as number);
-					},
-				};
+				const { wakeTimers, wakeMap } = captureOutboxWakes(() => clockNow);
 				const fgSc = new SessionChannels({
 					getAgentDir: () => s.agentDir,
 					getSessionManager: () => mgrFg,
@@ -8129,7 +8061,7 @@ describe("outbox idempotency round 62 regressions", () => {
 				});
 				fgSc.registerChannel(tg);
 				fgSc.start();
-				for (let i = 0; i < 30 && wakeMap.size < 1; i++) await new Promise((r) => setTimeout(r, 20));
+				await waitForOutbox("liveness wake", () => wakeMap.size >= 1);
 				expect(fgDraftsCalls).toBe(0);
 				expect(sent).toHaveLength(0);
 				const livenessWake = [...wakeMap.entries()].sort((a, b) => a[1].at - b[1].at)[0]!;
@@ -8141,7 +8073,7 @@ describe("outbox idempotency round 62 regressions", () => {
 				wakeMap.delete(livenessWake[0]);
 				clockNow = livenessWake[1].at;
 				livenessWake[1].cb();
-				for (let i = 0; i < 30 && sent.length < 1; i++) await new Promise((r) => setTimeout(r, 60));
+				await waitForOutbox("outbox reply", () => sent.length >= 1);
 				expect(fgDraftsCalls).toBeGreaterThanOrEqual(1);
 				expect(sent).toEqual([`No held action ${draftId}.`]);
 				expect(new ChannelJournal(s.agentDir, "telegram").read().result.pendingControls).toBeUndefined();
@@ -8348,7 +8280,7 @@ describe("outbox idempotency round 62 regressions", () => {
 			// Journal update lands during outage; allow ONLY primary to reopen while recoveryDir STILL throws EACCES.
 			writeFileSync(join(channelsDir, "telegram.json"), '{"batches":[],"drafts":[],"gaps":[],"onboarding":[]}\n');
 			blockPrimary = false;
-			for (let i = 0; i < 35 && internal.watcher === undefined; i++) await new Promise((r) => setTimeout(r, 80));
+			await waitForOutbox("journal watcher", () => internal.watcher !== undefined);
 			await new Promise((r) => setTimeout(r, 30));
 			expect(internal.watcher).toBeDefined();
 			expect(internal.primaryNeedsCatchUp).toBe(false);
@@ -8360,8 +8292,7 @@ describe("outbox idempotency round 62 regressions", () => {
 			changes = 0;
 			writeFileSync(join(recoveryDir, "telegram.json"), '{"version":1,"rollbacks":[],"replies":[]}\n');
 			blockExtra = false;
-			for (let i = 0; i < 35 && !internal.extraWatchers.has(recoveryDir); i++)
-				await new Promise((r) => setTimeout(r, 80));
+			await waitForOutbox("recovery directory watcher", () => internal.extraWatchers.has(recoveryDir));
 			await new Promise((r) => setTimeout(r, 30));
 			expect(internal.extraWatchers.has(recoveryDir)).toBe(true);
 			expect(internal.extraNeedsCatchUp.has(recoveryDir)).toBe(false);
@@ -8507,12 +8438,10 @@ describe("outbox idempotency round 62 regressions", () => {
 			});
 			scA.registerChannel(tgA);
 			scA.start();
-			for (
-				let i = 0;
-				i < 30 && new ChannelJournal(agentDir, "telegram").read().result.holder?.sessionId !== sharedSid;
-				i++
-			)
-				await new Promise((r) => setTimeout(r, 20));
+			await waitForOutbox(
+				"shared session custody",
+				() => new ChannelJournal(agentDir, "telegram").read().result.holder?.sessionId === sharedSid,
+			);
 
 			const expectedA = (
 				scA as unknown as {
@@ -8544,12 +8473,10 @@ describe("outbox idempotency round 62 regressions", () => {
 			});
 			scB.registerChannel(tgB);
 			scB.start();
-			for (
-				let i = 0;
-				i < 30 && new ChannelJournal(agentDir, "telegram").read().result.holder?.gen === expectedA.gen;
-				i++
-			)
-				await new Promise((r) => setTimeout(r, 20));
+			await waitForOutbox(
+				"holder generation change",
+				() => new ChannelJournal(agentDir, "telegram").read().result.holder?.gen !== expectedA.gen,
+			);
 			const expectedB = (scB as unknown as { expectedHolder: (ch: string) => ExpectedChannelHolder }).expectedHolder(
 				"telegram",
 			);
@@ -8917,14 +8844,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 30 && sent.length < 2; i++) await new Promise((r) => setTimeout(r, 80));
-				for (
-					let i = 0;
-					i < 30 && (new ChannelJournal(s.agentDir, "telegram").read().result.pendingControls?.length ?? 0) > 0;
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 40));
-				sent.length = 0;
+				await settleDraftStatus(s.agentDir, draftId, sent);
 				clockNow += 2_000;
 
 				await tgFactory.getInbound()({
@@ -8938,7 +8858,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 30 && !commitAway; i++) await new Promise((r) => setTimeout(r, 40));
+				await waitForOutbox("away approval commit callback", () => Boolean(commitAway));
 
 				// Batch settles before stop(), while async commitAway callback remains unresolved -> stop() keeps replyPendingBy!
 				new ChannelJournal(s.agentDir, "telegram").update(clockNow + 5, (state) => {
@@ -9056,15 +8976,13 @@ describe("outbox idempotency round 62 regressions", () => {
 				});
 				fgSc.registerChannel(tgFactory.create(false));
 				fgSc.start();
-				for (let i = 0; i < 30 && sent.length < 1; i++) await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox("outbox reply", () => sent.length >= 1);
 				expect(sent).toEqual([approvedReply]);
 				expect(fgApproveCalls).toBe(0);
-				for (
-					let i = 0;
-					i < 30 && (new ChannelJournal(s.agentDir, "telegram").read().result.pendingControls?.length ?? 0) > 0;
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 40));
+				await waitForOutbox(
+					"pending controls to drain",
+					() => (new ChannelJournal(s.agentDir, "telegram").read().result.pendingControls?.length ?? 0) === 0,
+				);
 				expect(new ChannelJournal(s.agentDir, "telegram").read().result.pendingControls ?? []).toHaveLength(0);
 				await fgSc.stop();
 			}
@@ -9186,14 +9104,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 30 && sent.length < 2; i++) await new Promise((r) => setTimeout(r, 80));
-				for (
-					let i = 0;
-					i < 30 && (new ChannelJournal(s.agentDir, "telegram").read().result.pendingControls?.length ?? 0) > 0;
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 40));
-				sent.length = 0;
+				await settleDraftStatus(s.agentDir, draftId, sent);
 				clockNow += 2_000;
 
 				await tgFactory.getInbound()({
@@ -9207,7 +9118,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 30 && !commitFg; i++) await new Promise((r) => setTimeout(r, 40));
+				await waitForOutbox("foreground approval commit callback", () => Boolean(commitFg));
 				expect(
 					new ChannelJournal(s.agentDir, "telegram")
 						.read()
@@ -9235,16 +9146,13 @@ describe("outbox idempotency round 62 regressions", () => {
 
 				failDropJournal = false;
 				spyDropEio.mockRestore();
-				for (
-					let i = 0;
-					i < 35 &&
-					(new ChannelJournal(s.agentDir, "telegram").read().result.batches.find((b) => b.approval === draftId)
-						?.state === "accepted" ||
-						new ChannelJournal(s.agentDir, "telegram").read().result.pendingControls?.[0]?.replyPendingBy !==
-							undefined);
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox("dropped approval settlement and fence release", () => {
+					const state = new ChannelJournal(s.agentDir, "telegram").read().result;
+					return (
+						state.batches.find((b) => b.approval === draftId)?.state === "unanswered" &&
+						state.pendingControls?.[0]?.replyPendingBy === undefined
+					);
+				});
 				const afterStop = new ChannelJournal(s.agentDir, "telegram").read().result;
 				expect(afterStop.pendingControls?.[0]?.replyPendingBy).toBeUndefined();
 				const settledBatch = afterStop.batches.find((b) => b.approval === draftId);
@@ -9280,7 +9188,7 @@ describe("outbox idempotency round 62 regressions", () => {
 				});
 				fgSc2.registerChannel(tgFactory.create(false));
 				fgSc2.start();
-				for (let i = 0; i < 30 && fg2ApproveCalls < 1; i++) await new Promise((r) => setTimeout(r, 60));
+				await waitForOutbox("second foreground approval", () => fg2ApproveCalls >= 1);
 				expect(fg2ApproveCalls).toBe(1);
 				await fgSc2.stop();
 			}
@@ -9344,13 +9252,10 @@ describe("outbox idempotency round 62 regressions", () => {
 				// Restore journal writes; 1s schedulePendingFenceClear retries clean both dig-1 and dig-2 automatically.
 				failFenceClear = false;
 				spyEio.mockRestore();
-				for (
-					let i = 0;
-					i < 35 &&
-					(journal.read().result.pendingControls ?? []).some((entry) => entry.replyPendingBy !== undefined);
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox(
+					"control reply fences to clear",
+					() => !(journal.read().result.pendingControls ?? []).some((entry) => entry.replyPendingBy !== undefined),
+				);
 				const cleared = journal.read().result.pendingControls ?? [];
 				expect(cleared[0]?.replyPendingBy).toBeUndefined();
 				expect(cleared[1]?.replyPendingBy).toBeUndefined();
@@ -9486,14 +9391,12 @@ describe("outbox idempotency round 62 regressions", () => {
 
 				failRetryM5 = false;
 				spyEioM5.mockRestore();
-				for (
-					let i = 0;
-					i < 35 &&
-					journal.read().result.pendingControls?.find((p) => p.eventDigest === "dig-stale")?.replyPendingBy !==
-						undefined;
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox(
+					"stale reply fence to clear",
+					() =>
+						journal.read().result.pendingControls?.find((p) => p.eventDigest === "dig-stale")?.replyPendingBy ===
+						undefined,
+				);
 
 				const finalState = journal.read().result;
 				expect(
@@ -9834,14 +9737,12 @@ describe("outbox idempotency round 62 regressions", () => {
 			});
 			scA.registerChannel(tgA);
 			scA.start();
-			for (
-				let i = 0;
-				i < 40 &&
-				(!new ChannelJournal(agentDir, "telegram").read().result.holder?.gen ||
-					scA.getStates().find((st) => st.name === "telegram")?.state !== "armed");
-				i++
-			)
-				await new Promise((r) => setTimeout(r, 20));
+			await waitForOutbox(
+				"Telegram custody and armed state",
+				() =>
+					Boolean(new ChannelJournal(agentDir, "telegram").read().result.holder?.gen) &&
+					scA.getStates().find((st) => st.name === "telegram")?.state === "armed",
+			);
 			expect(scA.getStates().find((st) => st.name === "telegram")?.state).toBe("armed");
 			const expectedA1 = (
 				scA as unknown as { expectedHolder: (ch: string) => ExpectedChannelHolder }
@@ -9870,14 +9771,12 @@ describe("outbox idempotency round 62 regressions", () => {
 			});
 			scB.registerChannel(tgB);
 			scB.start();
-			for (
-				let i = 0;
-				i < 40 &&
-				(new ChannelJournal(agentDir, "telegram").read().result.holder?.gen === gen1 ||
-					scB.getStates().find((st) => st.name === "telegram")?.state !== "armed");
-				i++
-			)
-				await new Promise((r) => setTimeout(r, 20));
+			await waitForOutbox(
+				"successor custody and armed state",
+				() =>
+					new ChannelJournal(agentDir, "telegram").read().result.holder?.gen !== gen1 &&
+					scB.getStates().find((st) => st.name === "telegram")?.state === "armed",
+			);
 			const expectedB = (scB as unknown as { expectedHolder: (ch: string) => ExpectedChannelHolder }).expectedHolder(
 				"telegram",
 			);
@@ -10076,14 +9975,12 @@ describe("outbox idempotency round 62 regressions", () => {
 			// 4. Reacquire A (gen3): callback captured under gen1 STILL fails canCommit/isStillHeld even after A holds gen3.
 			await scB.stop();
 			(scA as unknown as { refreshChannels: () => void }).refreshChannels();
-			for (
-				let i = 0;
-				i < 40 &&
-				(!journal.read().result.holder?.gen ||
-					scA.getStates().find((st) => st.name === "telegram")?.state !== "armed");
-				i++
-			)
-				await new Promise((r) => setTimeout(r, 20));
+			await waitForOutbox(
+				"Telegram custody and armed state",
+				() =>
+					Boolean(journal.read().result.holder?.gen) &&
+					scA.getStates().find((st) => st.name === "telegram")?.state === "armed",
+			);
 			expect(scA.getStates().find((st) => st.name === "telegram")?.state).toBe("armed");
 			const expectedA3 = (
 				scA as unknown as { expectedHolder: (ch: string) => ExpectedChannelHolder }
@@ -10124,7 +10021,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					runOwnerControl: (ch: string, pending: unknown, prov: unknown) => Promise<boolean>;
 				}
 			).runOwnerControl("telegram", journal.read().result.pendingControls![0]!, tgA);
-			for (let i = 0; i < 30 && !commitCanCommit; i++) await new Promise((r) => setTimeout(r, 20));
+			await waitForOutbox("approval commit guard", () => Boolean(commitCanCommit));
 			expect(commitCanCommit!()).toBe(true);
 
 			// Preempt A (gen3) via scC, then stop scC and let A reacquire gen4: captured canCommit (bound to gen3) MUST stay false!
@@ -10148,18 +10045,15 @@ describe("outbox idempotency round 62 regressions", () => {
 			});
 			scC.registerChannel(makeTg([]));
 			scC.start();
-			for (let i = 0; i < 30 && journal.read().result.holder?.gen === expectedA3.gen; i++)
-				await new Promise((r) => setTimeout(r, 20));
+			await waitForOutbox("new holder generation", () => journal.read().result.holder?.gen !== expectedA3.gen);
 			await scC.stop();
 			(scA as unknown as { refreshChannels: () => void }).refreshChannels();
-			for (
-				let i = 0;
-				i < 40 &&
-				(!journal.read().result.holder?.gen ||
-					scA.getStates().find((st) => st.name === "telegram")?.state !== "armed");
-				i++
-			)
-				await new Promise((r) => setTimeout(r, 20));
+			await waitForOutbox(
+				"Telegram custody and armed state",
+				() =>
+					Boolean(journal.read().result.holder?.gen) &&
+					scA.getStates().find((st) => st.name === "telegram")?.state === "armed",
+			);
 			const expectedA4 = (
 				scA as unknown as { expectedHolder: (ch: string) => ExpectedChannelHolder }
 			).expectedHolder("telegram");
@@ -10377,14 +10271,12 @@ describe("outbox idempotency round 62 regressions", () => {
 			scA.registerChannel(tgA);
 			scA.start();
 			const journal = new ChannelJournal(agentDir, "telegram");
-			for (
-				let i = 0;
-				i < 40 &&
-				(!journal.read().result.holder?.gen ||
-					scA.getStates().find((st) => st.name === "telegram")?.state !== "armed");
-				i++
-			)
-				await new Promise((r) => setTimeout(r, 20));
+			await waitForOutbox(
+				"Telegram custody and armed state",
+				() =>
+					Boolean(journal.read().result.holder?.gen) &&
+					scA.getStates().find((st) => st.name === "telegram")?.state === "armed",
+			);
 			const genA1 = journal.read().result.holder!.gen!;
 			await scA.stop();
 
@@ -10504,12 +10396,10 @@ describe("outbox idempotency round 62 regressions", () => {
 			});
 			scB.registerChannel(tgB);
 			scB.start();
-			for (
-				let i = 0;
-				i < 40 && (scB.getStates().find((st) => st.name === "telegram")?.state !== "armed" || sentB.length < 4);
-				i++
-			)
-				await new Promise((r) => setTimeout(r, 30));
+			await waitForOutbox(
+				"host B armed and four replies",
+				() => scB.getStates().find((st) => st.name === "telegram")?.state === "armed" && sentB.length >= 4,
+			);
 			const genB = journal.read().result.holder!.gen!;
 			expect(genB).not.toBe(genA1);
 			expect(sentB).toEqual(
@@ -10764,14 +10654,12 @@ describe("outbox idempotency round 62 regressions", () => {
 			scA.registerChannel(tgA);
 			scA.start();
 			const journal = new ChannelJournal(agentDir, "telegram");
-			for (
-				let i = 0;
-				i < 40 &&
-				(!journal.read().result.holder?.gen ||
-					scA.getStates().find((st) => st.name === "telegram")?.state !== "armed");
-				i++
-			)
-				await new Promise((r) => setTimeout(r, 20));
+			await waitForOutbox(
+				"Telegram custody and armed state",
+				() =>
+					Boolean(journal.read().result.holder?.gen) &&
+					scA.getStates().find((st) => st.name === "telegram")?.state === "armed",
+			);
 			const expectedA = (scA as unknown as { expectedHolder: (ch: string) => ExpectedChannelHolder }).expectedHolder(
 				"telegram",
 			);
@@ -10789,7 +10677,7 @@ describe("outbox idempotency round 62 regressions", () => {
 			// M3(a) Part 1: Start A's drain -> pops n-r71-1 and suspends inside tgA.send.
 			const pushA = (scA as unknown as { ownerPush: OwnerPush }).ownerPush;
 			const drainAPromise = pushA.drain("telegram", expectedA);
-			for (let i = 0; i < 40 && !firstSendEntered; i++) await new Promise((r) => setTimeout(r, 10));
+			await waitForOutbox("first send to start", () => firstSendEntered);
 			expect(firstSendEntered).toBe(true);
 
 			// Hand off custody to scB while scA's n1 send is in flight.
@@ -10814,21 +10702,19 @@ describe("outbox idempotency round 62 regressions", () => {
 			});
 			scB.registerChannel(tgB);
 			scB.start();
-			for (
-				let i = 0;
-				i < 40 &&
-				(journal.read().result.holder?.gen === expectedA.gen ||
-					scB.getStates().find((st) => st.name === "telegram")?.state !== "armed");
-				i++
-			)
-				await new Promise((r) => setTimeout(r, 20));
+			await waitForOutbox(
+				"successor custody and armed state",
+				() =>
+					journal.read().result.holder?.gen !== expectedA.gen &&
+					scB.getStates().find((st) => st.name === "telegram")?.state === "armed",
+			);
 			const expectedB = (scB as unknown as { expectedHolder: (ch: string) => ExpectedChannelHolder }).expectedHolder(
 				"telegram",
 			);
 
 			// Wait for B's startup drain of n-r71-2 to finish, then release A's suspended n-r71-1 send ->
 			// A fails authorization (unsent), releases n-r71-1 claim, re-queues n-r71-1 without consuming n-r71-2, and exits.
-			for (let i = 0; i < 20 && sentB.length < 1; i++) await new Promise((r) => setTimeout(r, 20));
+			await waitForOutbox("reply from host B", () => sentB.length >= 1);
 			releaseFirstSendA!();
 			expect(await drainAPromise).toBe(true);
 			expect(sentA).toHaveLength(0);
@@ -11363,7 +11249,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					warn: () => {},
 					scheduleWork: () => {},
 				});
-				for (let i = 0; i < 30 && !draftSendStarted; i++) await new Promise((r) => setTimeout(r, 10));
+				await waitForOutbox("draft send to start", () => draftSendStarted);
 				const claimedDraft = journal.read().result.drafts.find((d) => d.id === "draft-m6-send")!;
 				expect(claimedDraft.state).toBe("sending");
 				expect(claimedDraft.sendingBy?.gen).toBe(expectedA.gen);
@@ -11606,14 +11492,12 @@ describe("outbox idempotency round 62 regressions", () => {
 			scA.registerChannel(tgA);
 			scA.start();
 			const journal = new ChannelJournal(agentDir, "telegram");
-			for (
-				let i = 0;
-				i < 40 &&
-				(!journal.read().result.holder?.gen ||
-					scA.getStates().find((st) => st.name === "telegram")?.state !== "armed");
-				i++
-			)
-				await new Promise((r) => setTimeout(r, 20));
+			await waitForOutbox(
+				"Telegram custody and armed state",
+				() =>
+					Boolean(journal.read().result.holder?.gen) &&
+					scA.getStates().find((st) => st.name === "telegram")?.state === "armed",
+			);
 			const genA1 = journal.read().result.holder!.gen!;
 
 			// Seed: (M1) live unreleased recovering batch owned by scA (genA1, NO released flag),
@@ -11694,14 +11578,12 @@ describe("outbox idempotency round 62 regressions", () => {
 			});
 			scB.registerChannel(makeTg(sentB));
 			scB.start();
-			for (
-				let i = 0;
-				i < 40 &&
-				(journal.read().result.holder?.gen === genA1 ||
-					scB.getStates().find((st) => st.name === "telegram")?.state !== "armed");
-				i++
-			)
-				await new Promise((r) => setTimeout(r, 20));
+			await waitForOutbox(
+				"successor custody and armed state",
+				() =>
+					journal.read().result.holder?.gen !== genA1 &&
+					scB.getStates().find((st) => st.name === "telegram")?.state === "armed",
+			);
 			const genB = journal.read().result.holder!.gen!;
 			expect(genB).not.toBe(genA1);
 
@@ -11735,7 +11617,7 @@ describe("outbox idempotency round 62 regressions", () => {
 			// M2: scA stops cleanly with empty recovery state and NO extra inbound/manual wake on scB ->
 			// scA.stop() notifies local scB via queueMicrotask(() => other.scheduleWork()), waking scB to adopt & deliver!
 			await scA.stop();
-			for (let i = 0; i < 40 && sentB.length < 2; i++) await new Promise((r) => setTimeout(r, 25));
+			await waitForOutbox("two replies from host B", () => sentB.length >= 2);
 			expect(sentB).toEqual(
 				expect.arrayContaining(["Adopted departed accepted reply", "Adopted departed late reply"]),
 			);
@@ -12093,14 +11975,12 @@ describe("outbox idempotency round 62 regressions", () => {
 			};
 			scM4a.registerChannel(tgM4a);
 			scM4a.start();
-			for (
-				let i = 0;
-				i < 40 &&
-				(!journal.read().result.holder?.gen ||
-					scM4a.getStates().find((st) => st.name === "telegram")?.state !== "armed");
-				i++
-			)
-				await new Promise((r) => setTimeout(r, 20));
+			await waitForOutbox(
+				"Telegram custody and armed state",
+				() =>
+					Boolean(journal.read().result.holder?.gen) &&
+					scM4a.getStates().find((st) => st.name === "telegram")?.state === "armed",
+			);
 			const expectedM4a = (
 				scM4a as unknown as { expectedHolder: (ch: string) => ExpectedChannelHolder }
 			).expectedHolder("telegram");
@@ -12471,13 +12351,13 @@ describe("outbox idempotency round 62 regressions", () => {
 					},
 					() => {},
 				);
-				for (let i = 0; i < 30 && !deliverEntered; i++) await new Promise((r) => setTimeout(r, 10));
+				await waitForOutbox("delivery to start", () => deliverEntered);
 				expect(deliverEntered).toBe(true);
 				const runningCmd = journal.read().result.ownerTaskCommands?.[0];
 				expect(runningCmd?.state).toBe("running");
 				expect(runningCmd?.claimedBy).toBeUndefined();
 				resolveDeliver!(false);
-				for (let i = 0; i < 30 && !settledDone; i++) await new Promise((r) => setTimeout(r, 10));
+				await waitForOutbox("delivery settlement", () => settledDone);
 				expect(journal.read().result.ownerTaskCommands?.[0]?.state).toBe("finished");
 				expect(journal.read().result.ownerTaskCommands?.[0]?.claimedBy).toBeUndefined();
 			}
@@ -12573,14 +12453,12 @@ describe("outbox idempotency round 62 regressions", () => {
 				};
 				scA.registerChannel(provA);
 				scA.start();
-				for (
-					let i = 0;
-					i < 40 &&
-					(!journal.read().result.holder?.gen ||
-						scA.getStates().find((st) => st.name === "telegram")?.state !== "armed");
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 20));
+				await waitForOutbox(
+					"Telegram custody and armed state",
+					() =>
+						Boolean(journal.read().result.holder?.gen) &&
+						scA.getStates().find((st) => st.name === "telegram")?.state === "armed",
+				);
 
 				journal.update(clockNow, (st) => {
 					st.drafts = [
@@ -12618,11 +12496,11 @@ describe("outbox idempotency round 62 regressions", () => {
 				});
 
 				const inflightPromise = scA.settleDraft("d-stop-inflight", "send");
-				for (let i = 0; i < 30 && !sendStarted; i++) await new Promise((r) => setTimeout(r, 10));
+				await waitForOutbox("send to start", () => sendStarted);
 				expect(sendStarted).toBe(true);
 
 				const stopPromise = scA.stop();
-				for (let i = 0; i < 30 && !stopProviderEntered; i++) await new Promise((r) => setTimeout(r, 10));
+				await waitForOutbox("provider stop to start", () => stopProviderEntered);
 				expect(stopProviderEntered).toBe(true);
 
 				await expect(scA.settleDraft("d-stop-reject", "send")).rejects.toThrow(/not running/);
@@ -12788,14 +12666,12 @@ describe("outbox idempotency round 62 regressions", () => {
 			scA.registerChannel(tgA);
 			scA.start();
 			const journal = new ChannelJournal(agentDir, "telegram");
-			for (
-				let i = 0;
-				i < 40 &&
-				(!journal.read().result.holder?.gen ||
-					scA.getStates().find((st) => st.name === "telegram")?.state !== "armed");
-				i++
-			)
-				await new Promise((r) => setTimeout(r, 20));
+			await waitForOutbox(
+				"Telegram custody and armed state",
+				() =>
+					Boolean(journal.read().result.holder?.gen) &&
+					scA.getStates().find((st) => st.name === "telegram")?.state === "armed",
+			);
 			const genA = journal.read().result.holder!.gen!;
 
 			// Seed: live recovering batch owned by scA (not released), PLUS a legacy missing-PID batch from a dead session matching holder!
@@ -12857,12 +12733,10 @@ describe("outbox idempotency round 62 regressions", () => {
 			});
 			scB.registerChannel(makeTg(sentB));
 			scB.start();
-			for (
-				let i = 0;
-				i < 40 && (scB.getStates().find((st) => st.name === "telegram")?.state !== "armed" || sentB.length < 1);
-				i++
-			)
-				await new Promise((r) => setTimeout(r, 25));
+			await waitForOutbox(
+				"host B armed and reply sent",
+				() => scB.getStates().find((st) => st.name === "telegram")?.state === "armed" && sentB.length >= 1,
+			);
 			const genB = journal.read().result.holder!.gen!;
 
 			// M1: scB MUST NOT supervise/resume/mutate/abort live scA's recovering batch!
@@ -13015,7 +12889,7 @@ describe("outbox idempotency round 62 regressions", () => {
 				sentLog.push({ by, chat, text });
 			};
 			const drainAPromise = pushA.drain("telegram", expectedA);
-			for (let i = 0; i < 30 && !sendEnteredA; i++) await new Promise((r) => setTimeout(r, 10));
+			await waitForOutbox("host A send to start", () => sendEnteredA);
 			expect(sendEnteredA).toBe(true);
 			const inflightRow = journal.read().result.ownerNotices?.find((n) => n.key === "n-r73-inflight");
 			expect(inflightRow?.inFlight?.gen).toBe(expectedA.gen);
@@ -13121,14 +12995,12 @@ describe("outbox idempotency round 62 regressions", () => {
 			};
 			scA.registerChannel(tgScA);
 			scA.start();
-			for (
-				let i = 0;
-				i < 40 &&
-				(!journal.read().result.holder?.gen ||
-					scA.getStates().find((st) => st.name === "telegram")?.state !== "armed");
-				i++
-			)
-				await new Promise((r) => setTimeout(r, 20));
+			await waitForOutbox(
+				"Telegram custody and armed state",
+				() =>
+					Boolean(journal.read().result.holder?.gen) &&
+					scA.getStates().find((st) => st.name === "telegram")?.state === "armed",
+			);
 			const jScA = (scA as unknown as { journal: (ch: string) => ChannelJournal }).journal("telegram");
 			const expectedScA = (
 				scA as unknown as { expectedHolder: (ch: string) => ExpectedChannelHolder }
@@ -13397,14 +13269,12 @@ describe("outbox idempotency round 62 regressions", () => {
 				scUn.registerChannel(tgUn);
 				scUn.start();
 				const unJ = new ChannelJournal(unAgentDir, "telegram");
-				for (
-					let i = 0;
-					i < 40 &&
-					(!unJ.read().result.holder?.gen ||
-						scUn.getStates().find((st) => st.name === "telegram")?.state !== "armed");
-					i++
-				)
-					await new Promise((r) => setTimeout(r, 20));
+				await waitForOutbox(
+					"Telegram custody and armed state",
+					() =>
+						Boolean(unJ.read().result.holder?.gen) &&
+						scUn.getStates().find((st) => st.name === "telegram")?.state === "armed",
+				);
 				const unGen = unJ.read().result.holder!.gen!;
 				unJ.update(clockNow, (st) => {
 					st.ownerConversations = [
@@ -13582,14 +13452,12 @@ describe("outbox idempotency round 62 regressions", () => {
 			sc.registerChannel(prov);
 			sc.start();
 			const journal = new ChannelJournal(agentDir, "telegram");
-			for (
-				let i = 0;
-				i < 40 &&
-				(!journal.read().result.holder?.gen ||
-					sc.getStates().find((st) => st.name === "telegram")?.state !== "armed");
-				i++
-			)
-				await new Promise((r) => setTimeout(r, 20));
+			await waitForOutbox(
+				"Telegram custody and armed state",
+				() =>
+					Boolean(journal.read().result.holder?.gen) &&
+					sc.getStates().find((st) => st.name === "telegram")?.state === "armed",
+			);
 			const sd1 = ownerSenderDigest("telegram", "1001", prov)!;
 			journal.update(clockNow, (st) => {
 				st.ownerConversations = [{ conversationKey: "chat-1", address: "1001", senderDigest: sd1, at: clockNow }];
@@ -13607,10 +13475,17 @@ describe("outbox idempotency round 62 regressions", () => {
 			const wakeA = wakeEntries.find((w) => w.ms === 1_000);
 			expect(wakeA).toBeDefined();
 
+			const routing = sc as unknown as { routing: boolean; drainQueued: boolean };
+			const noticeSettled = () => {
+				if (sent.length === 0 || routing.routing || routing.drainQueued) return false;
+				const state = journal.read().result;
+				return !state.ownerNotices?.length && !state.pendingControls?.length;
+			};
+
 			// Fire ONLY the scheduled wake callback once retryAt arrives (no manual drain/work call!).
 			clockNow += 1_000;
 			wakeA!.cb();
-			for (let i = 0; i < 30 && sent.length < 1; i++) await new Promise((r) => setTimeout(r, 20));
+			await waitForOutbox("scheduled notice delivery and journal settlement", noticeSettled);
 			expect(sent).toEqual(["Auto wake notice"]);
 
 			// M5(b): Custody-read EIO inside per-target authorize() -> custodyFault (NOT authSkipped!) -> retryAt + scheduled wake!
@@ -13631,7 +13506,7 @@ describe("outbox idempotency round 62 regressions", () => {
 			expect(wakeB).toBeDefined();
 			clockNow += 1_000;
 			wakeB!.cb();
-			for (let i = 0; i < 30 && sent.length < 1; i++) await new Promise((r) => setTimeout(r, 20));
+			await waitForOutbox("scheduled notice delivery and journal settlement", noticeSettled);
 			expect(sent).toEqual(["Auth EIO notice"]);
 			await sc.stop();
 
@@ -14534,14 +14409,12 @@ describe("outbox idempotency round 62 regressions", () => {
 					scA.registerChannel(prov);
 					scA.start();
 					const m4J = new ChannelJournal(m4AgentDir, "telegram");
-					for (
-						let i = 0;
-						i < 40 &&
-						(!m4J.read().result.holder?.gen ||
-							scA.getStates().find((st) => st.name === "telegram")?.state !== "armed");
-						i++
-					)
-						await new Promise((r) => setTimeout(r, 20));
+					await waitForOutbox(
+						"Telegram custody and armed state",
+						() =>
+							Boolean(m4J.read().result.holder?.gen) &&
+							scA.getStates().find((st) => st.name === "telegram")?.state === "armed",
+					);
 					const sd1 = ownerSenderDigest("telegram", "1001", prov)!;
 					const pHash = digest(policyFingerprint(resolvedTg));
 					const cmdId = digest("cmd-r74-m4-replay");
@@ -14603,7 +14476,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					// Fire ONLY scA's scheduled wake callback (no takeover, no manual work() call)!
 					clockNow += armedFaultWake!.ms;
 					armedFaultWake!.cb();
-					for (let i = 0; i < 30 && m4Replies.length < 1; i++) await new Promise((r) => setTimeout(r, 20));
+					await waitForOutbox("control reply", () => m4Replies.length >= 1);
 					expect(stopCalls).toHaveLength(1);
 					expect(consumeCalls).toHaveLength(1);
 					expect(m4Replies).toHaveLength(1);
@@ -14836,7 +14709,7 @@ describe("outbox idempotency round 62 regressions", () => {
 				sentLog.push({ by, chat, text });
 			};
 			const drainAPromise = pushA.drain("telegram", expectedA);
-			for (let i = 0; i < 40 && chat2InFlightK === undefined; i++) await new Promise((r) => setTimeout(r, 10));
+			await waitForOutbox("second chat send claim", () => chat2InFlightK !== undefined);
 			expect(chat2InFlightPhase).toBe("target");
 			expect(chat2InFlightKind).toBe("own");
 			expect(chat2InFlightK).toBe("push:n-r75-m2");
@@ -15035,7 +14908,9 @@ describe("outbox idempotency round 62 regressions", () => {
 			mkdirSync(cwd, { recursive: true });
 			const agentDir = join(dir, "agent");
 			mkdirSync(join(agentDir, "channels"), { recursive: true });
-			writeFileSync(join(agentDir, "channels", "telegram.token"), "bot-token-r75-t", { mode: 0o600 });
+			writeFileSync(join(agentDir, "channels", "telegram.token"), "123456:validTokenValue1234567890abcdefghij", {
+				mode: 0o600,
+			});
 			chmodSync(join(agentDir, "channels", "telegram.token"), 0o600);
 			let clockNow = 1_700_760_000_000;
 			const policies = resolveChannelPolicies([
@@ -15141,14 +15016,12 @@ describe("outbox idempotency round 62 regressions", () => {
 			sc.registerChannel(prov);
 			sc.start();
 			const journal = new ChannelJournal(agentDir, "telegram");
-			for (
-				let i = 0;
-				i < 40 &&
-				(!journal.read().result.holder?.gen ||
-					sc.getStates().find((st) => st.name === "telegram")?.state !== "armed");
-				i++
-			)
-				await new Promise((r) => setTimeout(r, 20));
+			await waitForOutbox(
+				"Telegram custody and armed state",
+				() =>
+					Boolean(journal.read().result.holder?.gen) &&
+					sc.getStates().find((st) => st.name === "telegram")?.state === "armed",
+			);
 			const sd1 = ownerSenderDigest("telegram", "1001", prov)!;
 			const pHash = digest(policyFingerprint(resolvedTg));
 			const m4CmdId = digest("cmd-r75-m4-queued-resignal");
@@ -15247,12 +15120,10 @@ describe("outbox idempotency round 62 regressions", () => {
 			setLocalChannelSession(extSession, false);
 			clockNow += 15_000;
 			boundedWake!.cb();
-			for (
-				let i = 0;
-				i < 40 && journal.read().result.ownerTaskCommands?.find((c) => c.id === m5CmdId)?.resignal === true;
-				i++
-			)
-				await new Promise((r) => setTimeout(r, 20));
+			await waitForOutbox(
+				"task resignal to clear",
+				() => journal.read().result.ownerTaskCommands?.find((c) => c.id === m5CmdId)?.resignal !== true,
+			);
 			const completedM5 = journal.read().result.ownerTaskCommands?.find((c) => c.id === m5CmdId);
 			expect(completedM5?.claimedBy).toBeUndefined();
 			expect(completedM5?.state).toBe("running");
@@ -16381,15 +16252,12 @@ describe("outbox idempotency round 62 regressions", () => {
 
 			sc.registerChannel(prov);
 			sc.start();
-			for (
-				let i = 0;
-				i < 40 &&
-				(sc.getStates().find((s) => s.name === "telegram")?.state !== "suspended" ||
-					journal.read().result.ownerNotices?.some((n) => n.inFlight !== undefined));
-				i++
-			) {
-				await new Promise((r) => setTimeout(r, 20));
-			}
+			await waitForOutbox(
+				"Telegram suspension and notice claim release",
+				() =>
+					sc.getStates().find((s) => s.name === "telegram")?.state === "suspended" &&
+					!journal.read().result.ownerNotices?.some((n) => n.inFlight !== undefined),
+			);
 
 			expect(startCalls).toBe(1);
 			expect(sc.getStates().find((s) => s.name === "telegram")?.state).toBe("suspended");
@@ -16421,7 +16289,9 @@ describe("outbox idempotency round 62 regressions", () => {
 			mkdirSync(cwd, { recursive: true });
 			const agentDir = join(dir, "agent");
 			mkdirSync(join(agentDir, "channels"), { recursive: true });
-			writeFileSync(join(agentDir, "channels", "telegram.token"), "bot-token-r79-l2", { mode: 0o600 });
+			writeFileSync(join(agentDir, "channels", "telegram.token"), "123456:validTokenValue1234567890abcdefghij", {
+				mode: 0o600,
+			});
 			chmodSync(join(agentDir, "channels", "telegram.token"), 0o600);
 			let clockNow = 1_700_792_000_000;
 			// Explicit policy WITHOUT ownerSenders -> channel holds journal custody with NO owner policy.
@@ -16522,15 +16392,12 @@ describe("outbox idempotency round 62 regressions", () => {
 			sc.registerChannel(prov);
 			sc.start();
 			const journal = new ChannelJournal(agentDir, "telegram");
-			for (
-				let i = 0;
-				i < 40 &&
-				(!journal.read().result.holder?.gen ||
-					sc.getStates().find((s) => s.name === "telegram")?.state !== "armed");
-				i++
-			) {
-				await new Promise((r) => setTimeout(r, 20));
-			}
+			await waitForOutbox(
+				"Telegram custody and armed state",
+				() =>
+					Boolean(journal.read().result.holder?.gen) &&
+					sc.getStates().find((s) => s.name === "telegram")?.state === "armed",
+			);
 
 			// External session writes a fresh unclaimed notice while sc is idle and holds telegram without ownerPolicy.
 			wakeEntries.length = 0;
@@ -16540,9 +16407,7 @@ describe("outbox idempotency round 62 regressions", () => {
 				st.ownerNotices = [{ key: "n-r79-l2-exp", text: "Idle no-policy expiry", at: noticeAt }];
 			});
 			// Allow JournalDirWatch / journalChanged to run and arm the 1-day expiry wake.
-			for (let i = 0; i < 40 && !wakeEntries.some((w) => !w.cleared && w.ms === DAY_MS); i++) {
-				await new Promise((r) => setTimeout(r, 25));
-			}
+			await waitForOutbox("expiry wake", () => wakeEntries.some((w) => !w.cleared && w.ms === DAY_MS));
 			const expiryWake = wakeEntries.find((w) => !w.cleared && w.ms === DAY_MS);
 			expect(expiryWake).toBeDefined();
 
@@ -16550,9 +16415,7 @@ describe("outbox idempotency round 62 regressions", () => {
 			clockNow = noticeAt + DAY_MS;
 			wakeEntries.length = 0;
 			expiryWake!.cb();
-			for (let i = 0; i < 40 && (journal.read().result.ownerNotices?.length ?? 0) > 0; i++) {
-				await new Promise((r) => setTimeout(r, 20));
-			}
+			await waitForOutbox("owner notices to drain", () => (journal.read().result.ownerNotices?.length ?? 0) === 0);
 
 			expect(sentLog).toHaveLength(0);
 			expect(journal.read().result.ownerNotices ?? []).toHaveLength(0);
@@ -16938,17 +16801,14 @@ describe("outbox idempotency round 62 regressions", () => {
 			sc.start();
 			const journal = new ChannelJournal(agentDir, "telegram");
 			const discordJournal = new ChannelJournal(agentDir, "discord");
-			for (
-				let i = 0;
-				i < 40 &&
-				(!journal.read().result.holder?.gen ||
-					!discordJournal.read().result.holder?.gen ||
-					sc.getStates().find((s) => s.name === "telegram")?.state !== "armed" ||
-					sc.getStates().find((s) => s.name === "discord")?.state !== "armed");
-				i++
-			) {
-				await new Promise((r) => setTimeout(r, 20));
-			}
+			await waitForOutbox(
+				"Telegram and Discord custody and armed state",
+				() =>
+					Boolean(journal.read().result.holder?.gen) &&
+					Boolean(discordJournal.read().result.holder?.gen) &&
+					sc.getStates().find((s) => s.name === "telegram")?.state === "armed" &&
+					sc.getStates().find((s) => s.name === "discord")?.state === "armed",
+			);
 
 			// Seed notice 1s shy of DAY_MS, then age past DAY_MS so drain tries cleanup and hits EIO on update!
 			const otherJournal = new ChannelJournal(agentDir, "telegram");
@@ -16973,8 +16833,7 @@ describe("outbox idempotency round 62 regressions", () => {
 			clockNow += 1_000;
 			wakeEntries.length = 0;
 			wake1!.cb();
-			for (let i = 0; i < 40 && !wakeEntries.some((w) => !w.cleared); i++)
-				await new Promise((r) => setTimeout(r, 15));
+			await waitForOutbox("active wake", () => wakeEntries.some((w) => !w.cleared));
 			const wake2 = wakeEntries.find((w) => !w.cleared);
 			expect(wake2?.ms).toBe(2_000);
 			expect(faultAttempts).toBe(2);
@@ -16982,8 +16841,7 @@ describe("outbox idempotency round 62 regressions", () => {
 			clockNow += 2_000;
 			wakeEntries.length = 0;
 			wake2!.cb();
-			for (let i = 0; i < 40 && !wakeEntries.some((w) => !w.cleared); i++)
-				await new Promise((r) => setTimeout(r, 15));
+			await waitForOutbox("active wake", () => wakeEntries.some((w) => !w.cleared));
 			const wake3 = wakeEntries.find((w) => !w.cleared);
 			expect(wake3?.ms).toBe(4_000);
 			expect(faultAttempts).toBe(3);
@@ -16998,8 +16856,7 @@ describe("outbox idempotency round 62 regressions", () => {
 			expect(journal.read().result.ownerNotices?.map((n) => n.key)).toEqual(["n-r80-m1"]);
 			wakeEntries.length = 0;
 			sc.handleExternalJournalChange(["discord"]);
-			for (let i = 0; i < 40 && !wakeEntries.some((w) => !w.cleared); i++)
-				await new Promise((r) => setTimeout(r, 15));
+			await waitForOutbox("active wake", () => wakeEntries.some((w) => !w.cleared));
 			const wakeSoon = wakeEntries.find((w) => !w.cleared);
 			expect(wakeSoon?.ms).toBe(500);
 			expect(faultAttempts).toBe(3);
@@ -17008,9 +16865,10 @@ describe("outbox idempotency round 62 regressions", () => {
 			clockNow += 500;
 			wakeEntries.length = 0;
 			wakeSoon!.cb();
-			for (let i = 0; i < 40 && (discordJournal.read().result.ownerNotices?.length ?? 0) > 0; i++) {
-				await new Promise((r) => setTimeout(r, 15));
-			}
+			await waitForOutbox(
+				"Discord notices to drain",
+				() => (discordJournal.read().result.ownerNotices?.length ?? 0) === 0,
+			);
 			expect(discordJournal.read().result.ownerNotices ?? []).toHaveLength(0);
 			expect(journal.read().result.ownerNotices?.map((n) => n.key)).toEqual(["n-r80-m1"]);
 			expect(faultAttempts).toBe(3);
@@ -17028,9 +16886,7 @@ describe("outbox idempotency round 62 regressions", () => {
 			clockNow += 3_500;
 			wakeEntries.length = 0;
 			remainingWake!.cb();
-			for (let i = 0; i < 40 && (journal.read().result.ownerNotices?.length ?? 0) > 0; i++) {
-				await new Promise((r) => setTimeout(r, 15));
-			}
+			await waitForOutbox("owner notices to drain", () => (journal.read().result.ownerNotices?.length ?? 0) === 0);
 			expect(journal.read().result.ownerNotices ?? []).toHaveLength(0);
 			expect(wakeEntries.filter((w) => !w.cleared)).toHaveLength(0);
 
@@ -17133,17 +16989,14 @@ describe("outbox idempotency round 62 regressions", () => {
 				routing: boolean;
 				drainQueued: boolean;
 			};
-			for (
-				let i = 0;
-				i < 40 &&
-				(!journal.read().result.holder?.gen ||
-					sc.getStates().find((s) => s.name === "telegram")?.state !== "armed" ||
-					scInternal.routing ||
-					scInternal.drainQueued);
-				i++
-			) {
-				await new Promise((r) => setTimeout(r, 20));
-			}
+			await waitForOutbox(
+				"Telegram armed and routing idle",
+				() =>
+					Boolean(journal.read().result.holder?.gen) &&
+					sc.getStates().find((s) => s.name === "telegram")?.state === "armed" &&
+					!scInternal.routing &&
+					!scInternal.drainQueued,
+			);
 			expect(sc.getStates().find((s) => s.name === "telegram")).toMatchObject({ state: "armed" });
 
 			// Seed notice 1s shy of DAY_MS plus a deliverable inbound batch, then age past DAY_MS so deliverNext() hits EIO first.
@@ -17183,8 +17036,7 @@ describe("outbox idempotency round 62 regressions", () => {
 			clockNow += 1_000;
 			wakeEntries.length = 0;
 			wake1!.cb();
-			for (let i = 0; i < 40 && !wakeEntries.some((w) => !w.cleared); i++)
-				await new Promise((r) => setTimeout(r, 15));
+			await waitForOutbox("active wake", () => wakeEntries.some((w) => !w.cleared));
 			const wake2 = wakeEntries.find((w) => !w.cleared);
 			expect(wake2?.ms).toBe(2_000);
 			expect(faultAttempts).toBe(2);
@@ -17192,8 +17044,7 @@ describe("outbox idempotency round 62 regressions", () => {
 			clockNow += 2_000;
 			wakeEntries.length = 0;
 			wake2!.cb();
-			for (let i = 0; i < 40 && !wakeEntries.some((w) => !w.cleared); i++)
-				await new Promise((r) => setTimeout(r, 15));
+			await waitForOutbox("active wake", () => wakeEntries.some((w) => !w.cleared));
 			const wake3 = wakeEntries.find((w) => !w.cleared);
 			expect(wake3?.ms).toBe(4_000);
 			expect(faultAttempts).toBe(3);
@@ -17202,13 +17053,10 @@ describe("outbox idempotency round 62 regressions", () => {
 			clockNow += 4_000;
 			wakeEntries.length = 0;
 			wake3!.cb();
-			for (
-				let i = 0;
-				i < 40 && (deliveredTexts.length === 0 || (journal.read().result.ownerNotices?.length ?? 0) > 0);
-				i++
-			) {
-				await new Promise((r) => setTimeout(r, 15));
-			}
+			await waitForOutbox(
+				"notice delivery and journal settlement",
+				() => deliveredTexts.length !== 0 && (journal.read().result.ownerNotices?.length ?? 0) === 0,
+			);
 			expect(journal.read().result.ownerNotices ?? []).toHaveLength(0);
 			expect(warns).toEqual(Array(3).fill("Channel telegram delivery failed: EIO"));
 			expect(sc.getStates().find((s) => s.name === "telegram")).toMatchObject({ state: "armed" });
@@ -17458,7 +17306,9 @@ describe("outbox idempotency round 62 regressions", () => {
 			mkdirSync(cwd, { recursive: true });
 			const agentDir = join(dir, "agent");
 			mkdirSync(join(agentDir, "channels"), { recursive: true });
-			writeFileSync(join(agentDir, "channels", "telegram.token"), "bot-token-r80-l2", { mode: 0o600 });
+			writeFileSync(join(agentDir, "channels", "telegram.token"), "123456:validTokenValue1234567890abcdefghij", {
+				mode: 0o600,
+			});
 			chmodSync(join(agentDir, "channels", "telegram.token"), 0o600);
 			let clockNow = 1_700_801_000_000;
 			const policies = resolveChannelPolicies([{ telegram: { mode: "explicit", allowedSenders: ["1001"] } }]);
@@ -17539,15 +17389,12 @@ describe("outbox idempotency round 62 regressions", () => {
 			scAway.registerChannel(prov);
 			scAway.start();
 			const journal = new ChannelJournal(agentDir, "telegram");
-			for (
-				let i = 0;
-				i < 40 &&
-				(!journal.read().result.holder?.gen ||
-					scAway.getStates().find((s) => s.name === "telegram")?.state !== "armed");
-				i++
-			) {
-				await new Promise((r) => setTimeout(r, 20));
-			}
+			await waitForOutbox(
+				"away Telegram custody and armed state",
+				() =>
+					Boolean(journal.read().result.holder?.gen) &&
+					scAway?.getStates().find((s) => s.name === "telegram")?.state === "armed",
+			);
 
 			const settings = SettingsManager.inMemory({
 				routines: { away: { enabled: true } },
@@ -17592,18 +17439,14 @@ describe("outbox idempotency round 62 regressions", () => {
 			});
 			wakeEntries.length = 0;
 			awayHosts.sync("stamp-1");
-			for (let i = 0; i < 40 && !wakeEntries.some((w) => !w.cleared && w.ms === DAY_MS); i++) {
-				await new Promise((r) => setTimeout(r, 15));
-			}
+			await waitForOutbox("expiry wake", () => wakeEntries.some((w) => !w.cleared && w.ms === DAY_MS));
 			const tickWake = wakeEntries.find((w) => !w.cleared && w.ms === DAY_MS);
 			expect(tickWake).toBeDefined();
 
 			clockNow = noticeAt1 + DAY_MS;
 			wakeEntries.length = 0;
 			tickWake!.cb();
-			for (let i = 0; i < 40 && (journal.read().result.ownerNotices?.length ?? 0) > 0; i++) {
-				await new Promise((r) => setTimeout(r, 15));
-			}
+			await waitForOutbox("owner notices to drain", () => (journal.read().result.ownerNotices?.length ?? 0) === 0);
 			expect(sentLog).toHaveLength(0);
 			expect(journal.read().result.ownerNotices ?? []).toHaveLength(0);
 			expect(wakeEntries.filter((w) => !w.cleared)).toHaveLength(0);
@@ -17615,18 +17458,14 @@ describe("outbox idempotency round 62 regressions", () => {
 			});
 			wakeEntries.length = 0;
 			awayInternal.watch.deps.onChange();
-			for (let i = 0; i < 40 && !wakeEntries.some((w) => !w.cleared && w.ms === DAY_MS); i++) {
-				await new Promise((r) => setTimeout(r, 15));
-			}
+			await waitForOutbox("expiry wake", () => wakeEntries.some((w) => !w.cleared && w.ms === DAY_MS));
 			const watchWake = wakeEntries.find((w) => !w.cleared && w.ms === DAY_MS);
 			expect(watchWake).toBeDefined();
 
 			clockNow = noticeAt2 + DAY_MS;
 			wakeEntries.length = 0;
 			watchWake!.cb();
-			for (let i = 0; i < 40 && (journal.read().result.ownerNotices?.length ?? 0) > 0; i++) {
-				await new Promise((r) => setTimeout(r, 15));
-			}
+			await waitForOutbox("owner notices to drain", () => (journal.read().result.ownerNotices?.length ?? 0) === 0);
 			expect(sentLog).toHaveLength(0);
 			expect(journal.read().result.ownerNotices ?? []).toHaveLength(0);
 			expect(wakeEntries.filter((w) => !w.cleared)).toHaveLength(0);
@@ -18098,19 +17937,16 @@ describe("outbox idempotency round 62 regressions", () => {
 				channelRetries: Map<string, { at: number; ms: number; scope: "notice" | "work" }>;
 				work: () => Promise<void>;
 			};
-			for (
-				let i = 0;
-				i < 40 &&
-				(!tgJournal.read().result.holder?.gen ||
-					!discordJournal.read().result.holder?.gen ||
-					sc.getStates().find((s) => s.name === "telegram")?.state !== "armed" ||
-					sc.getStates().find((s) => s.name === "discord")?.state !== "armed" ||
-					scInternal.routing ||
-					scInternal.drainQueued);
-				i++
-			) {
-				await new Promise((r) => setTimeout(r, 20));
-			}
+			await waitForOutbox(
+				"Telegram and Discord armed and routing idle",
+				() =>
+					Boolean(tgJournal.read().result.holder?.gen) &&
+					Boolean(discordJournal.read().result.holder?.gen) &&
+					sc.getStates().find((s) => s.name === "telegram")?.state === "armed" &&
+					sc.getStates().find((s) => s.name === "discord")?.state === "armed" &&
+					!scInternal.routing &&
+					!scInternal.drainQueued,
+			);
 
 			// Sub-case A: due "work" retry survives healthy-channel armWake recompute at retry.at without dropping to DAY_MS.
 			tgJournal.update(clockNow, (st) => {
@@ -18160,7 +17996,7 @@ describe("outbox idempotency round 62 regressions", () => {
 			clockNow += 1;
 			wakeEntries.length = 0;
 			dueWake!.cb();
-			for (let i = 0; i < 40 && deliveredTexts.length < 1; i++) await new Promise((r) => setTimeout(r, 15));
+			await waitForOutbox("first delivery", () => deliveredTexts.length >= 1);
 			expect(deliveredTexts).toHaveLength(1);
 			expect(deliveredTexts[0]).toContain("deliver due retry");
 			expect(scInternal.channelRetries.get("telegram")).toBeUndefined();
@@ -18206,7 +18042,7 @@ describe("outbox idempotency round 62 regressions", () => {
 
 			clockNow += 1;
 			promptWake!.cb();
-			for (let i = 0; i < 40 && deliveredTexts.length < 2; i++) await new Promise((r) => setTimeout(r, 15));
+			await waitForOutbox("second delivery", () => deliveredTexts.length >= 2);
 			expect(deliveredTexts).toHaveLength(2);
 			expect(deliveredTexts[1]).toContain("survives notice drain");
 			expect(scInternal.channelRetries.get("telegram")).toBeUndefined();
@@ -18664,19 +18500,16 @@ describe("outbox idempotency round 62 regressions", () => {
 				channelRetries: Map<string, { at: number; ms: number; scope: "notice" | "work" }>;
 				work: () => Promise<void>;
 			};
-			for (
-				let i = 0;
-				i < 40 &&
-				(!tgJournal.read().result.holder?.gen ||
-					!discordJournal.read().result.holder?.gen ||
-					sc.getStates().find((s) => s.name === "telegram")?.state !== "armed" ||
-					sc.getStates().find((s) => s.name === "discord")?.state !== "armed" ||
-					scInternal.routing ||
-					scInternal.drainQueued);
-				i++
-			) {
-				await new Promise((r) => setTimeout(r, 20));
-			}
+			await waitForOutbox(
+				"Telegram and Discord armed and routing idle",
+				() =>
+					Boolean(tgJournal.read().result.holder?.gen) &&
+					Boolean(discordJournal.read().result.holder?.gen) &&
+					sc.getStates().find((s) => s.name === "telegram")?.state === "armed" &&
+					sc.getStates().find((s) => s.name === "discord")?.state === "armed" &&
+					!scInternal.routing &&
+					!scInternal.drainQueued,
+			);
 
 			const scTgJournal = scInternal.journal("telegram");
 			const origUpdate = scTgJournal.update.bind(scTgJournal);
@@ -18721,9 +18554,10 @@ describe("outbox idempotency round 62 regressions", () => {
 			clockNow += 500;
 			wakeEntries.length = 0;
 			wakeSoon!.cb();
-			for (let i = 0; i < 40 && (discordJournal.read().result.ownerNotices?.length ?? 0) > 0; i++) {
-				await new Promise((r) => setTimeout(r, 15));
-			}
+			await waitForOutbox(
+				"Discord notices to drain",
+				() => (discordJournal.read().result.ownerNotices?.length ?? 0) === 0,
+			);
 			expect(discordJournal.read().result.ownerNotices ?? []).toHaveLength(0);
 			expect(tgUpdateAttempts).toBe(1);
 			expect(scInternal.pendingControlRollbacks.size).toBe(1);
@@ -18734,9 +18568,7 @@ describe("outbox idempotency round 62 regressions", () => {
 			failTg = false;
 			clockNow += 500;
 			wakeRemain!.cb();
-			for (let i = 0; i < 40 && scInternal.pendingControlRollbacks.size > 0; i++) {
-				await new Promise((r) => setTimeout(r, 15));
-			}
+			await waitForOutbox("control rollbacks to drain", () => scInternal.pendingControlRollbacks.size === 0);
 			expect(scInternal.pendingControlRollbacks.size).toBe(0);
 			expect(tgUpdateAttempts).toBe(2);
 
@@ -18900,29 +18732,23 @@ describe("outbox idempotency round 62 regressions", () => {
 				parkRecovery: (rollback?: PendingControlRollback, reply?: PendingDecisionReply) => void;
 				work: () => Promise<void>;
 			};
-			for (
-				let i = 0;
-				i < 40 &&
-				(!tgJournal.read().result.holder?.gen ||
-					sc.getStates().find((s) => s.name === "telegram")?.state !== "armed" ||
-					scInternal.routing ||
-					scInternal.drainQueued);
-				i++
-			) {
-				await new Promise((r) => setTimeout(r, 20));
-			}
+			await waitForOutbox(
+				"Telegram armed and routing idle",
+				() =>
+					Boolean(tgJournal.read().result.holder?.gen) &&
+					sc.getStates().find((s) => s.name === "telegram")?.state === "armed" &&
+					!scInternal.routing &&
+					!scInternal.drainQueued,
+			);
 
 			// Release custody cleanly so both runtime.holding and runtime.draining become false.
 			policiesR83m1 = resolveChannelPolicies([{ telegram: { mode: "ignore" } }]);
 			sc.refresh();
 			await scInternal.work();
-			for (
-				let i = 0;
-				i < 40 && (scInternal.routing || scInternal.drainQueued || scInternal.runtimes.get("telegram")?.draining);
-				i++
-			) {
-				await new Promise((r) => setTimeout(r, 15));
-			}
+			await waitForOutbox(
+				"Telegram routing and drain to finish",
+				() => !scInternal.routing && !scInternal.drainQueued && !scInternal.runtimes.get("telegram")?.draining,
+			);
 			const rt = scInternal.runtimes.get("telegram");
 			expect(rt?.holding).toBe(false);
 			expect(rt?.draining).toBe(false);
@@ -18953,9 +18779,10 @@ describe("outbox idempotency round 62 regressions", () => {
 			clockNow += 1_000;
 			wakeEntries.length = 0;
 			retryWake1!.cb();
-			for (let i = 0; i < 40 && (scInternal.routing || !wakeEntries.some((w) => !w.cleared)); i++) {
-				await new Promise((r) => setTimeout(r, 15));
-			}
+			await waitForOutbox(
+				"routing to finish with an active wake",
+				() => !scInternal.routing && wakeEntries.some((w) => !w.cleared),
+			);
 			expect(scInternal.channelRetries.get("telegram")).toMatchObject({
 				at: clockNow + 1_000,
 				ms: 2_000,
@@ -18970,9 +18797,10 @@ describe("outbox idempotency round 62 regressions", () => {
 			clockNow += 1_000;
 			wakeEntries.length = 0;
 			retryWake2!.cb();
-			for (let i = 0; i < 40 && (scInternal.routing || !wakeEntries.some((w) => !w.cleared)); i++) {
-				await new Promise((r) => setTimeout(r, 15));
-			}
+			await waitForOutbox(
+				"routing to finish with an active wake",
+				() => !scInternal.routing && wakeEntries.some((w) => !w.cleared),
+			);
 			expect(scInternal.channelRetries.get("telegram")).toMatchObject({
 				at: clockNow + 2_000,
 				ms: 4_000,
@@ -18989,9 +18817,10 @@ describe("outbox idempotency round 62 regressions", () => {
 			clockNow += 2_000;
 			wakeEntries.length = 0;
 			retryWake3!.cb();
-			for (let i = 0; i < 40 && (scInternal.routing || scInternal.pendingDecisionReplies.size > 0); i++) {
-				await new Promise((r) => setTimeout(r, 15));
-			}
+			await waitForOutbox(
+				"routing and decision replies to settle",
+				() => !scInternal.routing && scInternal.pendingDecisionReplies.size === 0,
+			);
 			expect(scInternal.pendingDecisionReplies.size).toBe(0);
 			expect(scInternal.channelRetries.size).toBe(0);
 			expect(scInternal.wake).toBeUndefined();
@@ -19091,7 +18920,7 @@ describe("outbox idempotency round 62 regressions", () => {
 					},
 				},
 			});
-			for (let i = 0; i < 40 && sentFrames.length === 0; i++) await new Promise((r) => setTimeout(r, 10));
+			await waitForOutbox("first frame", () => sentFrames.length !== 0);
 			expect(admittedSlack).toEqual(["hello slack"]);
 			expect(sentFrames).toEqual([JSON.stringify({ envelope_id: "env-live" })]);
 
@@ -19709,17 +19538,14 @@ describe("outbox idempotency round 62 regressions", () => {
 				channelRetries: Map<string, { at: number; ms: number; scope: "notice" | "work" }>;
 				work: () => Promise<void>;
 			};
-			for (
-				let i = 0;
-				i < 40 &&
-				(!tgJournal.read().result.holder?.gen ||
-					sc.getStates().find((s) => s.name === "telegram")?.state !== "armed" ||
-					scInternal.routing ||
-					scInternal.drainQueued);
-				i++
-			) {
-				await new Promise((r) => setTimeout(r, 20));
-			}
+			await waitForOutbox(
+				"Telegram armed and routing idle",
+				() =>
+					Boolean(tgJournal.read().result.holder?.gen) &&
+					sc.getStates().find((s) => s.name === "telegram")?.state === "armed" &&
+					!scInternal.routing &&
+					!scInternal.drainQueued,
+			);
 
 			// Seed both controls in journal + persist both reply and rollback into channels/recovery/telegram.json.
 			const sdTg = ownerSenderDigest("telegram", "1001", prov)!;
@@ -19895,17 +19721,14 @@ describe("outbox idempotency round 62 regressions", () => {
 			tgJournal: ChannelJournal,
 			scInternal: { routing: boolean; drainQueued: boolean },
 		) => {
-			for (
-				let i = 0;
-				i < 40 &&
-				(!tgJournal.read().result.holder?.gen ||
-					sc.getStates().find((s) => s.name === "telegram")?.state !== "armed" ||
-					scInternal.routing ||
-					scInternal.drainQueued);
-				i++
-			) {
-				await new Promise((r) => setTimeout(r, 20));
-			}
+			await waitForOutbox(
+				"Telegram armed and routing idle",
+				() =>
+					Boolean(tgJournal.read().result.holder?.gen) &&
+					sc.getStates().find((s) => s.name === "telegram")?.state === "armed" &&
+					!scInternal.routing &&
+					!scInternal.drainQueued,
+			);
 		};
 
 		try {
@@ -19977,9 +19800,7 @@ describe("outbox idempotency round 62 regressions", () => {
 				scB.registerChannel(makePollingTg(agentDir, resolvedTg));
 				scB.start();
 				const scBInt = scB as unknown as InternalSc;
-				for (let i = 0; i < 40 && (scBInt.routing || scBInt.drainQueued); i++) {
-					await new Promise((r) => setTimeout(r, 15));
-				}
+				await waitForOutbox("host B routing and drain to finish", () => !scBInt.routing && !scBInt.drainQueued);
 
 				const sdTg = ownerSenderDigest("telegram", "1001", provA)!;
 				tgJournal.update(clockNow, (st) => {
@@ -20389,17 +20210,14 @@ describe("outbox idempotency round 62 regressions", () => {
 				work: () => Promise<void>;
 			};
 			const scAInt = scA as unknown as InternalSc;
-			for (
-				let i = 0;
-				i < 40 &&
-				(!tgJournal.read().result.holder?.gen ||
-					scA.getStates().find((s) => s.name === "telegram")?.state !== "armed" ||
-					scAInt.routing ||
-					scAInt.drainQueued);
-				i++
-			) {
-				await new Promise((r) => setTimeout(r, 20));
-			}
+			await waitForOutbox(
+				"host A armed and routing idle",
+				() =>
+					Boolean(tgJournal.read().result.holder?.gen) &&
+					scA.getStates().find((s) => s.name === "telegram")?.state === "armed" &&
+					!scAInt.routing &&
+					!scAInt.drainQueued,
+			);
 
 			// Seed settled reply + rollback (triggers deferred sidecar retirement on A) AND distinct control on B.
 			const sdTg = ownerSenderDigest("telegram", "1001", provA)!;
@@ -20560,9 +20378,7 @@ describe("outbox idempotency round 62 regressions", () => {
 
 			// Flush B's work pass -> 0 redundant journal updates for settledReply, distinctReply + rb commit, and sidecar unlinks cleanly!
 			await scBInt.work();
-			for (let i = 0; i < 40 && (scBInt.routing || scBInt.drainQueued); i++) {
-				await new Promise((r) => setTimeout(r, 15));
-			}
+			await waitForOutbox("host B routing and drain to finish", () => !scBInt.routing && !scBInt.drainQueued);
 			spyUpdateB.mockRestore();
 
 			expect(replyUpdatesB).toBe(1);
@@ -20700,17 +20516,14 @@ describe("outbox idempotency round 62 regressions", () => {
 					work: () => Promise<void>;
 				};
 				const scAInt = scA as unknown as InternalSc;
-				for (
-					let i = 0;
-					i < 40 &&
-					(!tgJournal.read().result.holder?.gen ||
-						scA.getStates().find((s) => s.name === "telegram")?.state !== "armed" ||
-						scAInt.routing ||
-						scAInt.drainQueued);
-					i++
-				) {
-					await new Promise((r) => setTimeout(r, 20));
-				}
+				await waitForOutbox(
+					"host A armed and routing idle",
+					() =>
+						Boolean(tgJournal.read().result.holder?.gen) &&
+						scA.getStates().find((s) => s.name === "telegram")?.state === "armed" &&
+						!scAInt.routing &&
+						!scAInt.drainQueued,
+				);
 
 				const sdTg = ownerSenderDigest("telegram", "1001", provA)!;
 				tgJournal.update(clockNow, (st) => {
@@ -20879,9 +20692,7 @@ describe("outbox idempotency round 62 regressions", () => {
 
 				// Notice in "before-a-refresh", scA.refresh() is NEVER called before scBInt.work() runs!
 				await scBInt.work();
-				for (let i = 0; i < 40 && (scBInt.routing || scBInt.drainQueued); i++) {
-					await new Promise((r) => setTimeout(r, 15));
-				}
+				await waitForOutbox("host B routing and drain to finish", () => !scBInt.routing && !scBInt.drainQueued);
 				spyUpdateB.mockRestore();
 
 				expect(scBInt.pendingDecisionReplies.has("telegram:d-r86-l2-settled")).toBe(false);
@@ -21233,17 +21044,14 @@ describe("outbox idempotency round 62 regressions", () => {
 				work: () => Promise<void>;
 			};
 			const scAInt = scA as unknown as InternalSc;
-			for (
-				let i = 0;
-				i < 40 &&
-				(!tgJournal.read().result.holder?.gen ||
-					scA.getStates().find((s) => s.name === "telegram")?.state !== "armed" ||
-					scAInt.routing ||
-					scAInt.drainQueued);
-				i++
-			) {
-				await new Promise((r) => setTimeout(r, 20));
-			}
+			await waitForOutbox(
+				"host A armed and routing idle",
+				() =>
+					Boolean(tgJournal.read().result.holder?.gen) &&
+					scA.getStates().find((s) => s.name === "telegram")?.state === "armed" &&
+					!scAInt.routing &&
+					!scAInt.drainQueued,
+			);
 
 			// Mixed recovery on A: settledReply + rollback rb seeded together; A commits settledReply but fails rb.
 			const sdTg = ownerSenderDigest("telegram", "1001", provA)!;
@@ -21365,9 +21173,7 @@ describe("outbox idempotency round 62 regressions", () => {
 			expect(scBInt.pendingControlRollbacks.size).toBe(1);
 
 			await scBInt.work();
-			for (let i = 0; i < 40 && (scBInt.routing || scBInt.drainQueued); i++) {
-				await new Promise((r) => setTimeout(r, 15));
-			}
+			await waitForOutbox("host B routing and drain to finish", () => !scBInt.routing && !scBInt.drainQueued);
 
 			expect(replyUpdatesB).toBe(0);
 			expect(rollbackUpdatesB).toBe(1);
@@ -21380,9 +21186,7 @@ describe("outbox idempotency round 62 regressions", () => {
 			clockNow += 1_000;
 			scA.refresh();
 			await scBInt.work();
-			for (let i = 0; i < 40 && (scBInt.routing || scBInt.drainQueued); i++) {
-				await new Promise((r) => setTimeout(r, 15));
-			}
+			await waitForOutbox("host B routing and drain to finish", () => !scBInt.routing && !scBInt.drainQueued);
 			spyUpdateB.mockRestore();
 
 			expect(scBInt.pendingControlRollbacks.size).toBe(0);
@@ -21585,9 +21389,7 @@ describe("outbox idempotency round 62 regressions", () => {
 
 			// Run scBInt.work() BEFORE A's initial flush or scA.refresh() has run.
 			await scBInt.work();
-			for (let i = 0; i < 40 && (scBInt.routing || scBInt.drainQueued); i++) {
-				await new Promise((r) => setTimeout(r, 15));
-			}
+			await waitForOutbox("host B routing and drain to finish", () => !scBInt.routing && !scBInt.drainQueued);
 
 			expect(rollbackUpdatesB).toBe(1);
 			expect(loadPersistedControlRecovery(agentDir, "telegram")).toBeUndefined();
@@ -21598,9 +21400,7 @@ describe("outbox idempotency round 62 regressions", () => {
 			clockNow += 1_000;
 			scA.refresh();
 			await scBInt.work();
-			for (let i = 0; i < 40 && (scBInt.routing || scBInt.drainQueued); i++) {
-				await new Promise((r) => setTimeout(r, 15));
-			}
+			await waitForOutbox("host B routing and drain to finish", () => !scBInt.routing && !scBInt.drainQueued);
 			spyUpdateB.mockRestore();
 
 			expect(rollbackUpdatesB).toBe(1);
@@ -21706,17 +21506,14 @@ describe("outbox idempotency round 62 regressions", () => {
 				routing: boolean;
 				drainQueued: boolean;
 			};
-			for (
-				let i = 0;
-				i < 40 &&
-				(!tgJournal.read().result.holder?.gen ||
-					scA.getStates().find((s) => s.name === "telegram")?.state !== "armed" ||
-					scInt.routing ||
-					scInt.drainQueued);
-				i++
-			) {
-				await new Promise((r) => setTimeout(r, 20));
-			}
+			await waitForOutbox(
+				"Telegram armed and routing idle",
+				() =>
+					Boolean(tgJournal.read().result.holder?.gen) &&
+					scA.getStates().find((s) => s.name === "telegram")?.state === "armed" &&
+					!scInt.routing &&
+					!scInt.drainQueued,
+			);
 
 			const sdTg = ownerSenderDigest("telegram", "1001", prov)!;
 			tgJournal.update(clockNow, (st) => {
@@ -21847,17 +21644,14 @@ describe("outbox idempotency round 62 regressions", () => {
 
 			const tgJournal = new ChannelJournal(agentDir, "telegram");
 			const scAInt = scA as unknown as { routing: boolean; drainQueued: boolean };
-			for (
-				let i = 0;
-				i < 40 &&
-				(!tgJournal.read().result.holder?.gen ||
-					scA.getStates().find((s) => s.name === "telegram")?.state !== "armed" ||
-					scAInt.routing ||
-					scAInt.drainQueued);
-				i++
-			) {
-				await new Promise((r) => setTimeout(r, 20));
-			}
+			await waitForOutbox(
+				"host A armed and routing idle",
+				() =>
+					Boolean(tgJournal.read().result.holder?.gen) &&
+					scA.getStates().find((s) => s.name === "telegram")?.state === "armed" &&
+					!scAInt.routing &&
+					!scAInt.drainQueued,
+			);
 
 			// A holds indexed pending recovery for telegram (and sidecar file exists on disk).
 			const rb: PendingControlRollback = {
@@ -22004,15 +21798,11 @@ describe("outbox idempotency round 62 regressions", () => {
 			} finally {
 				inBSync -= 1;
 			}
-			for (let i = 0; i < 40 && (scBInt.routing || scBInt.drainQueued); i++) {
-				await new Promise((r) => setTimeout(r, 15));
-			}
+			await waitForOutbox("host B routing and drain to finish", () => !scBInt.routing && !scBInt.drainQueued);
 			expect(scBInt.runtimes.has("telegram")).toBe(false);
 
 			await scBInt.work();
-			for (let i = 0; i < 40 && (scBInt.routing || scBInt.drainQueued); i++) {
-				await new Promise((r) => setTimeout(r, 15));
-			}
+			await waitForOutbox("host B routing and drain to finish", () => !scBInt.routing && !scBInt.drainQueued);
 			expect(scBInt.runtimes.has("telegram")).toBe(false);
 
 			await scB.stop();
@@ -22094,17 +21884,14 @@ describe("outbox idempotency round 62 regressions", () => {
 			tgJournal: ChannelJournal,
 			scInternal: { routing: boolean; drainQueued: boolean },
 		) => {
-			for (
-				let i = 0;
-				i < 40 &&
-				(!tgJournal.read().result.holder?.gen ||
-					sc.getStates().find((s) => s.name === "telegram")?.state !== "armed" ||
-					scInternal.routing ||
-					scInternal.drainQueued);
-				i++
-			) {
-				await new Promise((r) => setTimeout(r, 20));
-			}
+			await waitForOutbox(
+				"Telegram armed and routing idle",
+				() =>
+					Boolean(tgJournal.read().result.holder?.gen) &&
+					sc.getStates().find((s) => s.name === "telegram")?.state === "armed" &&
+					!scInternal.routing &&
+					!scInternal.drainQueued,
+			);
 		};
 
 		try {

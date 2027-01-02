@@ -225,6 +225,7 @@ import type { AgentMessage } from "../src/kernel/types.ts";
 import { latestUsageWake } from "../src/kernel/usage-wake-record.ts";
 import { strictCanonicalJson } from "../src/kernel/utils/strict-canonical-json.ts";
 import { ScriptedProvider } from "./fixtures/harness/scripted-provider.ts";
+import { waitForOutbox } from "./fixtures/wait-for-outbox.ts";
 
 const fixtureRefreshToken = `1//${"fixture".repeat(7)}`;
 
@@ -4248,7 +4249,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 				message: olderTypedRefusal.errorMessage ?? "",
 			});
 			urAprFg.turnOrigin.end();
-			for (let i = 0; i < 10 && !urAprWakeCb; i++) await Promise.resolve();
+			await waitForOutbox("older usage reset wake armed", () => Boolean(urAprWakeCb));
 			expect(urAprWakeCb).toBeTypeOf("function");
 			urAprWakeCb = undefined;
 			urAprAgent.state.messages = [urAprMsg];
@@ -4286,7 +4287,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			};
 			// Settling before alarm is armed keeps batch waiting even after foreground released and while an older wait is armed.
 			expect(readBatchOutcome(urAprSource, "tg", urAprBatch, 10)).toEqual({ kind: "waiting", usd: 0 });
-			for (let i = 0; i < 10 && !urAprWakeCb; i++) await Promise.resolve();
+			await waitForOutbox("approval usage reset wake armed", () => Boolean(urAprWakeCb));
 			expect(urAprWakeCb).toBeTypeOf("function");
 			expect(readBatchOutcome(urAprSource, "tg", urAprBatch, 10)).toEqual({ kind: "waiting", usd: 0 });
 			urAprLive = false;
@@ -4658,18 +4659,15 @@ describe("fork session scoping and terminal branch dedupe", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (
-					let i = 0;
-					i < 20 &&
-					(!deliveredOrigin ||
-						!core
+				await waitForOutbox(
+					"approval delivered and durably accepted",
+					() =>
+						deliveredOrigin !== undefined &&
+						core
 							.journal("telegram")
 							.read()
-							.result.batches.some((b) => b.state === "accepted"));
-					i++
-				) {
-					await Promise.resolve();
-				}
+							.result.batches.some((b) => b.state === "accepted"),
+				);
 				await core.work();
 				expect(deliveredOrigin).toBeDefined();
 				expect(aprUserMsg).toBeDefined();
@@ -4692,7 +4690,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 					message: localErr!.errorMessage ?? "",
 				});
 				fg.turnOrigin.end();
-				for (let i = 0; i < 10 && !wakeCb; i++) await Promise.resolve();
+				await waitForOutbox("usage reset wake armed", () => Boolean(wakeCb));
 				expect(wakeCb).toBeTypeOf("function");
 				expect(channelWakeCb).toBeTypeOf("function");
 				expect(dispatchCount).toBe(1);
@@ -4725,17 +4723,14 @@ describe("fork session scoping and terminal branch dedupe", () => {
 				} else if (mode === "after-expiry-alarm") {
 					clockNow = t0 + DAY_MS + 1000;
 					channelWakeCb!();
-					for (
-						let i = 0;
-						i < 50 &&
-						core
-							.journal("telegram")
-							.read()
-							.result.batches.find((b) => b.id === deliveredOrigin!.ref)?.state !== "unanswered";
-						i++
-					) {
-						await new Promise((resolve) => setTimeout(resolve, 1));
-					}
+					await waitForOutbox(
+						"expired approval marked unanswered",
+						() =>
+							core
+								.journal("telegram")
+								.read()
+								.result.batches.find((b) => b.id === deliveredOrigin!.ref)?.state === "unanswered",
+					);
 					expect(
 						core
 							.journal("telegram")
@@ -4747,7 +4742,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 					clockNow = t0 + 25 * 3_600_000 + 1000;
 					wakeCb!();
 					await wakeDone;
-					for (let i = 0; i < 10 && !latestUsageWake(mgr); i++) await Promise.resolve();
+					await waitForOutbox("expired usage reset recorded", () => Boolean(latestUsageWake(mgr)));
 					expect(dispatchCount).toBe(1);
 					expect(latestUsageWake(mgr)?.outcome).toBe("lapsed");
 					expect(
@@ -4788,7 +4783,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 
 					wakeCb!();
 					await wakeDone;
-					for (let i = 0; i < 10 && !latestUsageWake(mgr); i++) await Promise.resolve();
+					await waitForOutbox("blocked expired usage reset recorded", () => Boolean(latestUsageWake(mgr)));
 					expect(dispatchCount).toBe(1);
 					expect(ownerChannel.isOwnerChannelLive(aprTurnOrigin)).toBe(false);
 					expect(latestUsageWake(mgr)?.outcome).toBe("lapsed");
@@ -4801,17 +4796,14 @@ describe("fork session scoping and terminal branch dedupe", () => {
 
 					releaseTpSend!();
 					await blockedWork;
-					for (
-						let i = 0;
-						i < 50 &&
-						core
-							.journal("telegram")
-							.read()
-							.result.batches.find((b) => b.id === deliveredOrigin!.ref)?.state !== "unanswered";
-						i++
-					) {
-						await new Promise((resolve) => setTimeout(resolve, 1));
-					}
+					await waitForOutbox(
+						"unblocked expired approval marked unanswered",
+						() =>
+							core
+								.journal("telegram")
+								.read()
+								.result.batches.find((b) => b.id === deliveredOrigin!.ref)?.state === "unanswered",
+					);
 					expect(
 						core
 							.journal("telegram")
@@ -6121,14 +6113,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			);
 		};
 		const waitForChannelState = async (predicate: () => boolean, label: string) => {
-			for (let i = 0; i < 200; i++) {
-				if (!core.routing && !core.drainQueued && predicate()) {
-					expect(!core.routing && !core.drainQueued && predicate(), label).toBe(true);
-					return;
-				}
-				await new Promise((resolve) => setTimeout(resolve, 1));
-			}
-			expect(!core.routing && !core.drainQueued && predicate(), label).toBe(true);
+			await waitForOutbox(label, () => !core.routing && !core.drainQueued && predicate());
 		};
 		if (!options?.deferStart) {
 			await waitForChannelState(
@@ -9113,9 +9098,10 @@ describe("fork session scoping and terminal branch dedupe", () => {
 				});
 				// `runOwnerControl` cancels `ordinaryWork` synchronously, then awaits `flushRevocations` behind `heldCStep`
 				// while `work()` keeps `core.routing === true`; poll the durable DB status directly before releasing `heldCStep`.
-				for (let i = 0; i < 200 && h.ordinaryWork!.readStatus().state !== "cancelled"; i++) {
-					await new Promise((resolve) => setTimeout(resolve, 1));
-				}
+				await waitForOutbox(
+					"owner work cancellation recorded",
+					() => h.ordinaryWork!.readStatus().state === "cancelled",
+				);
 				expect(h.ordinaryWork!.readStatus().state).toBe("cancelled");
 
 				h.pendingQueue.clear();
@@ -19818,9 +19804,9 @@ describe("fork session scoping and terminal branch dedupe", () => {
 						retryScheduledCalls++;
 					},
 				});
-				for (let i = 0; i < 40 && ![...slackTimersMap.values()].some((t) => t.ms === 1000); i++) {
-					await new Promise<void>((r) => setTimeout(r, 5));
-				}
+				await waitForOutbox("Slack retry timer armed before revocation", () =>
+					[...slackTimersMap.values()].some((t) => t.ms === 1000),
+				);
 				expect(postCalls).toBe(1);
 				expect([...slackTimersMap.values()].some((t) => t.ms === 1000)).toBe(true);
 
@@ -20624,9 +20610,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			await ch.waitForChannelState(() => ch.core.runtimes.get("slack")?.holding === true, "U123 revoked, U999 kept");
 		};
 		const waitForRetryTimer = async () => {
-			for (let i = 0; i < 60 && ![...slackTimersMap.values()].some((t) => t.ms === 1000); i++) {
-				await new Promise<void>((r) => setTimeout(r, 5));
-			}
+			await waitForOutbox("Slack retry timer armed", () => [...slackTimersMap.values()].some((t) => t.ms === 1000));
 			expect([...slackTimersMap.values()].some((t) => t.ms === 1000)).toBe(true);
 		};
 		const fireRetryTimers = () => {
@@ -20872,9 +20856,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			() => {},
 			() => {},
 		);
-		for (let i = 0; i < 60 && ![...gmailTimersMap.values()].some((t) => t.ms === 60_000); i++) {
-			await new Promise<void>((r) => setTimeout(r, 5));
-		}
+		await waitForOutbox("Gmail refresh timer armed", () => [...gmailTimersMap.values()].some((t) => t.ms === 60_000));
 		expect(tokenPosts).toBe(1);
 		expect([...gmailTimersMap.values()].some((t) => t.ms === 60_000)).toBe(true);
 		try {
@@ -21282,7 +21264,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			},
 			refusal: () => "rate limited",
 		});
-		for (let i = 0; i < 40 && scheduled.size === 0; i++) await new Promise<void>((r) => setTimeout(r, 5));
+		await waitForOutbox("rate limit retry scheduled before abort", () => scheduled.size > 0);
 		expect(calls429).toBe(1);
 		ac429.abort();
 		let err429: unknown;
@@ -21340,9 +21322,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			const tmp = join(watchDir, "probe.tmp");
 			writeFileSync(tmp, "{}", "utf8");
 			renameSync(tmp, join(watchDir, "probe.json"));
-			for (let i = 0; i < 40 && watchFailures.length === 0; i++) {
-				await new Promise<void>((r) => setTimeout(r, 5));
-			}
+			await waitForOutbox("watch handler failure observed", () => watchFailures.length > 0);
 			expect(watchFailures).toContain("watch handler boom");
 			expect(uncaught).toEqual([]);
 		} finally {
@@ -21795,9 +21775,9 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			]);
 		};
 		const waitFor1sTimer = async () => {
-			for (let i = 0; i < 60 && ![...slackTimersMap.values()].some((t) => t.ms === 1000); i++) {
-				await new Promise<void>((r) => setTimeout(r, 5));
-			}
+			await waitForOutbox("Slack retry timer armed before policy change", () =>
+				[...slackTimersMap.values()].some((t) => t.ms === 1000),
+			);
 			expect([...slackTimersMap.values()].some((t) => t.ms === 1000)).toBe(true);
 		};
 		const fire1sTimers = () => {
@@ -22368,9 +22348,9 @@ describe("fork session scoping and terminal branch dedupe", () => {
 				() => {},
 				() => {},
 			);
-			for (let i = 0; i < 60 && ![...timersMap.values()].some((t) => t.ms === 60_000); i++) {
-				await new Promise<void>((r) => setTimeout(r, 5));
-			}
+			await waitForOutbox("Gmail token refresh timer armed", () =>
+				[...timersMap.values()].some((t) => t.ms === 60_000),
+			);
 			clockNow += 4_000_000;
 			return {
 				gmail,
@@ -22858,8 +22838,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			} as never);
 			// First sync attempts openHost("telegram") -> badFileCwd fails -> refuse() computes ownerHoldersKey() despite EACCES.
 			awayHosts.sync("stamp-1");
-			for (let i = 0; i < 60 && !awayInternal.refused.has("telegram"); i++)
-				await new Promise((r) => setTimeout(r, 50));
+			await waitForOutbox("unreadable Telegram holder refused", () => awayInternal.refused.has("telegram"));
 			expect(awayInternal.refused.get("telegram")?.stamp).toContain("unreadable:EACCES away telegram.json");
 			// Subsequent sync() ticks read refusalStamp(telegram) cleanly while healthy slack host continues refreshing!
 			expect(() => awayHosts.sync("stamp-1")).not.toThrow();
@@ -26737,7 +26716,13 @@ describe("fork session scoping and terminal branch dedupe", () => {
 				privateChat: true,
 				forwarded: false,
 			});
-			for (let i = 0; i < 60 && sentReplies.length < 3; i++) await new Promise((r) => setTimeout(r, 80));
+			await waitForOutbox(
+				"status replies delivered and control settled",
+				() =>
+					sentReplies.length >= 3 &&
+					sentReplies.some((reply) => reply.includes(`Held: ${dCommitId}`) && reply.includes(dLapseId)) &&
+					(new ChannelJournal(agentDir, "telegram").read().result.pendingControls ?? []).length === 0,
+			);
 			expect(sentReplies.length).toBeGreaterThanOrEqual(3);
 			sentReplies.length = 0;
 			clockNow += 2_000;
@@ -26773,7 +26758,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			const wake1 = wakeMap.get(internal.wake!.handle)!;
 			clockNow = wake1.at;
 			wake1.cb();
-			for (let i = 0; i < 40 && sentReplies.length < 1; i++) await new Promise((r) => setTimeout(r, 80));
+			await waitForOutbox("committed approval recovery reply delivered", () => sentReplies.length >= 1);
 			expect(approveCalls).toBe(1);
 			expect(internal.pendingDecisionReplies.size).toBe(0);
 			expect(sentReplies).toHaveLength(1);
@@ -26806,7 +26791,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			const wake2 = wakeMap.get(internal.wake!.handle)!;
 			clockNow = wake2.at;
 			wake2.cb();
-			for (let i = 0; i < 40 && sentReplies.length < 2; i++) await new Promise((r) => setTimeout(r, 80));
+			await waitForOutbox("dropped approval recovery reply delivered", () => sentReplies.length >= 2);
 			expect(approveCalls).toBe(2);
 			expect(internal.pendingDecisionReplies.size).toBe(0);
 			expect(sentReplies).toHaveLength(2);
@@ -28193,7 +28178,13 @@ describe("fork session scoping and terminal branch dedupe", () => {
 				privateChat: true,
 				forwarded: false,
 			});
-			for (let i = 0; i < 60 && sent.length < 2; i++) await new Promise((r) => setTimeout(r, 80));
+			await waitForOutbox(
+				"status reply delivered and control settled",
+				() =>
+					sent.length >= 2 &&
+					sent.some((reply) => reply.includes(`Held: ${draftId}`)) &&
+					(origRead.call(journal).result.pendingControls ?? []).length === 0,
+			);
 			expect(sent.length).toBeGreaterThanOrEqual(2);
 			const sentCountAfterPresent = sent.length;
 			clockNow += 2_000;
@@ -28284,8 +28275,10 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			wakeMap.delete(secondWake[0]);
 			clockNow = Math.max(clockNow, secondWake[1].at);
 			secondWake[1].cb();
-			for (let i = 0; i < 30 && sent.slice(sentCountAfterPresent).length < 1; i++)
-				await new Promise((r) => setTimeout(r, 80));
+			await waitForOutbox(
+				"approval lapse recovery reply delivered",
+				() => sent.slice(sentCountAfterPresent).length >= 1,
+			);
 
 			expect(internal.pendingDecisionReplies.size).toBe(0);
 			expect(sent.slice(sentCountAfterPresent)).toEqual([expectedReply]);
@@ -28568,7 +28561,13 @@ describe("fork session scoping and terminal branch dedupe", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 60 && sentA.length < 2; i++) await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox(
+					"primary status reply delivered and control settled",
+					() =>
+						sentA.length >= 2 &&
+						sentA.some((reply) => reply.includes("Held: draft-aaaaaaaaaaaaaaaa")) &&
+						(origRead.call(journalA).result.pendingControls ?? []).length === 0,
+				);
 				expect(sentA.length).toBeGreaterThanOrEqual(2);
 				clockNowA += 2_000;
 				await hPrimary.getInbound()({
@@ -28638,8 +28637,10 @@ describe("fork session scoping and terminal branch dedupe", () => {
 					clockNowA = Math.max(clockNowA, nextEligWake[1].at);
 					nextEligWake[1].cb();
 				}
-				for (let i = 0; i < 30 && sentA.slice(sentBeforeFlushA).length < 1; i++)
-					await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox(
+					"eligible sibling approval lapse reply delivered",
+					() => sentA.slice(sentBeforeFlushA).length >= 1,
+				);
 				expect(sentA.slice(sentBeforeFlushA)).toEqual([approvalLapseReply("draft-aaaaaaaaaaaaaaaa")]);
 				expect(intElig.pendingDecisionReplies.size).toBe(0);
 				expect(existsSync(sidecarA)).toBe(false);
@@ -28729,7 +28730,13 @@ describe("fork session scoping and terminal branch dedupe", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 60 && sentB.length < 2; i++) await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox(
+					"first holder status reply delivered and control settled",
+					() =>
+						sentB.length >= 2 &&
+						sentB.some((reply) => reply.includes("Held: draft-bbbbbbbbbbbbbbbb")) &&
+						(origRead.call(journalB).result.pendingControls ?? []).length === 0,
+				);
 				expect(sentB.length).toBeGreaterThanOrEqual(2);
 				clockNowB += 2_000;
 				await hB1.getInbound()({
@@ -28806,8 +28813,10 @@ describe("fork session scoping and terminal branch dedupe", () => {
 					clockNowB = Math.max(clockNowB, nextWakeB2[1].at);
 					nextWakeB2[1].cb();
 				}
-				for (let i = 0; i < 30 && sentB.slice(sentBeforeB2).length < 1; i++)
-					await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox(
+					"successor approval lapse reply delivered",
+					() => sentB.slice(sentBeforeB2).length >= 1,
+				);
 
 				expect(sentB.slice(sentBeforeB2)).toEqual([approvalLapseReply("draft-bbbbbbbbbbbbbbbb")]);
 				expect(existsSync(sidecarB)).toBe(false);
@@ -28915,7 +28924,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				for (let i = 0; i < 60 && sentC.length < 2; i++) await new Promise((r) => setTimeout(r, 80));
+				await waitForOutbox("status reply delivered after ambiguous send", () => sentC.length >= 2);
 				expect(sentC.length).toBeGreaterThanOrEqual(2);
 				clockNowC += 2_000;
 				await hC.getInbound()({
