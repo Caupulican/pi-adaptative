@@ -1,7 +1,7 @@
 import { mkdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { createSessionProjectRules } from "../src/core/agent-session-composition.ts";
 import { dropDriftedContextFiles, selectAdmittedAgentsFile } from "../src/core/context-file-discovery.ts";
 import { createExtension, runExtensionFactory } from "../src/core/extensions/factory-runtime.ts";
@@ -30,27 +30,31 @@ afterEach(async () => {
 });
 
 describe("SDK public surface", () => {
-	it("round 29 #4: live import rollback preserves newer host overrides, profile switches, and trust revocations", async () => {
-		const root = makeTempDir("pi-sdk-r29-4-");
-		const cwd = join(root, "project");
-		const agentDir = join(root, "agent");
-		const extDir = join(agentDir, "extensions");
-		const projPi = join(cwd, ".pi");
-		mkdirSync(extDir, { recursive: true });
-		mkdirSync(projPi, { recursive: true });
-		const liveExt = join(extDir, "r29-live.ts");
-		const hookKey = "__piSdkR29_4__";
-		const globals = globalThis as Record<string, unknown>;
-		writeFileSync(
-			liveExt,
-			`export default async function () {
+	const globals = globalThis as Record<string, unknown>;
+	it.each(["override", "profile", "trust"] as const)(
+		"round 29 #4: live import rollback preserves a newer %s decision",
+		async (mode) => {
+			const root = makeTempDir("pi-sdk-r29-4-");
+			const cwd = join(root, "project");
+			const agentDir = join(root, "agent");
+			const extDir = join(agentDir, "extensions");
+			const projPi = join(cwd, ".pi");
+			mkdirSync(extDir, { recursive: true });
+			mkdirSync(projPi, { recursive: true });
+			const liveExt = join(extDir, "r29-live.ts");
+			const hookKey = "__piSdkR29_4__";
+			writeFileSync(
+				liveExt,
+				`export default async function () {
 	const h = globalThis[${JSON.stringify(hookKey)}];
 	h.entered.resolve();
 	await h.release.promise;
 }`,
-		);
-		for (const mode of ["override", "profile", "trust"] as const) {
+			);
 			const hook = { entered: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+			onTestFinished(() => {
+				delete globals[hookKey];
+			});
 			globals[hookKey] = hook;
 			writeFileSync(
 				join(agentDir, "settings.json"),
@@ -111,7 +115,12 @@ describe("SDK public surface", () => {
 			try {
 				await session.bindExtensions({ onError: () => {} });
 				const pending = session.loadExtensionLive(liveExt);
-				await hook.entered.promise;
+				await Promise.race([
+					hook.entered.promise,
+					pending.then(() => {
+						throw new Error("Live import completed before entering the fixture");
+					}),
+				]);
 				if (mode === "override") {
 					sm.applyOverrides({ disabledResources: { extensions: [liveExt] } });
 				} else if (mode === "profile") {
@@ -133,11 +142,13 @@ describe("SDK public surface", () => {
 				await expect(session.loadExtensionLive(liveExt)).rejects.toThrow();
 				expect(loader.getLoadedExtension(liveExt)).toBeUndefined();
 			} finally {
+				hook.release.resolve();
 				await session.disposeAndWait();
 			}
-		}
+		},
+	);
 
-		// Failed corrective refreshToolRegistry inside rollback restores the clean snapshot via transactional assertCommitted.
+	it("round 29 #4: tool registration rollback preserves revocations and bounded retries", async () => {
 		const txRoot = makeTempDir("pi-sdk-r30-tx-");
 		const txCwd = join(txRoot, "project");
 		const txAgentDir = join(txRoot, "agent");
@@ -153,6 +164,9 @@ describe("SDK public surface", () => {
 	pi.registerTool({ name: "r30_tx_orig", label: "Orig", description: "Orig", parameters: { type: "object", properties: {} }, async execute() { return { content: [], details: {} }; } });
 }`,
 		);
+		onTestFinished(() => {
+			delete globals[txHookKey];
+		});
 		globals[txHookKey] = { pi: undefined as undefined | { registerTool: (t: unknown) => void } };
 		writeFileSync(
 			join(txAgentDir, "settings.json"),
@@ -306,8 +320,9 @@ describe("SDK public surface", () => {
 		} finally {
 			await txSession.disposeAndWait();
 		}
+	});
 
-		// Codex #3a: existing eager extension A revoked during B's failed load with unchanged tool filter is immediately removed and unexecutable.
+	it("round 29 #4: a failed live import invalidates revoked eager extension handles", async () => {
 		const eagerRoot = makeTempDir("pi-sdk-r30-eager-");
 		const eagerCwd = join(eagerRoot, "project");
 		const eagerAgentDir = join(eagerRoot, "agent");
@@ -346,6 +361,9 @@ describe("SDK public surface", () => {
 			}),
 		);
 		const eagerSm = SettingsManager.create(eagerCwd, eagerAgentDir, { projectTrusted: true });
+		onTestFinished(() => {
+			delete globals[eagerHookKey];
+		});
 		globals[eagerHookKey] = {
 			pi: undefined as undefined | { registerTool: (t: unknown) => void },
 			revoke: () => eagerSm.setRuntimeResourceProfiles(["only-b"]),
@@ -403,8 +421,9 @@ describe("SDK public surface", () => {
 		} finally {
 			await eagerSession.disposeAndWait();
 		}
+	});
 
-		// Codex #6 (R33): policy-drift pruning uses exact owner identity without reading live extension getters.
+	it("round 29 #4: owner pruning avoids live extension getters", async () => {
 		const r34Root = makeTempDir("pi-sdk-r33-6-");
 		const r34Cwd = join(r34Root, "project");
 		const r34AgentDir = join(r34Root, "agent");
@@ -414,6 +433,9 @@ describe("SDK public surface", () => {
 		const r34A = join(r34ExtDir, "r34-a.ts");
 		const r34B = join(r34ExtDir, "r34-b.ts");
 		const r34Key = "__piSdkR33_6__";
+		onTestFinished(() => {
+			delete globals[r34Key];
+		});
 		globals[r34Key] = {
 			piB: undefined as undefined | { registerTool: (t: unknown) => void },
 			throwGetter: false,
@@ -517,8 +539,9 @@ describe("SDK public surface", () => {
 		} finally {
 			await r34Session.disposeAndWait();
 		}
+	});
 
-		// Codex #4 (R34): reload fails while new profile revokes native read and surviving extension B's label getter throws during rollback refresh.
+	it("round 29 #4: reload rollback keeps read revoked after a throwing label getter", async () => {
 		const rbRoot = makeTempDir("pi-sdk-r34-4-");
 		const rbCwd = join(rbRoot, "project");
 		const rbAgentDir = join(rbRoot, "agent");
@@ -573,6 +596,9 @@ describe("SDK public surface", () => {
 			failReload: false,
 			revoke: () => rbSm.setRuntimeResourceProfiles(["revoke-read"]),
 		};
+		onTestFinished(() => {
+			delete globals[rbKey];
+		});
 		globals[rbKey] = rbState;
 		const rbLoader = new DefaultResourceLoader({
 			cwd: rbCwd,
@@ -611,8 +637,9 @@ describe("SDK public surface", () => {
 			rbState.throwGetter = false;
 			await rbSession.disposeAndWait();
 		}
+	});
 
-		// Codex #5 (R35): revocation + over-budget block pattern fails closed (prunes read) while rethrowing the error.
+	it("round 29 #4: over-budget block patterns fail closed during rollback", async () => {
 		const obRoot = makeTempDir("pi-sdk-r35-ob-");
 		const obCwd = join(obRoot, "project");
 		const obAgentDir = join(obRoot, "agent");
