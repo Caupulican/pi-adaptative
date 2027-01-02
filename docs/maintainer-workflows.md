@@ -17,10 +17,13 @@ no-emit compiler. The aggregate `check:static` command also includes bounded mod
 and model-derived chart generation. The type check does not satisfy the full gate.
 
 Pushes and pull requests run the complete composition and provider Vitest selection in two
-Linux jobs. Windows runs the [host-specific selection](../scripts/lib/windows-boundaries.mjs),
-including the standalone root journey. Both platforms build and run SDK, CLI and staging checks.
+Linux jobs. Two Windows jobs run the [host-specific selection](../scripts/lib/windows-boundaries.mjs),
+including all four combined journey suites and the Windows SQLite regression. Both platforms build and run SDK, CLI and staging checks.
 When adding a native Windows dependency or Windows-only case, include its suite in that selection.
 A Windows regression outside it can first appear during full verification.
+The inventory test requires every workspace Vitest file to be in CI or in the
+[local-only list](../scripts/test-fixtures/local-only-vitest.json). The Windows selector check
+flags new conditional tests in omitted CI files unless their condition clearly skips Windows.
 
 Full verification runs the complete selection in four jobs per platform. Release verification
 also adds performance files outside that union and the dependency checks.
@@ -153,6 +156,14 @@ The steward reports a hold separately from missing notes. When looking for a com
 matrix on a commit, skip cancelled and pull request runs. A newer incomplete success
 can defer to an older complete success only if no failed or pending run intervenes.
 
+Preparation, repair and adoption require a successful main run and full Linux and Windows
+journey results before changing the release tree. If needed, the release command dispatches
+`ci.yml` on main with `full_suite=true` and waits for the returned run ID. This needs Actions
+write access. Push and full runs have separate concurrency groups. A different revision
+triggers the release workflow's existing race recovery. Promotion only reuses proof for the
+candidate's parent. A newer main revision cannot stand in for it. The tag still requires
+its own release checks before publication.
+
 **Lockstep versioning**: all packages share one version; every release updates all together. `patch` = fixes + additions, `minor` = breaking changes. No major releases.
 
 1. **Update CHANGELOGs**: audit the latest commit on `main` yourself before releasing. Do not ask the user to run `/cl`; use git diff/log and the changelog rules above to update each affected package's `[Unreleased]` section, then validate and commit the changelog update before running the release script.
@@ -171,8 +182,8 @@ can defer to an older complete success only if no failed or pending run interven
    No env flags are required for the normal case: `scripts/check-lockfile-commit.mjs` already auto-allows a `package-lock.json` diff that only touches workspace-package metadata (the usual outcome of a lockstep version bump), and `npm_config_min_release_age=0` is scoped inside `scripts/release.mjs` to just the lockfile-refresh command it runs, not exported for the whole release. If the pre-commit lockfile guard blocks a release for a real reason (external dependency changes bundled into the same commit), stop and review the diff rather than bypassing it - that's the guard doing its job.
 
    `release:patch`/`release:minor`/`release:major` run **prepare** then automatically chain into **promote**:
-   - Prepare: preflight (on `main`, clean tree, `HEAD` is behind-or-equal `origin/main` and fast-forwards to it, prospective tag unused, base commit's `ci.yml` successful, release notes present) -> version bump -> changelogs -> `npm run check` -> commit `Release vX.Y.Z` -> add fresh `## [Unreleased]` sections -> commit `Add [Unreleased] section for next cycle` -> one push of both commits to `main`. The release command never runs the full suite locally. Prepare, repair and adoption recheck the preflight revision immediately before mutation. A push refused because `origin/main` moved publishes nothing: the script exits 75 and `release.yml` restarts it from the new tip (up to 5 times). A push whose outcome is unknown but whose commits are already on `origin/main` counts as published and is never repeated. A failure after preflight retains files, index and commits; inspect local and remote state before recovery, and never repeat the version bump for an already-prepared candidate. No tag is created by prepare.
-   - Promote: finds the `Release vX.Y.Z` commit, creates and pushes the `vX.Y.Z` tag. That tag triggers `.github/workflows/build-binaries.yml`, which runs the complete `ci.yml` matrix as quality-gate and publishes assets only after that matrix, provenance, and binary gates succeed.
+   - Prepare: preflight (on `main`, clean tree, `HEAD` is behind-or-equal `origin/main` and fast-forwards to it, prospective tag unused, complete Linux and Windows CI on the exact base commit, release notes present) -> version bump -> changelogs -> `npm run check` -> commit `Release vX.Y.Z` -> add fresh `## [Unreleased]` sections -> commit `Add [Unreleased] section for next cycle` -> one push of both commits to `main`. The release command never runs the full suite locally. Prepare, repair and adoption recheck the preflight revision immediately before mutation. A push refused because `origin/main` moved publishes nothing: the script exits 75 and `release.yml` restarts it from the new tip (up to 5 times). A push whose outcome is unknown but whose commits are already on `origin/main` counts as published and is never repeated. A failure after preflight retains files, index and commits; inspect local and remote state before recovery, and never repeat the version bump for an already-prepared candidate. No tag is created by prepare.
+   - Promote: finds the release candidate, verifies full CI on its parent again, creates and pushes the `vX.Y.Z` tag. That tag triggers `.github/workflows/build-binaries.yml`, which runs the complete `ci.yml` matrix as quality-gate and publishes assets only after that matrix, provenance, and binary gates succeed.
 
    Review any lockfile diffs the release creates before push. Releases carry the catalog already committed at that revision. The daily `model-catalog-refresh` workflow stages the public feeds, checks the size of the change, runs `npm run check` and commits permitted changes to main. A missing provider or a referenced removal without a reviewed reason stops the refresh. Review exceptions in `packages/ai/scripts/data/model-catalog-accepted-removals.json` by provider and model ID.
 

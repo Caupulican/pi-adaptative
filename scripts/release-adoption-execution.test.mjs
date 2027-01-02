@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { completeCiJobs } from "./test-fixtures/release-ci-jobs.mjs";
 
 const release = resolve(import.meta.dirname, "release.mjs");
 const blockedConclusions = new Set(["failure", "cancelled", "skipped", "pending", "missing"]);
@@ -75,7 +76,15 @@ for (const scenario of [
 		const gh = join(bin, "gh");
 		writeFileSync(
 			gh,
-			`#!/usr/bin/env node\nimport {execFileSync} from 'node:child_process';\nconst sha=execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim();\nconst verdict=${JSON.stringify(conclusion)};\nconst commitIndex=process.argv.indexOf('--commit');\nconst queriedSha=commitIndex<0?sha:process.argv[commitIndex+1];\nconsole.log(JSON.stringify(verdict==='missing'?[]:[{headSha:queriedSha,databaseId:1,status:verdict==='pending'?'in_progress':'completed',conclusion:verdict==='pending'?null:verdict,url:'https://github.com/example/fixture/actions/runs/1'}]));\n`,
+			`#!/usr/bin/env node
+const verdict = ${JSON.stringify(conclusion)};
+const run = { headSha: "${source}", databaseId: 1, event: "workflow_dispatch",
+	status: verdict === "pending" ? "in_progress" : "completed", conclusion: verdict === "pending" ? null : verdict };
+if (verdict === "pending") run.event = "push";
+if (process.argv[3] === "list") console.log(JSON.stringify(verdict === "missing" ? [] : [run]));
+else if (process.argv[3] === "view") console.log(JSON.stringify({ ...run, jobs: ${JSON.stringify(completeCiJobs())} }));
+else if (process.argv[3] !== "watch" || verdict !== "pending") throw Error("Unexpected gh operation");
+`,
 		);
 		chmodSync(gh, 0o755);
 		const npm = join(bin, "npm");

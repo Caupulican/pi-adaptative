@@ -15,7 +15,7 @@
  *
  * PREPARE (major|minor|patch|x.y.z) - a pure function of the committed tree, no tag:
  * 1. Preflight: on main, clean tree, local main is behind-or-equal origin/main and fast-forwards to it,
- *    prospective tag unused, a successful ci.yml on the exact base and at least one changelog entry.
+ *    prospective tag unused, full Linux and Windows CI on the exact base and at least one changelog entry.
  *    The tag's quality-gate still runs the full matrix on the release commit.
  * 2. Run local checks below; GitHub Actions on the exact tag is the platform/provider and
  *    artifact-acceptance authority.
@@ -35,7 +35,7 @@
  * - Promote the repaired candidate: tag it.
  *
  * PROMOTE (automatic after prepare, or standalone via `promote` to resume later):
- * 8. Locate the "Release vX.Y.Z" commit.
+ * 8. Locate the candidate and recheck full CI on its parent before creating or pushing the tag.
  * 9. Create and push the vX.Y.Z tag, which triggers build-binaries.yml. That workflow runs the
  *    complete ci.yml matrix as quality-gate, in parallel with the binary build, and publishes assets
  *    only after that matrix and provenance succeed. The release commit is not given a second ci.yml
@@ -47,6 +47,7 @@
 
 import { execSync } from "child_process";
 import { readFileSync, writeFileSync } from "fs";
+import { requireFullBaseCi } from "./release-base-ci.mjs";
 import { assertReleaseOpen, releaseHeldAt, releaseNotesAt } from "./release-readiness.mjs";
 import { parseGithubOriginSlug } from "./github-origin.mjs";
 import { executeReleaseMutation, ReleaseRaceError } from "./release-recovery.mjs";
@@ -54,7 +55,6 @@ import { releaseNotes, releasePhase } from "./release-steward-rules.mjs";
 import {
 	releaseCandidateSubjects,
 	partitionReleaseChanges,
-	mainCiGateDecision,
 	prepareAdoptedChangelog,
 	validateAdoptionVersions,
 	collectChangedPaths,
@@ -78,8 +78,6 @@ if (
 	console.error("Usage: node scripts/release.mjs <major|minor|patch|x.y.z|repair|adopt|status|promote>");
 	process.exit(1);
 }
-
-const MAIN_CI_WORKFLOW = "ci.yml";
 
 /** Exit status that tells release.yml the run lost a push race and can start again from the new origin/main. */
 const RACE_EXIT_CODE = 75;
@@ -261,7 +259,7 @@ function assertTagIsFree(version) {
 	}
 }
 
-// All preflight checks are read-only (no local or remote mutation), so failures exit directly.
+// Full CI may be dispatched here. The release tree and tags remain untouched until it passes.
 function preflight(prospectiveVersion, recoveredPaths = new Set()) {
 	console.log("Running preflight checks...");
 
@@ -297,26 +295,14 @@ function preflight(prospectiveVersion, recoveredPaths = new Set()) {
 
 	const source = getReleaseSource();
 	assertReleaseOpen(source.sha);
-	requireGreenMainCi(source.sha);
+	requireGreenMainCi(source.sha, { prepare: true });
 	console.log(`  Preflight OK at ${source.sha} (prospective version ${prospectiveVersion})\n`);
 	return source.sha;
 }
 
-/** A missing or unfinished run provides no evidence that the release base passed its regression gates. */
-function requireGreenMainCi(sha) {
-	const listing = run(
-		`gh run list -R ${shellQuote(getRepoSlug())} --workflow=${MAIN_CI_WORKFLOW} --branch main --commit ${shellQuote(sha)} --json headSha,status,conclusion,url,event --limit 20`,
-		{ silent: true },
-	);
-	const runs = JSON.parse(listing).filter((entry) => entry.event !== "pull_request");
-	const decision = mainCiGateDecision(runs, sha);
-	if (decision.verdict !== "green") {
-		const state = decision.verdict === "red" ? `concluded "${decision.conclusion}"` :
-			decision.verdict === "wait" ? `is ${decision.status}` : "has no run";
-		const urls = runs.filter((entry) => entry.headSha === sha).map((entry) => entry.url).join("\n  ");
-		throw new Error(`${MAIN_CI_WORKFLOW} on ${sha} ${state}; main is not releasable.\n  ${urls}`);
-	}
-	console.log(`  ${MAIN_CI_WORKFLOW} on ${sha}: success`);
+function requireGreenMainCi(sha, options) {
+	const id = requireFullBaseCi(sha, getRepoSlug(), options);
+	console.log(`  Full Linux/Windows CI on ${sha}: run ${id}`);
 }
 
 function prepareRelease() {

@@ -92,8 +92,8 @@ test("prepare, repair and adoption all fence mutations on the preflight revision
 	const release = readFileSync(new URL("./release.mjs", import.meta.url), "utf8");
 	const recovery = readFileSync(new URL("./release-recovery.mjs", import.meta.url), "utf8");
 	assert.equal((release.match(/const preflightSha = preflight\(/g) ?? []).length, 3);
-	assert.match(release, /const source = getReleaseSource\(\);\s*assertReleaseOpen\(source\.sha\);\s*requireGreenMainCi\(source\.sha\);\s*[\s\S]*?return source\.sha;/);
-	assert.match(release, /const decision = mainCiGateDecision\(runs, sha\);\s*if \(decision\.verdict !== "green"\)/);
+	assert.match(release, /const source = getReleaseSource\(\);\s*assertReleaseOpen\(source\.sha\);\s*requireGreenMainCi\(source\.sha, \{ prepare: true \}\);\s*[\s\S]*?return source\.sha;/);
+	assert.match(release, /requireFullBaseCi\(sha, getRepoSlug\(\), options\)/);
 	assert.match(recovery, /assertReleaseSourceIdentity\(checkpoint\.sha, readSource\(\)\);/);
 });
 

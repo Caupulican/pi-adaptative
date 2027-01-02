@@ -29,6 +29,7 @@ import {
 	SemanticUnitIndex,
 	scanSemanticDuplicates,
 } from "../src/core/system-one/code-duplicates.ts";
+import { arenaUnitFeatures, ScoringScratch, scoreProbe } from "../src/core/system-one/code-unit-arena.ts";
 import { readOperationEffects, readOperationRequest } from "../src/core/system-one/operation-classifier.ts";
 import { MAX_PROJECTION_BYTES, StateProjector } from "../src/core/system-one/projector.ts";
 import { verificationEvaluationReasons } from "../src/core/system-one/semantic-evaluation-ledger.ts";
@@ -846,10 +847,9 @@ it("updates live duplicate postings incrementally without calling the lister and
 			"export function computeOrderTotal(items, tax) {\n  const sub = sumItems(items);\n  const fee = applyTax(sub, tax);\n  return finalizeAmount(sub, fee);\n}\n";
 		const b =
 			"export function calculateCartTotal(items, tax) {\n  const sub = sumItems(items);\n  const fee = applyTax(sub, tax);\n  return finalizeAmount(sub, fee);\n}\n";
-		// Calls shared by the entire corpus carry zero weight. Include a distinct negative control.
 		const unrelated =
 			"export function readName(path) {\n  const text = loadFile(path);\n  return parseName(text);\n}\n";
-		writeFileSync(join(dir, "a.ts"), a + unrelated);
+		writeFileSync(join(dir, "a.ts"), a);
 		writeFileSync(join(dir, "b.ts"), b);
 		const lister = vi.fn(async () => ["a.ts"]);
 		const index = new SemanticUnitIndex(dir, "**/*.ts", lister);
@@ -857,9 +857,80 @@ it("updates live duplicate postings incrementally without calling the lister and
 		expect(lister).toHaveBeenCalledTimes(1);
 		await index.updateFiles(["b.ts"]);
 		expect(lister).toHaveBeenCalledTimes(1);
-		const unitB = index.allUnits().find((u) => u.path === "b.ts")!;
-		expect(index.candidates(unitB)).toMatchObject([{ unit: { path: "a.ts", name: "computeOrderTotal" } }]);
+		const expectDuplicateOfA = () => {
+			const unitB = index.allUnits().find((u) => u.path === "b.ts")!;
+			expect(index.candidates(unitB)).toMatchObject([{ unit: { path: "a.ts", name: "computeOrderTotal" } }]);
+		};
+		// Every unit makes the same calls here, so each call is shared by the whole corpus.
+		expectDuplicateOfA();
+		expect(index.snapshot().units).toHaveLength(2);
+		writeFileSync(join(dir, "c.ts"), unrelated);
+		await index.updateFiles(["c.ts"]);
+		expect(lister).toHaveBeenCalledTimes(1);
+		expectDuplicateOfA();
 		expect(index.snapshot().units).toHaveLength(3);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("compares identical call sets that every unit shares, but not one generic shared call", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-universal-calls-"));
+	const source = (name: string, calls: string[]) =>
+		`export function ${name}(input) {\n${calls.map((call) => `  ${call}(input);\n`).join("")}  return input;\n}\n`;
+	const indexOf = async (corpus: string, unitCalls: Record<string, string[]>) => {
+		const root = join(dir, corpus);
+		mkdirSync(root);
+		const index = new SemanticUnitIndex(root, "**/*.ts", async () => []);
+		// One file at a time: a batch is indexed in the order its reads finish.
+		for (const [name, calls] of Object.entries(unitCalls)) {
+			writeFileSync(join(root, `${name}.ts`), source(name, calls));
+			await index.updateFiles([`${name}.ts`]);
+		}
+		return index;
+	};
+	// Candidates of one unit, which the live postings and the scan arena must score alike.
+	const candidates = async (corpus: string, probeName: string, unitCalls: Record<string, string[]>) => {
+		const index = await indexOf(corpus, unitCalls);
+		const { arena, units } = index.snapshot();
+		const probe = units.findIndex((unit) => unit.name === probeName);
+		const scanned = scoreProbe(
+			arena,
+			arenaUnitFeatures(arena, probe),
+			probe,
+			{ minSimilarity: 0.35, structuralMinTokens: 50, limit: 5 },
+			new ScoringScratch(arena.unitCount),
+		).map(({ unit, callSimilarity }) => [units[unit]!.name, callSimilarity]);
+		const live = index.candidates(units[probe]!).map(({ unit, callSimilarity }) => [unit.name, callSimilarity]);
+		expect(live).toEqual(scanned);
+		return live;
+	};
+	const save = ["persistValue", "publishValue"];
+	try {
+		expect(await candidates("generic", "second", { first: ["logValue"], second: ["logValue"] })).toEqual([]);
+		expect(await candidates("identical", "second", { first: save, second: save })).toEqual([["first", 1]]);
+		// A unit with a further call of its own does not make an identical set.
+		const mixed = { first: save, second: save, audit: [...save, "auditValue"] };
+		expect(await candidates("mixed", "second", mixed)).toEqual([["first", 1]]);
+		expect(await candidates("extra", "audit", mixed)).toEqual([]);
+		// An unindexed probe making only some of the universal calls also has a zero norm, and is no duplicate.
+		const full = [...save, "auditValue"];
+		const index = await indexOf("unindexed", { first: full, second: full });
+		const external = (calls: string[]) => ({ path: "new.ts", name: "draft", line: 1, code: source("draft", calls) });
+		expect(index.candidates(external(save))).toEqual([]);
+		expect(index.candidates(external(full)).map(({ unit }) => unit.name)).toEqual(["first", "second"]);
+		const { arena } = index.snapshot();
+		const indexed = arenaUnitFeatures(arena, 0);
+		const score = (calls: Int32Array) =>
+			scoreProbe(
+				arena,
+				{ ...indexed, calls, pathId: -1, nameId: -1, codeId: -1 },
+				-1,
+				{ minSimilarity: 0.35, structuralMinTokens: 50, limit: 5 },
+				new ScoringScratch(arena.unitCount),
+			).map(({ callSimilarity }) => callSimilarity);
+		expect(score(indexed.calls.slice(0, 2))).toEqual([]);
+		expect(score(indexed.calls)).toEqual([1, 1]);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

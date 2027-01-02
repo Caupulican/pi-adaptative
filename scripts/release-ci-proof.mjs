@@ -3,12 +3,18 @@ import { pathToFileURL } from "node:url";
 import { CI_JOURNEY_SHARDS } from "./lib/regression-plan.mjs";
 import { mainCiGateDecision } from "./release-staging.mjs";
 
-const CHECK_STEPS = ["Release staging tests", "Build", "SDK and CLI regressions", "Performance regressions", "Dependency fork installation"];
-const REQUIRED_JOBS = new Map([["ubuntu-latest", "Check"], ["windows-latest", "Dependency hardening"]].flatMap(([label, platformStep]) => [
-	[`Build, check (${label})`, [...CHECK_STEPS, platformStep]],
-	...Array.from({ length: CI_JOURNEY_SHARDS }, (_, index) =>
-		[`Harness journeys ${index + 1}/${CI_JOURNEY_SHARDS} (${label})`, ["Build", "Harness journeys"]]),
-]));
+const CHECK_STEPS = ["Release staging tests", "Build", "SDK and CLI regressions"];
+function requiredJobs(release) {
+	const extra = release ? ["Performance regressions", "Dependency fork installation"] : [];
+	return new Map(["ubuntu-latest", "windows-latest"].flatMap(label => [
+		[`Build, check (${label})`, [...CHECK_STEPS, ...extra,
+			...(label === "ubuntu-latest" ? ["Check"] : release ? ["Dependency hardening"] : [])]],
+		...Array.from({ length: CI_JOURNEY_SHARDS }, (_, index) =>
+			[`Harness journeys ${index + 1}/${CI_JOURNEY_SHARDS} (${label})`, ["Build", "Harness journeys"]]),
+	]));
+}
+const BASE_JOBS = requiredJobs(false);
+const RELEASE_JOBS = requiredJobs(true);
 
 const CALLER_JOB_PREFIX = "quality-gate / ";
 
@@ -25,8 +31,16 @@ export function normalizeCiJobs(jobs) {
 
 /** Each required job and step must have one unambiguous successful result. */
 export function hasCompleteCiMatrix(jobs) {
+	return jobsPassed(jobs, RELEASE_JOBS);
+}
+
+export function hasFullBaseMatrix(jobs) {
+	return jobsPassed(jobs, BASE_JOBS);
+}
+
+function jobsPassed(jobs, requiredJobs) {
 	if (!Array.isArray(jobs)) return false;
-	return [...REQUIRED_JOBS].every(([name, required]) => {
+	return [...requiredJobs].every(([name, required]) => {
 		const matches = jobs.filter((job) => job?.name === name);
 		const [job] = matches;
 		if (matches.length !== 1 || job.status !== "completed" || job.conclusion !== "success" || !Array.isArray(job.steps)) return false;
@@ -54,6 +68,12 @@ export function requireCiProof(sha, repo, read = readCommand, callerRunId) {
 	if (callerRunId && hasMatrix(callerRunId)) return Number(callerRunId);
 	const runs = JSON.parse(read("gh", ["run", "list", "-R", repo, "--workflow=ci.yml", "--commit", sha,
 		"--limit", "100", "--json", "databaseId,headSha,status,conclusion,event"])).filter((run) => run.event !== "pull_request");
+	const id = findCiProof(runs, sha, hasMatrix);
+	if (id !== undefined) return id;
+	throw new Error(`ci.yml has no successful complete Linux/Windows matrix for tested commit ${sha}`);
+}
+
+export function findCiProof(runs, sha, hasMatrix) {
 	// Newest first. An incomplete success can defer to another success, but never across a failed or pending run.
 	for (const run of runs) {
 		const decision = mainCiGateDecision([run], sha);
@@ -62,7 +82,6 @@ export function requireCiProof(sha, repo, read = readCommand, callerRunId) {
 			throw new Error(`ci.yml has no current successful complete run for tested commit ${sha}`);
 		if (hasMatrix(run.databaseId, run.headSha)) return run.databaseId;
 	}
-	throw new Error(`ci.yml has no successful complete Linux/Windows matrix for tested commit ${sha}`);
 }
 
 /** Tag publication proves the tagged tree itself; there is no parent-inheritance skip. */

@@ -3,7 +3,11 @@
 ### Fixed
 
 - Self-compaction now respects exact token thresholds. A 70% notice on a 90,000-token hard trigger starts at 63,000 tokens.
-- Invalid parent input skip reasons are rejected before they can reach the session journal.
+- Duplicate detection now finds matching functions in small projects where every function makes the same calls.
+
+### Changed
+
+- Session writes now validate parent input skip reasons before appending. This guard leaves existing journals unchanged.
 
 ## [0.105.58] - 2027-01-02
 

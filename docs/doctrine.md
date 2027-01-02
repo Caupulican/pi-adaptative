@@ -11,6 +11,16 @@ registration or change which contracts a commit must preserve.
 Behavior tests, everything not listed in `contracts.json`, follow the design and may be rewritten
 freely when the design changes.
 
+**Every workspace Vitest file has an explicit execution policy.** CI runs the composition and
+provider selections plus the remaining release performance suites. Other retained suites are
+listed individually in `scripts/test-fixtures/local-only-vitest.json` for explicit local runs.
+A local listing records an omission from CI and does not establish equivalent journey coverage.
+New files must join a CI selection or be explicitly listed. Duplicate entries, missing files,
+overlaps and undisclosed omissions fail the inventory check. The repaired bundled-skill,
+clipboard, goal evidence, host publication, quota, calibration, profile graph, cancellation and
+worker resource suites run with the composition selection so their repairs remain exercised.
+Enforced by: scripts/test-inventory.test.mjs; contracts.json
+
 ## Turn economics
 
 **Every provider request is a byte-append of the previous one.** Host transients (memory evidence,
@@ -1948,6 +1958,9 @@ The optional System One scan compares all pairs within those families and the se
 ranked candidates. It uses the same production manifest and parsed bodies. An unresolved, missing
 or oversized judgment prevents semantic clearance. A decisive match identifies work to consolidate.
 The runtime edit reviewer shares the judgment criteria and uses its bounded incremental index.
+When every unit of a small project makes the same two or more calls, their inverse-frequency weights
+are all zero. Live postings and the scan arena then both compare the identical call sets directly.
+One call shared by every unit is too generic to propose a duplicate.
 `scripts/check-production-clones.mjs` also enforces the shrink-only structural `implementation`
 clone ratchet (`scripts/implementation-clone-ratchet.json`) across total families, cross-file
 families, and participating sites (`--update-ratchet` lowers downward only).

@@ -1,7 +1,11 @@
 /** Windows push coverage. Every entry must also run in the complete release suite. */
 const WINDOWS_BOUNDARY_FILES = [
-	// The root journey exercises drive spelling, named pipes, ACLs and shell shutdown.
+	// Combined root, plan and fleet journeys exercise Windows lifecycle and handoffs.
 	"packages/coding-agent/test/harness-interactions.test.ts",
+	"packages/coding-agent/test/harness-interactions-standalone-off.test.ts",
+	"packages/coding-agent/test/harness-interactions-orchestration.test.ts",
+	"packages/coding-agent/test/harness-interactions-plans-fleet.test.ts",
+	"packages/coding-agent/test/harness-calibration-and-multirepo-regressions.test.ts",
 	"packages/coding-agent/test/project-rule-delivery-tags-5b1.test.ts",
 	"packages/coding-agent/test/project-rule-delivery-5b4c-5b5.test.ts",
 	"packages/coding-agent/test/project-rule-delivery-5b6-5b7.test.ts",
@@ -47,6 +51,8 @@ const WINDOWS_BOUNDARY_FILES = [
 	// Filesystem layout, symlinks, permissions, discovery and SQLite handle disposal.
 	"packages/coding-agent/test/migration-layout.test.ts",
 	"packages/coding-agent/test/runtime-artifact-store.test.ts",
+	"packages/coding-agent/test/bundled-skills-superiority.test.ts",
+	"packages/coding-agent/test/jev-calibration-and-evolution.test.ts",
 	"packages/coding-agent/test/file-range-digest.test.ts",
 	"packages/coding-agent/test/bundled-skill-refresh.test.ts",
 	"packages/coding-agent/test/skill-discovery-hygiene-and-reliability.test.ts",

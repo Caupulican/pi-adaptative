@@ -1,6 +1,6 @@
 name: CI
 
-# Every run covers builds, static checks, the release staging tests, the provider regressions and the harness journeys.
+# Pushes run the full Linux suite and focused Windows journeys. Release bases run both in full.
 # Explicitly authorized release calls additionally supply the unchanged release verifier's evidence.
 on:
   push:
@@ -9,6 +9,10 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      full_suite:
+        description: Run the complete Linux and Windows suite before preparing a release
+        type: boolean
+        default: false
       release_verification:
         description: Run the additional release checks before tagging
         type: boolean
@@ -32,7 +36,7 @@ on:
 
 concurrency:
   # Each push proves its own contract-doctrine range. Only PR revisions supersede each other.
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ inputs.release_verification && 'release' || inputs.full_suite && 'full' || 'push' }}
   cancel-in-progress: true
 
 jobs:
@@ -47,11 +51,7 @@ jobs:
         suite: >-
           ${{ fromJSON((inputs.release_verification == true || inputs.full_suite == true)
             && '["Build, check","1/4","2/4","3/4","4/4"]'
-            || '["Build, check","1/2","2/2","Windows boundaries"]') }}
-        exclude:
-          - {platform: windows-latest, suite: '1/2'}
-          - {platform: windows-latest, suite: '2/2'}
-          - {platform: ubuntu-latest, suite: Windows boundaries}
+            || '["Build, check","1/2","2/2"]') }}
     # Pin the Linux image to the standalone binaries' glibc floor.
     runs-on: ${{ matrix.platform == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.platform }}
     permissions:
@@ -118,6 +118,7 @@ jobs:
         run: >-
           node --test scripts/release-staging.test.mjs scripts/release-recovery.test.mjs
           scripts/release-adoption.test.mjs scripts/release-adoption-execution.test.mjs scripts/release-ci-proof.test.mjs
+          scripts/test-inventory.test.mjs scripts/windows-boundaries.test.mjs
 
       # Deterministic CI: builds are hermetic by default (see
       # packages/ai/scripts/model-catalog-generation-policy.ts) and use the COMMITTED model
@@ -160,11 +161,7 @@ jobs:
         if: contains(matrix.suite, '/')
         env:
           PI_JOURNEY_SHARD: ${{ matrix.suite }}
-        run: node scripts/run-harness-journeys.mjs --ci
-
-      - name: Windows boundaries
-        if: matrix.suite == 'Windows boundaries'
-        run: node scripts/run-harness-journeys.mjs --ci-windows
+        run: node scripts/run-harness-journeys.mjs ${{ runner.os == 'Windows' && endsWith(matrix.suite, '/2') && '--ci-windows' || '--ci' }}
 
       # A contract test may change only alongside docs/doctrine.md (see contracts.json). The
       # pre-commit chain checks the staged tree; a push is checked over its commit range.

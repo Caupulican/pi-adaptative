@@ -221,6 +221,29 @@ export function informativePostingLimit(unitCount: number): number {
 }
 
 /**
+ * Whether every call of a probe is made by every indexed unit, in a corpus small enough to traverse. IDF then weighs
+ * each call zero and the cosine is undefined. One such call is generic, so at least two are needed to compare units.
+ */
+export function onlyUniversalCalls(probeNorm: number, callCount: number, commonCallCount: number): boolean {
+	return probeNorm === 0 && callCount >= 2 && commonCallCount === 0;
+}
+
+/** What one side of a call comparison contributes: the sum of its call weights and its unique call count. */
+export interface CallProfile {
+	readonly norm: number;
+	readonly count: number;
+}
+
+/**
+ * IDF cosine of two units' calls. Under `onlyUniversalCalls` an indexed unit of zero norm makes every universal call
+ * and no other. An unindexed probe may make only some of them, so equal counts are what prove the sets identical.
+ */
+export function callCosine(dot: number, probe: CallProfile, unit: CallProfile, universal: boolean): number {
+	if (probe.norm > 0 && unit.norm > 0) return dot / Math.sqrt(probe.norm * unit.norm);
+	return universal && unit.norm === 0 && unit.count === probe.count ? 1 : 0;
+}
+
+/**
  * The indexed units most similar to a probe, by IDF cosine of calls or structural window overlap.
  * `self` is the probe's own arena index when it is an indexed unit (-1 otherwise). Postings longer than
  * `max(8, 2√units)` carry no identity and are not traversed; their calls still count exactly.
@@ -279,6 +302,8 @@ export function scoreProbe(
 		}
 	}
 
+	const universal = onlyUniversalCalls(probeNorm, probe.calls.length, commonCalls.length);
+	const probeCalls = { norm: probeNorm, count: probe.calls.length };
 	const scored: ScoredCandidate[] = [];
 	for (let index = 0; index < touchedCount; index += 1) {
 		const unit = scratch.touched[index]!;
@@ -302,17 +327,14 @@ export function scoreProbe(
 			largest > 0 && windowsInformative + commonWindows >= parameters.minSimilarity * largest;
 		// The candidate set: a unit sharing an informative call, or one whose structure can still pass. A unit
 		// reached only through windows still gets its full call cosine, common calls included.
-		if (dotInformative === 0 && !structurallyReachable) continue;
+		if (dotInformative === 0 && !universal && !structurallyReachable) continue;
 
-		let callSimilarity = 0;
-		const unitNorm = arena.norms[unit]!;
-		if (probeNorm > 0 && unitNorm > 0) {
-			let dot = dotInformative;
-			const from = arena.callOffsets[unit]!;
-			const to = arena.callOffsets[unit + 1]!;
-			for (const call of commonCalls) if (bisect(arena.callIds, call, from, to) >= 0) dot += arena.weights[call]!;
-			callSimilarity = dot / Math.sqrt(probeNorm * unitNorm);
-		}
+		let dot = dotInformative;
+		const from = arena.callOffsets[unit]!;
+		const to = arena.callOffsets[unit + 1]!;
+		for (const call of commonCalls) if (bisect(arena.callIds, call, from, to) >= 0) dot += arena.weights[call]!;
+		const unitCalls = { norm: arena.norms[unit]!, count: to - from };
+		const callSimilarity = callCosine(dot, probeCalls, unitCalls, universal);
 
 		let structuralSimilarity = 0;
 		const comparable = Math.min(probe.tokenCount, arena.tokenCounts[unit]!) >= parameters.structuralMinTokens;

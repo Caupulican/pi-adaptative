@@ -24,7 +24,9 @@ import { SYSTEM_ONE_PINNED_MODEL } from "./catalog.ts";
 import {
 	type ArenaBuffers,
 	buildArena,
+	callCosine,
 	informativePostingLimit,
+	onlyUniversalCalls,
 	type ScoringParameters,
 	sortedIntersection,
 	type UnitFeatures,
@@ -712,6 +714,8 @@ export class SemanticUnitIndex {
 				winMap.set(slot, (winMap.get(slot) ?? 0) + 1);
 			}
 		}
+		const universal = onlyUniversalCalls(probeNorm, probe.calls.length, commonCalls.length);
+		const probeCalls = { norm: probeNorm, count: probe.calls.length };
 		const scored: DuplicateCandidate[] = [];
 		for (const slot of touched) {
 			if (slot === self) continue;
@@ -723,17 +727,13 @@ export class SemanticUnitIndex {
 			const windowsInformative = winMap.get(slot) ?? 0;
 			const largest = Math.max(probe.windows.length, cand.windows.length);
 			const structurallyReachable = largest > 0 && windowsInformative + commonWindows >= MIN_SIMILARITY * largest;
-			if (dotInformative === 0 && !structurallyReachable) continue;
-			let callSimilarity = 0;
-			if (probeNorm > 0 && cand.calls.length > 0) {
-				let unitNorm = 0;
-				for (const call of cand.calls) unitNorm += weightOf(call);
-				if (unitNorm > 0) {
-					let dot = dotInformative;
-					for (const call of commonCalls) if (sortedHas(cand.calls, call)) dot += weightOf(call);
-					callSimilarity = dot / Math.sqrt(probeNorm * unitNorm);
-				}
-			}
+			if (dotInformative === 0 && !universal && !structurallyReachable) continue;
+			let unitNorm = 0;
+			for (const call of cand.calls) unitNorm += weightOf(call);
+			let dot = dotInformative;
+			for (const call of commonCalls) if (sortedHas(cand.calls, call)) dot += weightOf(call);
+			const unitCalls = { norm: unitNorm, count: cand.calls.length };
+			const callSimilarity = callCosine(dot, probeCalls, unitCalls, universal);
 			let structuralSimilarity = 0;
 			if (Math.min(probe.tokenCount, cand.tokenCount) >= STRUCTURAL_MIN_TOKENS && structurallyReachable) {
 				structuralSimilarity = sortedOverlap(probe.windows, cand.windows) / largest;

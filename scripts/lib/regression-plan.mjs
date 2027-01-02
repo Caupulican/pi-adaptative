@@ -81,11 +81,13 @@ export function regressionPlan(scripts, composition, mode) {
 
 /** Spread the combined journeys first. Keep small workspaces together to avoid extra Vitest startups. */
 export function journeyShard(files, shard, mode) {
-	if (shard === undefined && mode !== "--ci") return files;
+	const native = mode === "--ci-windows";
+	if (shard === undefined && mode !== "--ci" && !native) return files;
 	const [part, parts] = /^([1-9]\d*)\/([1-9]\d*)$/.exec(shard ?? "")?.slice(1).map(Number) ?? [];
-	if (!(part <= parts && parts <= files.length) || (mode === "--ci" && parts !== CI_JOURNEY_SHARDS && parts !== PUSH_JOURNEY_SHARDS))
+	const validCount = parts === PUSH_JOURNEY_SHARDS || (!native && parts === CI_JOURNEY_SHARDS);
+	if (!(part <= parts && parts <= files.length) || (mode !== undefined && !validCount))
 		throw new Error("Invalid PI_JOURNEY_SHARD: " + shard);
-	if (mode !== undefined && mode !== "--ci") throw new Error("Unexpected journey shard");
+	if (mode !== undefined && mode !== "--ci" && !native) throw new Error("Unexpected journey shard");
 	const buckets = Array.from({ length: parts }, () => []);
 	const smallest = () => buckets.reduce((a, b) => a.length <= b.length ? a : b);
 	const suites = Object.groupBy(files, file => file.startsWith("packages/coding-agent/test/harness-interactions")

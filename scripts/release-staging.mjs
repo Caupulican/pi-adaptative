@@ -104,8 +104,8 @@ export function pickWorkflowConclusion(runs, sha) {
 
 /**
  * The release gate's verdict on main's own CI for the exact commit a release would start from.
- * Main CI runs the build/check matrix, the provider regressions and the harness journeys. A release built
- * on a red main ships known failures into the tag's repeated quality gate.
+ * Push CI covers all Linux journeys and a Windows selection. Release preparation and promotion
+ * separately require the full matrix on this same base before tagging.
  */
 export function mainCiGateDecision(runs, sha) {
 	const picked = pickWorkflowConclusion(runs, sha);
