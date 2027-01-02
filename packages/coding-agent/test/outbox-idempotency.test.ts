@@ -225,7 +225,7 @@ import type { AgentMessage } from "../src/kernel/types.ts";
 import { latestUsageWake } from "../src/kernel/usage-wake-record.ts";
 import { strictCanonicalJson } from "../src/kernel/utils/strict-canonical-json.ts";
 import { ScriptedProvider } from "./fixtures/harness/scripted-provider.ts";
-import { waitForOutbox } from "./fixtures/wait-for-outbox.ts";
+import { waitForCondition } from "./fixtures/wait-for-condition.ts";
 
 const fixtureRefreshToken = `1//${"fixture".repeat(7)}`;
 
@@ -4249,7 +4249,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 				message: olderTypedRefusal.errorMessage ?? "",
 			});
 			urAprFg.turnOrigin.end();
-			await waitForOutbox("older usage reset wake armed", () => Boolean(urAprWakeCb));
+			await waitForCondition("older usage reset wake armed", () => Boolean(urAprWakeCb));
 			expect(urAprWakeCb).toBeTypeOf("function");
 			urAprWakeCb = undefined;
 			urAprAgent.state.messages = [urAprMsg];
@@ -4287,7 +4287,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			};
 			// Settling before alarm is armed keeps batch waiting even after foreground released and while an older wait is armed.
 			expect(readBatchOutcome(urAprSource, "tg", urAprBatch, 10)).toEqual({ kind: "waiting", usd: 0 });
-			await waitForOutbox("approval usage reset wake armed", () => Boolean(urAprWakeCb));
+			await waitForCondition("approval usage reset wake armed", () => Boolean(urAprWakeCb));
 			expect(urAprWakeCb).toBeTypeOf("function");
 			expect(readBatchOutcome(urAprSource, "tg", urAprBatch, 10)).toEqual({ kind: "waiting", usd: 0 });
 			urAprLive = false;
@@ -4659,7 +4659,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				await waitForOutbox(
+				await waitForCondition(
 					"approval delivered and durably accepted",
 					() =>
 						deliveredOrigin !== undefined &&
@@ -4690,7 +4690,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 					message: localErr!.errorMessage ?? "",
 				});
 				fg.turnOrigin.end();
-				await waitForOutbox("usage reset wake armed", () => Boolean(wakeCb));
+				await waitForCondition("usage reset wake armed", () => Boolean(wakeCb));
 				expect(wakeCb).toBeTypeOf("function");
 				expect(channelWakeCb).toBeTypeOf("function");
 				expect(dispatchCount).toBe(1);
@@ -4723,7 +4723,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 				} else if (mode === "after-expiry-alarm") {
 					clockNow = t0 + DAY_MS + 1000;
 					channelWakeCb!();
-					await waitForOutbox(
+					await waitForCondition(
 						"expired approval marked unanswered",
 						() =>
 							core
@@ -4742,7 +4742,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 					clockNow = t0 + 25 * 3_600_000 + 1000;
 					wakeCb!();
 					await wakeDone;
-					await waitForOutbox("expired usage reset recorded", () => Boolean(latestUsageWake(mgr)));
+					await waitForCondition("expired usage reset recorded", () => Boolean(latestUsageWake(mgr)));
 					expect(dispatchCount).toBe(1);
 					expect(latestUsageWake(mgr)?.outcome).toBe("lapsed");
 					expect(
@@ -4783,7 +4783,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 
 					wakeCb!();
 					await wakeDone;
-					await waitForOutbox("blocked expired usage reset recorded", () => Boolean(latestUsageWake(mgr)));
+					await waitForCondition("blocked expired usage reset recorded", () => Boolean(latestUsageWake(mgr)));
 					expect(dispatchCount).toBe(1);
 					expect(ownerChannel.isOwnerChannelLive(aprTurnOrigin)).toBe(false);
 					expect(latestUsageWake(mgr)?.outcome).toBe("lapsed");
@@ -4796,7 +4796,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 
 					releaseTpSend!();
 					await blockedWork;
-					await waitForOutbox(
+					await waitForCondition(
 						"unblocked expired approval marked unanswered",
 						() =>
 							core
@@ -6113,7 +6113,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			);
 		};
 		const waitForChannelState = async (predicate: () => boolean, label: string) => {
-			await waitForOutbox(label, () => !core.routing && !core.drainQueued && predicate());
+			await waitForCondition(label, () => !core.routing && !core.drainQueued && predicate());
 		};
 		if (!options?.deferStart) {
 			await waitForChannelState(
@@ -9098,7 +9098,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 				});
 				// `runOwnerControl` cancels `ordinaryWork` synchronously, then awaits `flushRevocations` behind `heldCStep`
 				// while `work()` keeps `core.routing === true`; poll the durable DB status directly before releasing `heldCStep`.
-				await waitForOutbox(
+				await waitForCondition(
 					"owner work cancellation recorded",
 					() => h.ordinaryWork!.readStatus().state === "cancelled",
 				);
@@ -19804,7 +19804,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 						retryScheduledCalls++;
 					},
 				});
-				await waitForOutbox("Slack retry timer armed before revocation", () =>
+				await waitForCondition("Slack retry timer armed before revocation", () =>
 					[...slackTimersMap.values()].some((t) => t.ms === 1000),
 				);
 				expect(postCalls).toBe(1);
@@ -20610,7 +20610,9 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			await ch.waitForChannelState(() => ch.core.runtimes.get("slack")?.holding === true, "U123 revoked, U999 kept");
 		};
 		const waitForRetryTimer = async () => {
-			await waitForOutbox("Slack retry timer armed", () => [...slackTimersMap.values()].some((t) => t.ms === 1000));
+			await waitForCondition("Slack retry timer armed", () =>
+				[...slackTimersMap.values()].some((t) => t.ms === 1000),
+			);
 			expect([...slackTimersMap.values()].some((t) => t.ms === 1000)).toBe(true);
 		};
 		const fireRetryTimers = () => {
@@ -20856,7 +20858,9 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			() => {},
 			() => {},
 		);
-		await waitForOutbox("Gmail refresh timer armed", () => [...gmailTimersMap.values()].some((t) => t.ms === 60_000));
+		await waitForCondition("Gmail refresh timer armed", () =>
+			[...gmailTimersMap.values()].some((t) => t.ms === 60_000),
+		);
 		expect(tokenPosts).toBe(1);
 		expect([...gmailTimersMap.values()].some((t) => t.ms === 60_000)).toBe(true);
 		try {
@@ -21264,7 +21268,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			},
 			refusal: () => "rate limited",
 		});
-		await waitForOutbox("rate limit retry scheduled before abort", () => scheduled.size > 0);
+		await waitForCondition("rate limit retry scheduled before abort", () => scheduled.size > 0);
 		expect(calls429).toBe(1);
 		ac429.abort();
 		let err429: unknown;
@@ -21322,7 +21326,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			const tmp = join(watchDir, "probe.tmp");
 			writeFileSync(tmp, "{}", "utf8");
 			renameSync(tmp, join(watchDir, "probe.json"));
-			await waitForOutbox("watch handler failure observed", () => watchFailures.length > 0);
+			await waitForCondition("watch handler failure observed", () => watchFailures.length > 0);
 			expect(watchFailures).toContain("watch handler boom");
 			expect(uncaught).toEqual([]);
 		} finally {
@@ -21775,7 +21779,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			]);
 		};
 		const waitFor1sTimer = async () => {
-			await waitForOutbox("Slack retry timer armed before policy change", () =>
+			await waitForCondition("Slack retry timer armed before policy change", () =>
 				[...slackTimersMap.values()].some((t) => t.ms === 1000),
 			);
 			expect([...slackTimersMap.values()].some((t) => t.ms === 1000)).toBe(true);
@@ -22348,7 +22352,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 				() => {},
 				() => {},
 			);
-			await waitForOutbox("Gmail token refresh timer armed", () =>
+			await waitForCondition("Gmail token refresh timer armed", () =>
 				[...timersMap.values()].some((t) => t.ms === 60_000),
 			);
 			clockNow += 4_000_000;
@@ -22838,7 +22842,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			} as never);
 			// First sync attempts openHost("telegram") -> badFileCwd fails -> refuse() computes ownerHoldersKey() despite EACCES.
 			awayHosts.sync("stamp-1");
-			await waitForOutbox("unreadable Telegram holder refused", () => awayInternal.refused.has("telegram"));
+			await waitForCondition("unreadable Telegram holder refused", () => awayInternal.refused.has("telegram"));
 			expect(awayInternal.refused.get("telegram")?.stamp).toContain("unreadable:EACCES away telegram.json");
 			// Subsequent sync() ticks read refusalStamp(telegram) cleanly while healthy slack host continues refreshing!
 			expect(() => awayHosts.sync("stamp-1")).not.toThrow();
@@ -26716,7 +26720,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 				privateChat: true,
 				forwarded: false,
 			});
-			await waitForOutbox(
+			await waitForCondition(
 				"status replies delivered and control settled",
 				() =>
 					sentReplies.length >= 3 &&
@@ -26758,7 +26762,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			const wake1 = wakeMap.get(internal.wake!.handle)!;
 			clockNow = wake1.at;
 			wake1.cb();
-			await waitForOutbox("committed approval recovery reply delivered", () => sentReplies.length >= 1);
+			await waitForCondition("committed approval recovery reply delivered", () => sentReplies.length >= 1);
 			expect(approveCalls).toBe(1);
 			expect(internal.pendingDecisionReplies.size).toBe(0);
 			expect(sentReplies).toHaveLength(1);
@@ -26791,7 +26795,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			const wake2 = wakeMap.get(internal.wake!.handle)!;
 			clockNow = wake2.at;
 			wake2.cb();
-			await waitForOutbox("dropped approval recovery reply delivered", () => sentReplies.length >= 2);
+			await waitForCondition("dropped approval recovery reply delivered", () => sentReplies.length >= 2);
 			expect(approveCalls).toBe(2);
 			expect(internal.pendingDecisionReplies.size).toBe(0);
 			expect(sentReplies).toHaveLength(2);
@@ -28178,7 +28182,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 				privateChat: true,
 				forwarded: false,
 			});
-			await waitForOutbox(
+			await waitForCondition(
 				"status reply delivered and control settled",
 				() =>
 					sent.length >= 2 &&
@@ -28275,7 +28279,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 			wakeMap.delete(secondWake[0]);
 			clockNow = Math.max(clockNow, secondWake[1].at);
 			secondWake[1].cb();
-			await waitForOutbox(
+			await waitForCondition(
 				"approval lapse recovery reply delivered",
 				() => sent.slice(sentCountAfterPresent).length >= 1,
 			);
@@ -28561,7 +28565,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				await waitForOutbox(
+				await waitForCondition(
 					"primary status reply delivered and control settled",
 					() =>
 						sentA.length >= 2 &&
@@ -28637,7 +28641,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 					clockNowA = Math.max(clockNowA, nextEligWake[1].at);
 					nextEligWake[1].cb();
 				}
-				await waitForOutbox(
+				await waitForCondition(
 					"eligible sibling approval lapse reply delivered",
 					() => sentA.slice(sentBeforeFlushA).length >= 1,
 				);
@@ -28730,7 +28734,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				await waitForOutbox(
+				await waitForCondition(
 					"first holder status reply delivered and control settled",
 					() =>
 						sentB.length >= 2 &&
@@ -28813,7 +28817,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 					clockNowB = Math.max(clockNowB, nextWakeB2[1].at);
 					nextWakeB2[1].cb();
 				}
-				await waitForOutbox(
+				await waitForCondition(
 					"successor approval lapse reply delivered",
 					() => sentB.slice(sentBeforeB2).length >= 1,
 				);
@@ -28924,7 +28928,7 @@ describe("fork session scoping and terminal branch dedupe", () => {
 					privateChat: true,
 					forwarded: false,
 				});
-				await waitForOutbox("status reply delivered after ambiguous send", () => sentC.length >= 2);
+				await waitForCondition("status reply delivered after ambiguous send", () => sentC.length >= 2);
 				expect(sentC.length).toBeGreaterThanOrEqual(2);
 				clockNowC += 2_000;
 				await hC.getInbound()({

@@ -11,6 +11,12 @@ registration or change which contracts a commit must preserve.
 Behavior tests, everything not listed in `contracts.json`, follow the design and may be rewritten
 freely when the design changes.
 
+The accounting and remote-leader contracts keep their existing spend and custody rules.
+Their tests wait for the relevant admission, receipt or placement because disk latency varies
+across runners. Continuous-chat backlog catch-up completes on the runtime's `idle` event and
+fails on `failed`. The test still crosses the real view threshold and checks that one wave
+admits exactly eight distinct summary requests.
+
 **Every workspace Vitest file has an explicit execution policy.** CI runs the composition and
 provider selections plus the remaining release performance suites. Other retained suites are
 listed individually in `scripts/test-fixtures/local-only-vitest.json` for explicit local runs.

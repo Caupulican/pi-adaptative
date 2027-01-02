@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ContinuousChatRuntime } from "../src/core/memory/continuous-chat-runtime.ts";
 import {
 	ContinuousChatAccountingBusy,
@@ -695,7 +695,8 @@ describe("durable continuous-chat accounting", () => {
 
 	it("exposes batchPending on snapshotTurn and admits bounded metered backlog catch-up", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "pi-batch-pending-"));
-		directories.push(dir);
+		// Finished hooks run in reverse order, even if the test times out before idle.
+		onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
 		const store = new ContinuousChatStore({ agentDir: dir, projectKey: "0123456789abcdef" });
 		await store.acquireRuntimeLease({ label: "test-session", onLost: () => {} });
 		const makeBatch = (offset: number, count: number) =>
@@ -709,8 +710,9 @@ describe("durable continuous-chat accounting", () => {
 			await store.appendMany(makeBatch(0, 4));
 			expect((await store.snapshotTurn()).batchPending).toBe(false);
 			// Cross CONTINUOUS_CHAT_CAUSAL_VIEW_HIGH_BYTES (32,000 bytes) with unsummarized pending leaf lines.
-			for (let offset = 4; offset < 1104; offset += 200) {
-				await store.appendMany(makeBatch(offset, 200));
+			const batchSize = 240;
+			for (let batch = 0; batch < 4; batch++) {
+				await store.appendMany(makeBatch(4 + batch * batchSize, batchSize));
 			}
 			expect((await store.snapshotTurn()).batchPending).toBe(true);
 		} finally {
@@ -718,7 +720,6 @@ describe("durable continuous-chat accounting", () => {
 		}
 
 		const started: number[] = [];
-		const events = vi.fn();
 		const runtime = await ContinuousChatRuntime.open({
 			store: new ContinuousChatStore({ agentDir: dir, projectKey: "0123456789abcdef" }),
 			prefixHead: () => ({ systemPrompt: "", tools: [] }),
@@ -732,16 +733,19 @@ describe("durable continuous-chat accounting", () => {
 				}),
 			},
 		});
-		runtime.subscribe(events);
-		try {
-			(await runtime.reserveTurnBoundary()).release();
-			runtime.start();
-			await vi.waitFor(() => expect(events).toHaveBeenCalledWith({ type: "idle" }), { timeout: 10_000 });
-			expect(events).not.toHaveBeenCalledWith(expect.objectContaining({ type: "failed" }));
-			expect(started).toHaveLength(MAX_SUMMARY_REQUESTS_PER_WAVE);
-			expect(new Set(started).size).toBe(MAX_SUMMARY_REQUESTS_PER_WAVE);
-		} finally {
+		const idle = Promise.withResolvers<void>();
+		const unsubscribe = runtime.subscribe((event) => {
+			if (event.type === "failed") idle.reject(new Error(event.reason));
+			if (event.type === "idle") idle.resolve();
+		});
+		onTestFinished(async () => {
+			unsubscribe();
 			await runtime.stop();
-		}
+		});
+		(await runtime.reserveTurnBoundary()).release();
+		runtime.start();
+		await idle.promise;
+		expect(started).toHaveLength(MAX_SUMMARY_REQUESTS_PER_WAVE);
+		expect(new Set(started).size).toBe(MAX_SUMMARY_REQUESTS_PER_WAVE);
 	});
 });

@@ -20,6 +20,7 @@ import { ContinuousChatSummaryDemand } from "../src/core/memory/continuous-chat-
 import type { TimerPort } from "../src/core/util/timer-port.ts";
 import { harnessLog } from "../src/kernel/harness-log.ts";
 import { type FaultableFs, nodeFs } from "../src/kernel/storage/faultable-fs.ts";
+import { waitForCondition } from "./fixtures/wait-for-condition.ts";
 
 const model = {
 	provider: "anthropic",
@@ -347,7 +348,7 @@ describe("continuous chat response accounting circuit", () => {
 			}
 			h.releasePaused();
 			if (outcome === "healthy") {
-				await vi.waitFor(() => expect(h.ticketCount()).toBe(2));
+				await waitForCondition("resumed request admitted by the spend ledger", () => h.ticketCount() === 2);
 				h.settle(1, measured);
 				await expect(first).resolves.toBe("summary");
 			} else {
@@ -426,8 +427,6 @@ describe("continuous chat response accounting circuit", () => {
 			}
 			if (demand !== "conversation replay") h.switchSession("session-b");
 			const runtime = await openRuntime(h);
-			// The real history store commits queued work to disk. Only provider time is controlled by the fixture.
-			const storeWait = { timeout: 5_000 };
 			let settled = 0;
 			try {
 				const events = vi.fn();
@@ -437,7 +436,10 @@ describe("continuous chat response accounting circuit", () => {
 				await runtime.appendMany([]);
 				await expect(runtime.reserveTurnBoundary(AbortSignal.abort())).rejects.toThrow();
 				runtime.start();
-				await vi.waitFor(() => expect(events).toHaveBeenCalledWith({ type: "idle" }), storeWait);
+				await waitForCondition("historical runtime idle after disk claims", () =>
+					events.mock.calls.some(([event]) => event.type === "idle"),
+				);
+				expect(events).toHaveBeenCalledWith({ type: "idle" });
 				expect(h.ticketCount()).toBe(0);
 				expect(await runtime.store.readNode({ level: 0, ordinal: 1 })).toMatchObject({ text: "user: short" });
 				expect(await runtime.store.readNode({ level: 0, ordinal: 0 })).toBeUndefined();
@@ -449,12 +451,12 @@ describe("continuous chat response accounting circuit", () => {
 				else await runtime.retryFailedWork();
 
 				expect(await runtime.store.totalMessages()).toBe(demand === "new historical record" ? 3 : 2);
-				await vi.waitFor(() => expect(h.ticketCount()).toBe(1), storeWait);
+				await waitForCondition("historical summary physical admission", () => h.ticketCount() === 1);
 				h.settle(settled++, measured);
-				await vi.waitFor(
-					() => expect(events).toHaveBeenCalledWith({ type: "node", level: 1, ordinal: 0 }),
-					storeWait,
+				await waitForCondition("historical parent summary committed", () =>
+					events.mock.calls.some(([event]) => event.type === "node" && event.level === 1 && event.ordinal === 0),
 				);
+				expect(events).toHaveBeenCalledWith({ type: "node", level: 1, ordinal: 0 });
 				expect(await runtime.store.readNode({ level: 0, ordinal: 0 })).toMatchObject({ text: "summary" });
 				expect(h.ticketCount()).toBe(1);
 				expect(h.retained).toHaveLength(1);
@@ -482,11 +484,15 @@ describe("continuous chat response accounting circuit", () => {
 			date: "2026-11-19T15:37:50.000Z",
 		}));
 		const recent = history.map((entry) => ({ ...entry, sourceKey: `live-${entry.sourceKey}` }));
-		const wait = { timeout: 5_000 };
-		const idle = () => vi.waitFor(() => expect(events).toHaveBeenCalledWith({ type: "idle" }), wait);
+		const idle = async () => {
+			await waitForCondition("summary wave idle after disk claims", () =>
+				events.mock.calls.some(([event]) => event.type === "idle"),
+			);
+			expect(events).toHaveBeenCalledWith({ type: "idle" });
+		};
 		let settled = 0;
 		const answer = async () => {
-			await vi.waitFor(() => expect(h.ticketCount()).toBe(settled + 1), wait);
+			await waitForCondition("next summary physical admission", () => h.ticketCount() === settled + 1);
 			events.mockClear();
 			h.settle(settled++, measured);
 		};
@@ -510,7 +516,10 @@ describe("continuous chat response accounting circuit", () => {
 			await runtime.appendMany(recent);
 			await runtime.appendMany([{ ...history[0]!, sourceKey: "new-import" }], "history");
 			await runtime.append({ ...recent[0]!, sourceKey: "chunk", text: "short" });
-			await vi.waitFor(() => expect(events).toHaveBeenCalledWith({ type: "node", level: 0, ordinal: 25 }), wait);
+			await waitForCondition("new local leaf committed", () =>
+				events.mock.calls.some(([event]) => event.type === "node" && event.level === 0 && event.ordinal === 25),
+			);
+			expect(events).toHaveBeenCalledWith({ type: "node", level: 0, ordinal: 25 });
 			await idle();
 			expect(h.ticketCount()).toBe(8);
 			(await runtime.reserveTurnBoundary()).release();
@@ -595,19 +604,18 @@ describe("continuous chat response accounting circuit", () => {
 		try {
 			await runtime.append({ ...input, sourceKey: "first" });
 			runtime.start();
-			await vi.waitFor(() => expect(h.ticketCount()).toBe(1));
+			await waitForCondition("first queued summary physical admission", () => h.ticketCount() === 1);
 			await runtime.append({ ...input, sourceKey: "second" });
-			await vi.waitFor(() => expect(h.pendingTimers()).toBe(1));
+			await waitForCondition("queued summary hold alarm", () => h.pendingTimers() === 1);
 			expect(h.adapter.dispatchHold()?.reasons).toEqual(["in-flight"]);
 			expect(h.ticketCount()).toBe(1);
 			expect(warn).not.toHaveBeenCalled();
 			h.settle(settled++, measured);
-			await vi.waitFor(() => expect(h.ticketCount()).toBe(2));
+			await waitForCondition("next queued summary physical admission", () => h.ticketCount() === 2);
 			expect(warn).not.toHaveBeenCalled();
 			h.settle(settled++, missing);
-			await vi.waitFor(() =>
-				expect(warn).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ reasons: ["accounting"] })),
-			);
+			await waitForCondition("accounting warning after summary settlement", () => warn.mock.calls.length > 0);
+			expect(warn).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ reasons: ["accounting"] }));
 		} finally {
 			const stopped = runtime.stop();
 			while (settled < h.ticketCount()) h.settle(settled++, measured);
@@ -628,7 +636,7 @@ describe("continuous chat response accounting circuit", () => {
 			try {
 				await replaySession(runtime, ["A".repeat(4096), "B".repeat(4096)], "current");
 				runtime.start();
-				await vi.waitFor(() => expect(h.ticketCount()).toBe(1), { timeout: 5_000 });
+				await waitForCondition("summary admission before shutdown", () => h.ticketCount() === 1);
 				if (mode !== "reload") closing.abort();
 				stopped = runtime.stop();
 				expect(h.signals[0]?.aborted).toBe(mode === "reload");
@@ -770,7 +778,7 @@ describe("continuous chat response accounting circuit", () => {
 				},
 			});
 		const first = run();
-		await vi.waitFor(() => expect(h.ticketCount()).toBe(1));
+		await waitForCondition("initial leaf request admitted by the spend ledger", () => h.ticketCount() === 1);
 		h.endLogical(0);
 		await expect(first).resolves.toEqual({ status: "cancelled", replies: 0 });
 		await expect(run()).resolves.toEqual({ status: "cancelled", replies: 0 });
@@ -783,7 +791,7 @@ describe("continuous chat response accounting circuit", () => {
 		expect(h.retained).toHaveLength(1);
 		expect(JSON.parse(readFileSync(h.spendFile, "utf8")).usd).toBe(0.25);
 		const replay = run();
-		await vi.waitFor(() => expect(h.ticketCount()).toBe(2));
+		await waitForCondition("replayed leaf request admitted by the spend ledger", () => h.ticketCount() === 2);
 		h.settle(1, measured);
 		await expect(replay).resolves.toMatchObject({ status: "published" });
 		expect(appendNode).toHaveBeenCalledTimes(1);

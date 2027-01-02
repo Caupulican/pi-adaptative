@@ -9,6 +9,7 @@ import { digestOffer, digestOutcome, type JobOffer, type LinkPeer } from "../src
 import { JobStore, type PlacerJobRecord } from "../src/core/remote/job-store.ts";
 import { JobTransport } from "../src/core/remote/job-transport.ts";
 import { placedJobTerminal } from "../src/core/remote/outcome-adapter.ts";
+import { waitForCondition } from "./fixtures/wait-for-condition.ts";
 
 const directories: string[] = [];
 afterEach(() => {
@@ -150,7 +151,8 @@ it("settles a late final invoice on its original attempt after a retry", async (
 		);
 		expect(f.read().invoiceAppliedAt).toBeUndefined();
 		Reflect.get(f.client, "receipts").charge(f.read());
-		await vi.waitFor(() => expect(f.read().invoiceAppliedAt).toEqual(expect.any(Number)));
+		await waitForCondition("durable final invoice settlement", () => typeof f.read().invoiceAppliedAt === "number");
+		expect(f.read().invoiceAppliedAt).toEqual(expect.any(Number));
 		expect(f.charge).toHaveBeenLastCalledWith({
 			laneId: f.record.laneId,
 			attemptId: "attempt-one",
@@ -193,7 +195,8 @@ it("replays the charge if the invoice settlement could not be written", async ()
 		);
 		expect(f.read().invoiceAppliedAt).toBeUndefined();
 		Reflect.get(f.client, "receipts").charge(f.read());
-		await vi.waitFor(() => expect(f.read().invoiceAppliedAt).toEqual(expect.any(Number)));
+		await waitForCondition("durable final invoice settlement", () => typeof f.read().invoiceAppliedAt === "number");
+		expect(f.read().invoiceAppliedAt).toEqual(expect.any(Number));
 		expect(f.charge).toHaveBeenCalledTimes(2);
 	} finally {
 		f.dispose();
@@ -216,7 +219,8 @@ it("applies an invoice already present when the original end is recorded", async
 	try {
 		f.charge.mockReturnValue("charged");
 		Reflect.get(f.client, "apply").call(f.client, f.read());
-		await vi.waitFor(() => expect(f.read().invoiceAppliedAt).toEqual(expect.any(Number)));
+		await waitForCondition("durable final invoice settlement", () => typeof f.read().invoiceAppliedAt === "number");
+		expect(f.read().invoiceAppliedAt).toEqual(expect.any(Number));
 		expect(f.read().appliedAt).toEqual(expect.any(Number));
 		expect(f.recordLane).toHaveBeenCalledTimes(1);
 		expect(f.recordLane.mock.calls[0]?.[1]).not.toHaveProperty("receipt");

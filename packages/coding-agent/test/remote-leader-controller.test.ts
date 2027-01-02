@@ -15,6 +15,7 @@ import {
 } from "../src/core/orchestration/task-runtime.ts";
 import { linkedTurnLiabilities } from "../src/core/remote/leader-liabilities.ts";
 import { ownerOrchestrationHome } from "../src/kernel/session/session-bundle-paths.ts";
+import { waitForCondition } from "./fixtures/wait-for-condition.ts";
 
 type PlacementInput = Parameters<LinkedLeaderPort["place"]>[0];
 type PlacementResult = Awaited<ReturnType<LinkedLeaderPort["place"]>>;
@@ -116,7 +117,11 @@ function fixture() {
 			now += milliseconds;
 		},
 		async prepared(count = 1) {
-			await vi.waitFor(() => expect(placements).toHaveLength(count));
+			await waitForCondition(
+				`linked leader placement ${count} after durable reconciliation`,
+				() => placements.length === count,
+			);
+			expect(placements).toHaveLength(count);
 			return placements[count - 1]!;
 		},
 		restart() {
@@ -242,9 +247,11 @@ it("closes an expired goal before a held preparation can publish work", async ()
 	expect(prepared.input.isCurrent()).toBe(false);
 	f.controller.recheckMail();
 	prepared.resolve("stale");
-	await vi.waitFor(() =>
-		expect(f.controller.snapshot()[0]).toMatchObject({ state: "closed", closeReason: "deadline" }),
-	);
+	await waitForCondition("durable leader deadline closure", () => {
+		const record = f.controller.snapshot()[0];
+		return record?.state === "closed" && record.closeReason === "deadline";
+	});
+	expect(f.controller.snapshot()[0]).toMatchObject({ state: "closed", closeReason: "deadline" });
 	expect(f.placements).toHaveLength(1);
 	expect(f.deps.linked!.stop).not.toHaveBeenCalled();
 });

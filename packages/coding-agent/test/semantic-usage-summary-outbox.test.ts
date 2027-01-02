@@ -22,6 +22,7 @@ import { ownerSessionStorageRoots } from "../src/core/orchestration/session-bund
 import type { TypeSafeUsageReceipt } from "../src/core/review/system-one-review-port.ts";
 import { parseTypeSafeUsageReceipt } from "../src/core/review/typesafe-usage-receipt-codec.ts";
 import { SessionManager } from "../src/kernel/session/session-manager.ts";
+import { waitForCondition } from "./fixtures/wait-for-condition.ts";
 
 const usage = {
 	input: 10,
@@ -280,13 +281,15 @@ describe("semantic summary receipt outbox", () => {
 			state.manager.flushBufferedEntries();
 			state.delivery.dispose();
 			requestSummarySpendRecovery(state.identity, state.receipt.receiptId);
-			await vi.waitFor(() => {
-				expect(readSummarySpendReceipt(state.identity, state.receipt.receiptId)).toMatchObject({
-					kind: "known",
-					costUsd: 0.25,
-					observedAtMs: 1234,
-					summarySpendPending: true,
-				});
+			await waitForCondition(
+				"pinned canonical summary recovered from disk",
+				() => readSummarySpendReceipt(state.identity, state.receipt.receiptId).kind === "known",
+			);
+			expect(readSummarySpendReceipt(state.identity, state.receipt.receiptId)).toMatchObject({
+				kind: "known",
+				costUsd: 0.25,
+				observedAtMs: 1234,
+				summarySpendPending: true,
 			});
 			const recovered = readJournal(slot)!;
 			expect(recovered.unresolved).toBeUndefined();
