@@ -11,6 +11,10 @@ function github(args) {
 	});
 }
 
+function waitForIndex() {
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1000);
+}
+
 function requireGreen(runs, sha) {
 	const decision = mainCiGateDecision(runs, sha);
 	if (decision.verdict !== "green") {
@@ -22,7 +26,7 @@ function requireGreen(runs, sha) {
 
 // A resumed promotion may have an older base. Only preparation can dispatch on main.
 // A matching SHA in the run list alone does not prove that both platforms ran in full.
-export function requireFullBaseCi(sha, repo, { prepare = false, gh = github } = {}) {
+export function requireFullBaseCi(sha, repo, { prepare = false, gh = github, wait = waitForIndex } = {}) {
 	const list = () => JSON.parse(gh(["run", "list", "-R", repo, "--workflow=ci.yml", "--branch", "main",
 		"--commit", sha, "--json", "databaseId,headSha,status,conclusion,url,event", "--limit", "100"]))
 		.filter(run => run.headSha === sha && ["push", "workflow_dispatch"].includes(run.event));
@@ -37,6 +41,11 @@ export function requireFullBaseCi(sha, repo, { prepare = false, gh = github } = 
 	};
 	const pushes = entries => entries.filter(run => run.event === "push");
 	let runs = list();
+	// A newly pushed tip can precede its Actions index entry. Retry only missing evidence, never a dispatch.
+	for (let retry = 0; prepare && !runs.length && retry < 5; retry++) {
+		wait();
+		runs = list();
+	}
 	const push = decisiveRun(pushes(runs));
 	// A release restarted after losing a race can arrive before the new tip's push CI finishes.
 	if (push) {

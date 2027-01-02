@@ -354,9 +354,9 @@ async function runSdkStudy(t, { swarmSizing = false } = {}) {
 					if (arrived.size === slices.length) both.resolve();
 					const timer = setTimeout(() => both.reject(new Error("Missing sibling stream")), 15000);
 					try { await both.promise; } finally { clearTimeout(timer); }
-					// Overlap timestamps use whole milliseconds.
-					await delay(20, undefined, { signal });
 				}
+				// Serial and overlapping generation intervals need distinct whole-millisecond endpoints.
+				await delay(20, undefined, { signal });
 				controller.enqueue(Buffer.from(end(chunk)));
 				controller.close();
 			},

@@ -190,13 +190,14 @@ test("release preparation acquires full parent evidence once, promotion can only
 	}));
 	assert.ok(hasFullBaseMatrix(base));
 	assert.equal(hasCompleteCiMatrix(base), false);
-	function scenario({ before = [push], after = [full, push], jobs = base, headSha = sha, lost = false } = {}) {
+	function scenario({ lag = 0, before = [push], after = [full, push], jobs = base, headSha = sha, lost = false } = {}) {
 		const calls = [];
 		const gh = args => {
 			const command = args[0] === "api" ? "dispatch" : args[1];
 			calls.push(command);
 			if (command === "list") {
 				assert.equal(args[args.indexOf("--commit") + 1], sha);
+				if (lag-- > 0) return "[]";
 				return JSON.stringify(calls.includes("watch") ? after : before);
 			}
 			if (command === "dispatch") {
@@ -214,7 +215,7 @@ test("release preparation acquires full parent evidence once, promotion can only
 			assert.equal(command, "watch");
 			assert.ok(args.includes("--exit-status"));
 		};
-		return { calls, prove: (prepare = false) => requireFullBaseCi(sha, "example/pi", { gh, prepare }) };
+		return { calls, prove: (prepare = false) => requireFullBaseCi(sha, "example/pi", { gh, prepare, wait: () => calls.push("wait") }) };
 	}
 	const fresh = scenario();
 	assert.equal(fresh.prove(true), 2);
@@ -232,6 +233,13 @@ test("release preparation acquires full parent evidence once, promotion can only
 	const restarted = scenario({ before: [pendingPush], after: [full, push] });
 	assert.equal(restarted.prove(true), 2);
 	assert.deepEqual(restarted.calls, ["list", "watch", "list", "view"]);
+	const delayed = scenario({ lag: 1, before: [pendingPush] });
+	assert.equal(delayed.prove(true), 2);
+	assert.deepEqual(delayed.calls, ["list", "wait", "list", "watch", "list", "view"]);
+	const missing = scenario({ before: [] });
+	assert.throws(() => missing.prove(true), /has no run/);
+	assert.equal(missing.calls.filter(call => call === "wait").length, 5);
+	assert.equal(missing.calls.includes("dispatch"), false);
 	const promote = scenario({ before: [pendingPush, full] });
 	assert.throws(() => promote.prove(), /is in_progress/);
 	assert.deepEqual(promote.calls, ["list"]);
