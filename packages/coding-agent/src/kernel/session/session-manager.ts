@@ -64,7 +64,7 @@ import {
 	ParentInputReceipts,
 	type ParentInputSessionView,
 } from "./parent-input-session-indexes.ts";
-import { parentInputSelected } from "./parent-input-skip.ts";
+import { parentInputSelected, parentInputSkipOf } from "./parent-input-skip.ts";
 import {
 	activeParentWake,
 	assertParentWakeVisible,
@@ -1785,12 +1785,10 @@ export class SessionManager {
 	}
 	/** Append a custom entry (for extensions) as child of current leaf, then advance leaf. */
 	appendCustomEntry(customType: string, data?: unknown): string {
-		return this._appendEntry({
-			type: "custom",
-			...this._nextEntryHeader(),
-			customType,
-			data,
-		});
+		const entry: CustomEntry = { type: "custom", ...this._nextEntryHeader(), customType, data };
+		// The parent input index parses skips after commit, too late to reject a malformed reason.
+		parentInputSkipOf(entry);
+		return this._appendEntry(entry);
 	}
 	/** Append a session info entry (e.g., display name). Returns entry id. */
 	appendSessionInfo(name: string): string {

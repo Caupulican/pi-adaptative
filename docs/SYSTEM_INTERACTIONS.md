@@ -95,6 +95,9 @@ On a detached retry, Pi filters the old request window before selecting held not
 owner steer can still share a response with the wake. Prior branch and compaction summaries
 carry their source entry identity through projection. Pending and skipped parent inputs stay
 out of new summaries, including when the summarizer could reuse a previously sent prefix.
+The [recovery journey](../packages/coding-agent/test/compaction-owner-history.test.ts) checks
+that rejecting an invalid skip leaves the journal untouched. A valid retry retires only the
+intended note, even after a checkpoint and restart.
 Summaries committed by an older version may still contain those inputs. The host declines
 durable compaction when the retry window skips intervening conversation that a contiguous
 checkpoint would erase. If this window exceeds the provider budget, Pi reports the constraint.

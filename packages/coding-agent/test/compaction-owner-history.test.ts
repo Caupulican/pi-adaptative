@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import "./setup-tool-catalog.ts";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type AssistantMessage, createEmptyUsage } from "@caupulican/pi-ai";
@@ -434,7 +435,15 @@ it("keeps held and skipped note bodies out of checkpoints and recovers the held 
 			),
 		);
 	}
-	expect(world.manager.skipPendingParentInput("skipped", "Producer withdrew the observation")).toBe(true);
+	const file = world.manager.getSessionFile()!;
+	const journal = readFileSync(file, "utf8");
+	const leaf = world.manager.getLeafId();
+	expect(() => world.manager.skipPendingParentInput("skipped", "Producer withdrew the observation")).toThrow(
+		"Parent input skip is invalid.",
+	);
+	expect(world.manager.getLeafId()).toBe(leaf);
+	expect(readFileSync(file, "utf8")).toBe(journal);
+	expect(world.manager.skipPendingParentInput("skipped", "source_superseded")).toBe(true);
 	world.answer("Current task completed.");
 	const prepared = prepare(world.manager);
 	expect(JSON.stringify(prepared.messagesToSummarize)).toContain("Current task completed.");

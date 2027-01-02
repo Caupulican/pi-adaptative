@@ -1634,7 +1634,9 @@ Enforced by: packages/coding-agent/test/team-schedule-binding.test.ts, packages/
 reset the verification recovery limit. Retry an unaccepted watch warning under the same delivery
 identity. A superseded, cancelled or recovered failure streak cannot start a new wake. Check the
 live branch before recording either a queued parent input or a foreground steer.
-Enforced by: packages/coding-agent/test/objective-verification-recovery.test.ts, packages/coding-agent/test/parent-input-steer-cancellation.test.ts, packages/coding-agent/test/routine-watch-failure-notice.test.ts, packages/coding-agent/test/watch-failing-delivery.test.ts
+Reject invalid skip reasons before appending to the session journal. After a valid skip and
+compaction, only held inputs remain available for the next owner turn.
+Enforced by: packages/coding-agent/test/compaction-owner-history.test.ts, packages/coding-agent/test/objective-verification-recovery.test.ts, packages/coding-agent/test/parent-input-steer-cancellation.test.ts, packages/coding-agent/test/routine-watch-failure-notice.test.ts, packages/coding-agent/test/watch-failing-delivery.test.ts
 
 **A named bot clock and the bot's turn have separate evidence.** Pin the host project, receipt
 origin and requested bot. Recheck the project, revision and live claim when a root recovers

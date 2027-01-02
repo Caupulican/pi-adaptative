@@ -46,6 +46,7 @@
 		"packages/coding-agent/test/command-code-catalog.test.ts",
 		"packages/coding-agent/test/command-code-transport.test.ts",
 		"packages/coding-agent/test/compaction-operation.test.ts",
+		"packages/coding-agent/test/compaction-owner-history.test.ts",
 		"packages/coding-agent/test/completion-account-composition.test.ts",
 		"packages/coding-agent/test/completion-coordinator.test.ts",
 		"packages/coding-agent/test/composition-contract.test.ts",
