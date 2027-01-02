@@ -1,3 +1,4 @@
+import "./setup-tool-catalog.ts";
 import { type AssistantMessage, createEmptyUsage } from "@caupulican/pi-ai";
 import { describe, expect, it } from "vitest";
 import { CODEMODE_EXECUTE_TOOL_NAME } from "../src/core/codemode/receipt.ts";
@@ -10,6 +11,7 @@ import {
 	resolveSelfCompactionSettings,
 	resolveSelfCompactionThresholds,
 	selfCompactionGuidance,
+	selfCompactionLevel,
 } from "../src/core/compaction/self-compaction.ts";
 
 function assistantWithCalls(
@@ -81,6 +83,13 @@ describe("self-compaction thresholds and guidance", () => {
 			warningTokens: 76_500,
 			forcedTokens: 85_500,
 		});
+		expect(selfCompactionLevel(62_999, withoutEarly)).toBe("idle");
+		expect(selfCompactionLevel(63_000, withoutEarly)).toBe("notice");
+		const lower = resolveSelfCompactionThresholds(100_000, 90_000, undefined, {
+			...DEFAULT_SELF_COMPACTION_SETTINGS,
+			notice: 0.6999999999999998,
+		});
+		expect(selfCompactionLevel(62_999, lower)).toBe("notice");
 		const notice = selfCompactionGuidance("notice", withoutEarly!);
 		expect(notice).toContain("notice 63,000, warning 76,500, forced 85,500 tokens of a 100,000-token window");
 		expect(notice).toContain("the host compacts on its own at 90,000");

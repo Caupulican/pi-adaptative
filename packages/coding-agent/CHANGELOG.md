@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Fixed
+
+- Self-compaction now respects exact token thresholds. A 70% notice on a 90,000-token hard trigger starts at 63,000 tokens.
+
 ## [0.105.58] - 2027-01-02
 
 ### Added

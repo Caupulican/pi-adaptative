@@ -167,6 +167,7 @@
 		"packages/coding-agent/test/routine-watch-failure-notice.test.ts",
 		"packages/coding-agent/test/rpc-client-turns.test.ts",
 		"packages/coding-agent/test/runtime-artifact-store.test.ts",
+		"packages/coding-agent/test/self-compaction.test.ts",
 		"packages/coding-agent/test/semantic-decision-batch.test.ts",
 		"packages/coding-agent/test/semantic-doubt-settlement.test.ts",
 		"packages/coding-agent/test/semantic-evaluation-attribution.test.ts",

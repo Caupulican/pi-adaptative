@@ -135,15 +135,20 @@ export function resolveSelfCompactionThresholds(
 	if (!settings.enabled || !(contextWindow > 0) || hardTokens === undefined || !(hardTokens > 0)) return undefined;
 	const early = earlyTokens !== undefined && earlyTokens > 0 && earlyTokens < hardTokens ? earlyTokens : undefined;
 	// Anchor notice and warning to hardTokens so an early trigger fraction never double-discounts them.
-	const noticeTokens = Math.floor(hardTokens * settings.notice);
-	const warningTokens = Math.max(noticeTokens, Math.floor(hardTokens * settings.warning));
+	const threshold = (fraction: number) => {
+		const floor = Math.floor(hardTokens * fraction);
+		// 90,000 × 0.7 falls just below 63,000 in binary. Correct only an exact ratio match.
+		return (floor + 1) / hardTokens === fraction ? floor + 1 : floor;
+	};
+	const noticeTokens = threshold(settings.notice);
+	const warningTokens = Math.max(noticeTokens, threshold(settings.warning));
 	return {
 		contextWindow,
 		hardTokens,
 		earlyTokens: early ?? null,
 		noticeTokens,
 		warningTokens,
-		forcedTokens: Math.max(warningTokens, Math.floor(hardTokens * settings.forced)),
+		forcedTokens: Math.max(warningTokens, threshold(settings.forced)),
 	};
 }
 export function selfCompactionLevel(

@@ -404,10 +404,10 @@ quote a finished result.
 Enforced by: prose only
 
 **The agent sees its context gauge and hands itself off at a clean checkpoint.** The root reads
-its usage and three lines through `self_compact` without a note and `context_audit`: notice and
-warning are fractions of the first host compaction trigger (the cost-priced early trigger when it is
-configured below hard, else hard), so they are reached before the host compacts on its own; forced
-is a fraction of the hard trigger. Guidance is a transient host record whose text is stable per
+its usage and three lines through `self_compact` without a note and `context_audit`. Notice, warning
+and forced thresholds are fractions of the hard trigger. A lower early trigger does not reduce
+them again. Round fractional token counts down and preserve exact whole-token boundaries.
+Guidance is a transient host record whose text is stable per
 level (a configured prompt renders once per crossing), so it is appended once per level and never
 churns the cached prefix; the cleared marker is sent only when a guidance record exists. A note is
 admitted only at or above notice, or after the owner asked (`/self-compact-now`) and before the
@@ -427,7 +427,7 @@ the note ends the handoff instead of looping. Host early, idle and hard compacti
 cancelled. `self_compact` is root-only: worker compaction is inline in the worker's request planning
 with no idle checkpoint, so the tool is in the worker forbidden set rather than silently inert.
 Its projected schema has a separate 140-token allowance (aggregate 5,953 = 5,813 + 140 self_compact).
-Enforced by: packages/coding-agent/src/core/compaction/self-compaction-controller.ts (only: gateToolCall refuses note siblings and, at forced, other tools); packages/coding-agent/src/core/execution/worker-tool-ceiling.ts (isWorkerProcessToolAllowed denies self_compact)
+Enforced by: packages/coding-agent/test/self-compaction.test.ts, packages/coding-agent/src/core/compaction/self-compaction-controller.ts (only: gateToolCall refuses note siblings and, at forced, other tools); packages/coding-agent/src/core/execution/worker-tool-ceiling.ts (isWorkerProcessToolAllowed denies self_compact)
 
 **Automatic compaction learns from repeated output limits within a live session.** Two length
 stops on the same automatic route, each recovered by a session-model summary, select the working
