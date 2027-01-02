@@ -1,5 +1,13 @@
 ## [Unreleased]
 
+### Added
+
+- OAuth providers can implement `discoverModelCatalog` to refresh account-specific models. The xAI provider uses it to discover compatible Grok Responses models for the signed-in subscription.
+
+### Changed
+
+- Refreshed pricing in the bundled model catalog, including cached input prices for Kimi K3.2 Flash Flex on Fireworks.
+
 ## [0.105.58] - 2027-01-02
 
 ### Fixed
