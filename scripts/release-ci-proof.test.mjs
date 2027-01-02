@@ -1,8 +1,46 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
+import { createRequire } from "node:module";
+import { journeyShard, regressionPlan } from "./lib/regression-plan.mjs";
 import { hasCompleteCiMatrix, requireCiProof, requireReleaseCiProof } from "./release-ci-proof.mjs";
 
 import { completeCiJobs } from "./test-fixtures/release-ci-jobs.mjs";
+
+test("the release matrix runs the full local suite union once per platform", () => {
+	const read = (path) => readFileSync(new URL("../" + path, import.meta.url), "utf8");
+	const { parse } = createRequire(new URL("../packages/coding-agent/package.json", import.meta.url))("yaml");
+	const job = parse(read(".github/workflows/ci.yml")).jobs["build-check"];
+	const { platform, suite } = job.strategy.matrix;
+	const names = platform.flatMap(({ label }) => suite.map(({ name }) => name + " (" + label + ")"));
+	const expectedJobs = completeCiJobs();
+	assert.deepEqual(names.sort(), expectedJobs.map(({ name }) => name).sort());
+
+	const { scripts } = JSON.parse(read("package.json"));
+	const { composition } = JSON.parse(read("contracts.json"));
+	const plan = (mode) => regressionPlan(scripts, composition, mode);
+	const steps = new Map(job.steps.map(step => [step.name, step]));
+	const command = name => steps.get(name).run.split(" ").at(-1);
+	assert.deepEqual(plan(command("SDK and CLI regressions")).node, plan("--providers").node);
+	const shardMode = command("Harness journeys");
+	assert.equal(shardMode, "--ci");
+	const shards = suite.filter(part => part.shard).map(({ shard }) => journeyShard(plan(shardMode).files, shard, shardMode));
+	for (const files of shards) assert.equal(files.filter(file => file.includes("/harness-interactions")).length, 1);
+	for (const prefix of ["packages/ai/", "packages/tui/"]) {
+		assert.equal(shards.filter(files => files.some(file => file.startsWith(prefix))).length, 1, prefix);
+	}
+	const ordinary = shards.flat();
+	assert.deepEqual(ordinary.sort(), [...new Set([...composition, ...plan("--providers").files])].sort());
+
+	const performance = scripts["check:performance-regressions"].split(" && ").flatMap(command => {
+		const [, , , workspace, , , , ...files] = command.split(" ");
+		return files.map(file => workspace + "/" + file);
+	});
+	const all = [...ordinary, ...plan(command("Performance regressions")).files];
+	assert.deepEqual(all.sort(), [...new Set([...ordinary, ...performance])].sort());
+	for (const bad of [undefined, "0/4", "5/4", "1/3", "bad"])
+		assert.throws(() => journeyShard(ordinary, bad, shardMode), /PI_JOURNEY_SHARD/);
+});
 
 test("full matrix proof rejects each missing, duplicate, pending or skipped job and skipped test step", () => {
 	const complete = completeCiJobs();

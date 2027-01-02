@@ -1,3 +1,4 @@
+import "./setup-tool-catalog.ts";
 import { expect, it, vi } from "vitest";
 import { compileExecutionCharter } from "../src/core/autonomy/execution-charter.ts";
 import {

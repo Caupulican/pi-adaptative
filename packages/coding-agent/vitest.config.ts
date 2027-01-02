@@ -57,7 +57,6 @@ class JourneySequencer extends BaseSequencer {
 
 export default defineConfig({
 	test: {
-		setupFiles: ["./test/setup-tool-catalog.ts"],
 		sequence: { sequencer: JourneySequencer },
 		globals: true,
 		environment: "node",

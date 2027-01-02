@@ -1,4 +1,5 @@
 import "../builtin-install.ts";
+import "../../../setup-tool-catalog.ts";
 import { createRequire } from "node:module";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";

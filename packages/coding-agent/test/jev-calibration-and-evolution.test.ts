@@ -1,3 +1,4 @@
+import "./setup-tool-catalog.ts";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -178,7 +179,6 @@ it("recognizes PowerShell observations and refuses script effects as bounded rec
 		status: "insufficient_grounded_data",
 		rows: 0,
 	});
-	expect(MIN_RESOLUTION_CONFIDENCE).toBe(0.93);
 });
 
 it("compacts multibyte projections while retaining constraints and active scope", () => {
@@ -521,6 +521,7 @@ it("records only host-named verification questions, declared choices and usable 
 });
 
 it("scopes previously judged proof to its candidate and reads legacy tokens", () => {
+	expect(MIN_RESOLUTION_CONFIDENCE).toBe(0.85);
 	let snapshot: SemanticVerificationSnapshot | undefined;
 	const tracker = new SemanticVerificationObligationTracker({
 		getBranchKey: () => "fixture-branch",
@@ -565,7 +566,7 @@ it("scopes previously judged proof to its candidate and reads legacy tokens", ()
 	expect(
 		tracker.resolve({
 			...first,
-			judgment: { token: prepared.token, id: "first-judgment", accepted: true, confidence: 0.92 },
+			judgment: { token: prepared.token, id: "first-judgment", accepted: true, confidence: 0.849 },
 		}),
 	).toMatchObject({
 		resolved: false,
@@ -585,7 +586,12 @@ it("scopes previously judged proof to its candidate and reads legacy tokens", ()
 	expect(
 		tracker.resolve({
 			...next,
-			judgment: { token: nextPrepared.token, id: "next-judgment", accepted: true, confidence: 0.93 },
+			judgment: {
+				token: nextPrepared.token,
+				id: "next-judgment",
+				accepted: true,
+				confidence: MIN_RESOLUTION_CONFIDENCE,
+			},
 		}),
 	).toMatchObject({ resolved: true });
 });
@@ -840,7 +846,10 @@ it("updates live duplicate postings incrementally without calling the lister and
 			"export function computeOrderTotal(items, tax) {\n  const sub = sumItems(items);\n  const fee = applyTax(sub, tax);\n  return finalizeAmount(sub, fee);\n}\n";
 		const b =
 			"export function calculateCartTotal(items, tax) {\n  const sub = sumItems(items);\n  const fee = applyTax(sub, tax);\n  return finalizeAmount(sub, fee);\n}\n";
-		writeFileSync(join(dir, "a.ts"), a);
+		// Calls shared by the entire corpus carry zero weight. Include a distinct negative control.
+		const unrelated =
+			"export function readName(path) {\n  const text = loadFile(path);\n  return parseName(text);\n}\n";
+		writeFileSync(join(dir, "a.ts"), a + unrelated);
 		writeFileSync(join(dir, "b.ts"), b);
 		const lister = vi.fn(async () => ["a.ts"]);
 		const index = new SemanticUnitIndex(dir, "**/*.ts", lister);
@@ -849,8 +858,8 @@ it("updates live duplicate postings incrementally without calling the lister and
 		await index.updateFiles(["b.ts"]);
 		expect(lister).toHaveBeenCalledTimes(1);
 		const unitB = index.allUnits().find((u) => u.path === "b.ts")!;
-		expect(index.candidates(unitB).map((c) => c.unit.path)).toEqual(["a.ts"]);
-		expect(index.snapshot().units).toHaveLength(2);
+		expect(index.candidates(unitB)).toMatchObject([{ unit: { path: "a.ts", name: "computeOrderTotal" } }]);
+		expect(index.snapshot().units).toHaveLength(3);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
@@ -885,20 +894,25 @@ it("memoizes held verification refusals per obligation and candidate and clears 
 	const coordinator = new VerificationCoordinator(host, judge);
 	coordinator.require("peer_review", ["Check invariant"]);
 	const invoke = vi.fn(async () => ({ content: [], details: {} }));
-	await expect(
-		coordinator.executeOperation({ tool: "bash", args: { command: "node script.mjs" }, cwd: process.cwd() }, invoke),
-	).rejects.toThrow("same_lane_verification_required");
-	expect(host.captureCandidate).toHaveBeenCalledTimes(1);
-	expect(judge).toHaveBeenCalledTimes(1);
-	await expect(
-		coordinator.executeOperation({ tool: "bash", args: { command: "node script.mjs" }, cwd: process.cwd() }, invoke),
-	).rejects.toThrow("same_lane_verification_required");
-	expect(host.captureCandidate).toHaveBeenCalledTimes(1);
-	expect(judge).toHaveBeenCalledTimes(1);
-	coordinator.bindHost(host);
-	await expect(
-		coordinator.executeOperation({ tool: "bash", args: { command: "node script.mjs" }, cwd: process.cwd() }, invoke),
-	).rejects.toThrow("same_lane_verification_required");
+	const refused = () =>
+		expect(
+			coordinator.executeOperation(
+				{ tool: "bash", args: { command: "node script.mjs" }, cwd: process.cwd() },
+				invoke,
+			),
+		).rejects.toThrow("same_lane_verification_required");
+	await refused();
+	// A fresh decision checks the candidate before and after judgment. A memoized refusal checks neither.
 	expect(host.captureCandidate).toHaveBeenCalledTimes(2);
-	expect(judge).toHaveBeenCalledTimes(2);
+	expect(judge).toHaveBeenCalledTimes(1);
+	host.captureCandidate.mockClear();
+	judge.mockClear();
+	await refused();
+	expect(host.captureCandidate).not.toHaveBeenCalled();
+	expect(judge).not.toHaveBeenCalled();
+	coordinator.bindHost(host);
+	await refused();
+	expect(host.captureCandidate).toHaveBeenCalledTimes(2);
+	expect(judge).toHaveBeenCalledTimes(1);
+	expect(invoke).not.toHaveBeenCalled();
 });

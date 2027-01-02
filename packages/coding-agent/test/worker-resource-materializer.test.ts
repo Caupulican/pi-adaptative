@@ -8,8 +8,8 @@ import { WorkerResourceMaterializer } from "../src/core/delegation/worker-resour
 import { sha256Hex } from "../src/kernel/utils/sha256.ts";
 
 const beforeRead = vi.hoisted(() => vi.fn());
-vi.mock("../src/core/util/bounded-file.ts", async (load) => {
-	const storage = await load<typeof import("../src/core/util/bounded-file.ts")>();
+vi.mock(import("../src/kernel/storage/bounded-file.ts"), async (load) => {
+	const storage = await load();
 	return {
 		...storage,
 		readFileDescriptorBoundedSync: (...args: Parameters<typeof storage.readFileDescriptorBoundedSync>) => {

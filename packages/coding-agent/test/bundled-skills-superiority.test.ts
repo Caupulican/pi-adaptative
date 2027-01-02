@@ -372,8 +372,9 @@ describe("bundled skills & scripts adversarial verification", () => {
 		expect(ittJson.missingGenerationsCount).toBe(1);
 		expect(ittJson.armSummaries.candidate.passAt1).toBeLessThan(1);
 		expect(ittJson.armSummaries.candidate.meanScore).toBeLessThan(85);
-		expect(ittJson.disagreements.length).toBeGreaterThanOrEqual(1);
-		expect(ittJson.disagreements[0].spread).toBe(28);
+		expect(ittJson.disagreements).toEqual([
+			{ arm: "candidate", task: 1, rep: 1, scores: { judgeA: 95, judgeB: 60 }, spread: 35 },
+		]);
 	});
 
 	it("eval-runner.mjs --dry-run --json plans isolated trials, skips completed cells, and alternates blind judge order", () => {

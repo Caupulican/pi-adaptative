@@ -1,3 +1,4 @@
+import "./setup-tool-catalog.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -237,6 +238,7 @@ describe("objective evidence synchronization", () => {
 					role: "implementer",
 				},
 				{ taskId: "first-task", profileId: "reader", instructions: "Review the evidence", resourcePointerIds: [] },
+				"first-review-grant",
 			);
 			const lease = ledger.start(queued.attempt.attemptId, 60_000);
 			ledger.runtime.finishAttempt({
@@ -273,6 +275,7 @@ describe("objective evidence synchronization", () => {
 			const edit = editPersistedGoal(
 				{
 					getGoalStateSnapshot: () => getLatestGoalStateSnapshot(manager),
+					goalSourcePosition: options.goalSourcePosition,
 					saveGoalStateSnapshot: (state) => appendGoalStateSnapshot(manager, state),
 					recordGoalOwnerCorrection: (state, objective, at, entry) =>
 						recordGoalOwnerCorrection(manager, state, objective, at, entry),

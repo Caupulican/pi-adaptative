@@ -12,7 +12,7 @@ const ports = vi.hoisted(() => ({
 vi.mock("child_process", () => ({ spawnSync: ports.spawn }));
 vi.mock("node:os", () => ({ release: () => "Linux" }));
 vi.mock("fs", () => ({ readFileSync: ports.read, unlinkSync: ports.unlink }));
-vi.mock("../src/config.ts", () => ({ getAgentDir: () => "/agent" }));
+vi.mock("../src/core/storage/runtime-config.ts", () => ({ getAgentDir: () => "/agent" }));
 vi.mock("../src/utils/work-directory.ts", () => ({ getProcessWorkRun: () => ({ path: "/clipboard" }) }));
 vi.mock("../src/utils/clipboard-native.ts", () => ({
 	clipboard: { hasImage: () => true, getImageBinary: ports.native },

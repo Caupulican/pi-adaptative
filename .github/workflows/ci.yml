@@ -31,6 +31,7 @@ on:
         default: false
 
 concurrency:
+  # Each push proves its own contract-doctrine range. Only PR revisions supersede each other.
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
@@ -52,7 +53,6 @@ jobs:
             label: windows-latest
         suite:
           - name: Build, check
-          - name: Provider regressions
           - name: Harness journeys 1/4
             shard: 1/4
           - name: Harness journeys 2/4
@@ -71,7 +71,7 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.sha }}
           # Only Linux compares every release tag for immutable changelogs.
-          fetch-depth: ${{ runner.os == 'Linux' && '0' || '1' }}
+          fetch-depth: ${{ runner.os == 'Linux' && matrix.suite.name == 'Build, check' && '0' || '1' }}
           persist-credentials: false
 
       - name: Setup Node.js
@@ -96,6 +96,7 @@ jobs:
           exit "$status"
 
       - name: Verify native TypeScript toolchain
+        if: matrix.suite.name == 'Build, check'
         shell: bash
         run: |
           npm ls vite@8.2.2 vitest@5.0.1 --depth=0
@@ -105,6 +106,7 @@ jobs:
       # tsrs ships no Windows binary, so scripts/run-tsc.mjs runs tsrs on Linux and the pinned typescript
       # compiler on Windows; both are installed everywhere and the selected one reports its version here.
       - name: Verify TypeScript compiler selection
+        if: matrix.suite.name == 'Build, check'
         shell: bash
         run: |
           npm ls typescript@7.0.2 tsrs@0.18.0-ts7.1.0-dev.20260929 --depth=0
@@ -142,16 +144,18 @@ jobs:
           test ! -e "$assets/skills/retired-fixture"
           test ! -e "$assets/runtimes/__pycache__"
           test ! -e "$assets/runtimes/fixture.pyc"
+          rm "$source_assets/runtimes/__pycache__/fixture.pyc" "$source_assets/runtimes/fixture.pyc"
           test -s "$assets/extensions/pi-chat/index.js"
           cmp "$source_assets/extensions/pi-chat/index.ts" "$assets/extensions/pi-chat/index.ts"
 
-      - name: Provider regressions
-        if: matrix.suite.name == 'Provider regressions'
-        run: npm run check:provider-regressions
+      # The four journey shards own the Vitest union, including provider regressions.
+      - name: SDK and CLI regressions
+        if: matrix.suite.name == 'Build, check'
+        run: node scripts/run-harness-journeys.mjs --ci-node
 
       - name: Performance regressions
         if: matrix.suite.name == 'Build, check' && inputs.release_verification == true
-        run: npm run check:performance-regressions
+        run: node scripts/run-harness-journeys.mjs --ci-performance
 
       - name: Dependency hardening
         if: matrix.suite.name == 'Build, check' && inputs.release_verification == true && runner.os == 'Windows'
@@ -165,7 +169,7 @@ jobs:
         if: matrix.suite.shard
         env:
           PI_JOURNEY_SHARD: ${{ matrix.suite.shard }}
-        run: npm run check:harness-journeys
+        run: node scripts/run-harness-journeys.mjs --ci
 
       # A contract test may change only alongside docs/doctrine.md (see contracts.json). The
       # pre-commit chain checks the staged tree; a push is checked over its commit range.

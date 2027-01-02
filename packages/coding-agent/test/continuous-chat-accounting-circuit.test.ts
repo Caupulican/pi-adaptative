@@ -1,3 +1,4 @@
+import "./setup-tool-catalog.ts";
 import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

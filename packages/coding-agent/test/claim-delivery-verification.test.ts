@@ -1,3 +1,4 @@
+import "./setup-tool-catalog.ts";
 import { createEmptyUsage } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
 import { WORKER_RECEIPTS_CUSTOM_TYPE, workUnitWindow } from "../src/core/orchestration/work-units.ts";

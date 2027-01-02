@@ -1,3 +1,4 @@
+import "./setup-tool-catalog.ts";
 import { describe, expect, it } from "vitest";
 import type { SemanticDoubt, SemanticDoubtDecision } from "../src/core/system-one/semantic-doubts.ts";
 import { doubtReason, type SemanticEvaluationRecord } from "../src/core/system-one/semantic-evaluation-ledger.ts";

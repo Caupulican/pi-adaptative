@@ -848,7 +848,8 @@ and one saw a transient undefined local variable. The frozen worker family subse
 green release result. Its JSON is `/tmp/pi-harness-release-regressions-2026-11-12.json`.
 
 `check:harness-regressions` explicitly lists every new focused fixture, including the initially red
-restart witness, and is called by the `check:provider-regressions` step, which every `ci.yml` run executes.
+restart witness. CI runs its Node groups in the build job and its Vitest files in the journey shards.
+The local `check:provider-regressions` command runs both groups together.
 The exact-tag Linux/Windows release matrix must execute these fixtures; no pass-with-no-tests option or skipped-file exception is allowed.
 
 ### Remaining release requirements

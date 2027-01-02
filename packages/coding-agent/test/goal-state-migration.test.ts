@@ -1,3 +1,4 @@
+import "./setup-tool-catalog.ts";
 import { expect, it, vi } from "vitest";
 import { applyGoalEvent, createGoalState } from "../src/core/goals/goal-state.ts";
 import {

@@ -1,3 +1,4 @@
+import "./setup-tool-catalog.ts";
 import { expect, it } from "vitest";
 import {
 	resolveActivatableKind,

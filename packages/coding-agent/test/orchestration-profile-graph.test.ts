@@ -161,6 +161,8 @@ it("inspects and derives private task profiles within the active author's limits
 });
 
 it("rejects competing launch profiles before mutating settings or reloading extensions", async () => {
+	// Register the real session factory only for the service-to-SDK handoff.
+	await import("../src/core/sdk.ts");
 	const agentDir = mkdtempSync(join(tmpdir(), "pi-services-profile-"));
 	const settingsManager = SettingsManager.inMemory({});
 	const authStorage = AuthStorage.inMemory();

@@ -1,3 +1,4 @@
+import "./setup-tool-catalog.ts";
 import { describe, expect, it } from "vitest";
 import { SESSION_REPLACEMENT_MACHINE } from "../src/core/agent-session-runtime.ts";
 import { compileExecutionCharter } from "../src/core/autonomy/execution-charter.ts";

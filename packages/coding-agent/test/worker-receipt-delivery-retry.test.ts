@@ -12,7 +12,7 @@ afterEach(() => {
 	vi.useRealTimers();
 });
 
-it("retries an unacknowledged result after a transient failure without another event", async () => {
+it("retries a failed acknowledgement without another event and stops after success", async () => {
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 	const acknowledgement = { receiptId: "r", resultId: "result", factsDigest: "digest", parentEntryId: "entry" };
 	const publish = vi.spyOn(WorkerReceiptParentLedger.prototype, "publish").mockReturnValue(acknowledgement);
@@ -27,8 +27,15 @@ it("retries an unacknowledged result after a transient failure without another e
 		warn: () => {},
 	} as never);
 	await Promise.resolve();
-	expect(acknowledge).toHaveBeenCalledTimes(1);
+	expect(acknowledge).toHaveBeenCalledExactlyOnceWith("a", acknowledgement);
+	expect(publish).toHaveBeenCalledTimes(1);
 	vi.advanceTimersByTime(1_000);
+	await Promise.resolve();
+	expect(acknowledge).toHaveBeenCalledTimes(2);
+	expect(acknowledge).toHaveBeenLastCalledWith("a", acknowledgement);
+	expect(publish).toHaveBeenCalledTimes(2);
+	expect(vi.getTimerCount()).toBe(0);
+	vi.advanceTimersByTime(10_000);
 	await Promise.resolve();
 	expect(acknowledge).toHaveBeenCalledTimes(2);
 	expect(publish).toHaveBeenCalledTimes(2);

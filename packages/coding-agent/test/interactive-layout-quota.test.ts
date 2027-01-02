@@ -41,13 +41,31 @@ import { initTheme } from "../src/presentation/theme/theme.ts";
 import * as shell from "../src/utils/shell.ts";
 
 const gh = vi.hoisted(() => vi.fn());
-vi.mock("node:child_process", async (load) => ({
-	...(await load<typeof import("node:child_process")>()),
-	execFile: gh,
-}));
-
-// A writable export lets the collision regression supply coarse stat results for its usage read.
-vi.mock("node:fs", async (load) => ({ ...(await load<typeof import("node:fs")>()) }));
+// Native ESM bindings cannot be replaced with spyOn. Wrap only the observed exports.
+vi.mock("node:child_process", async (load) => {
+	const real = await load<typeof import("node:child_process")>();
+	return { ...real, execFile: gh, execSync: vi.fn(real.execSync), spawnSync: vi.fn(real.spawnSync) };
+});
+vi.mock("node:fs", async (load) => {
+	const real = await load<typeof import("node:fs")>();
+	return { ...real, statSync: vi.fn(real.statSync) };
+});
+vi.mock(import("../src/core/util/resolve-config-value.ts"), async (load) => {
+	const real = await load();
+	return { ...real, resolveConfigValueUncached: vi.fn(real.resolveConfigValueUncached) };
+});
+vi.mock(import("../src/utils/shell.ts"), async (load) => {
+	const real = await load();
+	return { ...real, getShellConfig: vi.fn(real.getShellConfig) };
+});
+vi.mock(import("../src/core/provider-admission/admission-watch.ts"), async (load) => {
+	const real = await load();
+	return { ...real, retainDirectoryWatch: vi.fn(real.retainDirectoryWatch) };
+});
+vi.mock(import("../src/modes/interactive/components/usage-window-status.ts"), async (load) => {
+	const real = await load();
+	return { ...real, selectQuotaWindows: vi.fn(real.selectQuotaWindows) };
+});
 
 const provider = "anthropic";
 const credential = (accountId: string): OAuthCredential => ({
@@ -64,6 +82,7 @@ afterEach(() => {
 	for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 	vi.unstubAllEnvs();
 	vi.restoreAllMocks();
+	vi.resetAllMocks();
 	vi.useRealTimers();
 });
 
@@ -252,7 +271,7 @@ it.each(["stored", "models.json"])(
 		if (source === "stored") auth.set(id, { type: "api_key", key: "!fixture-credential" });
 		else registry.registerProvider(id, { baseUrl: "https://example.test", apiKey: "!fixture-credential" });
 		const resolve = vi
-			.spyOn(configValues, "resolveConfigValueUncached")
+			.mocked(configValues.resolveConfigValueUncached)
 			.mockReturnValueOnce("key-a")
 			.mockReturnValueOnce("key-b");
 		expect(effectiveAccountKey(auth, id, registry)).toBe(id);
@@ -270,7 +289,7 @@ it.each(["stored", "models.json"])(
 
 it("scopes prepared command identities to the current provider, command and config kind", () => {
 	const config = { apiKey: "!command-one" };
-	const resolve = vi.spyOn(configValues, "resolveConfigValueUncached").mockReturnValue("prepared-key");
+	const resolve = vi.mocked(configValues.resolveConfigValueUncached).mockReturnValue("prepared-key");
 	const prepared = () => configuredUsageAccount("one", config, true)?.accountKey;
 	const current = () => configuredUsageAccount("one", config, false)?.accountKey;
 	const expected = providerAccountKey("one", { type: "api_key", key: "prepared-key" });
@@ -295,13 +314,13 @@ it("scopes prepared command identities to the current provider, command and conf
 it("keeps normal request authentication and quota on the same stored command result", async () => {
 	const id = "command-code";
 	const command = "!quota-cache-fixture";
-	vi.spyOn(shell, "getShellConfig").mockReturnValue({ shell: "fixture-shell", args: ["-c"] });
+	vi.mocked(shell.getShellConfig).mockReturnValue({ shell: "fixture-shell", args: ["-c"] });
 	const auth = AuthStorage.inMemory({ [id]: { type: "api_key", key: command } });
 	const registry = ModelRegistry.inMemory(auth);
 	vi.spyOn(registry, "getAuthenticatedProviders").mockReturnValue([id]);
 	let result = "key-a";
-	const exec = vi.spyOn(childProcess, "execSync").mockImplementation(() => result);
-	const spawn = vi.spyOn(childProcess, "spawnSync").mockImplementation(() => ({
+	const exec = vi.mocked(childProcess.execSync).mockImplementation(() => result);
+	const spawn = vi.mocked(childProcess.spawnSync).mockImplementation(() => ({
 		pid: 1,
 		output: [null, result, ""],
 		status: 0,
@@ -785,7 +804,7 @@ it("skips the credential command on session events while inflight, fresh or in b
 		agentEnd();
 	};
 	try {
-		const resolve = vi.spyOn(configValues, "resolveConfigValueUncached").mockReturnValue("admitted-key");
+		const resolve = vi.mocked(configValues.resolveConfigValueUncached).mockReturnValue("admitted-key");
 		refresh.mockRestore();
 		const settled = () =>
 			new Promise<void>((done) => {
@@ -823,7 +842,7 @@ it("scopes a usage watch to one account file and keeps its content digest", () =
 	dirs.push(dir);
 	const store = new ProviderLimitStore(dir);
 	const release = vi.fn();
-	const watch = vi.spyOn(admissionWatch, "retainDirectoryWatch").mockReturnValue(release);
+	const watch = vi.mocked(admissionWatch.retainDirectoryWatch).mockReturnValue(release);
 	const changed = vi.fn();
 	const unsubscribe = store.subscribeUsage("account-a", changed);
 	try {
@@ -1026,7 +1045,7 @@ it("ticks warm cache and the cold boundary through presentation renders, ignorin
 it("reuses a quota selection across paints, checks silent key changes, and expires without a timer event", () => {
 	vi.useFakeTimers();
 	vi.setSystemTime(1_000_000);
-	const select = vi.spyOn(quotaStatus, "selectQuotaWindows");
+	const select = vi.mocked(quotaStatus.selectQuotaWindows);
 	const id = "command-code";
 	const { layout, auth, bottom } = mountLayout({ activeProvider: id });
 	try {
@@ -1097,7 +1116,7 @@ it("reuses parsed usage bytes, skips caching malformed or oversized files, and i
 	dirs.push(dir);
 	const reader = new ProviderLimitStore(dir);
 	const writer = new ProviderLimitStore(dir);
-	const watch = vi.spyOn(admissionWatch, "retainDirectoryWatch").mockReturnValue(() => {});
+	const watch = vi.mocked(admissionWatch.retainDirectoryWatch).mockReturnValue(() => {});
 	const unsubscribe = writer.subscribeUsage("fixture", () => {});
 	const [path] = watch.mock.calls[0]!;
 	unsubscribe();
@@ -1128,17 +1147,20 @@ it("reuses parsed usage bytes, skips caching malformed or oversized files, and i
 	utimesSync(path, metadata.atime, metadata.mtime);
 	expect(fs.statSync(path).mtimeMs).toBe(metadata.mtimeMs);
 	// ctime is OS-owned. Simulate a filesystem with identical stat fields across these writes.
-	const stat = vi.spyOn(fs, "statSync").mockReturnValue(metadata);
+	const stat = vi.mocked(fs.statSync).mockReturnValue(metadata);
 	const updated = reader.readUsage("fixture");
 	stat.mockRestore();
 	expect(updated?.credits?.hasCredits).toBe(true);
 	expect(updated?.rateLimits).toEqual([{ limitName: "weekly" }]);
 	expect(reader.read("fixture")).toBeUndefined();
 
-	writeFileSync(path, "{broken");
 	const malformedParse = vi.spyOn(JSON, "parse");
-	expect(reader.readUsage("fixture")).toBeUndefined();
-	expect(reader.readUsage("fixture")).toBeUndefined();
+	// A corrupt record is removed on read. Recreate the same bytes to exercise a second cache miss.
+	for (let attempt = 0; attempt < 2; attempt++) {
+		writeFileSync(path, "{broken");
+		expect(reader.readUsage("fixture")).toBeUndefined();
+		expect(fs.existsSync(path)).toBe(false);
+	}
 	expect(malformedParse).toHaveBeenCalledTimes(2);
 	malformedParse.mockRestore();
 

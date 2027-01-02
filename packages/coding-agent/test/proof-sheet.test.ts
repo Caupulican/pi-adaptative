@@ -1,3 +1,4 @@
+import "./setup-tool-catalog.ts";
 import { createEmptyUsage } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";
 import { CHANNEL_REPLY_TOOL_NAME } from "../src/core/channels/channel-tool-names.ts";

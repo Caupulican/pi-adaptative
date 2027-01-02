@@ -954,6 +954,8 @@ Enforced by: packages/coding-agent/test/goal-continuation-controller.test.ts, pa
 a failed publication, acknowledgement or durable plan transition. Recheck the live record before
 writing it. A failed hold keeps the failure detail for its plan revision so retrying that write
 does not repeat the vote or merge. Each retry sequence is bounded and disposal retires its alarms.
+A successful retry leaves no further alarm. Exercise this through the worker publication and
+acknowledgement sequence so duplicate delivery after recovery is observable.
 Enforced by: packages/coding-agent/test/receipt-delivery-retry.test.ts, packages/coding-agent/test/worker-receipt-delivery-retry.test.ts, packages/coding-agent/test/plan-update-recovery.test.ts, packages/coding-agent/test/plan-result-gate-recovery.test.ts, packages/coding-agent/test/plan-join-error-hold.test.ts
 
 **Queued input changes hands at message start.** If cancellation wins during polling or
@@ -1793,8 +1795,8 @@ Mandatory recovery also admits declared read-only tools, parsed observational sh
 inspection/registration, skill inspection, and goal evidence/read/reopen actions. Unknown or effectful
 operations retain semantic recovery judgment; a routing heuristic alone cannot prove their effects.
 Operation refusals distinguish stale ownership/candidates from low or invalid probabilities. Resolution
-reports its confidence and next action. Resolution needs at least 0.93 confidence and proof scoped to
-the current candidate. Missing or invalid probabilities remain evaluator diagnostics
+reports its confidence and next action. Resolution requires proof scoped to the current candidate and at least
+0.85 confidence, or 0.80 for a repaired finding with a recheck. Missing or invalid probabilities remain evaluator diagnostics
 and do not consume the same proof's retry. These paths preserve active findings and completion gates.
 Worker supervision checks the original objective, task and live attempt before delivering control,
 so late judgments cannot affect a persistent worker's next assignment.

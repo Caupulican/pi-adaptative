@@ -1,4 +1,5 @@
 /** Discovery, admitted execution, receipts and cache projection through the native Code Mode surface. */
+import "./setup-tool-catalog.ts";
 import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";

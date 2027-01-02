@@ -1,3 +1,4 @@
+import "./setup-tool-catalog.ts";
 import { stripVTControlCharacters } from "node:util";
 import { Container, CURSOR_MARKER, Text, type TUI, visibleWidth } from "@caupulican/pi-tui";
 import { Type } from "typebox";

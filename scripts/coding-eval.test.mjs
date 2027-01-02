@@ -1,7 +1,7 @@
 // Offline observations only. No provider credentials, network requests or model calls.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -277,6 +277,10 @@ async function runSdkStudy(t, { swarmSizing = false } = {}) {
 		choices: [{ index: 0, delta: { role: "assistant", content: diagnosis }, finish_reason: "stop" }],
 		usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 },
 	};
+	const slices = [
+		{ id: "operator", instructions: "Inspect src/options.ts and report the fallback operator.", readOnly: true },
+		{ id: "value", instructions: "Trace the zero retry input and report its effective value.", readOnly: true },
+	];
 	const workerCall = {
 		...chunk,
 		choices: [
@@ -294,10 +298,7 @@ async function runSdkStudy(t, { swarmSizing = false } = {}) {
 								arguments: JSON.stringify({
 									action: "start",
 									instructions: "Inspect the retry count and report the effective value of zero.",
-									...(swarmSizing ? { slices: [
-										{ id: "operator", instructions: "Inspect src/options.ts and report the fallback operator.", readOnly: true },
-										{ id: "value", instructions: "Trace the zero retry input and report its effective value.", readOnly: true },
-									] } : {}),
+									...(swarmSizing ? { slices } : {}),
 								}),
 							},
 						},
@@ -309,30 +310,61 @@ async function runSdkStudy(t, { swarmSizing = false } = {}) {
 	};
 	writeFileSync(
 		mock,
-		`let dispatched = false;
+		`import { readFileSync } from "node:fs";
+	import { setTimeout as delay } from "node:timers/promises";
+	let dispatched = false;
+	const slices = ${JSON.stringify(slices)};
+	const arrived = new Set();
+	const both = Promise.withResolvers();
 	globalThis.fetch = async (request, options) => {
 		const url = typeof request === "string" ? request : request.url ?? String(request);
 		if (url !== ${JSON.stringify(fakeURL + "/chat/completions")}) throw new Error("Offline fixture rejected fetch");
+		const requestSignal = options?.signal ?? (typeof request === "object" ? request?.signal : undefined);
+		if (requestSignal?.aborted) throw requestSignal.reason ?? new DOMException("The operation was aborted.", "AbortError");
 		const body = JSON.parse(options?.body ?? await request.text());
-		const delegate = !dispatched && JSON.stringify(body.messages?.at(-1)).includes("A scheduled job configured") && body.tools?.some((tool) => tool.function?.name === "delegate");
+		const hasDelegate = body.tools?.some((tool) => tool.function?.name === "delegate") ?? false;
+		const delegate = !dispatched && JSON.stringify(body.messages?.at(-1)).includes("A scheduled job configured") && hasDelegate;
 		if (delegate) dispatched = true;
 		const chunk = delegate ? ${JSON.stringify(workerCall)} : ${JSON.stringify(chunk)};
 		const headers = { "Content-Type": "text/event-stream" };
 		const event = (value) => "data: " + JSON.stringify(value) + "\\n\\n";
 		const end = (value) => event(value) + "data: [DONE]\\n\\n";
-		if (delegate || !${swarmSizing} || !dispatched) return new Response(end(chunk), { headers });
-		// Stream a real content delta before the delay so generation windows can overlap.
+		if (delegate || !${swarmSizing} || !dispatched || hasDelegate) return new Response(end(chunk), { headers });
+		const userText = JSON.stringify(body.messages?.filter((m) => m.role === "user") ?? []);
+		const slice = slices.find((s) => userText.includes(s.instructions));
+		if (!slice) return new Response(end(chunk), { headers });
+		const { workerCeiling } = JSON.parse(readFileSync(process.argv[2], "utf8"));
 		const content = chunk.choices[0].delta.content;
 		const first = { ...chunk, usage: undefined, choices: [{ index: 0, delta: { role: "assistant", content: content[0] }, finish_reason: null }] };
 		chunk.choices[0].delta = { content: content.slice(1) };
+		const stop = new AbortController();
+		const signal = requestSignal ? AbortSignal.any([stop.signal, requestSignal]) : stop.signal;
+		let opened = false;
 		return new Response(new ReadableStream({
-			async start(controller) {
-				controller.enqueue(Buffer.from(event(first)));
-				await new Promise(resolve => setTimeout(resolve, 1200));
+			async pull(controller) {
+				signal.throwIfAborted();
+				if (!opened) {
+					opened = true;
+					controller.enqueue(Buffer.from(event(first)));
+					return;
+				}
+				// Both workers must consume their first delta before either stream can end.
+				if (workerCeiling > 1) {
+					arrived.add(slice.id);
+					if (arrived.size === slices.length) both.resolve();
+					const timer = setTimeout(() => both.reject(new Error("Missing sibling stream")), 15000);
+					try { await both.promise; } finally { clearTimeout(timer); }
+					// Overlap timestamps use whole milliseconds.
+					await delay(20, undefined, { signal });
+				}
 				controller.enqueue(Buffer.from(end(chunk)));
 				controller.close();
 			},
-		}), { headers });
+			cancel() {
+				stop.abort();
+				both.resolve();
+			},
+		}, { highWaterMark: 0 }), { headers });
 	};`,
 	);
 	const env = {
@@ -341,6 +373,8 @@ async function runSdkStudy(t, { swarmSizing = false } = {}) {
 		USERPROFILE: home,
 		SystemRoot: process.env.SystemRoot,
 		[ENV_AGENT_DIR]: owner,
+		// Share compiled modules across fresh SDK processes on Linux without sharing their session homes.
+		NODE_COMPILE_CACHE: process.env.NODE_COMPILE_CACHE,
 		NODE_OPTIONS: "--import=" + pathToFileURL(mock).href,
 	};
 	const run = await promisify(execFile)(
@@ -361,7 +395,9 @@ async function runSdkStudy(t, { swarmSizing = false } = {}) {
 		],
 		{ env, timeout: swarmSizing ? 500000 : 200000 },
 	).catch((error) => error);
-	const report = JSON.parse(readFileSync(join(out, "report.json"), "utf8"));
+	const reportPath = join(out, "report.json");
+	assert.ok(existsSync(reportPath), run.stderr || run.message || "cli did not write report.json");
+	const report = JSON.parse(readFileSync(reportPath, "utf8"));
 	assert.deepEqual(
 		report.trials.map((r) => r.status),
 		Array(swarmSizing ? SWARM_ARMS.length : 2).fill("accepted"),

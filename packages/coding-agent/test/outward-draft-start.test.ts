@@ -1,3 +1,4 @@
+import "./setup-tool-catalog.ts";
 import { expect, it } from "vitest";
 import { EDGE_GRANT_CUSTOM_TYPE } from "../src/core/autonomy/edge-policy.ts";
 import { createOwnerDraftDecisions, registerOutwardDraftRelease } from "../src/core/autonomy/owner-draft-decisions.ts";

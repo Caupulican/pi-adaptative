@@ -1,3 +1,4 @@
+import "./setup-tool-catalog.ts";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";

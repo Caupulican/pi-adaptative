@@ -16,6 +16,20 @@ editing, use individual source checks and `npm run check:types`, which runs the 
 no-emit compiler. The aggregate `check:static` command also includes bounded model exploration
 and model-derived chart generation. The type check does not satisfy the full gate.
 
+On both platforms, CI partitions the union of composition and provider Vitest files across four
+shards. The build job runs the Node SDK and CLI tests. Release verification adds only the
+performance files outside that union. The standalone `npm test`, `npm run check:provider-regressions`
+and `npm run check:performance-regressions` commands each keep their complete selection.
+
+Prefer a journey that crosses real state transitions for handoff and recovery bugs. Keep a
+focused test for a boundary, fault or interleaving the journey cannot distinguish. Check
+both the failure and the successful control before removing a redundant test.
+
+In coding-agent tests that need the application runtime ports or the default tool catalog,
+import `./setup-tool-catalog.ts` at file scope. The shared journey fixture already does this.
+The setup hook runs after mock registration. A test of a pure transition can now start
+without loading the application and every tool.
+
 In GitHub Actions, successful harness journeys append workspace wall time and the five slowest
 files to the run summary, separating tests and hooks from collection. File times can overlap.
 Use those timings to identify slow suites before changing CI scheduling or verification gates.

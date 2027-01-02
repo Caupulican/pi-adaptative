@@ -1,4 +1,5 @@
 /** Compaction admission, cancellation and commit boundaries across retries and shutdown. */
+import "./setup-tool-catalog.ts";
 import { tmpdir } from "node:os";
 import { createEmptyUsage } from "@caupulican/pi-ai";
 import { expect, it, vi } from "vitest";

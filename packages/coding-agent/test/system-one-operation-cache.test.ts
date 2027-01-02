@@ -1,3 +1,4 @@
+import "./setup-tool-catalog.ts";
 import { expect, it } from "vitest";
 import { DelegationGate } from "../src/core/system-one/delegation-gate.ts";
 import { OPERATION_EFFECT_IDS, type OperationEffectEngine } from "../src/core/system-one/operation-classifier.ts";

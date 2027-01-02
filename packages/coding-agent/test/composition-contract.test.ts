@@ -1,3 +1,4 @@
+import "./setup-tool-catalog.ts";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { expect, it, vi } from "vitest";

@@ -5,7 +5,10 @@ import { expect, it, vi } from "vitest";
 import { publishHostFile, publishHostTree } from "../src/utils/host-tree-publication.ts";
 import { recordHostPathTransitionBatch } from "../src/utils/host-write-transition.ts";
 
-vi.mock("node:fs", async (load) => ({ ...(await load<typeof import("node:fs")>()) }));
+vi.mock("node:fs", async (load) => {
+	const actual = await load<typeof import("node:fs")>();
+	return { ...actual, unlinkSync: vi.fn(actual.unlinkSync) };
+});
 vi.mock("../src/utils/host-write-transition.ts", async (load) => ({
 	...(await load<typeof import("../src/utils/host-write-transition.ts")>()),
 	recordHostPathTransitionBatch: vi.fn(() => false),
@@ -23,7 +26,7 @@ it.each([
 	const target = join(root, "bin", "tool");
 	const destination = join(target, "entry");
 	const competing = join(root, "competing");
-	const unlink = fs.unlinkSync;
+	const unlink = vi.mocked(fs.unlinkSync).getMockImplementation()!;
 	const journal = join(root, "journal");
 	const prefix = kind === "file" ? "host-file-previous-" : "fff-publish-backup-";
 	try {
@@ -35,7 +38,7 @@ it.each([
 		fs.writeFileSync(competing, "new");
 		const competingInode = fs.statSync(competing, { bigint: true }).ino;
 		vi.mocked(recordHostPathTransitionBatch).mockClear();
-		vi.spyOn(fs, "unlinkSync").mockImplementation((path) => {
+		vi.mocked(fs.unlinkSync).mockImplementation((path) => {
 			unlink(path);
 			if (replace && typeof path === "string" && path.startsWith(stage) && path.endsWith("entry")) {
 				unlink(destination);
@@ -59,7 +62,7 @@ it.each([
 			expect(fs.readFileSync(destination, "utf8")).toBe("old");
 		}
 	} finally {
-		vi.restoreAllMocks();
+		vi.mocked(fs.unlinkSync).mockReset();
 		fs.rmSync(root, { recursive: true, force: true });
 	}
 });

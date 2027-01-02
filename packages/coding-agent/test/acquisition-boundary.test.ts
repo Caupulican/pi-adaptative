@@ -1,3 +1,4 @@
+import "./setup-tool-catalog.ts";
 import { describe, expect, it } from "vitest";
 import {
 	classifyAcquisition,

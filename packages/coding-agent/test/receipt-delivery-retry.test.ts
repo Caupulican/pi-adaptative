@@ -5,31 +5,6 @@ const drain = () => Promise.resolve();
 
 afterEach(() => vi.useRealTimers());
 
-it("retries an idle failed delivery and stops once it succeeds", async () => {
-	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-	let attempts = 0;
-	let loop: ReceiptDeliveryLoop;
-	loop = new ReceiptDeliveryLoop({
-		subscribe: () => [],
-		isDisposed: () => false,
-		flush: () => {
-			attempts++;
-			if (attempts === 1) loop.retryFailure();
-		},
-		warn: () => {},
-		failureMessage: "failed",
-	});
-	await drain();
-	expect(attempts).toBe(1);
-	vi.advanceTimersByTime(1_000);
-	await drain();
-	expect(attempts).toBe(2);
-	vi.advanceTimersByTime(10_000);
-	await drain();
-	expect(attempts).toBe(2);
-	loop.dispose();
-});
-
 it("bounds permanent failures, coalesces a signal, and cancels retries on disposal", async () => {
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 	let attempts = 0;

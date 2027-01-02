@@ -250,59 +250,48 @@ test("misconfigured controls, unmatched execution policies and unsolved cases wi
 	]) assert.equal(summarizeSwarm(plan, changed).recommendation.workerCeiling, null);
 });
 
-test("standalone CLI validates saved 5-arm, legacy 4-arm and probe plans offline", (t) => {
-	const dir = mkdtempSync(join(tmpdir(), "pi-swarm-sizing-cli-"));
-	t.after(() => rmSync(dir, { recursive: true, force: true }));
+test("replay preserves incomplete and legacy measurements without recommending a ceiling", () => {
 	const fp = "a".repeat(64);
-	const save = (planData, reportData) => {
-		writeFileSync(join(dir, "plan.json"), JSON.stringify(planData));
-		writeFileSync(join(dir, "report.json"), JSON.stringify(reportData));
-	};
-	const runCli = () => JSON.parse(execFileSync(
-		process.execPath,
-		["--conditions=pi-source", "scripts/coding-eval/swarm-sizing.mjs", dir],
-		{ encoding: "utf8" },
-	));
-
-	save(
-		{ config: { swarmSizing: true }, sourceSha256: fp, trials: plan },
-		{ sourceSha256: fp, finalSourceSha256: fp, trials: observations() },
+	const replay = (trials, swarmSizing = true) => replaySwarmStudy(
+		{ config: { swarmSizing }, sourceSha256: fp, trials },
+		{ sourceSha256: fp, finalSourceSha256: fp, trials: observations(trials) },
 	);
-	const incomplete = runCli();
+	const incomplete = replay(plan);
 	assert.equal(incomplete.complete, true);
 	assert.equal(incomplete.arms["workers-2"].accepted, 6);
 	assert.equal(incomplete.recommendation.workerCeiling, null);
-	save(
-		{ config, sourceSha256: fp, trials: plan, cases: tasks },
-		{ sourceSha256: fp, finalSourceSha256: fp, trials: observations() },
-	);
-	assert.equal(runCli().recommendation.workerCeiling, 2);
-
-	const legacyPlan = plan.filter((trial) => trial.arm !== "direct");
-	save(
-		{ config: { swarmSizing: true }, sourceSha256: fp, trials: legacyPlan },
-		{ sourceSha256: fp, finalSourceSha256: fp, trials: observations(legacyPlan) },
-	);
-	const legacy = runCli();
+	const legacy = replay(plan.filter((trial) => trial.arm !== "direct"));
 	assert.equal(legacy.recommendation.workerCeiling, null);
 	assert.equal(legacy.scope.includesForegroundOnlyControl, false);
+	assert.throws(() => replay(plan, "true"), /swarm-sizing plan and report/);
+});
 
-	save(
-		{ config: { swarmSizing: true, probeWorker: "fixture/model" }, sourceSha256: fp, trials: plan },
-		{ sourceSha256: fp, finalSourceSha256: fp, trials: observations() },
-	);
-	assert.throws(runCli);
-
-	save(
-		{ config: { swarmSizing: "true" }, sourceSha256: fp, trials: plan },
-		{ sourceSha256: fp, finalSourceSha256: fp, trials: observations() },
-	);
-	assert.throws(runCli);
-	assert.throws(() => execFileSync(
+test("standalone CLI reads a saved study and rejects probe plans and empty paths", (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-swarm-sizing-cli-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const fp = "a".repeat(64);
+	const savePlan = (planConfig) => writeFileSync(join(dir, "plan.json"), JSON.stringify({
+		config: planConfig, sourceSha256: fp, trials: plan, cases: tasks,
+	}));
+	writeFileSync(join(dir, "report.json"), JSON.stringify({
+		sourceSha256: fp, finalSourceSha256: fp, trials: observations(),
+	}));
+	const runCli = (directory) => execFileSync(
 		process.execPath,
-		["--conditions=pi-source", "scripts/coding-eval/swarm-sizing.mjs", "   "],
-		{ stdio: "pipe" },
-	));
+		["--conditions=pi-source", "scripts/coding-eval/swarm-sizing.mjs", directory],
+		{ encoding: "utf8", stdio: "pipe" },
+	);
+	const cliFailure = (pattern) => (error) => {
+		assert.equal(error.status, 1);
+		assert.equal(error.stdout, "");
+		assert.match(error.stderr, pattern);
+		return true;
+	};
+	savePlan(config);
+	assert.equal(JSON.parse(runCli(dir)).recommendation.workerCeiling, 2);
+	savePlan({ ...config, probeWorker: "fixture/model" });
+	assert.throws(() => runCli(dir), cliFailure(/swarm-sizing plan and report/));
+	assert.throws(() => runCli("   "), cliFailure(/Supply a coding-eval swarm study directory/));
 });
 
 test("invalid observations cannot pollute arm aggregates or bypass baseline contamination checks", () => {

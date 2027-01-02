@@ -2,15 +2,24 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import * as packing from "../src/core/context/tool-output-packer.ts";
+import { packSearchOutput } from "../src/core/context/tool-output-packer.ts";
 import { fffDisplayPath, fffGlobPattern, fffSearchQuery } from "../src/core/tools/fff-search-backend.ts";
 import { createFindTool } from "../src/core/tools/find.ts";
 import { createGrepTool } from "../src/core/tools/grep.ts";
-import * as managed from "../src/core/tools/managed-search-tool.ts";
+import { runManagedSearchTool } from "../src/core/tools/managed-search-tool.ts";
 import { createReadOperationFactory } from "../src/core/util/read-operation-context.ts";
 import { sha256Hex } from "../src/kernel/utils/sha256.ts";
 
-afterEach(() => vi.restoreAllMocks());
+vi.mock(import("../src/core/context/tool-output-packer.ts"), async (load) => {
+	const actual = await load();
+	return { ...actual, packSearchOutput: vi.fn(actual.packSearchOutput) };
+});
+vi.mock(import("../src/core/tools/managed-search-tool.ts"), async (load) => ({
+	...(await load()),
+	runManagedSearchTool: vi.fn(),
+}));
+
+afterEach(() => vi.resetAllMocks());
 
 it("shares bare filename expansion between find and grep", () => {
 	expect(fffGlobPattern("*.ts")).toBe("**/*.ts");
@@ -31,10 +40,9 @@ it("uses the same FFF scope for query and display while keeping a file request e
 it("cancels grep while its context reader is pending and never publishes a late result", async () => {
 	const cwd = process.cwd();
 	const path = join(cwd, "source");
-	const pack = vi.spyOn(packing, "packSearchOutput");
 	const started = Promise.withResolvers<void>();
 	const pending = Promise.withResolvers<string>();
-	vi.spyOn(managed, "runManagedSearchTool").mockImplementation(async (_tool, _args, onLine) => {
+	vi.mocked(runManagedSearchTool).mockImplementationOnce(async (_tool, _args, onLine) => {
 		onLine(
 			JSON.stringify({ type: "match", data: { path: { text: path }, line_number: 1, lines: { text: "hit\n" } } }),
 			vi.fn(),
@@ -58,18 +66,19 @@ it("cancels grep while its context reader is pending and never publishes a late 
 	await expect(running).rejects.toThrow("Operation aborted");
 	pending.resolve("hit\ncontext");
 	await new Promise<void>((resolve) => setImmediate(resolve));
-	expect(pack).not.toHaveBeenCalled();
+	expect(packSearchOutput).not.toHaveBeenCalled();
 });
 
 it("keeps context indicators and file grouping after collecting grep matches", async () => {
 	const cwd = process.cwd();
 	const readFile = vi.fn(() => "before\r\nhit\r\nafter");
-	vi.spyOn(managed, "runManagedSearchTool").mockImplementation(async (_tool, _args, onLine) => {
+	vi.mocked(runManagedSearchTool).mockImplementationOnce(async (_tool, _args, onLine) => {
 		onLine(JSON.stringify({ type: "match", data: { path: { text: join(cwd, "source") }, line_number: 2 } }), vi.fn());
 		return { code: 0, stderr: "" };
 	});
 	const tool = createGrepTool(cwd, { operations: { isDirectory: () => true, readFile } });
 	const result = await tool.execute("context", { pattern: "hit", context: 1 });
+	expect(packSearchOutput).toHaveBeenCalledOnce();
 	expect(result.content[0]).toMatchObject({ text: "source:\n  1- before\n  2: hit\n  3- after" });
 	expect(readFile).toHaveBeenCalledOnce();
 });

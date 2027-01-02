@@ -1,3 +1,4 @@
+import "./setup-tool-catalog.ts";
 import { afterEach, expect, it, vi } from "vitest";
 import type { SystemOneUsageLease, UnresolvedUsageRequest } from "../src/core/review/system-one-review-port.ts";
 import { SystemOneReviewer } from "../src/core/review/typesafe-reviewer.ts";

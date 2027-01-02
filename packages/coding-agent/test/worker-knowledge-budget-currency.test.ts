@@ -1,3 +1,4 @@
+import "./setup-tool-catalog.ts";
 import type { Api, Model } from "@caupulican/pi-ai";
 import { describe, expect, it, vi } from "vitest";
 import { LaneToolUsage } from "../src/core/autonomy/lane-tool-usage.ts";

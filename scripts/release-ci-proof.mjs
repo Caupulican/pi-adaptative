@@ -1,15 +1,13 @@
 import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
+import { CI_JOURNEY_SHARDS } from "./lib/regression-plan.mjs";
 import { mainCiGateDecision } from "./release-staging.mjs";
 
-const CHECK_STEPS = ["Release staging tests", "Build", "Performance regressions", "Dependency fork installation"];
-/** Parts the journeys are split into: the `Harness journeys <part>/<parts>` suites of ci.yml. */
-const JOURNEY_PARTS = 4;
+const CHECK_STEPS = ["Release staging tests", "Build", "SDK and CLI regressions", "Performance regressions", "Dependency fork installation"];
 const REQUIRED_JOBS = new Map([["ubuntu-latest", "Check"], ["windows-latest", "Dependency hardening"]].flatMap(([label, platformStep]) => [
 	[`Build, check (${label})`, [...CHECK_STEPS, platformStep]],
-	[`Provider regressions (${label})`, ["Build", "Provider regressions"]],
-	...Array.from({ length: JOURNEY_PARTS }, (_, index) =>
-		[`Harness journeys ${index + 1}/${JOURNEY_PARTS} (${label})`, ["Build", "Harness journeys"]]),
+	...Array.from({ length: CI_JOURNEY_SHARDS }, (_, index) =>
+		[`Harness journeys ${index + 1}/${CI_JOURNEY_SHARDS} (${label})`, ["Build", "Harness journeys"]]),
 ]));
 
 const CALLER_JOB_PREFIX = "quality-gate / ";

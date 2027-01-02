@@ -1,3 +1,4 @@
+import "./setup-tool-catalog.ts";
 import { join, resolve } from "node:path";
 import { type AssistantMessage, AssistantMessageEventStream, createEmptyUsage, type Model } from "@caupulican/pi-ai";
 import { Type } from "typebox";
