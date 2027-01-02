@@ -2338,6 +2338,8 @@ workflows outside the current batch, including when it narrows a previous batch.
 choices and pins subject to the ordinary budget. Evict unpinned model choices before owner selections. Read bodies only under the same identity and policy as the catalog. A missing file stops contributing
 immediately, including when an inventory refresh is deferred. Refresh the bundled inventory
 without changing profile exclusions or precedence.
+Bundled skill evaluations preserve literal prompts on Windows by resolving a native executable
+or the npm CLI entry point. A standalone batch wrapper cannot guarantee literal arguments.
 Enforced by: packages/coding-agent/src/core/skill-header-discovery.ts; packages/coding-agent/src/core/skill-vault.ts; packages/coding-agent/src/core/provider-request-context-controller.ts; packages/coding-agent/test/skill-header-discovery.test.ts, packages/coding-agent/test/skill-vault-sticky-load.test.ts, packages/coding-agent/test/provider-turn-skill-discovery.test.ts, packages/coding-agent/test/bundled-skill-refresh.test.ts, packages/coding-agent/test/bundled-skills-superiority.test.ts
 
 **Durable stores enforce bounded age, count, and byte retention.** `decision-ledger.sqlite` prunes

@@ -64,6 +64,24 @@ function runNodeScript(scriptPath: string, args: string[], env?: NodeJS.ProcessE
 	});
 }
 
+function writeFakePiExecutable(binDir: string, source: string): void {
+	mkdirSync(binDir, { recursive: true });
+	const packageDir = join(binDir, "node_modules", "@caupulican", "pi-adaptative");
+	const scriptPath = process.platform === "win32" ? join(packageDir, "dist", "cli.js") : join(binDir, "fake-pi.mjs");
+	if (process.platform === "win32") {
+		mkdirSync(join(packageDir, "dist"), { recursive: true });
+		writeFileSync(join(packageDir, "package.json"), JSON.stringify({ type: "module" }));
+	}
+	writeFileSync(scriptPath, source);
+	if (process.platform === "win32") {
+		writeFileSync(join(binDir, "pi.cmd"), `@"${process.execPath}" "${scriptPath}" %*\r\n`);
+	} else {
+		const executablePath = join(binDir, "pi");
+		writeFileSync(executablePath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
+		chmodSync(executablePath, 0o755);
+	}
+}
+
 function writeEvalFixture(
 	evalDir: string,
 	options: {
@@ -2625,24 +2643,15 @@ process.stdout.write("cmd-ok\\n");
 		writeFileSync(join(piDir, "judges.txt"), "judgeA\n");
 
 		const fakeBinDir = join(piDir, "fake-bin");
-		mkdirSync(fakeBinDir, { recursive: true });
 		const invocationsLog = join(piDir, "pi-invocations.jsonl");
-		const fakePiJs = join(fakeBinDir, "fake-pi.mjs");
-		writeFileSync(
-			fakePiJs,
+		writeFakePiExecutable(
+			fakeBinDir,
 			`import { appendFileSync, readFileSync } from "node:fs";
 const stdin = readFileSync(0, "utf8");
 appendFileSync(${JSON.stringify(invocationsLog)}, JSON.stringify({ argv: process.argv.slice(2), stdin }) + "\\n");
 process.stdout.write("pi-ok\\n");
 `,
 		);
-		const fakePiBin = join(fakeBinDir, process.platform === "win32" ? "pi.cmd" : "pi");
-		if (process.platform === "win32") {
-			writeFileSync(fakePiBin, `@"${process.execPath}" "${fakePiJs}" %*\r\n`);
-		} else {
-			writeFileSync(fakePiBin, `#!/bin/sh\nexec "${process.execPath}" "${fakePiJs}" "$@"\n`);
-			chmodSync(fakePiBin, 0o755);
-		}
 
 		const piRes = runNodeScript(
 			EVAL_RUNNER_SCRIPT,
@@ -2665,7 +2674,7 @@ process.stdout.write("pi-ok\\n");
 				PATH: `${fakeBinDir}${delimiter}${process.env.PATH ?? ""}`,
 			},
 		);
-		expect(piRes.status).toBe(0);
+		expect(piRes.status, piRes.stderr || piRes.stdout).toBe(0);
 		const records = readFileSync(invocationsLog, "utf8")
 			.trim()
 			.split("\n")
@@ -2967,24 +2976,15 @@ process.stdout.write(skill + "-t" + task + "\\n");
 		writeFileSync(join(piDir, "judges.txt"), "judgeA\n");
 
 		const fakeBinDir = join(piDir, "fake-bin");
-		mkdirSync(fakeBinDir, { recursive: true });
 		const invocationsLog = join(piDir, "pi-allow-slash.jsonl");
-		const fakePiJs = join(fakeBinDir, "fake-pi.mjs");
-		writeFileSync(
-			fakePiJs,
+		writeFakePiExecutable(
+			fakeBinDir,
 			`import { appendFileSync, readFileSync } from "node:fs";
 const stdin = readFileSync(0, "utf8");
 appendFileSync(${JSON.stringify(invocationsLog)}, JSON.stringify({ argv: process.argv.slice(2), stdin }) + "\\n");
 process.stdout.write("ok\\n");
 `,
 		);
-		const fakePiBin = join(fakeBinDir, process.platform === "win32" ? "pi.cmd" : "pi");
-		if (process.platform === "win32") {
-			writeFileSync(fakePiBin, `@"${process.execPath}" "${fakePiJs}" %*\r\n`);
-		} else {
-			writeFileSync(fakePiBin, `#!/bin/sh\nexec "${process.execPath}" "${fakePiJs}" "$@"\n`);
-			chmodSync(fakePiBin, 0o755);
-		}
 
 		const allowRes = runNodeScript(
 			EVAL_RUNNER_SCRIPT,
@@ -3005,7 +3005,7 @@ process.stdout.write("ok\\n");
 			],
 			{ ...process.env, PATH: `${fakeBinDir}${delimiter}${process.env.PATH ?? ""}` },
 		);
-		expect(allowRes.status).toBe(0);
+		expect(allowRes.status, allowRes.stderr || allowRes.stdout).toBe(0);
 		const allowRecords = readFileSync(invocationsLog, "utf8")
 			.trim()
 			.split("\n")
