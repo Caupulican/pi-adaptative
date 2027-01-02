@@ -20,7 +20,7 @@ on:
         required: false
         type: string
       full_suite:
-        description: Kept for callers; normal CI tests remain limited to the provider regressions and harness journeys
+        description: Run all journeys on both platforms
         required: false
         type: boolean
         default: false
@@ -37,31 +37,23 @@ concurrency:
 
 jobs:
   build-check:
-    # `label` is the stable job name scripts/release-ci-proof.mjs requires; `os` is the runner image. The Linux image
-    # is pinned: the standalone Linux binaries are built here, and a moving `ubuntu-latest` raises their glibc floor
-    # when GitHub migrates the label.
-    # Each suite is a separate job, so a run lasts as long as its slowest suite instead of the sum of all of them.
-    # scripts/release-ci-proof.mjs requires every one of these jobs: change the suites or the shard count in both.
-    name: ${{ matrix.suite.name }} (${{ matrix.platform.label }})
+    # Keep release job names stable for scripts/release-ci-proof.mjs. Only the full
+    # matrix can supply the four required journey results on each platform.
+    name: ${{ contains(matrix.suite, '/') && format('Harness journeys {0}', matrix.suite) || matrix.suite }} (${{ matrix.platform }})
     strategy:
       fail-fast: false
       matrix:
-        platform:
-          - os: ubuntu-24.04
-            label: ubuntu-latest
-          - os: windows-latest
-            label: windows-latest
-        suite:
-          - name: Build, check
-          - name: Harness journeys 1/4
-            shard: 1/4
-          - name: Harness journeys 2/4
-            shard: 2/4
-          - name: Harness journeys 3/4
-            shard: 3/4
-          - name: Harness journeys 4/4
-            shard: 4/4
-    runs-on: ${{ matrix.platform.os }}
+        platform: [ubuntu-latest, windows-latest]
+        suite: >-
+          ${{ fromJSON((inputs.release_verification == true || inputs.full_suite == true)
+            && '["Build, check","1/4","2/4","3/4","4/4"]'
+            || '["Build, check","1/2","2/2","Windows boundaries"]') }}
+        exclude:
+          - {platform: windows-latest, suite: '1/2'}
+          - {platform: windows-latest, suite: '2/2'}
+          - {platform: ubuntu-latest, suite: Windows boundaries}
+    # Pin the Linux image to the standalone binaries' glibc floor.
+    runs-on: ${{ matrix.platform == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.platform }}
     permissions:
       contents: read
     timeout-minutes: 25
@@ -71,7 +63,7 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.sha }}
           # Only Linux compares every release tag for immutable changelogs.
-          fetch-depth: ${{ runner.os == 'Linux' && matrix.suite.name == 'Build, check' && '0' || '1' }}
+          fetch-depth: ${{ runner.os == 'Linux' && matrix.suite == 'Build, check' && '0' || '1' }}
           persist-credentials: false
 
       - name: Setup Node.js
@@ -96,7 +88,7 @@ jobs:
           exit "$status"
 
       - name: Verify native TypeScript toolchain
-        if: matrix.suite.name == 'Build, check'
+        if: matrix.suite == 'Build, check'
         shell: bash
         run: |
           npm ls vite@8.2.2 vitest@5.0.1 --depth=0
@@ -106,7 +98,7 @@ jobs:
       # tsrs ships no Windows binary, so scripts/run-tsc.mjs runs tsrs on Linux and the pinned typescript
       # compiler on Windows; both are installed everywhere and the selected one reports its version here.
       - name: Verify TypeScript compiler selection
-        if: matrix.suite.name == 'Build, check'
+        if: matrix.suite == 'Build, check'
         shell: bash
         run: |
           npm ls typescript@7.0.2 tsrs@0.18.0-ts7.1.0-dev.20260929 --depth=0
@@ -116,13 +108,13 @@ jobs:
       # --conditions=pi-source). They run before the build so that a check that needs one fails here: the daily
       # model catalog refresh runs the same static check on a tree that is never built.
       - name: Check
-        if: matrix.suite.name == 'Build, check' && runner.os == 'Linux'
+        if: matrix.suite == 'Build, check' && runner.os == 'Linux'
         # Run the same bounded search and full chart checks, sharing the latter with the exhaustive search.
         run: npm run check:static -- --explore
 
       # The release gate's run selection and staged-path rules. They need no build, and their paths differ by platform.
       - name: Release staging tests
-        if: matrix.suite.name == 'Build, check'
+        if: matrix.suite == 'Build, check'
         run: >-
           node --test scripts/release-staging.test.mjs scripts/release-recovery.test.mjs
           scripts/release-adoption.test.mjs scripts/release-adoption-execution.test.mjs scripts/release-ci-proof.test.mjs
@@ -148,33 +140,36 @@ jobs:
           test -s "$assets/extensions/pi-chat/index.js"
           cmp "$source_assets/extensions/pi-chat/index.ts" "$assets/extensions/pi-chat/index.ts"
 
-      # The four journey shards own the Vitest union, including provider regressions.
       - name: SDK and CLI regressions
-        if: matrix.suite.name == 'Build, check'
+        if: matrix.suite == 'Build, check'
         run: node scripts/run-harness-journeys.mjs --ci-node
 
       - name: Performance regressions
-        if: matrix.suite.name == 'Build, check' && inputs.release_verification == true
+        if: matrix.suite == 'Build, check' && inputs.release_verification == true
         run: node scripts/run-harness-journeys.mjs --ci-performance
 
       - name: Dependency hardening
-        if: matrix.suite.name == 'Build, check' && inputs.release_verification == true && runner.os == 'Windows'
+        if: matrix.suite == 'Build, check' && inputs.release_verification == true && runner.os == 'Windows'
         run: npm run check:dependency-forks
 
       - name: Dependency fork installation
-        if: matrix.suite.name == 'Build, check' && inputs.release_verification == true
+        if: matrix.suite == 'Build, check' && inputs.release_verification == true
         run: npm run check:sandbox-fork-install
 
       - name: Harness journeys
-        if: matrix.suite.shard
+        if: contains(matrix.suite, '/')
         env:
-          PI_JOURNEY_SHARD: ${{ matrix.suite.shard }}
+          PI_JOURNEY_SHARD: ${{ matrix.suite }}
         run: node scripts/run-harness-journeys.mjs --ci
+
+      - name: Windows boundaries
+        if: matrix.suite == 'Windows boundaries'
+        run: node scripts/run-harness-journeys.mjs --ci-windows
 
       # A contract test may change only alongside docs/doctrine.md (see contracts.json). The
       # pre-commit chain checks the staged tree; a push is checked over its commit range.
       - name: Contract-doctrine gate
-        if: matrix.suite.name == 'Build, check' && runner.os == 'Linux'
+        if: matrix.suite == 'Build, check' && runner.os == 'Linux'
         shell: bash
         env:
           CI_BEFORE: ${{ github.event.before }}

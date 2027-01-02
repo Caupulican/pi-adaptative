@@ -1,5 +1,8 @@
 /** One CI owner per workspace-qualified Vitest path. Focused local suites keep their full selection. */
+import { windowsBoundaryFiles } from "./windows-boundaries.mjs";
+
 export const CI_JOURNEY_SHARDS = 4;
+const PUSH_JOURNEY_SHARDS = 2;
 export const QUALIFIED_VITEST_PATH = /^packages\/(ai|coding-agent|tui)\/(test\/[a-z0-9-]+\.test\.ts)$/u;
 
 const AI_PROVIDER_TESTS = [
@@ -68,6 +71,7 @@ export function regressionPlan(scripts, composition, mode) {
 	if (mode === "--ci-node") return { files: [], node: providers.node };
 	const ordinary = new Set([...composition, ...providers.files]);
 	if (mode === "--ci") return { files: [...ordinary], node: [] };
+	if (mode === "--ci-windows") return { files: windowsBoundaryFiles(ordinary), node: [] };
 	if (mode === "--ci-performance") {
 		const performance = regressionTests(scripts, ["check:performance-regressions"]);
 		return { files: performance.files.filter(file => !ordinary.has(file)), node: [] };
@@ -79,7 +83,7 @@ export function regressionPlan(scripts, composition, mode) {
 export function journeyShard(files, shard, mode) {
 	if (shard === undefined && mode !== "--ci") return files;
 	const [part, parts] = /^([1-9]\d*)\/([1-9]\d*)$/.exec(shard ?? "")?.slice(1).map(Number) ?? [];
-	if (!(part <= parts && parts <= files.length) || (mode === "--ci" && parts !== CI_JOURNEY_SHARDS))
+	if (!(part <= parts && parts <= files.length) || (mode === "--ci" && parts !== CI_JOURNEY_SHARDS && parts !== PUSH_JOURNEY_SHARDS))
 		throw new Error("Invalid PI_JOURNEY_SHARD: " + shard);
 	if (mode !== undefined && mode !== "--ci") throw new Error("Unexpected journey shard");
 	const buckets = Array.from({ length: parts }, () => []);

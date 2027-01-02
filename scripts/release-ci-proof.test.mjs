@@ -7,14 +7,22 @@ import { hasCompleteCiMatrix, requireCiProof, requireReleaseCiProof } from "./re
 
 import { completeCiJobs } from "./test-fixtures/release-ci-jobs.mjs";
 
-test("the release matrix runs the full local suite union once per platform", () => {
+test("pushes cover the full union on Linux and native Windows journeys, releases cover both in full", () => {
 	const read = (path) => readFileSync(new URL("../" + path, import.meta.url), "utf8");
 	const { parse } = createRequire(new URL("../packages/coding-agent/package.json", import.meta.url))("yaml");
 	const job = parse(read(".github/workflows/ci.yml")).jobs["build-check"];
-	const { platform, suite } = job.strategy.matrix;
-	const names = platform.flatMap(({ label }) => suite.map(({ name }) => name + " (" + label + ")"));
-	const expectedJobs = completeCiJobs();
-	assert.deepEqual(names.sort(), expectedJobs.map(({ name }) => name).sort());
+	const { platform, suite, exclude } = job.strategy.matrix;
+	assert.match(suite, /inputs\.release_verification == true/);
+	const [full, push] = [...suite.matchAll(/'(\[.*?\])'/g)].map(match => JSON.parse(match[1]));
+	const jobs = suites => platform.flatMap(label => suites
+		.filter(name => !exclude.some(rule => rule.platform === label && rule.suite === name))
+		.map(name => (name.includes("/") ? "Harness journeys " : "") + name + " (" + label + ")"));
+	assert.deepEqual(jobs(full).sort(), completeCiJobs().map(({ name }) => name).sort());
+	assert.deepEqual(jobs(push).sort(), [
+		"Build, check (ubuntu-latest)", "Build, check (windows-latest)",
+		"Harness journeys 1/2 (ubuntu-latest)", "Harness journeys 2/2 (ubuntu-latest)",
+		"Windows boundaries (windows-latest)",
+	]);
 
 	const { scripts } = JSON.parse(read("package.json"));
 	const { composition } = JSON.parse(read("contracts.json"));
@@ -24,13 +32,19 @@ test("the release matrix runs the full local suite union once per platform", () 
 	assert.deepEqual(plan(command("SDK and CLI regressions")).node, plan("--providers").node);
 	const shardMode = command("Harness journeys");
 	assert.equal(shardMode, "--ci");
-	const shards = suite.filter(part => part.shard).map(({ shard }) => journeyShard(plan(shardMode).files, shard, shardMode));
-	for (const files of shards) assert.equal(files.filter(file => file.includes("/harness-interactions")).length, 1);
-	for (const prefix of ["packages/ai/", "packages/tui/"]) {
-		assert.equal(shards.filter(files => files.some(file => file.startsWith(prefix))).length, 1, prefix);
+	const ordinary = [...new Set([...composition, ...plan("--providers").files])].sort();
+	for (const suites of [full, push]) {
+		const shards = suites.filter(name => name.includes("/")).map(shard => journeyShard(plan(shardMode).files, shard, shardMode));
+		assert.deepEqual(shards.flat().sort(), ordinary);
+		for (const files of shards) assert.equal(files.filter(file => file.includes("/harness-interactions")).length, 4 / shards.length);
+		for (const prefix of ["packages/ai/", "packages/tui/"]) {
+			assert.equal(shards.filter(files => files.some(file => file.startsWith(prefix))).length, 1, prefix);
+		}
 	}
-	const ordinary = shards.flat();
-	assert.deepEqual(ordinary.sort(), [...new Set([...composition, ...plan("--providers").files])].sort());
+	const native = plan(command("Windows boundaries")).files;
+	assert.ok(native.length < ordinary.length && native.every(file => ordinary.includes(file)));
+	for (const test of ["harness-interactions", "continuous-chat-scheduler-win32-ebusy", "crash-durability-and-ci-dedupe"])
+		assert.ok(native.includes("packages/coding-agent/test/" + test + ".test.ts"), test);
 
 	const performance = scripts["check:performance-regressions"].split(" && ").flatMap(command => {
 		const [, , , workspace, , , , ...files] = command.split(" ");

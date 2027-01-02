@@ -16,9 +16,15 @@ editing, use individual source checks and `npm run check:types`, which runs the 
 no-emit compiler. The aggregate `check:static` command also includes bounded model exploration
 and model-derived chart generation. The type check does not satisfy the full gate.
 
-On both platforms, CI partitions the union of composition and provider Vitest files across four
-shards. The build job runs the Node SDK and CLI tests. Release verification adds only the
-performance files outside that union. The standalone `npm test`, `npm run check:provider-regressions`
+Pushes and pull requests run the complete composition and provider Vitest selection in two
+Linux jobs. Windows runs the [host-specific selection](../scripts/lib/windows-boundaries.mjs),
+including the standalone root journey. Both platforms build and run SDK, CLI and staging checks.
+When adding a native Windows dependency or Windows-only case, include its suite in that selection.
+A Windows regression outside it can first appear during full verification.
+
+Full verification runs the complete selection in four jobs per platform. Release verification
+also adds performance files outside that union and the dependency checks.
+The standalone `npm test`, `npm run check:provider-regressions`
 and `npm run check:performance-regressions` commands each keep their complete selection.
 
 Prefer a journey that crosses real state transitions for handoff and recovery bugs. Keep a
@@ -151,7 +157,7 @@ can defer to an older complete success only if no failed or pending run interven
 
 1. **Update CHANGELOGs**: audit the latest commit on `main` yourself before releasing. Do not ask the user to run `/cl`; use git diff/log and the changelog rules above to update each affected package's `[Unreleased]` section, then validate and commit the changelog update before running the release script.
 
-2. **GitHub build and check on the version tag (mandatory)**: normal `ci.yml` runs builds, static checks, the release staging tests, the provider regressions and the harness journeys. An owner-authorized release runs the exact-tag matrix with `release_verification: true`, adding performance and installation checks. `scripts/release-ci-proof.mjs` verifies the exact commit and requires one successful result for every required build, check and journey on both platforms. A normal run cannot certify a release. Manual tags, dispatches and release commands require the owner's explicit authorization. Releases fired by the release steward (see "Release steward") are owner-authorized as of 2026-11-08. Never label unrun release checks successful.
+2. **GitHub build and check on the version tag (mandatory)**: normal `ci.yml` runs the [push checks](#harness-composition). An owner-authorized release runs the exact-tag matrix with `release_verification: true`, including the complete Windows suite, performance and installation checks. `scripts/release-ci-proof.mjs` verifies the exact commit and requires one successful result for every required build, check and journey on both platforms. A normal run cannot certify a release. Manual tags, dispatches and release commands require the owner's explicit authorization. Releases fired by the release steward (see "Release steward") are owner-authorized as of 2026-11-08. Never label unrun release checks successful.
 
 3. **Standalone release verification**: the separately authorized tag workflow builds the Linux, Windows, and retained macOS archives, executes both repository installers against the just-built archives, and uploads `install.sh`, `install.ps1`, and `SHA256SUMS` to the GitHub release. Installer and binary regression procedures run within an owner-authorized release; they are not part of the ordinary static check. Do not substitute npm package or local registry smoke tests.
 
