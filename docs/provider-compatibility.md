@@ -39,11 +39,15 @@ Pi already supplies the session header required by the compatible Provider API.
 Pi retains its existing `/login command-code`, `/login anthropic` and `/login xai`
 interfaces and provider routing. Command Code manual-key validation now has the
 shared OAuth request deadline, covering response headers and body consumption.
-The installed Grok unified client is a different release line from Pi's reviewed
-legacy request profile. Its CLI model-selection examples do not establish replacement
-wire model IDs, so this review leaves that profile and Fast routing unchanged.
+Grok unified 2.0.31 and 2.0.33 alpha describe remote model discovery. Pi retains its
+reviewed OAuth identity and existing Fast routing. A signed-in check confirmed that
+the subscription proxy returns a `data` array at `GET /v1/models`. Pi accepts xAI
+Responses rows with a bounded context window and an unambiguous model ID. It ignores
+server-supplied URLs, credentials and headers. New rows have unknown pricing and
+default to text input unless the catalog explicitly advertises vision. A listing
+does not prove inference access.
 
-The review covers public artifacts and anonymous catalogs. Live sign-in, account
+The original review covered public artifacts and anonymous catalogs. Live sign-in, account
 entitlement and billing behavior remain unverified. See the provider's
 [API access rules](https://commandcode.ai/docs/provider) and
 [Claude authentication guidance](https://code.claude.com/docs/en/legal-and-compliance)

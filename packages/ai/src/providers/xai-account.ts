@@ -98,7 +98,10 @@ function parseBillingHistory(value: unknown): XaiBillingPeriodUsage[] | undefine
 	});
 }
 
-export async function getXaiAccountUsage(options: XaiAccountRequestOptions): Promise<XaiAccountUsage> {
+export async function requestXaiAccount(
+	path: "/billing?format=credits" | "/models",
+	options: XaiAccountRequestOptions,
+): Promise<unknown> {
 	options.signal?.throwIfAborted();
 	for (const [field, value] of [
 		["access token", options.accessToken],
@@ -110,7 +113,7 @@ export async function getXaiAccountUsage(options: XaiAccountRequestOptions): Pro
 	}
 	const signal = createOAuthRequestSignal(options.signal);
 	const json = await requestBoundedAccountJson({
-		url: `${XAI_CLI_PROXY_BASE_URL}/billing?format=credits`,
+		url: `${XAI_CLI_PROXY_BASE_URL}${path}`,
 		headers: new Headers({
 			...xaiCliHeaders(options.userId),
 			Accept: "application/json",
@@ -123,6 +126,11 @@ export async function getXaiAccountUsage(options: XaiAccountRequestOptions): Pro
 		errorType: XaiAccountError,
 	});
 	signal.throwIfAborted();
+	return json;
+}
+
+export async function getXaiAccountUsage(options: XaiAccountRequestOptions): Promise<XaiAccountUsage> {
+	const json = await requestXaiAccount("/billing?format=credits", options);
 	if (!isRecord(json) || !isRecord(json.config)) throw new XaiAccountError("xAI billing response has no config");
 	const config = json.config;
 	const usage: XaiAccountUsage = {};

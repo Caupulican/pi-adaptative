@@ -123,6 +123,9 @@ export interface OAuthProviderInterface {
 	/** Stable non-secret identity for account-scoped limits and in-flight work. */
 	getAccountId?(credentials: OAuthCredentials): string | undefined;
 
+	/** Optional account catalog on explicit model discovery. Only sanitized metadata may be persisted. */
+	discoverModelCatalog?(credentials: OAuthCredentials, signal: AbortSignal): Promise<unknown>;
+
 	/** Optional: modify models for this provider (e.g., update baseUrl) */
 	modifyModels?(models: Model<Api>[], credentials: OAuthCredentials): Model<Api>[];
 }

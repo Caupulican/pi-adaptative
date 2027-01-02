@@ -1,5 +1,6 @@
 /** xAI OAuth browser/OIDC and device-code flows. */
 import { XAI_CLI_PROXY_BASE_URL, XAI_CLI_VERSION_HEADERS, xaiCliHeaders } from "../../providers/xai-cli-identity.ts";
+import { discoverXaiModels, withXaiCatalog } from "../../providers/xai-model-catalog.ts";
 import type { Api, Model } from "../../types.ts";
 import { asRecord, trimmedString } from "../value-guards.ts";
 import { awaitAuthorizationInput, parseAuthorizationInput } from "./authorization-input.ts";
@@ -531,15 +532,19 @@ export async function refreshXaiToken(
 		}
 		throw error;
 	}
+	const refreshed = credentialsFromTokenResponse(response.body, {
+		refresh: refreshToken,
+		userId: previous?.userId,
+		email: previous?.email,
+	});
 	return {
-		...credentialsFromTokenResponse(response.body, {
-			refresh: refreshToken,
-			userId: previous?.userId,
-			email: previous?.email,
-		}),
+		...refreshed,
 		authMethod,
 		issuer,
 		clientId,
+		...(previous?.modelCatalog !== undefined && previous.userId === refreshed.userId
+			? { modelCatalog: previous.modelCatalog }
+			: {}),
 		...(Array.isArray(previous?.scopes) ? { scopes: previous.scopes } : {}),
 		...(audience !== undefined ? { audience } : {}),
 		...(principalType !== undefined ? { principalType } : {}),
@@ -558,8 +563,12 @@ export const xaiOAuthProvider: OAuthProviderInterface = {
 	refreshToken: (credentials, options) =>
 		refreshXaiToken(credentials.refresh, { previous: credentials, signal: options?.signal }),
 	getApiKey: (credentials) => credentials.access,
-	modifyModels(models: Model<Api>[]): Model<Api>[] {
-		return models.map((model) => {
+	async discoverModelCatalog(credentials, signal) {
+		if (credentials.issuer !== undefined && credentials.issuer !== XAI_ISSUER) return;
+		return discoverXaiModels(credentials.access, signal);
+	},
+	modifyModels(models: Model<Api>[], credentials): Model<Api>[] {
+		return withXaiCatalog(models, credentials.modelCatalog).map((model) => {
 			if (model.provider !== "xai" || model.api !== "openai-responses") return model;
 			const {
 				"x-userid": _previousUserId,

@@ -132,6 +132,7 @@ type OAuthStorageRevision = {
 export class AuthStorage {
 	private readonly changeListeners = new IndependentObserverSet<(provider?: string) => void>();
 	private authRevision = 0;
+	private catalogRefresh?: { revision: number; done: Promise<void> };
 	private data: AuthStorageData = {};
 	private dataRevision = 0;
 	private reloadRevision = 0;
@@ -537,6 +538,7 @@ export class AuthStorage {
 		providerId: string,
 		provider: OAuthProviderInterface,
 		refresh: (credential: OAuthCredential, signal: AbortSignal) => Promise<OAuthCredentials | undefined>,
+		operation: "token" | "catalog" = "token",
 	): Promise<OAuthCredentials | undefined> {
 		if (this.unpersistedChanges.has(providerId)) return undefined;
 		const run = async (lease: ProviderRefreshLease) => {
@@ -559,7 +561,7 @@ export class AuthStorage {
 				refreshed = error.credentials;
 			}
 			let received: OAuthCredential | undefined = refreshed ? storedOAuthCredential(refreshed) : undefined;
-			if (!received) received = this.refusedOAuthCredential(providerId, posted);
+			if (!received && operation === "token") received = this.refusedOAuthCredential(providerId, posted);
 			if (!received) return undefined;
 			const finalReceived = received;
 			const reconcileRefreshCommit = (credential: OAuthCredential): OAuthCredential | undefined => {
@@ -631,6 +633,7 @@ export class AuthStorage {
 				}
 				if (
 					!retryCommitted &&
+					operation === "token" &&
 					!this.unpersistedChanges.has(providerId) &&
 					fallbackCandidate &&
 					(!this.oauthStorageError(providerId) ||
@@ -791,6 +794,47 @@ export class AuthStorage {
 	/** Stored OAuth only: freeze provider-owned, non-secret session state beside the matching key. */
 	getOAuthRequestContext(providerId: string, apiKey: string): Readonly<Record<string, unknown>> | undefined {
 		return this.getOAuthRequestProjection(providerId, apiKey).providerRequestContext;
+	}
+	/** Optional discovery uses the same revision and provider lease as token rotation. */
+	refreshOAuthModelCatalogs(): Promise<void> {
+		const revision = this.authRevision;
+		if (this.catalogRefresh?.revision === revision) return this.catalogRefresh.done;
+		const done = this.discoverOAuthModels().finally(() => {
+			if (this.catalogRefresh?.done === done) this.catalogRefresh = undefined;
+		});
+		this.catalogRefresh = { revision, done };
+		return done;
+	}
+	private async discoverOAuthModels(): Promise<void> {
+		for (const provider of this.getOAuthProviders()) {
+			const { id, discoverModelCatalog } = provider;
+			if (!discoverModelCatalog || this.get(id)?.type !== "oauth" || this.getRuntimeApiKey(id) || !this.hasAuth(id))
+				continue;
+			try {
+				const key = await this.getOAuthApiKey(id);
+				if (!key) continue;
+				await this.withOAuthRefreshLock(
+					id,
+					provider,
+					async (credential, signal) => {
+						if (
+							this.getRuntimeApiKey(id) ||
+							getOAuthProvider(id) !== provider ||
+							provider.getApiKey(credential) !== key
+						)
+							return;
+						const modelCatalog = await discoverModelCatalog(credential, signal);
+						signal.throwIfAborted();
+						if (modelCatalog === undefined || this.getRuntimeApiKey(id) || getOAuthProvider(id) !== provider)
+							return;
+						return { ...credential, modelCatalog };
+					},
+					"catalog",
+				);
+			} catch {
+				// A model-list outage leaves the last usable catalog and the sign-in intact.
+			}
+		}
 	}
 	async getOAuthApiKey(providerId: string): Promise<string | undefined> {
 		const cred = this.data[providerId];

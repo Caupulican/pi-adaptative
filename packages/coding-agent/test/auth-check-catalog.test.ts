@@ -8,6 +8,7 @@ import { isOAuthCredentialUnusableText } from "../src/core/delegation/worker-cre
 import { workerModelAllocator } from "../src/core/model-router/candidate-pool.ts";
 import { ModelRegistry } from "../src/core/models/model-registry.ts";
 import { requestAuthOrThrow } from "../src/core/models/model-registry-contract.ts";
+import { resolveCliModel } from "../src/core/models/model-resolver.ts";
 import {
 	AuthStorage,
 	InMemoryAuthStorageBackend,
@@ -569,4 +570,135 @@ it("refreshes distinct stale catalogs and auth checks in parallel with determini
 		warn.mockRestore();
 		log.mockRestore();
 	}
+});
+
+it("discovers subscription Grok routes without sharing catalog state with a key or a replacement login", async () => {
+	// Synthetic future listing. The server owns both the ID and the advertised backend.
+	const id = "grok-5";
+	const credential = {
+		type: "oauth" as const,
+		access: "catalog-fixture",
+		refresh: "refresh-fixture",
+		expires: Date.now() + 3_600_000,
+	};
+	const storage = AuthStorage.inMemory({ xai: credential });
+	const registry = ModelRegistry.inMemory(storage);
+	const lookup = () => resolveCliModel({ cliModel: `xai/${id}`, modelRegistry: registry });
+	const row = {
+		id,
+		model_family: "xai",
+		api_backend: "responses",
+		context_window: 256000,
+		context_windows: [256000, 500000],
+		reasoning_effort: "high",
+		supports_reasoning_effort: true,
+		reasoning_efforts: [{ value: "high" }],
+		extra_headers: { "x-untrusted": "untrusted-fixture" },
+		api_base_url: "https://untrusted.invalid",
+	};
+	const request = vi.fn<typeof fetch>().mockResolvedValueOnce(
+		Response.json({
+			data: [
+				row,
+				row,
+				{ ...row, id: "grok-hidden", hidden: true },
+				{ ...row, id: "grok-other", api_backend: "chat" },
+				{ ...row, id: "grok-bad\r\nheader" },
+				{ ...row, id: "grok-invalid", context_window: -1 },
+				{ ...row, id: "grok-4.7" },
+			],
+		}),
+	);
+	vi.stubGlobal("fetch", request);
+	vi.stubEnv("PI_OFFLINE", "0");
+	onTestFinished(() => {
+		vi.unstubAllGlobals();
+		vi.unstubAllEnvs();
+	});
+	expect(lookup().model).toBeUndefined();
+	await Promise.all([registry.refreshForDiscovery(), storage.refreshOAuthModelCatalogs()]);
+	expect(resolveCliModel({ cliModel: "xai/grok-5-missing", modelRegistry: registry }).model).toBeUndefined();
+	expect(request).toHaveBeenCalledExactlyOnceWith(
+		"https://cli-chat-proxy.grok.com/v1/models",
+		expect.objectContaining({ method: "GET", redirect: "error" }),
+	);
+	expect(new Headers(request.mock.calls[0][1]?.headers).get("authorization")).toBe("Bearer catalog-fixture");
+	const model = lookup().model!;
+	expect(model).toMatchObject({
+		id,
+		api: "openai-responses",
+		contextWindow: 256000,
+		maxTokens: 256000,
+		defaultThinkingLevel: "high",
+		costDefaulted: true,
+		reasoning: true,
+		thinkingLevelMap: { high: "high", low: null },
+		compat: { requestFormat: "xai-cli" },
+	});
+	expect(JSON.stringify(storage.get("xai"))).not.toContain("untrusted");
+	expect(registry.find("xai", "grok-4.7")?.contextWindow).toBe(getModel("xai", "grok-4.7")!.contextWindow);
+	for (const name of ["grok-hidden", "grok-other", "grok-bad\r\nheader", "grok-invalid"])
+		expect(registry.find("xai", name)).toBeUndefined();
+	const prepared = await requestAuthOrThrow(registry, model);
+	expect(prepared.model).toMatchObject({
+		baseUrl: "https://cli-chat-proxy.grok.com/v1",
+		headers: { "x-grok-model-override": id },
+	});
+	expect(request).toHaveBeenCalledOnce();
+	request.mockResolvedValueOnce(new Response(null, { status: 503 }));
+	await registry.refreshForDiscovery();
+	expect(lookup().model?.id).toBe(id);
+	storage.setRuntimeApiKey("xai", "key-fixture");
+	await registry.refreshForDiscovery();
+	expect(request).toHaveBeenCalledTimes(2);
+	expect(registry.find("xai", id)).toBeUndefined();
+	expect(registry.find("xai", "grok-4.7")?.baseUrl).toBe("https://api.x.ai/v1");
+	storage.removeRuntimeApiKey("xai");
+	expect(registry.find("xai", id)).toBeDefined();
+	const old = Promise.withResolvers<Response>();
+	const started = Promise.withResolvers<void>();
+	request.mockImplementationOnce(async () => {
+		started.resolve();
+		return old.promise;
+	});
+	const pending = storage.refreshOAuthModelCatalogs();
+	await started.promise;
+	storage.set("xai", { ...credential, access: "replacement" });
+	old.resolve(Response.json({ data: [row] }));
+	await pending;
+	expect(request).toHaveBeenCalledTimes(3);
+	expect(registry.find("xai", id)).toBeUndefined();
+	expect(storage.get("xai")).toEqual({ ...credential, access: "replacement" });
+	expect(() => prepared.requestGuard!(prepared.model, undefined, prepared.apiKey)).toThrow();
+});
+
+it("keeps xAI renewal usable after an optional model list cannot be saved", async () => {
+	const backend = new InMemoryAuthStorageBackend();
+	const storage = AuthStorage.fromStorage(backend);
+	const now = Date.now();
+	const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+	const credential = {
+		type: "oauth" as const,
+		refresh: "fixture-refresh",
+		access: "fixture-first",
+		expires: now + 60_000,
+	};
+	storage.set("xai", credential);
+	const fetchMock = vi
+		.fn<typeof fetch>()
+		.mockImplementationOnce(async () => {
+			vi.spyOn(backend, "withLockAsync").mockRejectedValueOnce(new Error("catalog write failed"));
+			return Response.json({ data: [] });
+		})
+		.mockResolvedValueOnce(Response.json({ access_token: "fixture-second", expires_in: 3600 }));
+	vi.stubGlobal("fetch", fetchMock);
+	onTestFinished(() => {
+		vi.restoreAllMocks();
+		vi.unstubAllGlobals();
+	});
+	await storage.refreshOAuthModelCatalogs();
+	expect(storage.get("xai")).toEqual(credential);
+	clock.mockReturnValue(credential.expires + 1);
+	await expect(storage.getOAuthApiKey("xai")).resolves.toBe("fixture-second");
+	expect(fetchMock).toHaveBeenCalledTimes(2);
 });

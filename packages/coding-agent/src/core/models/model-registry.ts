@@ -25,6 +25,7 @@ import { isDeepStrictEqual } from "util";
 import { IndependentObserverSet } from "../../kernel/observer-dispatch.ts";
 import { BUILT_IN_PROVIDER_DISPLAY_NAMES } from "../../kernel/provider-display-names.ts";
 import { stripJsonComments } from "../../utils/json.ts";
+import { isOfflineModeEnabled } from "../../utils/managed-tool-policy.ts";
 import { normalizePath } from "../../utils/paths.ts";
 import {
 	configuredUsageAccount,
@@ -199,15 +200,19 @@ export class ModelRegistry implements ModelRegistryContract {
 	}
 	/** Only an explicit picker reloads local definitions and provider registrations. */
 	async refreshForDiscovery(): Promise<void> {
-		await this.catalog.refresh();
+		await Promise.all([
+			this.catalog.refresh(),
+			isOfflineModeEnabled() ? undefined : this.authStorage.refreshOAuthModelCatalogs(),
+		]);
 		this.refresh();
 	}
 	private get commandCodePath(): string | undefined {
 		return commandCodeCatalogPath(this.agentDir, this.authStorage);
 	}
 	private modifierCredential(provider: string): OAuthCredential | undefined {
-		// Command Code's registered OAuth modifier and its public catalog must yield to the same key.
-		if (provider === "command-code" && this.authStorage.getRuntimeApiKey(provider)) return undefined;
+		// A runtime key must never inherit a subscription endpoint or an account-only model.
+		if ((provider === "command-code" || provider === "xai") && this.authStorage.getRuntimeApiKey(provider))
+			return undefined;
 		const cred = this.authStorage.get(provider);
 		return cred?.type === "oauth" ? cred : undefined;
 	}

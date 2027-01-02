@@ -175,6 +175,15 @@ export function isModelReference(token: string, models: readonly Model<Api>[]): 
 			(provider !== undefined && model.provider.toLowerCase() === provider && lower.length > slash + 1),
 	);
 }
+/** A guessed subscription ID could inherit a sibling's model override and route to a different model. */
+function hasGrokSubscription(provider: string | undefined, models: Model<Api>[]): boolean {
+	return (
+		provider === "xai" &&
+		models.some(
+			(m) => m.provider === "xai" && m.compat && "requestFormat" in m.compat && m.compat.requestFormat === "xai-cli",
+		)
+	);
+}
 /** Try to match a pattern to a model from the available models list. Returns the matched model or undefined if no match found. */
 function tryMatchModel(modelPattern: string, availableModels: Model<Api>[], provider?: string): Model<Api> | undefined {
 	const exactMatch = findExactModelReferenceMatch(modelPattern, availableModels);
@@ -187,7 +196,12 @@ function tryMatchModel(modelPattern: string, availableModels: Model<Api>[], prov
 		if (alias) return alias;
 	}
 	// A removed Flash ID is not a request for its Fast or Ultrafast sibling.
-	if (provider === "command-code" || (!provider && isCommandCodeReference(modelPattern))) return undefined;
+	if (
+		provider === "command-code" ||
+		(!provider && isCommandCodeReference(modelPattern)) ||
+		(/^grok-/i.test(modelPattern) && hasGrokSubscription(provider, availableModels))
+	)
+		return undefined;
 	// No exact match - fall back to partial matching
 	const query = modelPattern.toLowerCase();
 	const matches = availableModels.filter(
@@ -469,6 +483,10 @@ export function resolveCliModel(options: {
 		const detail = alias ? `Model alias "${alias}" resolves to "${formatModelRef(model)}".` : warning;
 		return { model, thinkingLevel, warning: detail, error: undefined };
 	}
+	if (hasGrokSubscription(provider, candidates))
+		return unresolvedCliModel(
+			`Model "xai/${pattern}" is unavailable. Use --list-models xai to refresh your subscription catalog.`,
+		);
 	// If we inferred a provider from the slash but found no match within that provider,
 	// fall back to matching the full input as a raw model id across all models.
 	// This handles OpenRouter-style IDs like "openai/gpt-4o:extended" where "openai"

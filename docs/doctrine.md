@@ -2207,6 +2207,10 @@ Runtime overrides and usable session-only credentials remain available. Credenti
 expiry have no synthetic date. Status
 checks keep account metadata freshness separate from access rotation, re-read the active identity
 after asynchronous work and never expose credential values.
+Grok subscription discovery accepts only advertised xAI Responses models with valid bounds.
+A model list can supply capabilities but cannot redirect credentials. An explicit key bypasses
+the subscription catalog. A late result cannot replace another login, and losing a catalog write
+must leave the saved token renewable.
 Enforced by: packages/coding-agent/test/auth-check-catalog.test.ts; packages/coding-agent/test/auth-command-persistence.test.ts; packages/coding-agent/test/list-models-scope.test.ts; packages/coding-agent/test/peer-review.test.ts; packages/coding-agent/test/settings-router-selector.test.ts
 
 **Goal accounting starts when a foreground execution takes ownership.** Direct and System One

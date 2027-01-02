@@ -6,6 +6,7 @@ import type { ResponseOutputMessage, ResponseStreamEvent } from "openai/resource
 import { Type } from "typebox";
 import { expect, it, vi } from "vitest";
 import { observeHistoryWork, registerProviderMessagePrefix, responsesInputPrefix } from "../src/history-work.ts";
+import * as catalog from "../src/models.ts";
 import { getModel } from "../src/models.ts";
 import { buildOpenAIClientHeaders } from "../src/providers/openai-client.ts";
 import { streamOpenAIResponses } from "../src/providers/openai-responses.ts";
@@ -24,6 +25,7 @@ import {
 import type { Message, Model } from "../src/types.ts";
 import { createEmptyUsage } from "../src/usage.ts";
 import { AssistantMessageEventStream } from "../src/utils/event-stream.ts";
+import { xaiOAuthProvider } from "../src/utils/oauth/xai.ts";
 
 const model: Model<"openai-responses"> = {
 	id: "fixture",
@@ -303,6 +305,56 @@ it("clamps xai/grok-4.7 reasoning 'off' to 'low' instead of falling back to 'hig
 		grok!.defaultThinkingLevel,
 	);
 	expect(clampedReasoning).toBe("low");
+});
+
+it("uses the exact discovered Grok ID on the subscription wire even if the public API lists it under Completions", async () => {
+	const id = "grok-5";
+	const bundled = {
+		...model,
+		id,
+		provider: "xai",
+		api: "openai-completions" as const,
+		baseUrl: "https://api.x.ai/v1",
+	};
+	const lookup = vi.spyOn(catalog, "getModel").mockReturnValue(bundled);
+	const credentials = {
+		access: "fixture",
+		refresh: "",
+		expires: 1,
+		modelCatalog: [{ id, model_family: "xai", api_backend: "responses", context_window: 256000 }],
+	};
+	const request = vi
+		.fn<typeof fetch>()
+		.mockResolvedValue(
+			new Response(
+				'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","output":[]}}\n\n',
+				{ headers: { "content-type": "text/event-stream" } },
+			),
+		);
+	vi.stubGlobal("fetch", request);
+	try {
+		const custom = { ...bundled, baseUrl: "https://local.invalid/v1" };
+		const limited = { ...bundled, contextWindow: 8192, maxTokens: 200 };
+		for (const definition of [custom, limited]) {
+			expect(xaiOAuthProvider.modifyModels!([definition], credentials)).toEqual([definition]);
+		}
+		const discovered = xaiOAuthProvider.modifyModels!([structuredClone(bundled)], credentials);
+		expect(discovered).toHaveLength(1);
+		expect(discovered[0].api).toBe("openai-responses");
+		const result = await streamOpenAIResponses(
+			discovered[0] as Model<"openai-responses">,
+			{ messages: [user("Hello")] },
+			{ apiKey: "fixture", maxRetries: 0 },
+		).result();
+		expect(result.stopReason).toBe("stop");
+		const [url, init] = request.mock.calls[0];
+		expect(String(url)).toBe("https://cli-chat-proxy.grok.com/v1/responses");
+		expect(new Headers(init?.headers).get("x-grok-model-override")).toBe(id);
+		expect(JSON.parse(String(init?.body)).model).toBe(id);
+	} finally {
+		lookup.mockRestore();
+		vi.unstubAllGlobals();
+	}
 });
 
 it("aligns xai sampler headers and prompt_cache_key, respects overrides, compresses large bodies with zstd, and records response metadata", async () => {

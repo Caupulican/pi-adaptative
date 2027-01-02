@@ -1,5 +1,9 @@
 ## [Unreleased]
 
+### Added
+
+- After `/login xai`, open `/model` or run `pi --list-models xai` to discover new Grok subscription models as xAI lists them.
+
 ### Fixed
 
 - Self-compaction now respects exact token thresholds. A 70% notice on a 90,000-token hard trigger starts at 63,000 tokens.

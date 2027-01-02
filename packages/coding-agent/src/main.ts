@@ -38,6 +38,7 @@ import { isCommandCodeReference } from "./core/models/catalog-reference.ts";
 import { formatLaneWorkerRefusal } from "./core/models/model-capability.ts";
 import type { ModelRegistry } from "./core/models/model-registry.ts";
 import {
+	cliProviderAliases,
 	findInitialModel,
 	type ModelResolverModelSource,
 	type ModelScope,
@@ -255,6 +256,14 @@ async function createSessionManager(
 	return createSession(cwd, sessionDir, { id: parsed.sessionId });
 }
 type CliModelTarget = Pick<Args, "provider" | "model" | "models" | "apiKey" | "listModels" | "help">;
+function selectsXai(parsed: CliModelTarget): boolean {
+	const xai = (name: string) => name.toLowerCase() === "xai" || cliProviderAliases[name.toLowerCase()] === "xai";
+	if (parsed.provider) return xai(parsed.provider);
+	const reference = (model: string) => xai(model.split("/", 1)[0]) || /^grok-/i.test(model);
+	if (parsed.model) return reference(parsed.model);
+	if (parsed.models?.length) return parsed.models.every(reference);
+	return typeof parsed.listModels === "string" && xai(parsed.listModels);
+}
 function selectsCommandCode(parsed: CliModelTarget): boolean {
 	if (parsed.provider) return parsed.provider.toLowerCase() === "command-code";
 	if (parsed.model) return isCommandCodeReference(parsed.model);
@@ -263,6 +272,7 @@ function selectsCommandCode(parsed: CliModelTarget): boolean {
 }
 /** @internal Preview only an unambiguous key target. Binding still requires a valid final selection. */
 export function cliModelSource(parsed: CliModelTarget, registry: ModelRegistry) {
+	if (parsed.apiKey && selectsXai(parsed)) return registry.runtimeKeyModelSource("xai");
 	return parsed.apiKey && selectsCommandCode(parsed) ? registry.runtimeKeyModelSource("command-code") : registry;
 }
 /** @internal Validate the selected identity before binding a CLI override to its final provider. */
@@ -286,7 +296,10 @@ export function bindCliRuntimeKey(
 		if (failure || model.provider !== "command-code")
 			throw new Error(failure?.message ?? "The requested Command Code model is unavailable");
 	}
-	const resolved = model.provider === "command-code" ? registry.resolveRuntimeKeyModel(model) : model;
+	const resolved =
+		model.provider === "command-code" || (model.provider === "xai" && model.headers?.["x-grok-model-override"])
+			? registry.resolveRuntimeKeyModel(model)
+			: model;
 	registry.authStorage.setRuntimeApiKey(resolved.provider, parsed.apiKey);
 	return resolved;
 }
@@ -618,6 +631,9 @@ export async function main(args: string[], options?: MainOptions) {
 						refreshStaleModelCatalogs(authStorage),
 					),
 					refreshCliCommandCodeCatalog(parsed, agentDir, authStorage),
+					!parsed.apiKey && (parsed.listModels !== undefined || selectsXai(parsed))
+						? authStorage.refreshOAuthModelCatalogs()
+						: undefined,
 				])
 			: undefined;
 	if (fastListModels) {
